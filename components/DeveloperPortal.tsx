@@ -1,0 +1,325 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { supabase, isSupabaseConfigured } from '../supabaseClient';
+import { type PlatformBranding } from '../types';
+import SuperAdminDashboard from './SuperAdminDashboard';
+import { EyeIcon, EyeSlashIcon, ShieldCheckIcon, ExclamationTriangleIcon } from './Icons';
+
+interface DeveloperPortalProps {
+  platformBranding: PlatformBranding;
+  onPlatformBrandingUpdated: (branding: PlatformBranding) => void;
+}
+
+const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
+  platformBranding,
+  onPlatformBrandingUpdated,
+}) => {
+  const [isChecking, setIsChecking] = useState(true);
+  const [sessionEmail, setSessionEmail] = useState<string | null>(null);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [verifyError, setVerifyError] = useState('');
+
+  const hasInitialCheckDoneRef = useRef(false);
+  const verifiedEmailRef = useRef<string | null>(null);
+  const isSuperAdminRef = useRef(false);
+
+  // Login form state
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const getAccessToken = useCallback(async (): Promise<string | null> => {
+    if (!supabase) return null;
+    const { data } = await supabase.auth.getSession();
+    return data?.session?.access_token || null;
+  }, []);
+
+  const verifyDeveloperSession = useCallback(async (silent = false) => {
+    if (!isSupabaseConfigured || !supabase) {
+      hasInitialCheckDoneRef.current = true;
+      setIsChecking(false);
+      return;
+    }
+    if (!silent && !hasInitialCheckDoneRef.current) {
+      setIsChecking(true);
+    }
+    setVerifyError('');
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (error || !data?.session?.user) {
+        verifiedEmailRef.current = null;
+        isSuperAdminRef.current = false;
+        setSessionEmail(null);
+        setIsSuperAdmin(false);
+        return;
+      }
+
+      const rawEmail = data.session.user.email || '';
+      const normalizedEmail = rawEmail.trim().toLowerCase();
+
+      if (silent && isSuperAdminRef.current && verifiedEmailRef.current === normalizedEmail) {
+        return;
+      }
+
+      const token = data.session.access_token;
+      setSessionEmail(rawEmail || null);
+
+      const res = await fetch('/api/super-admin/check', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        verifiedEmailRef.current = null;
+        isSuperAdminRef.current = false;
+        setIsSuperAdmin(false);
+        setVerifyError(json?.error || 'Gagal memverifikasi otoritas Developer.');
+        return;
+      }
+      const allowed = Boolean(json?.isSuperAdmin);
+      verifiedEmailRef.current = allowed ? normalizedEmail : null;
+      isSuperAdminRef.current = allowed;
+      setIsSuperAdmin(allowed);
+    } catch {
+      if (!isSuperAdminRef.current) {
+        setIsSuperAdmin(false);
+        setVerifyError('Koneksi ke server verifikasi gagal.');
+      }
+    } finally {
+      hasInitialCheckDoneRef.current = true;
+      setIsChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void verifyDeveloperSession(false);
+    if (!isSupabaseConfigured || !supabase) return;
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === 'SIGNED_OUT' || !nextSession?.user) {
+        verifiedEmailRef.current = null;
+        isSuperAdminRef.current = false;
+        setSessionEmail(null);
+        setIsSuperAdmin(false);
+        setVerifyError('');
+        setIsChecking(false);
+        return;
+      }
+
+      const nextEmail = (nextSession.user.email || '').trim().toLowerCase();
+      if (isSuperAdminRef.current && verifiedEmailRef.current === nextEmail) {
+        return;
+      }
+
+      void verifyDeveloperSession(true);
+    });
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, [verifyDeveloperSession]);
+
+  const handleDeveloperLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError('');
+    if (!isSupabaseConfigured || !supabase) {
+      setLoginError('Konfigurasi layanan autentikasi belum tersedia.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const { error } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (error) {
+        setLoginError('Email atau password developer tidak valid.');
+      }
+    } catch {
+      setLoginError('Terjadi gangguan koneksi.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (!supabase) return;
+    verifiedEmailRef.current = null;
+    isSuperAdminRef.current = false;
+    await supabase.auth.signOut();
+    setSessionEmail(null);
+    setIsSuperAdmin(false);
+    setEmail('');
+    setPassword('');
+  };
+
+  if (isChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center p-4">
+        <div className="text-center space-y-3">
+          <div className="w-10 h-10 rounded-full border-2 border-slate-700 border-t-pink-500 animate-spin mx-auto" />
+          <p className="text-sm text-slate-400">Memverifikasi sesi Developer Console...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!sessionEmail) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex flex-col justify-center items-center p-4">
+        <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-6 sm:p-8 text-slate-100">
+          <div className="flex items-center justify-center gap-2 text-pink-400 mb-3">
+            <ShieldCheckIcon className="h-6 w-6" />
+            <span className="text-xs font-bold uppercase tracking-widest">Developer Portal</span>
+          </div>
+          <h1 className="text-xl font-bold text-center text-white">Super Admin Console</h1>
+          <p className="text-xs text-slate-400 text-center mt-1 mb-6">
+            Akses terisolasi khusus Tim Developer {platformBranding.platformName || 'PrintSaaS'}
+          </p>
+
+          <form onSubmit={handleDeveloperLogin} className="space-y-4" autoComplete="off">
+            <div>
+              <label htmlFor="dev-email" className="block text-xs font-semibold text-slate-300 mb-1">
+                Email Developer
+              </label>
+              <input
+                id="dev-email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="developer@nalamedia.com"
+                className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-pink-500"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="dev-password" className="block text-xs font-semibold text-slate-300 mb-1">
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  id="dev-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full px-3.5 py-2.5 pr-10 text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-pink-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200"
+                  aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                >
+                  {showPassword ? <EyeSlashIcon className="h-5 w-5" /> : <EyeIcon className="h-5 w-5" />}
+                </button>
+              </div>
+            </div>
+
+            {loginError && (
+              <div className="bg-red-950/70 border border-red-800 text-red-200 text-xs rounded-lg p-2.5 text-center">
+                {loginError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className="w-full py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors disabled:opacity-50"
+            >
+              {isSubmitting ? 'Memverifikasi...' : 'Masuk Developer Console'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isSuperAdmin) {
+    const isConfigOrServerError = Boolean(verifyError);
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-slate-900 border border-red-800/70 rounded-2xl p-6 sm:p-8 text-center space-y-4">
+          <div className="w-12 h-12 rounded-full bg-red-950 text-red-400 flex items-center justify-center mx-auto">
+            <ExclamationTriangleIcon className="h-6 w-6" />
+          </div>
+          <h1 className="text-lg font-bold text-white">
+            {isConfigOrServerError ? 'Verifikasi Server Belum Siap' : 'Akses Developer Ditolak'}
+          </h1>
+          <p className="text-sm text-slate-300">
+            {isConfigOrServerError ? (
+              <>
+                Login untuk <span className="font-semibold text-white">{sessionEmail}</span> berhasil, tetapi server gagal memverifikasi otoritas Developer:
+              </>
+            ) : (
+              <>
+                Akun <span className="font-semibold text-white">{sessionEmail}</span> tidak terdaftar dalam otoritas Tim Developer / Super Admin.
+              </>
+            )}
+          </p>
+          {verifyError && (
+            <p className="text-xs text-red-200 bg-red-950/60 border border-red-800/60 rounded-lg p-3">
+              {verifyError}
+            </p>
+          )}
+          <div className="flex flex-col sm:flex-row gap-2">
+            {isConfigOrServerError && (
+              <button
+                type="button"
+                onClick={() => void verifyDeveloperSession()}
+                className="w-full py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors"
+              >
+                Coba Verifikasi Ulang
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="w-full py-2.5 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold transition-colors"
+            >
+              Keluar Akun
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-100">
+      <header className="bg-slate-900 text-white border-b border-slate-800">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-pink-600 flex items-center justify-center">
+              <ShieldCheckIcon className="h-5 w-5 text-white" />
+            </div>
+            <div>
+              <p className="text-sm font-bold leading-tight">
+                {platformBranding.platformName || 'PrintSaaS'} — Portal Developer
+              </p>
+              <p className="text-[11px] text-slate-400">
+                Terisolasi dari aplikasi POS · Login sebagai {sessionEmail}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-100 transition-colors"
+          >
+            Keluar
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto p-4 sm:p-6 lg:p-8">
+        <SuperAdminDashboard
+          getAccessToken={getAccessToken}
+          platformBranding={platformBranding}
+          onPlatformBrandingUpdated={onPlatformBrandingUpdated}
+        />
+      </main>
+    </div>
+  );
+};
+
+export default DeveloperPortal;

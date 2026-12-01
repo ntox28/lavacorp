@@ -1,0 +1,4973 @@
+
+
+import React, { useState, useCallback, useEffect } from 'react';
+import Sidebar from './components/Sidebar';
+import Dashboard from './components/Dashboard';
+import Sales from './components/Sales';
+import Receivables from './components/Receivables';
+import Expenses from './components/Expenses';
+import MasterData from './components/MasterData';
+import Management from './components/Management';
+import Inventory from './components/Inventory';
+import Production from './components/Production';
+import Reports from './components/Reports';
+import CashFlow from './components/CashFlow';
+import Settings from './components/Settings';
+import Header from './components/Header';
+import Payroll from './components/Payroll';
+import Login from './components/Login';
+import RegisterPage from './components/RegisterPage';
+import DeveloperPortal from './components/DeveloperPortal';
+import PrintLayout from './components/PrintLayout';
+import Purchases from './components/Purchases';
+import OwnerFinance from './components/OwnerFinance';
+import SuspendedDataExportPanel from './components/SuspendedDataExportPanel';
+import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME } from './components/cashFlowUtils';
+import { computeBankInstallmentSchedule } from './components/bankInstallmentUtils';
+import { DEFAULT_FINISHING_SPACE_RULES } from './components/printLayoutUtils';
+import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { applyThemeToDocument, DEFAULT_THEME_SETTINGS } from './components/themeUtils';
+import {
+  resolveStoreBranding,
+  DEFAULT_STORE_FULL_NAME,
+  DEFAULT_STORE_SHORT_TITLE,
+  DEFAULT_STORE_SLOGAN,
+} from './components/storeBrandingUtils';
+// @FIX: The 'Session' type is not exported in older versions of '@supabase/supabase-js'. It's removed to prevent type errors.
+import { type MenuKey, type KanbanData, type SavedOrder, type ReceivableItem, type BulkReceivableAllocation, type ProductionStatus, type ProductionStatusDisplay, type ProductData, type ProductCostMeta, type ProductCostGroup, type CategoryData, type FinishingData, type Payment, type CustomerData, type ExpenseItem, type ExpenseMetadata, type ExpenseFundingSource, type PurchaseRecord, type PurchaseItem, type SupplierBill, type BillPayment, type InstallmentFundingSource, type BankInstallment, type BankInstallmentType, type PrivateExpenseItem, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type OwnerFinanceConfig, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type InventoryCheckStatus, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type StockUsageRecord, type MenuPermissions, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type NotificationSettings, type Profile, type UserLevel, type PaymentStatus, type Bonus, type Deduction, type StoreInfo, type PaymentMethod, type OrderItemData, type NotificationItem, type FinishingSpaceRule, type ThemeSettings, type PlatformBranding, type TenantInfo, type BranchItem, CardData } from './types';
+
+const getLocalToday = () => {
+    return new Date().toISOString().substring(0, 10);
+};
+
+const createDefaultCashDrawerState = (openingCash = 0): CashDrawerState => ({
+    periodStartDate: getLocalToday(),
+    periodStartAt: new Date().toISOString(),
+    openingCash,
+    settledCashInOnStartDate: 0,
+    settledCashOutOnStartDate: 0,
+    settledCashTransferInOnStartDate: 0,
+    settledCashTransferOutOnStartDate: 0,
+});
+import { MENU_ITEMS, ALL_PERMISSIONS_LIST } from './constants';
+import { ShoppingCartIcon, ExclamationTriangleIcon, CreditCardIcon } from './components/Icons';
+
+const normalizePathname = (rawPath: string): string => {
+  const trimmed = (rawPath || '/').replace(/\/+$/, '');
+  return trimmed === '' ? '/' : trimmed.toLowerCase();
+};
+
+const EXTERNAL_LANDING_URL = 'https://nalamedia.com/aplikasi';
+
+const ExternalPortalRedirect: React.FC = () => {
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (window.self === window.top) {
+      window.location.replace(EXTERNAL_LANDING_URL);
+    }
+  }, []);
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+      <div className="max-w-md w-full bg-white rounded-xl border border-slate-200 shadow-sm p-6 sm:p-8 text-center space-y-4">
+        <h1 className="text-lg font-bold text-slate-900">Portal Aplikasi Khusus Member</h1>
+        <p className="text-sm text-slate-600">
+          Halaman utama aplikasi ini hanya dapat diakses melalui tautan resmi member. Anda sedang diarahkan ke halaman informasi resmi.
+        </p>
+        <a
+          href={EXTERNAL_LANDING_URL}
+          className="inline-flex items-center justify-center w-full py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors"
+        >
+          Buka nalamedia.com/aplikasi
+        </a>
+      </div>
+    </div>
+  );
+};
+
+console.log("Build: Script is being parsed and component is about to be created.");
+
+const DEFAULT_MENU_PERMISSIONS: MenuPermissions = {
+    Kasir: ["dashboard", "dashboard/penjualan", "sales", "receivables", "expenses", "expenses/operational", "reports", "reports/dataPiutangLama"],
+    Office: ["dashboard", "dashboard/penjualan", "dashboard/produksi", "cashFlow", "sales", "printLayout", "receivables", "expenses", "expenses/operational", "expenses/installments", "expenses/private", "purchases", "payroll", "payroll/attendance", "payroll/summary", "masterData", "masterData/products", "masterData/categories", "masterData/finishings", "masterData/customers", "masterData/suppliers", "masterData/karyawan", "reports", "reports/sales", "reports/receivables", "reports/inventory", "reports/assetsDebts", "reports/dataPenjualanLama", "reports/finalRecap", "reports/profitAndLoss", "reports/dataPiutangLama", "reports/categorySales"],
+    Produksi: ["dashboard", "dashboard/produksi", "production", "printLayout", "inventory"],
+    Admin: ALL_PERMISSIONS_LIST
+};
+
+const normalizeMenuPermissions = (raw: MenuPermissions): MenuPermissions => {
+    const normalized: MenuPermissions = { ...raw };
+    (['Kasir', 'Office', 'Produksi'] as UserLevel[]).forEach(level => {
+        const list = new Set(normalized[level] || []);
+        const hasExpenseSub = Array.from(list).some(p => p.startsWith('expenses/'));
+        if (list.has('expenses') && !hasExpenseSub) {
+            list.add('expenses/operational');
+            if (level === 'Office') {
+                list.add('expenses/installments');
+                list.add('expenses/private');
+                list.add('purchases');
+            }
+        }
+        // Migrasi otomatis izin Owner Dashboard lama (tanpa sub-tab) agar tetap bisa diakses penuh
+        const hasOwnerSub = Array.from(list).some(p => p.startsWith('ownerFinance/'));
+        if (list.has('ownerFinance') && !hasOwnerSub) {
+            list.add('ownerFinance/overview');
+            list.add('ownerFinance/analytics');
+            list.add('ownerFinance/summary');
+            list.add('ownerFinance/closing');
+            list.add('ownerFinance/assetsDebts');
+            list.add('ownerFinance/transactions');
+        }
+        // Migrasi otomatis izin Arus Kas dari sub-tab Laporan ke menu utama Arus Kas
+        if (list.has('reports/cashFlow')) {
+            list.delete('reports/cashFlow');
+            list.add('cashFlow');
+        }
+        normalized[level] = Array.from(list);
+    });
+    normalized.Admin = ALL_PERMISSIONS_LIST;
+    return normalized;
+};
+
+const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
+    lowStockAlert: true,
+    lowStockThreshold: 10,
+    receivableDueSoonAlert: true,
+    receivableDueSoonDays: 3,
+    receivableOverdueAlert: true,
+    newOrderInQueueAlert: false,
+    defaultDueDateDays: 7,
+};
+
+const DEFAULT_STORE_INFO: StoreInfo = {
+    name: DEFAULT_STORE_FULL_NAME,
+    shortTitle: DEFAULT_STORE_SHORT_TITLE,
+    slogan: DEFAULT_STORE_SLOGAN,
+    logoUrl: "",
+    address: "",
+    phone: "",
+    email: "",
+    openHours: "",
+};
+
+const DEFAULT_PLATFORM_BRANDING: PlatformBranding = {
+    platformName: "Aplikasi Digital Printing",
+    platformSlogan: "Sistem POS & Produksi Percetakan",
+    platformLogoUrl: "",
+    supportContact: "",
+};
+
+const prepareLogoBlob = async (file: File): Promise<{ blob: Blob; ext: string; contentType: string; dataUriFallback?: string }> => {
+    if (file.type === 'image/svg+xml') {
+        if (file.size > 200 * 1024) {
+            throw new Error('File SVG maksimal 200 KB.');
+        }
+        const text = await file.text();
+        const blob = new Blob([text], { type: 'image/svg+xml' });
+        const dataUriFallback = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(text)}`;
+        return { blob, ext: 'svg', contentType: 'image/svg+xml', dataUriFallback };
+    }
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+        reader.readAsDataURL(file);
+    });
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error('Format gambar tidak valid atau rusak.'));
+        image.src = dataUrl;
+    });
+    const maxDim = 256;
+    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Browser tidak mendukung pemrosesan gambar.');
+    ctx.drawImage(img, 0, 0, width, height);
+    const pngDataUrl = canvas.toDataURL('image/png');
+    const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(b => (b ? resolve(b) : reject(new Error('Gagal mengompresi gambar.'))), 'image/png');
+    });
+    return { blob, ext: 'png', contentType: 'image/png', dataUriFallback: pngDataUrl };
+};
+
+const DEFAULT_PAYMENT_METHODS: PaymentMethod[] = [
+    { id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }
+];
+
+const DEFAULT_OWNER_FINANCE_CONFIG: OwnerFinanceConfig = {
+    ownerName: 'Owner',
+    monthlySalary: 0,
+    salaryPayDay: 1,
+    allocationPercents: {
+        reserve: 40,
+        equipment: 20,
+        bonus: 20,
+        buffer: 20,
+    },
+    lossCarryForwardMode: 'carry_forward',
+};
+
+// Helper function to fetch all data from a table with pagination
+const fetchAllWithPagination = async (tableName: string) => {
+    const BATCH_SIZE = 1000;
+    let allData: any[] = [];
+    let from = 0;
+    
+    while (true) {
+        const { data, error } = await supabase
+            .from(tableName)
+            .select('*')
+            .range(from, from + BATCH_SIZE - 1);
+            
+        if (error) {
+            console.error(`Error fetching paginated data for ${tableName}:`, error);
+            return { data: null, error };
+        }
+
+        if (data) {
+            allData = allData.concat(data);
+        }
+        
+        if (!data || data.length < BATCH_SIZE) {
+            break; // Last page
+        }
+        
+        from += BATCH_SIZE;
+    }
+    
+    return { data: allData, error: null };
+};
+
+
+const App: React.FC = () => {
+  console.log("Render: Component is rendering.");
+  const [isLoading, setIsLoading] = useState(true);
+  // @FIX: Using `any` for session state because `Session` type is not exported in the assumed older Supabase library version.
+  const [session, setSession] = useState<any | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [activeMenu, setActiveMenu] = useState<MenuKey>('dashboard');
+  const [isSidebarOpen, setSidebarOpen] = useState(true);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  
+  // All data states
+  const [allOrders, setAllOrders] = useState<SavedOrder[]>([]);
+  const [unprocessedOrders, setUnprocessedOrders] = useState<SavedOrder[]>([]);
+  const [boardData, setBoardData] = useState<KanbanData>({ queue: [], printing: [], warehouse: [], delivered: [] });
+  const [receivables, setReceivables] = useState<ReceivableItem[]>([]);
+  const [expenses, setExpenses] = useState<ExpenseItem[]>([]);
+  const [products, setProducts] = useState<ProductData[]>([]);
+  const [categories, setCategories] = useState<CategoryData[]>([]);
+  const [finishings, setFinishings] = useState<FinishingData[]>([]);
+  const [customers, setCustomers] = useState<CustomerData[]>([]);
+  const [suppliers, setSuppliers] = useState<SupplierData[]>([]);
+  const [employees, setEmployees] = useState<EmployeeData[]>([]);
+  const [salaries, setSalaries] = useState<SalaryData[]>([]);
+  const [attendance, setAttendance] = useState<AttendanceData[]>([]);
+  const [payrollRecords, setPayrollRecords] = useState<PayrollRecord[]>([]);
+  const [inventory, setInventory] = useState<InventoryItem[]>([]);
+  const [users, setUsers] = useState<Profile[]>([]);
+  const [menuPermissions, setMenuPermissions] = useState<MenuPermissions>(DEFAULT_MENU_PERMISSIONS);
+  const [legacyMonthlyIncomes, setLegacyMonthlyIncomes] = useState<LegacyMonthlyIncome[]>([]);
+  const [legacyMonthlyExpenses, setLegacyMonthlyExpenses] = useState<LegacyMonthlyExpense[]>([]);
+  const [legacyReceivables, setLegacyReceivables] = useState<LegacyReceivable[]>([]);
+  const [assets, setAssets] = useState<AssetItem[]>([]);
+  const [debts, setDebts] = useState<DebtItem[]>([]);
+  const [notificationSettings, setNotificationSettings] = useState<NotificationSettings>(DEFAULT_NOTIFICATION_SETTINGS);
+  const [storeInfo, setStoreInfo] = useState<StoreInfo>(DEFAULT_STORE_INFO);
+  const [resolvedLogoUrl, setResolvedLogoUrl] = useState<string>('');
+  const [themeSettings, setThemeSettings] = useState<ThemeSettings>(DEFAULT_THEME_SETTINGS);
+  const [tenantInfo, setTenantInfo] = useState<TenantInfo | null>(null);
+  const [branches, setBranches] = useState<BranchItem[]>([]);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
+  const [showSuspendedExport, setShowSuspendedExport] = useState(false);
+  const [platformBranding, setPlatformBranding] = useState<PlatformBranding>(DEFAULT_PLATFORM_BRANDING);
+  const [currentPathname, setCurrentPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? normalizePathname(window.location.pathname) : '/'
+  );
+  const [unprovisionedNotice, setUnprovisionedNotice] = useState<string>('');
+  const [isExpiryBannerDismissed, setIsExpiryBannerDismissed] = useState<boolean>(false);
+
+  const isDevRoute = currentPathname === '/dev' || currentPathname === '/dev/admin';
+  const isRegisterRoute = currentPathname === '/register';
+  const isLoginRoute = currentPathname === '/login';
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => setCurrentPathname(normalizePathname(window.location.pathname));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+  const [noteCounter, setNoteCounter] = useState(1);
+  const [notePrefix, setNotePrefix] = useState('INV-');
+  const [initialCash, setInitialCash] = useState<number>(0);
+  const [cashDrawerState, setCashDrawerState] = useState<CashDrawerState>(() => createDefaultCashDrawerState(0));
+  const [cashDrawerLogs, setCashDrawerLogs] = useState<CashDrawerLog[]>([]);
+  const [cashTransfers, setCashTransfers] = useState<CashTransferRecord[]>([]);
+  const [accountBalancesMeta, setAccountBalancesMeta] = useState<Record<string, AccountBalanceMeta>>({});
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>(DEFAULT_PAYMENT_METHODS);
+  const [expenseMetadata, setExpenseMetadata] = useState<Record<number, ExpenseMetadata>>({});
+  const [inventoryMetadata, setInventoryMetadata] = useState<Record<number, InventoryItemMeta>>({});
+  const [inventoryCheckStatus, setInventoryCheckStatus] = useState<InventoryCheckStatus>({});
+  const [productCostMetadata, setProductCostMetadata] = useState<Record<number, ProductCostMeta>>({});
+  const productCostMetadataRef = React.useRef<Record<number, ProductCostMeta>>({});
+  const tenantIdRef = React.useRef<string | null>(null);
+  const activeUserIdRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    productCostMetadataRef.current = productCostMetadata;
+  }, [productCostMetadata]);
+  useEffect(() => {
+    tenantIdRef.current = profile?.tenantId || null;
+  }, [profile?.tenantId]);
+
+  useEffect(() => {
+    applyThemeToDocument(themeSettings);
+  }, [themeSettings]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { data } = await supabase
+          .from('platform_settings')
+          .select('value')
+          .eq('key', 'branding')
+          .maybeSingle();
+        if (cancelled || !data?.value) return;
+        const merged: PlatformBranding = { ...DEFAULT_PLATFORM_BRANDING, ...(data.value as Partial<PlatformBranding>) };
+        setPlatformBranding(merged);
+        if (typeof document !== 'undefined') {
+          document.title = `${merged.platformName} - ${merged.platformSlogan}`;
+        }
+      } catch {
+        // Fallback silently to DEFAULT_PLATFORM_BRANDING if table not created yet
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const rawLogo = storeInfo?.logoUrl || '';
+    if (!rawLogo) {
+      setResolvedLogoUrl('');
+      return;
+    }
+    if (!rawLogo.startsWith('storage:')) {
+      setResolvedLogoUrl(rawLogo);
+      return;
+    }
+    if (!isSupabaseConfigured || !supabase) {
+      setResolvedLogoUrl('');
+      return;
+    }
+    const storagePath = rawLogo.slice('storage:'.length);
+    supabase.storage
+      .from('store-logos')
+      .createSignedUrl(storagePath, 60 * 60 * 24)
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error || !data?.signedUrl) {
+          setResolvedLogoUrl('');
+          return;
+        }
+        setResolvedLogoUrl(data.signedUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setResolvedLogoUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [storeInfo?.logoUrl]);
+
+  const upsertAppSettingRow = useCallback(async (key: string, value: any) => {
+    const tenantId = tenantIdRef.current;
+    const payload: Record<string, any> = tenantId
+      ? { tenant_id: tenantId, key, value }
+      : { key, value };
+    const conflictTarget = tenantId ? 'tenant_id,key' : 'key';
+    const upsertRes = await supabase.from('app_settings').upsert(payload, { onConflict: conflictTarget });
+    if (!upsertRes.error) return upsertRes;
+
+    // Fallback untuk DB yang migrasi dari primary key lama ("key") sebelum PK ("tenant_id","key") diterapkan
+    const msg = (upsertRes.error.message || '').toLowerCase();
+    if (msg.includes('on conflict') || msg.includes('constraint') || upsertRes.error.code === '42P10') {
+      let query = supabase.from('app_settings').select('key').eq('key', key);
+      if (tenantId) {
+        query = query.eq('tenant_id', tenantId);
+      }
+      const { data: existingRow } = await query.maybeSingle();
+      if (existingRow) {
+        let updateQuery = supabase.from('app_settings').update({ value }).eq('key', key);
+        if (tenantId) {
+          updateQuery = updateQuery.eq('tenant_id', tenantId);
+        }
+        return await updateQuery;
+      }
+      return await supabase.from('app_settings').insert(payload);
+    }
+
+    return upsertRes;
+  }, []);
+  const [productCostGroups, setProductCostGroups] = useState<ProductCostGroup[]>([]);
+  const productCostGroupsRef = React.useRef<ProductCostGroup[]>([]);
+  useEffect(() => {
+    productCostGroupsRef.current = productCostGroups;
+  }, [productCostGroups]);
+  const [purchases, setPurchases] = useState<PurchaseRecord[]>([]);
+  const [supplierBills, setSupplierBills] = useState<SupplierBill[]>([]);
+  const [bankInstallments, setBankInstallments] = useState<BankInstallment[]>([]);
+  const [privateExpenses, setPrivateExpenses] = useState<PrivateExpenseItem[]>([]);
+  const [ownerFinanceConfig, setOwnerFinanceConfig] = useState<OwnerFinanceConfig>(DEFAULT_OWNER_FINANCE_CONFIG);
+  const [ownerTransactions, setOwnerTransactions] = useState<OwnerTransaction[]>([]);
+  const [ownerMonthlyClosings, setOwnerMonthlyClosings] = useState<OwnerMonthlyClosing[]>([]);
+  const [finishingSpaceRules, setFinishingSpaceRules] = useState<FinishingSpaceRule[]>(DEFAULT_FINISHING_SPACE_RULES);
+
+  const getFinishingRulesStorageKey = (tid?: string | null) =>
+    tid ? `saas_finishing_space_rules_${tid}` : null;
+
+
+  const clearAllData = useCallback(() => {
+    console.log("Clearing all application data.");
+    setProfile(null);
+    setAllOrders([]);
+    setUnprocessedOrders([]);
+    setBoardData({ queue: [], printing: [], warehouse: [], delivered: [] });
+    setReceivables([]);
+    setExpenses([]);
+    setProducts([]);
+    setCategories([]);
+    setFinishings([]);
+    setCustomers([]);
+    setSuppliers([]);
+    setEmployees([]);
+    setSalaries([]);
+    setAttendance([]);
+    setPayrollRecords([]);
+    setInventory([]);
+    setUsers([]);
+    setMenuPermissions(DEFAULT_MENU_PERMISSIONS);
+    setNotificationSettings(DEFAULT_NOTIFICATION_SETTINGS);
+    setStoreInfo(DEFAULT_STORE_INFO);
+    setResolvedLogoUrl('');
+    setThemeSettings(DEFAULT_THEME_SETTINGS);
+    setTenantInfo(null);
+    setBranches([]);
+    setSettingsInitialTab(undefined);
+    setShowSuspendedExport(false);
+    setUnprovisionedNotice('');
+    setIsExpiryBannerDismissed(false);
+    setPaymentMethods(DEFAULT_PAYMENT_METHODS);
+    setExpenseMetadata({});
+    setInventoryMetadata({});
+    setInventoryCheckStatus({});
+    setProductCostMetadata({});
+    setProductCostGroups([]);
+    setPurchases([]);
+    setSupplierBills([]);
+    setBankInstallments([]);
+    setPrivateExpenses([]);
+    setLegacyMonthlyIncomes([]);
+    setLegacyMonthlyExpenses([]);
+    setLegacyReceivables([]);
+    setAssets([]);
+    setDebts([]);
+    setNoteCounter(1);
+    setNotePrefix('INV-');
+    setInitialCash(0);
+    setCashDrawerState(createDefaultCashDrawerState(0));
+    setCashDrawerLogs([]);
+    setCashTransfers([]);
+    setAccountBalancesMeta({});
+    setOwnerFinanceConfig(DEFAULT_OWNER_FINANCE_CONFIG);
+    setOwnerTransactions([]);
+    setOwnerMonthlyClosings([]);
+    setFinishingSpaceRules(DEFAULT_FINISHING_SPACE_RULES);
+    setNotifications([]);
+  }, []);
+
+  const getAccessToken = useCallback(async (): Promise<string | null> => {
+    if (!supabase) return null;
+    const { data } = await supabase.auth.getSession();
+    return data?.session?.access_token || null;
+  }, []);
+
+  const fetchBranches = useCallback(async (tokenOverride?: string | null) => {
+    try {
+      const token = tokenOverride || (await getAccessToken());
+      if (!token) return;
+      const res = await fetch('/api/branches', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const body = await res.json().catch(() => ({}));
+      if (Array.isArray(body?.branches)) {
+        setBranches(body.branches);
+      }
+    } catch {
+      // Abaikan gangguan jaringan sementara saat memuat daftar cabang
+    }
+  }, [getAccessToken]);
+
+  const refreshTenantInfo = useCallback(async () => {
+    const activeTenantId = tenantIdRef.current;
+    if (!activeTenantId || !supabase) return;
+    const { data: tenantRow } = await supabase
+      .from('tenants')
+      .select('id, name, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
+      .eq('id', activeTenantId)
+      .single();
+    if (tenantRow) {
+      setTenantInfo({
+        id: tenantRow.id,
+        name: tenantRow.name,
+        plan: tenantRow.plan,
+        status: tenantRow.status,
+        trialEndsAt: tenantRow.trial_ends_at,
+        currentPeriodEnd: tenantRow.current_period_end,
+        pastDueSince: tenantRow.past_due_since,
+        gracePeriodEndsAt: tenantRow.grace_period_ends_at,
+        maxUsers: tenantRow.max_users,
+        maxBranches: tenantRow.max_branches,
+        autoRenew: tenantRow.auto_renew,
+        cancelledAt: tenantRow.cancelled_at,
+        cancelAtPeriodEnd: tenantRow.cancel_at_period_end,
+        createdAt: tenantRow.created_at,
+      });
+    }
+  }, []);
+
+  const fetchAllData = useCallback(async () => {
+    console.log("Fetching all data from Supabase...");
+    const tableFetchPromises = {
+        orders: fetchAllWithPagination('orders'),
+        receivables: fetchAllWithPagination('receivables'),
+        products: fetchAllWithPagination('products'),
+        categories: fetchAllWithPagination('categories'),
+        finishings: fetchAllWithPagination('finishings'),
+        customers: fetchAllWithPagination('customers'),
+        suppliers: fetchAllWithPagination('suppliers'),
+        employees: fetchAllWithPagination('employees'),
+        salaries: fetchAllWithPagination('salaries'),
+        attendance: fetchAllWithPagination('attendance'),
+        payroll_records: fetchAllWithPagination('payroll_records'),
+        inventory: fetchAllWithPagination('inventory'),
+        expenses: fetchAllWithPagination('expenses'),
+        profiles: fetchAllWithPagination('profiles'),
+        legacy_data: fetchAllWithPagination('legacy_data'),
+        legacy_expense: fetchAllWithPagination('legacy_expense'),
+        legacy_receivables: fetchAllWithPagination('legacy_receivables'),
+        assets: fetchAllWithPagination('assets'),
+        debts: fetchAllWithPagination('debts'),
+        purchases: fetchAllWithPagination('purchases'),
+        supplier_bills: fetchAllWithPagination('supplier_bills'),
+        product_cost_metadata: fetchAllWithPagination('product_cost_metadata'),
+        inventory_metadata: fetchAllWithPagination('inventory_metadata'),
+        expense_metadata: fetchAllWithPagination('expense_metadata'),
+        owner_transactions: fetchAllWithPagination('owner_transactions'),
+        cash_drawer_logs: fetchAllWithPagination('cash_drawer_logs'),
+        cash_transfers: fetchAllWithPagination('cash_transfers'),
+        private_expenses: fetchAllWithPagination('private_expenses'),
+        app_settings: fetchAllWithPagination('app_settings'),
+        app_sequences: supabase.from('app_sequences').select('current_value, prefix').eq('name', 'order_nota').maybeSingle(),
+    };
+
+    const results = await Promise.all(Object.values(tableFetchPromises));
+    const dataMap: { [key: string]: any } = {};
+    Object.keys(tableFetchPromises).forEach((key, index) => {
+        const { data, error } = results[index];
+        if (error) console.error(`Error fetching ${key}:`, error.message);
+        dataMap[key] = data || (Array.isArray(data) ? [] : null);
+    });
+    
+    setAllOrders(dataMap.orders);
+    setReceivables(dataMap.receivables);
+    setProducts(dataMap.products);
+    setCategories(dataMap.categories);
+    setFinishings(dataMap.finishings);
+    setCustomers(dataMap.customers);
+    setSuppliers(dataMap.suppliers);
+    setEmployees(dataMap.employees);
+    setSalaries(dataMap.salaries);
+    setAttendance(dataMap.attendance);
+    setPayrollRecords(dataMap.payroll_records);
+    setInventory(dataMap.inventory);
+    setExpenses(dataMap.expenses);
+    
+    if (dataMap.app_sequences) {
+        setNoteCounter(dataMap.app_sequences.current_value);
+        setNotePrefix(dataMap.app_sequences.prefix || 'INV-');
+    }
+    
+    const profilesFromDB = dataMap.profiles as { id: number, uuid: string | null, tenant_id?: string | null, branch_id?: string | null, name: string, level: UserLevel, position?: string | null, email?: string | null }[];
+    const mappedProfiles: Profile[] = profilesFromDB.map(p => ({
+        id: p.uuid || `temp-id-${p.id}`,
+        name: p.name,
+        level: p.level,
+        ...(p.position ? { position: p.position } : {}),
+        ...(p.email ? { email: p.email } : {}),
+        ...(p.tenant_id ? { tenantId: p.tenant_id } : {}),
+        ...(p.branch_id ? { branchId: p.branch_id } : {}),
+    }));
+    setUsers(mappedProfiles);
+
+    setLegacyMonthlyIncomes(dataMap.legacy_data);
+    setLegacyMonthlyExpenses(dataMap.legacy_expense);
+    setLegacyReceivables(dataMap.legacy_receivables);
+    setAssets(dataMap.assets);
+    setDebts(dataMap.debts);
+    
+    // Process settings
+    const settings = dataMap.app_settings;
+    const menuPermsSetting = settings.find((s:any) => s.key === 'menuPermissions');
+    const notifSetting = settings.find((s:any) => s.key === 'notificationSettings');
+    const storeInfoSetting = settings.find((s:any) => s.key === 'storeInfo');
+    const themeSetting = settings.find((s:any) => s.key === 'themeSettings');
+    const initialCashSetting = settings.find((s:any) => s.key === 'initialCash');
+    const paymentMethodsSetting = settings.find((s:any) => s.key === 'paymentMethods');
+    const finishingSpaceRulesSetting = settings.find((s:any) => s.key === 'finishingSpaceRules');
+    const expenseMetadataSetting = settings.find((s:any) => s.key === 'expenseMetadata');
+    const inventoryMetadataSetting = settings.find((s:any) => s.key === 'inventoryMetadata');
+    const inventoryCheckStatusSetting = settings.find((s:any) => s.key === 'inventoryCheckStatus');
+    const productCostMetadataSetting = settings.find((s:any) => s.key === 'productCostMetadata');
+    const productCostGroupsSetting = settings.find((s:any) => s.key === 'productCostGroups');
+    const purchasesSetting = settings.find((s:any) => s.key === 'purchases');
+    const supplierBillsSetting = settings.find((s:any) => s.key === 'supplierBills');
+    const bankInstallmentsSetting = settings.find((s:any) => s.key === 'bankInstallments');
+    const privateExpensesSetting = settings.find((s:any) => s.key === 'privateExpenses');
+
+    const cashDrawerStateSetting = settings.find((s:any) => s.key === 'cashDrawerState');
+    const cashDrawerLogsSetting = settings.find((s:any) => s.key === 'cashDrawerLogs');
+    const cashTransfersSetting = settings.find((s:any) => s.key === 'cashTransfers');
+    const accountBalancesMetaSetting = settings.find((s:any) => s.key === 'accountBalancesMeta');
+    const ownerFinanceConfigSetting = settings.find((s:any) => s.key === 'ownerFinanceConfig');
+    const ownerTransactionsSetting = settings.find((s:any) => s.key === 'ownerTransactions');
+    const ownerMonthlyClosingsSetting = settings.find((s:any) => s.key === 'ownerMonthlyClosings');
+
+    if (menuPermsSetting && menuPermsSetting.value) {
+        setMenuPermissions(normalizeMenuPermissions(menuPermsSetting.value as MenuPermissions));
+    }
+    if (notifSetting && notifSetting.value) {
+        setNotificationSettings({ ...DEFAULT_NOTIFICATION_SETTINGS, ...notifSetting.value });
+    }
+    if (storeInfoSetting && storeInfoSetting.value) {
+        setStoreInfo({ ...DEFAULT_STORE_INFO, ...(storeInfoSetting.value as Partial<StoreInfo>) });
+    }
+    if (themeSetting && themeSetting.value) {
+        setThemeSettings({ ...DEFAULT_THEME_SETTINGS, ...(themeSetting.value as Partial<ThemeSettings>) });
+    }
+    if (paymentMethodsSetting && Array.isArray(paymentMethodsSetting.value)) {
+        setPaymentMethods(paymentMethodsSetting.value);
+    }
+    if (Array.isArray(dataMap.expense_metadata)) {
+        const expMetaMap: Record<number, ExpenseMetadata> = {};
+        dataMap.expense_metadata.forEach((row: any) => {
+            const eid = Number(row.expenseId);
+            if (!Number.isFinite(eid)) return;
+            expMetaMap[eid] = {
+                fundingSource: (row.fundingSource || 'Kas Laci') as ExpenseFundingSource,
+                ...(row.fundingAccountId ? { fundingAccountId: row.fundingAccountId } : {}),
+                ...(row.fundingAccountName ? { fundingAccountName: row.fundingAccountName } : {}),
+                ...(row.purchaseId ? { purchaseId: row.purchaseId } : {}),
+                ...(row.ownerTxId ? { ownerTxId: row.ownerTxId } : {}),
+                ...(row.notes ? { notes: row.notes } : {}),
+                ...(row.createdBy ? { createdBy: row.createdBy } : {}),
+            };
+        });
+        setExpenseMetadata(expMetaMap);
+    } else if (expenseMetadataSetting && expenseMetadataSetting.value && typeof expenseMetadataSetting.value === 'object') {
+        setExpenseMetadata(expenseMetadataSetting.value);
+    }
+    if (Array.isArray(dataMap.inventory_metadata)) {
+        const invMetaMap: Record<number, InventoryItemMeta> = {};
+        dataMap.inventory_metadata.forEach((row: any) => {
+            const iid = Number(row.inventoryId);
+            if (!Number.isFinite(iid)) return;
+            invMetaMap[iid] = {
+                category: (row.category || 'Bahan Baku') as InventoryCategory,
+                ...(row.condition ? { condition: row.condition as InventoryCondition } : {}),
+                ...(row.notes ? { notes: row.notes } : {}),
+                ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+                ...(row.updatedBy ? { updatedBy: row.updatedBy } : {}),
+            };
+        });
+        setInventoryMetadata(invMetaMap);
+    } else if (inventoryMetadataSetting && inventoryMetadataSetting.value && typeof inventoryMetadataSetting.value === 'object') {
+        setInventoryMetadata(inventoryMetadataSetting.value);
+    }
+    if (inventoryCheckStatusSetting && inventoryCheckStatusSetting.value && typeof inventoryCheckStatusSetting.value === 'object') {
+        setInventoryCheckStatus(inventoryCheckStatusSetting.value);
+    }
+    if (Array.isArray(dataMap.product_cost_metadata)) {
+        const costMap: Record<number, ProductCostMeta> = {};
+        dataMap.product_cost_metadata.forEach((row: any) => {
+            const pid = Number(row.productId);
+            if (!Number.isFinite(pid)) return;
+            costMap[pid] = {
+                costPrice: Number(row.costPrice || 0),
+                ...(row.costGroupId ? { costGroupId: row.costGroupId } : {}),
+                ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+                ...(row.updatedBy ? { updatedBy: row.updatedBy } : {}),
+            };
+        });
+        productCostMetadataRef.current = costMap;
+        setProductCostMetadata(costMap);
+    } else if (productCostMetadataSetting && productCostMetadataSetting.value && typeof productCostMetadataSetting.value === 'object') {
+        setProductCostMetadata(productCostMetadataSetting.value);
+    }
+    if (productCostGroupsSetting && Array.isArray(productCostGroupsSetting.value)) {
+        setProductCostGroups(productCostGroupsSetting.value);
+    }
+    if (Array.isArray(dataMap.purchases)) {
+        const normalizedPurchases: PurchaseRecord[] = [...dataMap.purchases]
+            .map((p: any) => ({ ...p, items: Array.isArray(p.items) ? p.items : [] }))
+            .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
+        setPurchases(normalizedPurchases);
+    } else if (purchasesSetting && Array.isArray(purchasesSetting.value)) {
+        setPurchases(purchasesSetting.value);
+    }
+    if (Array.isArray(dataMap.supplier_bills)) {
+        const normalizedBills: SupplierBill[] = [...dataMap.supplier_bills]
+            .map((b: any) => ({ ...b, payments: Array.isArray(b.payments) ? b.payments : [] }))
+            .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.id || '').localeCompare(a.id || ''));
+        setSupplierBills(normalizedBills);
+    } else if (supplierBillsSetting && Array.isArray(supplierBillsSetting.value)) {
+        setSupplierBills(supplierBillsSetting.value);
+    }
+    if (bankInstallmentsSetting && Array.isArray(bankInstallmentsSetting.value)) {
+        setBankInstallments(bankInstallmentsSetting.value);
+    }
+    if (Array.isArray(dataMap.private_expenses)) {
+        const sortedPrivate = ([...dataMap.private_expenses] as PrivateExpenseItem[]).sort(
+            (a, b) => (b.date || '').localeCompare(a.date || '') || (b.id || '').localeCompare(a.id || '')
+        );
+        setPrivateExpenses(sortedPrivate);
+    } else if (privateExpensesSetting && Array.isArray(privateExpensesSetting.value)) {
+        setPrivateExpenses(privateExpensesSetting.value);
+    }
+    if (finishingSpaceRulesSetting && Array.isArray(finishingSpaceRulesSetting.value)) {
+        setFinishingSpaceRules(finishingSpaceRulesSetting.value);
+        try {
+            const storageKey = getFinishingRulesStorageKey(tenantIdRef.current);
+            if (storageKey) {
+                localStorage.setItem(storageKey, JSON.stringify(finishingSpaceRulesSetting.value));
+            }
+        } catch {
+            // Ignore storage error
+        }
+    } else {
+        try {
+            const storageKey = getFinishingRulesStorageKey(tenantIdRef.current);
+            const saved = storageKey ? localStorage.getItem(storageKey) : null;
+            if (saved) {
+                const parsed = JSON.parse(saved);
+                if (Array.isArray(parsed)) {
+                    setFinishingSpaceRules(parsed);
+                }
+            }
+        } catch {
+            // Ignore storage error
+        }
+    }
+    const parsedInitialCash = (initialCashSetting && typeof initialCashSetting.value === 'number') ? initialCashSetting.value : 0;
+    setInitialCash(parsedInitialCash);
+    if (cashDrawerStateSetting && cashDrawerStateSetting.value && typeof cashDrawerStateSetting.value === 'object') {
+        setCashDrawerState(cashDrawerStateSetting.value as CashDrawerState);
+    } else {
+        setCashDrawerState(createDefaultCashDrawerState(parsedInitialCash));
+    }
+    if (Array.isArray(dataMap.cash_drawer_logs)) {
+        const sortedLogs = ([...dataMap.cash_drawer_logs] as CashDrawerLog[]).sort(
+            (a, b) => (b.timestamp || '').localeCompare(a.timestamp || '')
+        );
+        setCashDrawerLogs(sortedLogs);
+    } else if (cashDrawerLogsSetting && Array.isArray(cashDrawerLogsSetting.value)) {
+        setCashDrawerLogs(cashDrawerLogsSetting.value);
+    }
+    if (Array.isArray(dataMap.cash_transfers)) {
+        const sortedTransfers = ([...dataMap.cash_transfers] as CashTransferRecord[]).sort(
+            (a, b) => (b.date || '').localeCompare(a.date || '') || (b.timestamp || '').localeCompare(a.timestamp || '')
+        );
+        setCashTransfers(sortedTransfers);
+    } else if (cashTransfersSetting && Array.isArray(cashTransfersSetting.value)) {
+        setCashTransfers(cashTransfersSetting.value);
+    }
+    if (accountBalancesMetaSetting && accountBalancesMetaSetting.value && typeof accountBalancesMetaSetting.value === 'object') {
+        setAccountBalancesMeta(accountBalancesMetaSetting.value);
+    }
+    if (ownerFinanceConfigSetting && ownerFinanceConfigSetting.value && typeof ownerFinanceConfigSetting.value === 'object') {
+        setOwnerFinanceConfig({ ...DEFAULT_OWNER_FINANCE_CONFIG, ...ownerFinanceConfigSetting.value });
+    }
+    if (Array.isArray(dataMap.owner_transactions)) {
+        const sortedOwnerTxs = ([...dataMap.owner_transactions] as OwnerTransaction[]).sort(
+            (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '')
+        );
+        setOwnerTransactions(sortedOwnerTxs);
+    } else if (ownerTransactionsSetting && Array.isArray(ownerTransactionsSetting.value)) {
+        setOwnerTransactions(ownerTransactionsSetting.value);
+    }
+    if (ownerMonthlyClosingsSetting && Array.isArray(ownerMonthlyClosingsSetting.value)) {
+        setOwnerMonthlyClosings(ownerMonthlyClosingsSetting.value);
+    }
+    console.log("All data fetched and processed.");
+  }, []);
+
+  useEffect(() => {
+    if (isDevRoute || isRegisterRoute) {
+      setIsLoading(false);
+      return;
+    }
+
+    if (!isSupabaseConfigured || !supabase) {
+      setIsLoading(false);
+      return;
+    }
+
+    const initializeSession = async () => {
+      try {
+        const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+        
+        if (sessionError) {
+          console.error("Error getting session, possibly invalid token. Signing out.", sessionError);
+          await supabase.auth.signOut();
+          clearAllData();
+          return;
+        }
+
+        setSession(session);
+        
+        if (session?.user) {
+          setUnprovisionedNotice('');
+          let { data: userProfile, error: profileError } = await supabase
+            .from('profiles')
+            .select('id, uuid, tenant_id, branch_id, name, level, position, email')
+            .eq('uuid', session.user.id)
+            .single();
+
+          if (profileError || !userProfile || !userProfile.tenant_id) {
+            // Pastikan akun Developer murni tidak otomatis dibuatkan workspace POS
+            let isDeveloperOnly = false;
+            try {
+              if (session.access_token) {
+                const saRes = await fetch('/api/super-admin/check', {
+                  headers: { Authorization: `Bearer ${session.access_token}` },
+                });
+                const saJson = await saRes.json().catch(() => ({}));
+                isDeveloperOnly = Boolean(saJson?.isSuperAdmin);
+              }
+            } catch {
+              isDeveloperOnly = false;
+            }
+
+            if (!isDeveloperOnly && session.user.user_metadata?.store_name) {
+              const { error: bootstrapError } = await supabase.rpc('bootstrap_saas_workspace', {
+                p_store_name: String(session.user.user_metadata?.store_name || userProfile?.name || DEFAULT_STORE_FULL_NAME),
+                p_owner_name: String(session.user.user_metadata?.full_name || userProfile?.name || session.user.email || 'Owner'),
+              });
+              if (!bootstrapError) {
+                const retryRes = await supabase
+                  .from('profiles')
+                  .select('id, uuid, tenant_id, branch_id, name, level, position, email')
+                  .eq('uuid', session.user.id)
+                  .single();
+                userProfile = retryRes.data;
+                profileError = retryRes.error;
+              }
+            } else if (isDeveloperOnly) {
+              setUnprovisionedNotice(
+                'Akun ini terdaftar sebagai Tim Developer tanpa workspace toko POS. Gunakan tautan portal developer untuk mengelola sistem.'
+              );
+              return;
+            }
+          }
+
+          if (profileError || !userProfile) {
+            activeUserIdRef.current = null;
+            setUnprovisionedNotice(
+              'Akun Anda belum terhubung ke workspace toko POS manapun. Hubungi pemilik toko atau tim support.'
+            );
+            return;
+          } else {
+            activeUserIdRef.current = session.user.id;
+            tenantIdRef.current = userProfile.tenant_id || null;
+            const mappedProfile: Profile = {
+                id: userProfile.uuid,
+                name: userProfile.name,
+                level: userProfile.level,
+                ...(userProfile.position ? { position: userProfile.position } : {}),
+                ...(userProfile.email ? { email: userProfile.email } : {}),
+                ...(userProfile.tenant_id ? { tenantId: userProfile.tenant_id } : {}),
+                ...(userProfile.branch_id ? { branchId: userProfile.branch_id } : {}),
+            };
+            setProfile(mappedProfile);
+
+            if (userProfile.tenant_id) {
+              const { data: tenantRow } = await supabase
+                .from('tenants')
+                .select('id, name, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
+                .eq('id', userProfile.tenant_id)
+                .single();
+              if (tenantRow) {
+                setTenantInfo({
+                  id: tenantRow.id,
+                  name: tenantRow.name,
+                  plan: tenantRow.plan,
+                  status: tenantRow.status,
+                  trialEndsAt: tenantRow.trial_ends_at,
+                  currentPeriodEnd: tenantRow.current_period_end,
+                  pastDueSince: tenantRow.past_due_since,
+                  gracePeriodEndsAt: tenantRow.grace_period_ends_at,
+                  maxUsers: tenantRow.max_users,
+                  maxBranches: tenantRow.max_branches,
+                  autoRenew: tenantRow.auto_renew,
+                  cancelledAt: tenantRow.cancelled_at,
+                  cancelAtPeriodEnd: tenantRow.cancel_at_period_end,
+                  createdAt: tenantRow.created_at,
+                });
+              }
+            }
+
+            await Promise.all([
+              fetchAllData(),
+              fetchBranches(session.access_token),
+            ]);
+
+            if (typeof window !== 'undefined' && normalizePathname(window.location.pathname) === '/login') {
+              window.history.replaceState({}, '', '/');
+              setCurrentPathname('/');
+            }
+          }
+        } else {
+          tenantIdRef.current = null;
+          clearAllData();
+        }
+      } catch (error) {
+        console.error("Error initializing session:", error);
+        clearAllData();
+      } finally {
+        setIsLoading(false);
+      }
+    };
+
+    initializeSession();
+
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      console.log("Auth state changed, event:", _event);
+      setSession(session);
+      if (_event === 'SIGNED_OUT') {
+        activeUserIdRef.current = null;
+        tenantIdRef.current = null;
+        clearAllData();
+        if (typeof window !== 'undefined') {
+          const activePath = normalizePathname(window.location.pathname);
+          if (activePath !== '/register' && activePath !== '/dev' && activePath !== '/dev/admin') {
+            window.history.replaceState({}, '', '/login');
+            setCurrentPathname('/login');
+          }
+        }
+      } else if (_event === 'SIGNED_IN') {
+        if (session?.user?.id && activeUserIdRef.current === session.user.id) {
+          return;
+        }
+        initializeSession();
+      }
+    });
+
+    console.log("End: useEffect for auth has run.");
+    
+    return () => {
+      console.log("Cleaning up auth subscription.");
+      subscription.unsubscribe();
+    };
+  }, [fetchAllData, fetchBranches, clearAllData, isDevRoute, isRegisterRoute]);
+
+  // --- Recalculate Derived State ---
+  useEffect(() => {
+    if (isLoading) return; // Don't run on initial empty arrays
+
+    const processedReceivables = receivables.filter(r => r.productionStatus !== 'Dalam Antrian');
+    const processedOrderIds = new Set(processedReceivables.map(r => r.id));
+    setUnprocessedOrders(allOrders.filter(o => !processedOrderIds.has(o.id)));
+
+    const newBoardData: KanbanData = { queue: [], printing: [], warehouse: [], delivered: [] };
+    receivables.forEach(r => {
+        const order = allOrders.find(o => o.id === r.id);
+        if (order) {
+            const cardData: CardData = { id: order.id, customer: order.customer, details: order.details };
+            switch (r.productionStatus) {
+                case 'Dalam Antrian': newBoardData.queue.push(cardData); break;
+                case 'Proses Cetak': newBoardData.printing.push(cardData); break;
+                case 'Siap Ambil': newBoardData.warehouse.push(cardData); break;
+                case 'Telah Dikirim': newBoardData.delivered.push(cardData); break;
+            }
+        }
+    });
+    setBoardData(newBoardData);
+  }, [allOrders, receivables, isLoading]);
+
+
+  // --- Real-time Subscription ---
+  useEffect(() => {
+    if (!profile) return;
+
+    const handleRealtimeUpdate = (payload: any) => {
+        const { table, eventType, new: newRecord, old: oldRecord } = payload;
+        const activeTenantId = tenantIdRef.current;
+        const recordTenantId = newRecord?.tenant_id || oldRecord?.tenant_id;
+        if (activeTenantId && recordTenantId && recordTenantId !== activeTenantId) {
+            return;
+        }
+        console.log('Real-time change received!', payload);
+        
+        const genericUpdate = <T extends { id: any }>(
+            setter: React.Dispatch<React.SetStateAction<T[]>>,
+            prependOnInsert = false
+        ) => {
+            switch (eventType) {
+                case 'INSERT':
+                    setter(prev => {
+                        if (prev.some(item => item.id === newRecord.id)) {
+                            return prev.map(item => item.id === newRecord.id ? (newRecord as T) : item);
+                        }
+                        return prependOnInsert ? [newRecord as T, ...prev] : [...prev, newRecord as T];
+                    });
+                    break;
+                case 'UPDATE':
+                    setter(prev => prev.map(item => item.id === newRecord.id ? (newRecord as T) : item));
+                    break;
+                case 'DELETE':
+                    setter(prev => prev.filter(item => item.id !== oldRecord.id));
+                    break;
+            }
+        };
+        
+        switch (table) {
+            case 'orders': genericUpdate(setAllOrders); break;
+            case 'receivables': genericUpdate(setReceivables); break;
+            case 'products': genericUpdate(setProducts); break;
+            case 'categories': genericUpdate(setCategories); break;
+            case 'finishings': genericUpdate(setFinishings); break;
+            case 'customers': genericUpdate(setCustomers); break;
+            case 'suppliers': genericUpdate(setSuppliers); break;
+            case 'employees': genericUpdate(setEmployees); break;
+            case 'salaries': genericUpdate(setSalaries); break;
+            case 'attendance': genericUpdate(setAttendance); break;
+            case 'payroll_records': genericUpdate(setPayrollRecords); break;
+            case 'inventory': genericUpdate(setInventory); break;
+            case 'expenses': genericUpdate(setExpenses); break;
+            case 'legacy_data': genericUpdate(setLegacyMonthlyIncomes); break;
+            case 'legacy_expense': genericUpdate(setLegacyMonthlyExpenses); break;
+            case 'legacy_receivables': genericUpdate(setLegacyReceivables); break;
+            case 'assets': genericUpdate(setAssets); break;
+            case 'debts': genericUpdate(setDebts); break;
+            case 'purchases': genericUpdate(setPurchases, true); break;
+            case 'supplier_bills': genericUpdate(setSupplierBills, true); break;
+            case 'owner_transactions': genericUpdate(setOwnerTransactions, true); break;
+            case 'cash_drawer_logs': genericUpdate(setCashDrawerLogs, true); break;
+            case 'cash_transfers': genericUpdate(setCashTransfers, true); break;
+            case 'private_expenses': genericUpdate(setPrivateExpenses, true); break;
+
+            case 'product_cost_metadata':
+                if (eventType === 'INSERT' || eventType === 'UPDATE') {
+                    const pid = Number(newRecord.productId);
+                    if (Number.isFinite(pid)) {
+                        const entry: ProductCostMeta = {
+                            costPrice: Number(newRecord.costPrice || 0),
+                            ...(newRecord.costGroupId ? { costGroupId: newRecord.costGroupId } : {}),
+                            ...(newRecord.updatedAt ? { updatedAt: newRecord.updatedAt } : {}),
+                            ...(newRecord.updatedBy ? { updatedBy: newRecord.updatedBy } : {}),
+                        };
+                        setProductCostMetadata(prev => {
+                            const next = { ...prev, [pid]: entry };
+                            productCostMetadataRef.current = next;
+                            return next;
+                        });
+                    }
+                } else if (eventType === 'DELETE') {
+                    const pid = Number(oldRecord.productId);
+                    if (Number.isFinite(pid)) {
+                        setProductCostMetadata(prev => {
+                            if (!(pid in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[pid];
+                            productCostMetadataRef.current = next;
+                            return next;
+                        });
+                    }
+                }
+                break;
+
+            case 'inventory_metadata':
+                if (eventType === 'INSERT' || eventType === 'UPDATE') {
+                    const iid = Number(newRecord.inventoryId);
+                    if (Number.isFinite(iid)) {
+                        const entry: InventoryItemMeta = {
+                            category: (newRecord.category || 'Bahan Baku') as InventoryCategory,
+                            ...(newRecord.condition ? { condition: newRecord.condition as InventoryCondition } : {}),
+                            ...(newRecord.notes ? { notes: newRecord.notes } : {}),
+                            ...(newRecord.updatedAt ? { updatedAt: newRecord.updatedAt } : {}),
+                            ...(newRecord.updatedBy ? { updatedBy: newRecord.updatedBy } : {}),
+                        };
+                        setInventoryMetadata(prev => ({ ...prev, [iid]: entry }));
+                    }
+                } else if (eventType === 'DELETE') {
+                    const iid = Number(oldRecord.inventoryId);
+                    if (Number.isFinite(iid)) {
+                        setInventoryMetadata(prev => {
+                            if (!(iid in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[iid];
+                            return next;
+                        });
+                    }
+                }
+                break;
+
+            case 'expense_metadata':
+                if (eventType === 'INSERT' || eventType === 'UPDATE') {
+                    const eid = Number(newRecord.expenseId);
+                    if (Number.isFinite(eid)) {
+                        const entry: ExpenseMetadata = {
+                            fundingSource: (newRecord.fundingSource || 'Kas Laci') as ExpenseFundingSource,
+                            ...(newRecord.fundingAccountId ? { fundingAccountId: newRecord.fundingAccountId } : {}),
+                            ...(newRecord.fundingAccountName ? { fundingAccountName: newRecord.fundingAccountName } : {}),
+                            ...(newRecord.purchaseId ? { purchaseId: newRecord.purchaseId } : {}),
+                            ...(newRecord.ownerTxId ? { ownerTxId: newRecord.ownerTxId } : {}),
+                            ...(newRecord.notes ? { notes: newRecord.notes } : {}),
+                            ...(newRecord.createdBy ? { createdBy: newRecord.createdBy } : {}),
+                        };
+                        setExpenseMetadata(prev => ({ ...prev, [eid]: entry }));
+                    }
+                } else if (eventType === 'DELETE') {
+                    const eid = Number(oldRecord.expenseId);
+                    if (Number.isFinite(eid)) {
+                        setExpenseMetadata(prev => {
+                            if (!(eid in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[eid];
+                            return next;
+                        });
+                    }
+                }
+                break;
+
+            case 'profiles':
+                switch (eventType) {
+                    case 'INSERT':
+                        setUsers(prev => {
+                            if (prev.some(u => u.id === newRecord.uuid)) return prev;
+                            return [...prev, {
+                                id: newRecord.uuid,
+                                name: newRecord.name,
+                                level: newRecord.level,
+                                ...(newRecord.position ? { position: newRecord.position } : {}),
+                                ...(newRecord.email ? { email: newRecord.email } : {}),
+                                ...(newRecord.tenant_id ? { tenantId: newRecord.tenant_id } : {}),
+                            }];
+                        });
+                        break;
+                    case 'UPDATE':
+                        setUsers(prev => prev.map(u => u.id === newRecord.uuid ? {
+                            ...u,
+                            name: newRecord.name,
+                            level: newRecord.level,
+                            position: newRecord.position || undefined,
+                            email: newRecord.email || u.email,
+                        } : u));
+                        if (profile?.id === newRecord.uuid) {
+                            setProfile(prev => prev ? {
+                                ...prev,
+                                name: newRecord.name,
+                                level: newRecord.level,
+                                position: newRecord.position || undefined,
+                                email: newRecord.email || prev.email,
+                            } : null);
+                        }
+                        break;
+                    case 'DELETE':
+                        setUsers(prev => prev.filter(u => u.id !== oldRecord.uuid));
+                        break;
+                }
+                break;
+            
+            case 'app_settings':
+                if (eventType === 'INSERT' || eventType === 'UPDATE') {
+                    const { key, value } = newRecord;
+                    switch (key) {
+                        case 'menuPermissions':
+                            setMenuPermissions(normalizeMenuPermissions(value as MenuPermissions));
+                            break;
+                        case 'notificationSettings':
+                            setNotificationSettings(prev => ({ ...prev, ...value }));
+                            break;
+                        case 'storeInfo':
+                            if (value && typeof value === 'object') {
+                                setStoreInfo({ ...DEFAULT_STORE_INFO, ...(value as Partial<StoreInfo>) });
+                            }
+                            break;
+                        case 'themeSettings':
+                            if (value && typeof value === 'object') {
+                                setThemeSettings({ ...DEFAULT_THEME_SETTINGS, ...(value as Partial<ThemeSettings>) });
+                            }
+                            break;
+                        case 'paymentMethods': setPaymentMethods(Array.isArray(value) ? value : DEFAULT_PAYMENT_METHODS); break;
+                        case 'inventoryCheckStatus':
+                            if (value && typeof value === 'object') setInventoryCheckStatus(value as InventoryCheckStatus);
+                            break;
+                        case 'productCostGroups':
+                            if (Array.isArray(value)) setProductCostGroups(value as ProductCostGroup[]);
+                            break;
+                        case 'bankInstallments':
+                            if (Array.isArray(value)) setBankInstallments(value);
+                            break;
+                        case 'finishingSpaceRules':
+                            if (Array.isArray(value)) {
+                                setFinishingSpaceRules(value);
+                                try {
+                                    const storageKey = getFinishingRulesStorageKey(tenantIdRef.current);
+                                    if (storageKey) localStorage.setItem(storageKey, JSON.stringify(value));
+                                } catch {}
+                            }
+                            break;
+                        case 'initialCash': setInitialCash(typeof value === 'number' ? value : 0); break;
+                        case 'cashDrawerState':
+                            if (value && typeof value === 'object') setCashDrawerState(value as CashDrawerState);
+                            break;
+                        case 'accountBalancesMeta':
+                            if (value && typeof value === 'object') setAccountBalancesMeta(value as Record<string, AccountBalanceMeta>);
+                            break;
+                        case 'ownerFinanceConfig':
+                            if (value && typeof value === 'object') setOwnerFinanceConfig({ ...DEFAULT_OWNER_FINANCE_CONFIG, ...(value as OwnerFinanceConfig) });
+                            break;
+                        case 'ownerMonthlyClosings':
+                            if (Array.isArray(value)) setOwnerMonthlyClosings(value as OwnerMonthlyClosing[]);
+                            break;
+                    }
+                }
+                break;
+
+            case 'app_sequences':
+                if ((eventType === 'INSERT' || eventType === 'UPDATE') && newRecord.name === 'order_nota') {
+                    setNoteCounter(newRecord.current_value);
+                    setNotePrefix(newRecord.prefix || 'INV-');
+                }
+                break;
+        }
+    };
+
+    console.log("Setting up optimized real-time subscription...");
+
+    const channel = supabase
+        .channel(`tenant-changes-${profile.tenantId || 'default'}`)
+        .on(
+            'postgres_changes',
+            { event: '*', schema: 'public' },
+            handleRealtimeUpdate
+        )
+        .subscribe();
+
+    return () => {
+        console.log("Removing real-time subscription.");
+        supabase.removeChannel(channel);
+    };
+  }, [profile]);
+
+
+  // --- Notification Generation ---
+  // This section generates notifications based on current app state and user settings.
+  const navigateTo = useCallback((menu: MenuKey) => setActiveMenu(menu), []);
+
+  useEffect(() => {
+      if (!profile) return;
+
+      const generateNotifications = () => {
+          const newNotifications: NotificationItem[] = [];
+          const now = new Date();
+
+          // 1. Low Stock Alert
+          if (notificationSettings.lowStockAlert) {
+              inventory.forEach(item => {
+                  if (item.stock <= notificationSettings.lowStockThreshold) {
+                      newNotifications.push({
+                          id: `low-stock-${item.id}`,
+                          icon: <ExclamationTriangleIcon className="h-5 w-5 text-red-500" />,
+                          text: `Stok '${item.name}' menipis! Sisa ${item.stock} ${item.unit}.`,
+                          time: now.toISOString(),
+                          type: 'warning',
+                          onNavigate: () => navigateTo('inventory'),
+                      });
+                  }
+              });
+          }
+          
+          // 2. Receivables Alerts moved to Receivables.tsx
+          
+          // 3. New Orders in Queue Alert
+          if (notificationSettings.newOrderInQueueAlert && unprocessedOrders.length > 0) {
+              newNotifications.push({
+                  id: 'new-orders-summary',
+                  icon: <ShoppingCartIcon className="h-5 w-5 text-blue-500" />,
+                  text: `Ada ${unprocessedOrders.length} order baru di antrian produksi.`,
+                  time: now.toISOString(),
+                  type: 'info',
+                  onNavigate: () => navigateTo('production'),
+              });
+          }
+
+          // 4. Upcoming / Overdue Supplier Bills & Bank Installments
+          const todayLocal = new Date().toISOString().substring(0, 10);
+          supplierBills.forEach(bill => {
+              if (bill.status === 'Belum Lunas' && bill.dueDate) {
+                  const diffDays = Math.ceil((new Date(bill.dueDate).getTime() - new Date(todayLocal).getTime()) / (1000 * 60 * 60 * 24));
+                  if (diffDays < 0) {
+                      newNotifications.push({
+                          id: `sup-overdue-${bill.id}`,
+                          icon: <ExclamationTriangleIcon className="h-5 w-5 text-red-500" />,
+                          text: `Tagihan pemasok '${bill.supplierName}' (${bill.invoiceNumber}) telah jatuh tempo.`,
+                          time: now.toISOString(),
+                          type: 'warning',
+                          onNavigate: () => navigateTo('expenses'),
+                      });
+                  } else if (diffDays <= 3) {
+                      newNotifications.push({
+                          id: `sup-soon-${bill.id}`,
+                          icon: <CreditCardIcon className="h-5 w-5 text-amber-500" />,
+                          text: `Tagihan pemasok '${bill.supplierName}' jatuh tempo dalam ${diffDays} hari.`,
+                          time: now.toISOString(),
+                          type: 'info',
+                          onNavigate: () => navigateTo('expenses'),
+                      });
+                  }
+              }
+          });
+          bankInstallments.forEach(inst => {
+              if (inst.status === 'Aktif' && inst.nextDueDate) {
+                  const diffDays = Math.ceil((new Date(inst.nextDueDate).getTime() - new Date(todayLocal).getTime()) / (1000 * 60 * 60 * 24));
+                  if (diffDays <= 3) {
+                      newNotifications.push({
+                          id: `bank-due-${inst.id}`,
+                          icon: <CreditCardIcon className="h-5 w-5 text-purple-500" />,
+                          text: diffDays < 0
+                              ? `Cicilan bank '${inst.name}' melewati tanggal jatuh tempo.`
+                              : `Cicilan bank '${inst.name}' jatuh tempo dalam ${diffDays} hari.`,
+                          time: now.toISOString(),
+                          type: diffDays < 0 ? 'warning' : 'info',
+                          onNavigate: () => navigateTo('expenses'),
+                      });
+                  }
+              }
+          });
+          
+          // 5. Inventory Check Reminder (if >= 7 days or never checked)
+          if (inventory.length > 0) {
+              const lastChecked = inventoryCheckStatus.lastCheckedAt;
+              if (!lastChecked) {
+                  newNotifications.push({
+                      id: 'inventory-check-never',
+                      icon: <ExclamationTriangleIcon className="h-5 w-5 text-amber-500" />,
+                      text: 'Inventori belum pernah dikonfirmasi pemeriksaannya. Cek kondisi barang sekarang.',
+                      time: now.toISOString(),
+                      type: 'warning',
+                      onNavigate: () => navigateTo('inventory'),
+                  });
+              } else {
+                  const diffDays = Math.floor((now.getTime() - new Date(lastChecked).getTime()) / (1000 * 60 * 60 * 24));
+                  if (diffDays >= 7) {
+                      newNotifications.push({
+                          id: 'inventory-check-overdue',
+                          icon: <ExclamationTriangleIcon className="h-5 w-5 text-red-500" />,
+                          text: `Inventori sudah ${diffDays} hari belum diperiksa (terakhir oleh ${inventoryCheckStatus.lastCheckedBy || '-'}).`,
+                          time: now.toISOString(),
+                          type: 'warning',
+                          onNavigate: () => navigateTo('inventory'),
+                      });
+                  }
+              }
+          }
+
+          setNotifications(newNotifications.sort((a,b) => b.time.localeCompare(a.time)));
+      };
+
+      generateNotifications();
+  }, [inventory, inventoryCheckStatus, unprocessedOrders, supplierBills, bankInstallments, notificationSettings, profile, navigateTo]);
+
+  const handleDismissNotification = useCallback((id: string) => {
+      setNotifications(prev => prev.filter(n => n.id !== id));
+  }, []);
+
+  // --- Data Handlers ---
+  const handleCreateTeamMember = useCallback(async (payload: {
+    name: string;
+    email: string;
+    password: string;
+    level: UserLevel;
+    position?: string;
+    branchId?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      const accessToken = currentSession?.access_token;
+      if (!accessToken) {
+        return { ok: false, error: 'Sesi login Anda tidak ditemukan. Silakan masuk ulang.' };
+      }
+
+      const res = await fetch('/api/team/create-member', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const rawText = await res.text();
+      let body: any = {};
+      try {
+        body = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        body = {};
+      }
+
+      if (!res.ok) {
+        const fallbackMsg = res.status === 404 || res.status === 502
+          ? `Layanan pembuatan akun tim sedang tidak terjangkau (HTTP ${res.status}). Silakan coba beberapa saat lagi.`
+          : `Gagal membuat akun tim baru (HTTP ${res.status}).`;
+        return { ok: false, error: body?.error || fallbackMsg };
+      }
+
+      if (body?.profile) {
+        const createdProfile: Profile = body.profile;
+        setUsers(prev => (prev.some(u => u.id === createdProfile.id) ? prev : [...prev, createdProfile]));
+      }
+      void fetchBranches(accessToken);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Koneksi ke server pembuatan akun tim gagal.' };
+    }
+  }, [fetchBranches]);
+
+  const handleResetTeamPassword = useCallback(async (userId: string, newPassword: string): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      const accessToken = currentSession?.access_token;
+      if (!accessToken) {
+        return { ok: false, error: 'Sesi login Anda tidak ditemukan. Silakan masuk ulang.' };
+      }
+
+      const res = await fetch('/api/team/reset-password', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ userId, newPassword }),
+      });
+
+      const rawText = await res.text();
+      let body: any = {};
+      try {
+        body = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        body = {};
+      }
+      if (!res.ok) {
+        return { ok: false, error: body?.error || `Gagal mereset password anggota tim (HTTP ${res.status}).` };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Koneksi ke server gagal.' };
+    }
+  }, []);
+
+  const handleDeleteTeamMember = useCallback(async (userId: string): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      const accessToken = currentSession?.access_token;
+      if (!accessToken) {
+        return { ok: false, error: 'Sesi login Anda tidak ditemukan. Silakan masuk ulang.' };
+      }
+
+      const res = await fetch('/api/team/delete-member', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ userId }),
+      });
+
+      const rawText = await res.text();
+      let body: any = {};
+      try {
+        body = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        body = {};
+      }
+      if (!res.ok) {
+        return { ok: false, error: body?.error || `Gagal menghapus anggota tim (HTTP ${res.status}).` };
+      }
+
+      setUsers(prev => prev.filter(u => u.id !== userId));
+      void fetchBranches(accessToken);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Koneksi ke server gagal.' };
+    }
+  }, [fetchBranches]);
+
+  const handleUpdateUser = useCallback(async (updatedUser: Profile) => {
+    const { error } = await supabase
+        .from('profiles')
+        .update({
+          name: updatedUser.name,
+          level: updatedUser.level,
+          position: updatedUser.position || null,
+        })
+        .eq('uuid', updatedUser.id);
+
+    if (error) {
+        console.error("Error updating user profile:", error);
+        alert(`Gagal memperbarui profil: ${error.message}`);
+    } else {
+        setUsers(prev => prev.map(u => u.id === updatedUser.id ? { ...u, ...updatedUser } : u));
+        if (profile?.id === updatedUser.id) {
+          setProfile(prev => prev ? { ...prev, ...updatedUser } : null);
+        }
+        alert("Profil pengguna berhasil diperbarui.");
+    }
+  }, [profile?.id]);
+
+  const handleUpdateMenuPermissions = useCallback(async (newPermissions: MenuPermissions) => {
+    const { error } = await upsertAppSettingRow('menuPermissions', newPermissions);
+
+    if (error) {
+        console.error("Error updating menu permissions:", error);
+        alert(`Gagal menyimpan hak akses menu: ${error.message}`);
+    } else {
+        setMenuPermissions(normalizeMenuPermissions(newPermissions));
+        alert("Hak akses menu berhasil diperbarui.");
+    }
+  }, [upsertAppSettingRow]);
+
+  const handleUpdateNotificationSettings = useCallback(async (newSettings: NotificationSettings) => {
+    const { error } = await upsertAppSettingRow('notificationSettings', newSettings);
+        
+    if (error) {
+        console.error("Error updating notification settings:", error);
+        alert(`Gagal menyimpan pengaturan notifikasi: ${error.message}`);
+    } else {
+        setNotificationSettings(newSettings);
+        alert("Pengaturan notifikasi berhasil diperbarui.");
+    }
+  }, [upsertAppSettingRow]);
+
+  const handleUpdateStoreInfo = useCallback(async (newInfo: StoreInfo): Promise<{ ok: boolean; error?: string }> => {
+    const rawName = (newInfo.name || '').trim();
+    const rawShort = (newInfo.shortTitle || '').trim().slice(0, 10);
+    const hasCustomName = Boolean(rawName) && rawName.toLowerCase() !== DEFAULT_STORE_FULL_NAME.toLowerCase();
+    const hasCustomShort = Boolean(rawShort) && rawShort.toLowerCase() !== DEFAULT_STORE_SHORT_TITLE.toLowerCase();
+
+    const resolvedName = hasCustomName
+      ? rawName
+      : hasCustomShort
+        ? rawShort
+        : (rawName || DEFAULT_STORE_FULL_NAME);
+    const resolvedShort = hasCustomShort
+      ? rawShort
+      : hasCustomName
+        ? rawName.slice(0, 10)
+        : (rawShort || DEFAULT_STORE_SHORT_TITLE);
+
+    const sanitized: StoreInfo = {
+      ...newInfo,
+      name: resolvedName,
+      shortTitle: resolvedShort,
+      slogan: (newInfo.slogan || '').trim().slice(0, 30),
+    };
+    setStoreInfo(sanitized);
+    const { error } = await upsertAppSettingRow('storeInfo', sanitized);
+
+    if (error) {
+        console.error("Error updating store info:", error);
+        return { ok: false, error: `Gagal menyimpan info toko ke database: ${error.message}` };
+    }
+    return { ok: true };
+  }, [upsertAppSettingRow]);
+
+  const handleUploadStoreLogo = useCallback(async (file: File): Promise<{ ok: boolean; logoUrl?: string; previewUrl?: string; error?: string }> => {
+    try {
+      if (!file.type.startsWith('image/')) {
+        return { ok: false, error: 'File harus berupa gambar (PNG, JPG, WebP, atau SVG).' };
+      }
+      if (file.size > 3 * 1024 * 1024) {
+        return { ok: false, error: 'Ukuran file maksimal 3 MB.' };
+      }
+
+      const { blob, ext, contentType, dataUriFallback } = await prepareLogoBlob(file);
+      const currentTenantId = tenantIdRef.current;
+
+      if (currentTenantId && isSupabaseConfigured && supabase) {
+        const storagePath = `${currentTenantId}/logo-${Date.now()}.${ext}`;
+        const { error: uploadErr } = await supabase.storage
+          .from('store-logos')
+          .upload(storagePath, blob, { contentType, upsert: true });
+
+        if (!uploadErr) {
+          const { data: signedData } = await supabase.storage
+            .from('store-logos')
+            .createSignedUrl(storagePath, 60 * 60 * 24);
+          const previewUrl = signedData?.signedUrl || dataUriFallback || '';
+          setResolvedLogoUrl(previewUrl);
+          return {
+            ok: true,
+            logoUrl: `storage:${storagePath}`,
+            previewUrl,
+          };
+        }
+        console.warn('Storage upload fallback to compressed data URI:', uploadErr.message);
+      }
+
+      if (dataUriFallback && dataUriFallback.length <= 220 * 1024) {
+        setResolvedLogoUrl(dataUriFallback);
+        return {
+          ok: true,
+          logoUrl: dataUriFallback,
+          previewUrl: dataUriFallback,
+        };
+      }
+
+      return { ok: false, error: 'Gagal mengunggah logo ke Storage. Pastikan bucket store-logos tersedia atau gunakan gambar lebih kecil.' };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal memproses file logo.';
+      return { ok: false, error: msg };
+    }
+  }, []);
+
+  const handleUpdateThemeSettings = useCallback(async (newTheme: ThemeSettings) => {
+    setThemeSettings(newTheme);
+    const { error } = await upsertAppSettingRow('themeSettings', newTheme);
+    if (error) {
+      console.error("Error updating theme settings:", error);
+      alert(`Tema diterapkan secara lokal, namun gagal sinkron ke database: ${error.message}`);
+    }
+  }, [upsertAppSettingRow]);
+  
+  const handleUpdatePaymentMethods = useCallback(async (newMethods: PaymentMethod[]) => {
+    const { error } = await upsertAppSettingRow('paymentMethods', newMethods);
+
+    if (error) {
+        console.error("Error updating payment methods:", error);
+        alert(`Gagal menyimpan metode pembayaran: ${error.message}`);
+    } else {
+        // State will be updated by real-time subscription
+        alert("Metode pembayaran berhasil diperbarui.");
+    }
+  }, [upsertAppSettingRow]);
+
+  const handleUpdateInitialCash = useCallback(async (amount: number) => {
+    setInitialCash(amount);
+    const { error } = await upsertAppSettingRow('initialCash', amount);
+
+    if (error) {
+        console.error("Error updating initial cash:", error);
+        alert(`Gagal menyimpan kas awal: ${error.message}`);
+    }
+  }, [upsertAppSettingRow]);
+
+  const handleUpdateCashDrawerInitial = useCallback(async (
+    amount: number,
+    periodStartDate?: string,
+    notes?: string,
+    settledOverride?: {
+      rawCashInToday: number;
+      rawCashOutToday: number;
+      rawTransferInToday: number;
+      rawTransferOutToday: number;
+    }
+  ) => {
+    const startDate = periodStartDate || cashDrawerState.periodStartDate || getLocalToday();
+    const isStartDateChanged = startDate !== cashDrawerState.periodStartDate;
+    const prevSnapshot: CashDrawerState = { ...cashDrawerState };
+    const nextState: CashDrawerState = {
+      periodStartDate: startDate,
+      periodStartAt: new Date().toISOString(),
+      openingCash: amount,
+      settledCashInOnStartDate: settledOverride
+        ? settledOverride.rawCashInToday
+        : isStartDateChanged ? 0 : (cashDrawerState.settledCashInOnStartDate || 0),
+      settledCashOutOnStartDate: settledOverride
+        ? settledOverride.rawCashOutToday
+        : isStartDateChanged ? 0 : (cashDrawerState.settledCashOutOnStartDate || 0),
+      settledCashTransferInOnStartDate: settledOverride
+        ? settledOverride.rawTransferInToday
+        : isStartDateChanged ? 0 : (cashDrawerState.settledCashTransferInOnStartDate || 0),
+      settledCashTransferOutOnStartDate: settledOverride
+        ? settledOverride.rawTransferOutToday
+        : isStartDateChanged ? 0 : (cashDrawerState.settledCashTransferOutOnStartDate || 0),
+    };
+
+    const newLog: CashDrawerLog = {
+      id: `LOG-${Date.now()}`,
+      type: 'Penyesuaian Kas Awal',
+      timestamp: new Date().toISOString(),
+      periodStartDate: startDate,
+      periodEndDate: getLocalToday(),
+      openingCash: amount,
+      cashInTotal: 0,
+      cashOutTotal: 0,
+      nonCashTotal: 0,
+      expectedCash: amount,
+      depositAmount: 0,
+      remainingCash: amount,
+      operator: profile?.name,
+      notes: notes || (settledOverride
+        ? `Samakan kas laci ke kondisi fisik saat ini (${startDate})`
+        : isStartDateChanged
+          ? `Atur kas awal & mulai hitung sejak ${startDate}`
+          : 'Penyesuaian kas awal laci'),
+      previousState: prevSnapshot,
+    };
+
+    const [res1, res2, res3] = await Promise.all([
+      upsertAppSettingRow('cashDrawerState', nextState),
+      supabase.from('cash_drawer_logs').insert(newLog),
+      upsertAppSettingRow('initialCash', amount),
+    ]);
+    if (res1.error || res2.error || res3.error) {
+      alert(`Gagal menyimpan log kas awal: ${res1.error?.message || res2.error?.message || res3.error?.message}`);
+    } else {
+      setCashDrawerState(nextState);
+      setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
+      setInitialCash(amount);
+      alert("Kas awal laci berhasil diperbarui dan dicatat ke log.");
+    }
+  }, [cashDrawerState, profile, upsertAppSettingRow]);
+
+  const handleSetorCash = useCallback(async (payload: {
+    depositAmount: number;
+    physicalCash?: number;
+    recipient: string;
+    depositMode?: 'owner_hold' | 'bank_account' | 'owner_prive';
+    depositToAccountId?: string;
+    depositToAccountName?: string;
+    notes?: string;
+    summary: {
+      periodStartDate: string;
+      periodEndDate: string;
+      openingCash: number;
+      cashInTotal: number;
+      cashOutTotal: number;
+      nonCashTotal: number;
+      expectedCash: number;
+      rawCashInToday: number;
+      rawCashOutToday: number;
+      rawTransferInToday: number;
+      rawTransferOutToday: number;
+      breakdownByMethod: Record<string, number>;
+    };
+  }) => {
+    const todayLocal = getLocalToday();
+    const baseCash = payload.physicalCash !== undefined ? payload.physicalCash : payload.summary.expectedCash;
+    const remainingCash = Math.max(0, baseCash - payload.depositAmount);
+    const discrepancy = payload.physicalCash !== undefined ? payload.physicalCash - payload.summary.expectedCash : undefined;
+    const prevSnapshot: CashDrawerState = { ...cashDrawerState };
+
+    const resolvedMode: 'owner_hold' | 'bank_account' | 'owner_prive' =
+      payload.depositMode || (payload.depositToAccountId ? 'bank_account' : 'owner_prive');
+
+    const newLog: CashDrawerLog = {
+      id: `SETOR-${Date.now()}`,
+      type: 'Setor',
+      timestamp: new Date().toISOString(),
+      periodStartDate: payload.summary.periodStartDate,
+      periodEndDate: payload.summary.periodEndDate,
+      openingCash: payload.summary.openingCash,
+      cashInTotal: payload.summary.cashInTotal,
+      cashOutTotal: payload.summary.cashOutTotal,
+      nonCashTotal: payload.summary.nonCashTotal,
+      expectedCash: payload.summary.expectedCash,
+      physicalCash: payload.physicalCash,
+      discrepancy,
+      depositAmount: payload.depositAmount,
+      remainingCash,
+      recipient: payload.recipient,
+      depositMode: resolvedMode,
+      depositToAccountId: payload.depositToAccountId,
+      depositToAccountName: payload.depositToAccountName,
+      operator: profile?.name,
+      notes: payload.notes,
+      breakdownByMethod: payload.summary.breakdownByMethod,
+      previousState: prevSnapshot,
+    };
+
+    const nextState: CashDrawerState = {
+      periodStartDate: todayLocal,
+      periodStartAt: new Date().toISOString(),
+      openingCash: remainingCash,
+      settledCashInOnStartDate: payload.summary.rawCashInToday,
+      settledCashOutOnStartDate: payload.summary.rawCashOutToday,
+      settledCashTransferInOnStartDate: payload.summary.rawTransferInToday,
+      settledCashTransferOutOnStartDate: payload.summary.rawTransferOutToday,
+    };
+
+    const [res1, res2, res3] = await Promise.all([
+      upsertAppSettingRow('cashDrawerState', nextState),
+      supabase.from('cash_drawer_logs').insert(newLog),
+      upsertAppSettingRow('initialCash', remainingCash),
+    ]);
+
+    if (res1.error || res2.error || res3.error) {
+      alert(`Gagal menyimpan setoran kas: ${res1.error?.message || res2.error?.message || res3.error?.message}`);
+    } else {
+      setCashDrawerState(nextState);
+      setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
+      setInitialCash(remainingCash);
+      const targetInfo = resolvedMode === 'owner_hold'
+        ? ` (titipan kas toko di kantong Kas Dipegang Owner)`
+        : resolvedMode === 'bank_account' && payload.depositToAccountName
+          ? ` ke rekening ${payload.depositToAccountName}`
+          : ` (pengambilan permanen / prive owner)`;
+      alert(`Setor ke ${payload.recipient}${targetInfo} berhasil dicatat! Sisa modal di laci: Rp ${remainingCash.toLocaleString('id-ID')}`);
+    }
+  }, [cashDrawerState, profile, upsertAppSettingRow]);
+
+  const handleDeleteCashDrawerLog = useCallback(async (logId: string) => {
+    const targetIdx = cashDrawerLogs.findIndex(l => l.id === logId);
+    if (targetIdx === -1) return;
+    const targetLog = cashDrawerLogs[targetIdx];
+
+    let nextState = cashDrawerState;
+    let nextOpening = initialCash;
+    let stateRestored = false;
+
+    if (targetIdx === 0) {
+      if (targetLog.previousState) {
+        nextState = targetLog.previousState;
+        nextOpening = targetLog.previousState.openingCash;
+        stateRestored = true;
+      } else if (targetLog.type === 'Setor') {
+        nextState = {
+          periodStartDate: targetLog.periodStartDate,
+          periodStartAt: targetLog.timestamp,
+          openingCash: targetLog.openingCash,
+          settledCashInOnStartDate: 0,
+          settledCashOutOnStartDate: 0,
+          settledCashTransferInOnStartDate: 0,
+          settledCashTransferOutOnStartDate: 0,
+        };
+        nextOpening = targetLog.openingCash;
+        stateRestored = true;
+      }
+    }
+
+    const promises: Promise<any>[] = [
+      Promise.resolve(supabase.from('cash_drawer_logs').delete().eq('id', logId)),
+    ];
+    if (stateRestored) {
+      promises.push(
+        Promise.resolve(upsertAppSettingRow('cashDrawerState', nextState)),
+        Promise.resolve(upsertAppSettingRow('initialCash', nextOpening))
+      );
+    }
+    const results = await Promise.all(promises);
+    const err = results.find(r => r?.error)?.error;
+    if (err) {
+      alert(`Gagal menghapus log kas laci: ${err.message}`);
+      return;
+    }
+
+    setCashDrawerLogs(prev => prev.filter(l => l.id !== logId));
+    if (stateRestored) {
+      setCashDrawerState(nextState);
+      setInitialCash(nextOpening);
+      alert('Log kas terbaru dibatalkan dan posisi Kas Akhir (Laci) dikembalikan ke kondisi sebelumnya.');
+    }
+  }, [cashDrawerLogs, cashDrawerState, initialCash, upsertAppSettingRow]);
+
+  const handleSaveFinishingSpaceRules = useCallback(async (newRules: FinishingSpaceRule[]) => {
+    setFinishingSpaceRules(newRules);
+    try {
+      const storageKey = getFinishingRulesStorageKey(tenantIdRef.current);
+      if (storageKey) {
+        localStorage.setItem(storageKey, JSON.stringify(newRules));
+      }
+    } catch {
+      // Ignore storage error
+    }
+    const { error } = await upsertAppSettingRow('finishingSpaceRules', newRules);
+    if (error) {
+      console.error("Error saving finishing space rules:", error);
+      alert(`Aturan tersimpan secara lokal, namun gagal sinkron ke server: ${error.message}`);
+    } else {
+      alert("Aturan penambahan space finishing berhasil disimpan.");
+    }
+  }, [upsertAppSettingRow]);
+
+  const allocateNextNotaNumber = useCallback(async (offsetFallback = 0): Promise<{
+    notaId: string;
+    usedFallback: boolean;
+    usedCounter: number;
+    prefixUsed: string;
+  }> => {
+    if (offsetFallback === 0) {
+      try {
+        const { data, error } = await supabase.rpc('next_order_nota_number');
+        if (!error && data && typeof data === 'object' && typeof (data as any).nota_id === 'string') {
+          const rpcRes = data as { nota_id: string; used_value?: number; next_value?: number; prefix?: string };
+          const nextPrefix = rpcRes.prefix || notePrefix || 'INV-';
+          const nextVal = typeof rpcRes.next_value === 'number' ? rpcRes.next_value : noteCounter + 1;
+          setNotePrefix(nextPrefix);
+          setNoteCounter(nextVal);
+          return {
+            notaId: rpcRes.nota_id,
+            usedFallback: false,
+            usedCounter: typeof rpcRes.used_value === 'number' ? rpcRes.used_value : nextVal - 1,
+            prefixUsed: nextPrefix,
+          };
+        }
+        if (error) {
+          const msg = (error.message || '').toLowerCase();
+          if (msg.includes('suspended')) {
+            throw new Error(error.message);
+          }
+        }
+      } catch (rpcErr: unknown) {
+        if (rpcErr instanceof Error && rpcErr.message.toLowerCase().includes('suspended')) {
+          throw rpcErr;
+        }
+      }
+    }
+
+    const fallbackVal = noteCounter + offsetFallback;
+    const prefixUsed = notePrefix || 'INV-';
+    return {
+      notaId: `${prefixUsed}${fallbackVal.toString().padStart(5, '0')}`,
+      usedFallback: true,
+      usedCounter: fallbackVal,
+      prefixUsed,
+    };
+  }, [noteCounter, notePrefix]);
+
+  const syncAppSequenceFallback = useCallback(async (prefix: string, nextValue: number) => {
+    const tenantId = tenantIdRef.current;
+    const payload: Record<string, any> = tenantId
+      ? { tenant_id: tenantId, name: 'order_nota', prefix, current_value: nextValue }
+      : { name: 'order_nota', prefix, current_value: nextValue };
+    const conflictTarget = tenantId ? 'tenant_id,name' : 'name';
+    const upsertRes = await supabase.from('app_sequences').upsert(payload, { onConflict: conflictTarget });
+    if (!upsertRes.error) return upsertRes;
+
+    const msg = (upsertRes.error.message || '').toLowerCase();
+    if (msg.includes('on conflict') || msg.includes('constraint') || upsertRes.error.code === '42P10') {
+      let query = supabase.from('app_sequences').select('name').eq('name', 'order_nota');
+      if (tenantId) query = query.eq('tenant_id', tenantId);
+      const { data: existing } = await query.maybeSingle();
+      if (existing) {
+        let upd = supabase.from('app_sequences').update({ prefix, current_value: nextValue }).eq('name', 'order_nota');
+        if (tenantId) upd = upd.eq('tenant_id', tenantId);
+        return await upd;
+      }
+      return await supabase.from('app_sequences').insert(payload);
+    }
+    return upsertRes;
+  }, []);
+
+  const handleSaveOrder = useCallback(async (newOrder: SavedOrder): Promise<{ ok: boolean; savedId?: string; error?: string }> => {
+      if (tenantInfo?.status === 'suspended') {
+          const msg = 'Workspace sedang dinonaktifkan (suspended). Transaksi baru tidak dapat disimpan.';
+          alert(msg);
+          return { ok: false, error: msg };
+      }
+      try {
+          let lastError: any = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+              const alloc = await allocateNextNotaNumber(attempt);
+              const candidateOrder: SavedOrder = { ...newOrder, id: alloc.notaId };
+              const { data, error } = await supabase.from('orders').insert(candidateOrder).select().single();
+              if (!error && data) {
+                  if (alloc.usedFallback) {
+                      const nextSeq = alloc.usedCounter + 1;
+                      setNoteCounter(nextSeq);
+                      const { error: seqError } = await syncAppSequenceFallback(alloc.prefixUsed, nextSeq);
+                      if (seqError) console.error('Failed to update sequence:', seqError.message);
+                  }
+                  setAllOrders(prev => (prev.some(o => o.id === data.id) ? prev : [...prev, data as SavedOrder]));
+                  return { ok: true, savedId: data.id };
+              }
+              lastError = error;
+              const isDuplicate = error?.code === '23505' || (error?.message || '').toLowerCase().includes('duplicate');
+              if (!isDuplicate) break;
+          }
+          const errMsg = lastError?.message || 'Unknown error';
+          alert(`Gagal menyimpan order: ${errMsg}`);
+          return { ok: false, error: errMsg };
+      } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : 'Gagal menyimpan order.';
+          alert(msg);
+          return { ok: false, error: msg };
+      }
+  }, [tenantInfo?.status, allocateNextNotaNumber, syncAppSequenceFallback]);
+
+  const handleSaveLegacyOrder = useCallback(async (legacyOrder: SavedOrder): Promise<{ ok: boolean; savedId?: string; error?: string }> => {
+    if (tenantInfo?.status === 'suspended') {
+      const msg = 'Workspace sedang dinonaktifkan (suspended).';
+      alert(msg);
+      return { ok: false, error: msg };
+    }
+    try {
+      let orderData: any = null;
+      let orderError: any = null;
+      let usedAlloc: { notaId: string; usedFallback: boolean; usedCounter: number; prefixUsed: string } | null = null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const alloc = await allocateNextNotaNumber(attempt);
+        usedAlloc = alloc;
+        const candidate: SavedOrder = { ...legacyOrder, id: alloc.notaId };
+        const res = await supabase.from('orders').insert(candidate).select().single();
+        if (!res.error && res.data) {
+          orderData = res.data;
+          orderError = null;
+          break;
+        }
+        orderError = res.error;
+        const isDuplicate = res.error?.code === '23505' || (res.error?.message || '').toLowerCase().includes('duplicate');
+        if (!isDuplicate) break;
+      }
+
+      if (orderError || !orderData) {
+        const msg = orderError?.message || 'Unknown error';
+        alert(`Gagal menyimpan order data lama: ${msg}`);
+        return { ok: false, error: msg };
+      }
+
+      if (usedAlloc?.usedFallback) {
+        const nextSeq = usedAlloc.usedCounter + 1;
+        setNoteCounter(nextSeq);
+        const { error: seqError } = await syncAppSequenceFallback(usedAlloc.prefixUsed, nextSeq);
+        if (seqError) console.error('Failed to update sequence for legacy order');
+      }
+
+      setAllOrders(prev => (prev.some(o => o.id === orderData.id) ? prev : [...prev, orderData as SavedOrder]));
+
+      // 3. Create a receivable with 'Data Lama' status
+      const dueDate = new Date(legacyOrder.orderDate);
+      dueDate.setDate(dueDate.getDate() + notificationSettings.defaultDueDateDays);
+      const newDueDate = dueDate.toISOString().substring(0, 10);
+
+      const newReceivable: Omit<ReceivableItem, 'payments'> = {
+          id: orderData.id,
+          customer: legacyOrder.customer,
+          amount: legacyOrder.totalPrice,
+          due: newDueDate,
+          paymentStatus: 'Belum Lunas',
+          productionStatus: 'Data Lama'
+      };
+
+      const { error: receivableError } = await supabase.from('receivables').insert(newReceivable);
+      if (receivableError) {
+          alert(`Order data lama berhasil disimpan, tapi gagal membuat data piutang: ${receivableError.message}`);
+          return { ok: false, error: receivableError.message };
+      }
+
+      setReceivables(prev => (prev.some(r => r.id === newReceivable.id) ? prev : [...prev, { ...newReceivable, payments: [] }]));
+      alert(`Piutang lama ${orderData.id} berhasil disimpan dan ditambahkan ke halaman Pembayaran.`);
+      return { ok: true, savedId: orderData.id };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal menyimpan order data lama.';
+      alert(msg);
+      return { ok: false, error: msg };
+    }
+  }, [tenantInfo?.status, allocateNextNotaNumber, syncAppSequenceFallback, notificationSettings]);
+
+  const handleUpdateOrder = useCallback(async (updatedOrder: SavedOrder) => {
+      // First, update the order itself
+      const { error: orderError } = await supabase
+        .from('orders')
+        .update(updatedOrder)
+        .eq('id', updatedOrder.id);
+      
+      if (orderError) { 
+        alert(`Gagal update order: ${orderError?.message}`); 
+        return; 
+      }
+
+      setAllOrders(prev => prev.map(o => (o.id === updatedOrder.id ? { ...o, ...updatedOrder } : o)));
+
+      // Now, check if a corresponding receivable exists and update its amount and status to sync.
+      const existingReceivable = receivables.find(r => r.id === updatedOrder.id);
+      if (existingReceivable) {
+        const totalPaid = existingReceivable.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
+        const discount = existingReceivable.discount || 0;
+        const newPaymentStatus: PaymentStatus = (totalPaid + discount >= updatedOrder.totalPrice) ? 'Lunas' : 'Belum Lunas';
+
+        const updatePayload = {
+            amount: updatedOrder.totalPrice,
+            paymentStatus: newPaymentStatus,
+        };
+
+        const { error: receivableError } = await supabase
+            .from('receivables')
+            .update(updatePayload)
+            .eq('id', updatedOrder.id);
+        
+        if (receivableError) {
+            alert(`Order berhasil diupdate, tetapi gagal sinkronisasi harga & status ke data pembayaran: ${receivableError.message}`);
+        } else {
+            setReceivables(prev => prev.map(r => (r.id === updatedOrder.id ? { ...r, ...updatePayload } : r)));
+        }
+      }
+  }, [receivables]);
+
+  const handleProcessOrder = useCallback(async (orderId: string) => {
+    const existingReceivable = receivables.find(r => r.id === orderId);
+
+    if (existingReceivable) {
+        const { error } = await supabase
+            .from('receivables')
+            .update({ productionStatus: 'Proses Cetak' })
+            .eq('id', orderId);
+        if (error) {
+            alert(`Gagal update status produksi: ${error.message}`);
+        } else {
+            setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, productionStatus: 'Proses Cetak' } : r)));
+        }
+    } else {
+        const order = allOrders.find(o => o.id === orderId);
+        if (!order) return;
+
+        const dueDate = new Date(order.orderDate);
+        dueDate.setDate(dueDate.getDate() + notificationSettings.defaultDueDateDays);
+        const newDueDate = dueDate.toISOString().substring(0, 10);
+
+        const newReceivable: Omit<ReceivableItem, 'payments'> = {
+            id: order.id,
+            customer: order.customer,
+            amount: order.totalPrice,
+            due: newDueDate,
+            paymentStatus: 'Belum Lunas',
+            productionStatus: 'Proses Cetak'
+        };
+        const { error } = await supabase.from('receivables').insert(newReceivable);
+        if (error) {
+            alert(`Gagal proses order: ${error?.message}`);
+        } else {
+            setReceivables(prev => (prev.some(r => r.id === order.id) ? prev : [...prev, { ...newReceivable, payments: [] }]));
+        }
+    }
+  }, [allOrders, receivables, notificationSettings]);
+
+  const handleDeleteOrder = useCallback(async (orderId: string) => {
+      const { error } = await supabase.from('orders').delete().eq('id', orderId);
+      if (error) {
+          alert(`Gagal hapus order: ${error.message}`);
+          return;
+      }
+      // Pastikan piutang terkait ikut terhapus meski trigger DB belum terpasang
+      await supabase.from('receivables').delete().eq('id', orderId);
+      setAllOrders(prev => prev.filter(o => o.id !== orderId));
+      setReceivables(prev => prev.filter(r => r.id !== orderId));
+  }, []);
+
+  const handleUpdateNoteSettings = useCallback(async (prefix: string, startNumber: number) => {
+    const cleanPrefix = prefix.trim() || 'INV-';
+    const { error } = await syncAppSequenceFallback(cleanPrefix, startNumber);
+        
+    if (error) { 
+        alert(`Gagal update pengaturan nota: ${error.message}`); 
+    } else { 
+        setNotePrefix(cleanPrefix);
+        setNoteCounter(startNumber);
+        alert('Pengaturan nomor nota berhasil diperbarui.');
+    }
+  }, [syncAppSequenceFallback]);
+  
+  const handleProcessPayment = useCallback(async (orderId: string, paymentDetails: Payment, newDiscount?: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => {
+    const receivable = receivables.find(r => r.id === orderId);
+    if (!receivable) return;
+    
+    const finalTotalAmount = newTotalAmount !== undefined ? newTotalAmount : receivable.amount;
+    
+    if (updatedItems) {
+        const { error: orderUpdateError } = await supabase
+            .from('orders')
+            .update({ orderItems: updatedItems, totalPrice: finalTotalAmount })
+            .eq('id', orderId);
+
+        if (orderUpdateError) {
+            alert(`Gagal memperbarui detail order: ${orderUpdateError.message}`);
+            return;
+        }
+        setAllOrders(prev => prev.map(o => (o.id === orderId ? { ...o, orderItems: updatedItems, totalPrice: finalTotalAmount } : o)));
+    }
+
+    const existingPayments = receivable.payments || [];
+    const updatedPayments = [...existingPayments, paymentDetails];
+    const totalPaid = updatedPayments.reduce((sum, p) => sum + p.amount, 0);
+    
+    const discount = newDiscount !== undefined ? newDiscount : (receivable.discount || 0);
+    
+    let newPaymentStatus: PaymentStatus = receivable.paymentStatus;
+    if (totalPaid + discount >= finalTotalAmount) {
+        newPaymentStatus = 'Lunas';
+    }
+    
+    const updatePayload: any = {
+        amount: finalTotalAmount,
+        payments: updatedPayments,
+        paymentStatus: newPaymentStatus,
+    };
+
+    if (newDiscount !== undefined) {
+        updatePayload.discount = newDiscount;
+    }
+
+    const { error } = await supabase.from('receivables').update(updatePayload).eq('id', orderId);
+    
+    if (error) {
+        alert(`Gagal proses bayar: ${error?.message}`);
+    } else {
+        setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, ...updatePayload } : r)));
+    }
+  }, [receivables]);
+  
+  const handlePayUnprocessedOrder = useCallback(async (orderId: string, paymentDetails: Payment, newDiscount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => {
+    const order = allOrders.find(o => o.id === orderId);
+    if (!order) {
+        alert('Order tidak ditemukan!');
+        return;
+    }
+
+    const finalTotalAmount = newTotalAmount !== undefined ? newTotalAmount : order.totalPrice;
+    
+    if (updatedItems) {
+        const { error: orderUpdateError } = await supabase
+            .from('orders')
+            .update({ orderItems: updatedItems, totalPrice: finalTotalAmount })
+            .eq('id', orderId);
+
+        if (orderUpdateError) {
+            alert(`Gagal memperbarui detail order: ${orderUpdateError.message}`);
+            return;
+        }
+        setAllOrders(prev => prev.map(o => (o.id === orderId ? { ...o, orderItems: updatedItems, totalPrice: finalTotalAmount } : o)));
+    }
+    
+    const totalPaid = paymentDetails.amount;
+    let newPaymentStatus: PaymentStatus = 'Belum Lunas';
+    if (totalPaid + newDiscount >= finalTotalAmount) {
+        newPaymentStatus = 'Lunas';
+    }
+
+    const dueDate = new Date(order.orderDate);
+    dueDate.setDate(dueDate.getDate() + notificationSettings.defaultDueDateDays);
+    const newDueDate = dueDate.toISOString().substring(0, 10);
+
+    const newReceivable: ReceivableItem = {
+        id: order.id, customer: order.customer, amount: finalTotalAmount,
+        due: newDueDate, paymentStatus: newPaymentStatus,
+        productionStatus: 'Dalam Antrian', payments: [paymentDetails],
+        discount: newDiscount,
+    };
+
+    const { error } = await supabase.from('receivables').insert(newReceivable);
+    if (error) {
+        alert(`Gagal memproses pembayaran untuk order baru: ${error?.message}`);
+    } else {
+        setReceivables(prev => (prev.some(r => r.id === newReceivable.id) ? prev : [...prev, newReceivable]));
+    }
+  }, [allOrders, notificationSettings]);
+
+  const handleUpdateReceivableDueDate = useCallback(async (orderId: string, newDueDate: string) => {
+    const { error } = await supabase.from('receivables').update({ due: newDueDate }).eq('id', orderId);
+    if (error) {
+        alert(`Gagal memperbarui tanggal jatuh tempo: ${error.message}`);
+    } else {
+        setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, due: newDueDate } : r)));
+    }
+  }, []);
+
+  const handleBulkUpdateReceivableDueDate = useCallback(async (orderIds: string[], newDueDate: string) => {
+    if (orderIds.length === 0) return;
+    const { error } = await supabase.from('receivables').update({ due: newDueDate }).in('id', orderIds);
+    if (error) {
+        alert(`Gagal memperbarui tanggal jatuh tempo secara massal: ${error.message}`);
+    } else {
+        const idSet = new Set(orderIds);
+        setReceivables(prev => prev.map(r => (idSet.has(r.id) ? { ...r, due: newDueDate } : r)));
+        alert(`${orderIds.length} nota berhasil diperbarui tanggal jatuh temponya.`);
+    }
+  }, []);
+
+
+  const handleBulkProcessPayment = useCallback(async (allocations: BulkReceivableAllocation[], paymentDate: string, paymentMethodId: string) => {
+    const method = paymentMethods.find(m => m.id === paymentMethodId);
+    if (!method) {
+      alert('Silakan pilih metode pembayaran yang valid.');
+      return;
+    }
+
+    const receivablesMap = new Map<string, ReceivableItem>();
+    receivables.forEach(r => receivablesMap.set(r.id, r));
+    const ordersMap = new Map<string, SavedOrder>();
+    allOrders.forEach(o => ordersMap.set(o.id, o));
+    const errors: string[] = [];
+
+    const tasks = allocations.map(async alloc => {
+      const requestedAmt = Math.round(Number(alloc.amount || 0));
+      if (requestedAmt <= 0) return;
+
+      if (alloc.legacyItem) {
+        const legacyItem = alloc.legacyItem;
+        const cappedAmount = Math.min(requestedAmt, Math.max(0, legacyItem.amount));
+        if (cappedAmount <= 0) return;
+
+        const notaNumber = legacyItem.nota_id.toString().padStart(5, '0');
+        const newNotaId = `Nota-${notaNumber}`;
+        const payment: Payment = {
+          amount: cappedAmount,
+          date: paymentDate,
+          methodId: method.id,
+          methodName: method.name,
+        };
+
+        const newOrder: SavedOrder = {
+          id: newNotaId,
+          customer: legacyItem.customer,
+          orderDate: legacyItem.order_date,
+          orderItems: [{
+            id: Date.now() + Math.floor(Math.random() * 1000),
+            productId: null,
+            finishing: 'Tanpa Finishing',
+            description: legacyItem.description,
+            length: legacyItem.length ? legacyItem.length.toString() : '0',
+            width: legacyItem.width ? legacyItem.width.toString() : '0',
+            qty: legacyItem.qty,
+          }],
+          details: legacyItem.description,
+          totalPrice: legacyItem.amount,
+        };
+
+        const { error: orderError } = await supabase.from('orders').insert(newOrder);
+        if (orderError) {
+          errors.push(`${newNotaId}: ${orderError.message}`);
+          return;
+        }
+
+        const newStatus: PaymentStatus = cappedAmount >= legacyItem.amount ? 'Lunas' : 'Belum Lunas';
+        const dueDate = new Date(legacyItem.order_date);
+        dueDate.setDate(dueDate.getDate() + notificationSettings.defaultDueDateDays);
+        const newDueDate = dueDate.toISOString().substring(0, 10);
+
+        const newReceivable: ReceivableItem = {
+          id: newNotaId,
+          customer: legacyItem.customer,
+          amount: legacyItem.amount,
+          due: newDueDate,
+          paymentStatus: newStatus,
+          productionStatus: 'Telah Dikirim',
+          payments: [payment],
+          discount: 0,
+        };
+
+        const { error: recError } = await supabase.from('receivables').insert(newReceivable);
+        if (recError) {
+          errors.push(`${newNotaId}: ${recError.message}`);
+          return;
+        }
+
+        const { error: delError } = await supabase.from('legacy_receivables').delete().eq('id', legacyItem.id);
+        if (delError) {
+          errors.push(`Hapus legacy ${newNotaId}: ${delError.message}`);
+        }
+        return;
+      }
+
+      const receivable = receivablesMap.get(alloc.orderId);
+      if (receivable) {
+        const existingPaid = receivable.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
+        const discount = receivable.discount || 0;
+        const remainingAmount = Math.max(0, receivable.amount - discount - existingPaid);
+        const cappedAmount = Math.min(requestedAmt, remainingAmount);
+        if (cappedAmount <= 0) return;
+
+        const newPayment: Payment = {
+          amount: cappedAmount,
+          date: paymentDate,
+          methodId: method.id,
+          methodName: method.name,
+        };
+        const updatedPayments = [...(receivable.payments || []), newPayment];
+        const newTotalPaid = existingPaid + cappedAmount;
+        const nextStatus: PaymentStatus = newTotalPaid + discount >= receivable.amount ? 'Lunas' : 'Belum Lunas';
+
+        const { error } = await supabase
+          .from('receivables')
+          .update({ payments: updatedPayments, paymentStatus: nextStatus })
+          .eq('id', receivable.id);
+        if (error) {
+          errors.push(`${receivable.id}: ${error.message}`);
+        }
+        return;
+      }
+
+      const order = ordersMap.get(alloc.orderId);
+      if (order) {
+        const cappedAmount = Math.min(requestedAmt, Math.max(0, order.totalPrice));
+        if (cappedAmount <= 0) return;
+
+        const payment: Payment = {
+          amount: cappedAmount,
+          date: paymentDate,
+          methodId: method.id,
+          methodName: method.name,
+        };
+        const dueDate = new Date(order.orderDate);
+        dueDate.setDate(dueDate.getDate() + notificationSettings.defaultDueDateDays);
+        const newDueDate = dueDate.toISOString().substring(0, 10);
+        const nextStatus: PaymentStatus = cappedAmount >= order.totalPrice ? 'Lunas' : 'Belum Lunas';
+
+        const newReceivable: ReceivableItem = {
+          id: order.id,
+          customer: order.customer,
+          amount: order.totalPrice,
+          due: newDueDate,
+          paymentStatus: nextStatus,
+          productionStatus: 'Dalam Antrian',
+          payments: [payment],
+          discount: 0,
+        };
+        const { error } = await supabase.from('receivables').insert(newReceivable);
+        if (error) {
+          errors.push(`${order.id}: ${error.message}`);
+        }
+      }
+    });
+
+    await Promise.all(tasks);
+    if (errors.length > 0) {
+      alert(`Sebagian pembayaran gagal diproses:\n${errors.join('\n')}`);
+    }
+  }, [receivables, allOrders, paymentMethods, notificationSettings]);
+
+  const saveAppSetting = useCallback(async (key: string, value: any) => {
+    const { error } = await upsertAppSettingRow(key, value);
+    if (error) {
+      console.error(`Error saving setting ${key}:`, error);
+      alert(`Gagal menyimpan ${key}: ${error.message}`);
+      return false;
+    }
+    return true;
+  }, [upsertAppSettingRow]);
+
+  const upsertExpenseMetadataRow = useCallback(async (expenseId: number, meta: ExpenseMetadata) => {
+    const tenantId = tenantIdRef.current;
+    const baseRow = {
+      expenseId,
+      fundingSource: meta.fundingSource,
+      fundingAccountId: meta.fundingAccountId || null,
+      fundingAccountName: meta.fundingAccountName || null,
+      purchaseId: meta.purchaseId || null,
+      ownerTxId: meta.ownerTxId || null,
+      notes: meta.notes || null,
+      createdBy: meta.createdBy || null,
+    };
+    const payload = tenantId ? { ...baseRow, tenant_id: tenantId } : baseRow;
+    const conflictTarget = tenantId ? 'tenant_id,expenseId' : 'expenseId';
+    let { error } = await supabase.from('expense_metadata').upsert(payload, { onConflict: conflictTarget });
+    if (error && tenantId) {
+      const msg = (error.message || '').toLowerCase();
+      if (msg.includes('on conflict') || msg.includes('constraint') || error.code === '42P10') {
+        const retry = await supabase.from('expense_metadata').upsert(payload, { onConflict: 'expenseId' });
+        error = retry.error;
+      }
+    }
+    if (error) {
+      console.error(`Error saving expense_metadata ${expenseId}:`, error);
+      alert(`Gagal menyimpan metadata pengeluaran: ${error.message}`);
+      return false;
+    }
+    setExpenseMetadata(prev => ({ ...prev, [expenseId]: meta }));
+    return true;
+  }, []);
+
+  const deleteExpenseMetadataRow = useCallback(async (expenseId: number) => {
+    const { error } = await supabase
+      .from('expense_metadata')
+      .delete()
+      .eq('expenseId', expenseId);
+    if (error) {
+      console.error(`Error deleting expense_metadata ${expenseId}:`, error);
+      alert(`Gagal menghapus metadata pengeluaran: ${error.message}`);
+      return false;
+    }
+    setExpenseMetadata(prev => {
+      if (!(expenseId in prev)) return prev;
+      const next = { ...prev };
+      delete next[expenseId];
+      return next;
+    });
+    return true;
+  }, []);
+
+  const handleAddExpense = useCallback(async (newExpense: Omit<ExpenseItem, 'id'>, metadata?: ExpenseMetadata) => {
+    const { data, error } = await supabase.from('expenses').insert(newExpense).select().single();
+    if (error) {
+      alert(`Gagal tambah pengeluaran: ${error.message}`);
+      return;
+    }
+    if (data && metadata) {
+      await upsertExpenseMetadataRow(data.id, { ...metadata, createdBy: profile?.name });
+    }
+  }, [profile, upsertExpenseMetadataRow]);
+
+  // --- Purchases / Barang Masuk Handlers ---
+  const handleAddPurchase = useCallback(async (payload: {
+    invoiceNumber: string;
+    date: string;
+    supplierId: number;
+    supplierName: string;
+    items: PurchaseItem[];
+    totalAmount: number;
+    paymentType: 'Lunas' | 'Kredit';
+    fundingSource: ExpenseFundingSource;
+    fundingAccountId?: string;
+    fundingAccountName?: string;
+    dpAmount: number;
+    dueDate: string;
+    notes: string;
+  }): Promise<boolean> => {
+    const purchaseId = `PB-${Date.now()}`;
+    let createdExpenseId: number | undefined;
+    let createdBillId: string | undefined;
+
+    // 1. Pembelian tetap mengambil list barang dari Stok/Inventori namun tidak mengubah angka stok fisik (stok dikelola manual)
+    const itemSummary = payload.items.map(i => `${i.itemName} (${i.qty} ${i.unit})`).join(', ');
+
+    // 2. Payment Handling: Lunas -> Operational Expense | Kredit -> Supplier Bill (+ DP if > 0)
+    if (payload.paymentType === 'Lunas') {
+      const { data: expData, error: expErr } = await supabase
+        .from('expenses')
+        .insert({
+          name: `Pembelian Bahan: ${payload.supplierName} (${payload.invoiceNumber})`,
+          category: 'Bahan Cetak, Kertas, Tinta, Dll',
+          amount: payload.totalAmount,
+          date: payload.date,
+        })
+        .select()
+        .single();
+      if (expErr) {
+        alert(`Stok bertambah, tapi gagal mencatat ke Pengeluaran Operasional: ${expErr.message}`);
+      } else if (expData) {
+        createdExpenseId = expData.id;
+        await upsertExpenseMetadataRow(expData.id, {
+          fundingSource: payload.fundingSource,
+          fundingAccountId: payload.fundingAccountId,
+          fundingAccountName: payload.fundingAccountName,
+          purchaseId,
+          notes: itemSummary,
+          createdBy: profile?.name,
+        });
+      }
+    } else {
+      // Kredit / Tempo
+      const billId = `BILL-${Date.now()}`;
+      createdBillId = billId;
+      const initialPayments = [];
+      if (payload.dpAmount > 0) {
+        initialPayments.push({
+          id: `PAY-${Date.now()}`,
+          date: payload.date,
+          amount: payload.dpAmount,
+          fundingSource: payload.fundingSource as InstallmentFundingSource,
+          fundingAccountId: payload.fundingAccountId,
+          fundingAccountName: payload.fundingAccountName,
+          notes: `DP Barang Masuk (${payload.invoiceNumber})`,
+          paidBy: profile?.name,
+        });
+      }
+      const newBill: SupplierBill = {
+        id: billId,
+        purchaseId,
+        invoiceNumber: payload.invoiceNumber,
+        supplierId: payload.supplierId,
+        supplierName: payload.supplierName,
+        description: itemSummary,
+        date: payload.date,
+        dueDate: payload.dueDate,
+        totalAmount: payload.totalAmount,
+        payments: initialPayments,
+        status: payload.dpAmount >= payload.totalAmount ? 'Lunas' : 'Belum Lunas',
+        notes: payload.notes || undefined,
+      };
+      const { error: billErr } = await supabase.from('supplier_bills').insert(newBill);
+      if (billErr) {
+        alert(`Gagal menyimpan tagihan pemasok: ${billErr.message}`);
+        return false;
+      }
+      setSupplierBills(prev => (prev.some(b => b.id === newBill.id) ? prev : [newBill, ...prev]));
+    }
+
+    // 3. Save PurchaseRecord
+    const newPurchase: PurchaseRecord = {
+      id: purchaseId,
+      invoiceNumber: payload.invoiceNumber,
+      date: payload.date,
+      supplierId: payload.supplierId,
+      supplierName: payload.supplierName,
+      items: payload.items,
+      totalAmount: payload.totalAmount,
+      paymentType: payload.paymentType,
+      fundingSource: payload.fundingSource,
+      fundingAccountId: payload.fundingAccountId,
+      fundingAccountName: payload.fundingAccountName,
+      dpAmount: payload.dpAmount,
+      dueDate: payload.dueDate,
+      expenseId: createdExpenseId,
+      supplierBillId: createdBillId,
+      notes: payload.notes || undefined,
+      createdBy: profile?.name,
+      createdAt: new Date().toISOString(),
+    };
+
+    const { error: purchaseErr } = await supabase.from('purchases').insert(newPurchase);
+    if (purchaseErr) {
+      if (createdBillId) {
+        await supabase.from('supplier_bills').delete().eq('id', createdBillId);
+        setSupplierBills(prev => prev.filter(b => b.id !== createdBillId));
+      }
+      alert(`Gagal menyimpan pembelian: ${purchaseErr.message}`);
+      return false;
+    }
+
+    setPurchases(prev => (prev.some(p => p.id === newPurchase.id) ? prev : [newPurchase, ...prev]));
+    alert('Pembelian / barang masuk berhasil dicatat ke keuangan (stok inventori dikelola manual).');
+    return true;
+  }, [profile, upsertExpenseMetadataRow]);
+
+  const handleDeletePurchase = useCallback(async (purchase: PurchaseRecord) => {
+    // 1. Stok inventori dikelola manual sehingga penghapusan pembelian tidak mengubah angka stok
+    // 2. Remove linked operational expense if Lunas
+    if (purchase.expenseId) {
+      const { error: expDelErr } = await supabase.from('expenses').delete().eq('id', purchase.expenseId);
+      if (expDelErr) {
+        alert(`Gagal menghapus pengeluaran terkait pembelian: ${expDelErr.message}`);
+        return;
+      }
+      if (expenseMetadata[purchase.expenseId]) {
+        await deleteExpenseMetadataRow(purchase.expenseId);
+      }
+    }
+    // 3. Remove linked supplier bill if Kredit
+    if (purchase.supplierBillId) {
+      const { error: billDelErr } = await supabase.from('supplier_bills').delete().eq('id', purchase.supplierBillId);
+      if (billDelErr) {
+        alert(`Gagal menghapus tagihan pemasok terkait: ${billDelErr.message}`);
+        return;
+      }
+      setSupplierBills(prev => prev.filter(b => b.id !== purchase.supplierBillId));
+    }
+    // 4. Remove purchase record
+    const { error: purchaseDelErr } = await supabase.from('purchases').delete().eq('id', purchase.id);
+    if (purchaseDelErr) {
+      alert(`Gagal menghapus data pembelian: ${purchaseDelErr.message}`);
+      return;
+    }
+    setPurchases(prev => prev.filter(p => p.id !== purchase.id));
+  }, [expenseMetadata, deleteExpenseMetadataRow]);
+
+  // --- Supplier Bills Handlers ---
+  const handleAddSupplierBill = useCallback(async (
+    billData: Omit<SupplierBill, 'id' | 'payments' | 'status'> & {
+      priorPaidAmount?: number;
+      priorPaidDate?: string;
+      priorPaidNotes?: string;
+    }
+  ) => {
+    const { priorPaidAmount, priorPaidDate, priorPaidNotes, ...rest } = billData;
+    const priorAmt = Number(priorPaidAmount || 0);
+    const initialPayments: BillPayment[] = priorAmt > 0
+      ? [{
+          id: `PAY-MIG-${Date.now()}`,
+          date: priorPaidDate || rest.date,
+          amount: priorAmt,
+          fundingSource: 'Sistem Lama (Sudah Tercatat)',
+          notes: priorPaidNotes?.trim() || 'Cicilan sudah tercatat di pengeluaran sistem lama',
+          paidBy: profile?.name,
+        }]
+      : [];
+    const totalPaid = initialPayments.reduce((s, p) => s + p.amount, 0);
+    const newBill: SupplierBill = {
+      ...rest,
+      id: `BILL-${Date.now()}`,
+      payments: initialPayments,
+      status: totalPaid >= rest.totalAmount ? 'Lunas' : 'Belum Lunas',
+    };
+    const { error } = await supabase.from('supplier_bills').insert(newBill);
+    if (error) {
+      alert(`Gagal menambah tagihan pemasok: ${error.message}`);
+      return;
+    }
+    setSupplierBills(prev => (prev.some(b => b.id === newBill.id) ? prev : [newBill, ...prev]));
+  }, [profile]);
+
+  const handleAddSupplierBillsBatch = useCallback(async (
+    billsData: Array<Omit<SupplierBill, 'id' | 'payments' | 'status'> & {
+      priorPaidAmount?: number;
+      priorPaidDate?: string;
+      priorPaidNotes?: string;
+    }>
+  ) => {
+    if (billsData.length === 0) return;
+    const baseTs = Date.now();
+    const createdBills: SupplierBill[] = billsData.map((billData, idx) => {
+      const { priorPaidAmount, priorPaidDate, priorPaidNotes, ...rest } = billData;
+      const priorAmt = Number(priorPaidAmount || 0);
+      const initialPayments: BillPayment[] = priorAmt > 0
+        ? [{
+            id: `PAY-MIG-${baseTs}-${idx}`,
+            date: priorPaidDate || rest.date,
+            amount: priorAmt,
+            fundingSource: 'Sistem Lama (Sudah Tercatat)',
+            notes: priorPaidNotes?.trim() || 'Cicilan sudah tercatat di pengeluaran sistem lama',
+            paidBy: profile?.name,
+          }]
+        : [];
+      const totalPaid = initialPayments.reduce((s, p) => s + p.amount, 0);
+      return {
+        ...rest,
+        id: `BILL-${baseTs}-${idx}`,
+        payments: initialPayments,
+        status: totalPaid >= rest.totalAmount ? 'Lunas' : 'Belum Lunas',
+      };
+    });
+    const { error } = await supabase.from('supplier_bills').insert(createdBills);
+    if (error) {
+      alert(`Gagal menambah batch tagihan pemasok: ${error.message}`);
+      return;
+    }
+    const createdIds = new Set(createdBills.map(b => b.id));
+    setSupplierBills(prev => [...createdBills, ...prev.filter(b => !createdIds.has(b.id))]);
+  }, [profile]);
+
+  const handleUpdateSupplierBill = useCallback(async (updatedBill: SupplierBill) => {
+    const targetBill = supplierBills.find(bill => bill.id === updatedBill.id);
+    if (!targetBill) return;
+    const totalPaid = targetBill.payments.reduce((s, p) => s + Number(p.amount || 0), 0);
+    const nextStatus: 'Lunas' | 'Belum Lunas' = totalPaid >= updatedBill.totalAmount ? 'Lunas' : 'Belum Lunas';
+
+    const { error } = await supabase
+      .from('supplier_bills')
+      .update({
+        invoiceNumber: updatedBill.invoiceNumber,
+        supplierId: updatedBill.supplierId,
+        supplierName: updatedBill.supplierName,
+        description: updatedBill.description,
+        date: updatedBill.date,
+        dueDate: updatedBill.dueDate,
+        totalAmount: updatedBill.totalAmount,
+        notes: updatedBill.notes ? updatedBill.notes : null,
+        status: nextStatus,
+      })
+      .eq('id', updatedBill.id);
+
+    if (error) {
+      alert(`Gagal memperbarui tagihan pemasok: ${error.message}`);
+      return;
+    }
+
+    setSupplierBills(prev =>
+      prev.map(bill =>
+        bill.id === updatedBill.id
+          ? {
+              ...bill,
+              invoiceNumber: updatedBill.invoiceNumber,
+              supplierId: updatedBill.supplierId,
+              supplierName: updatedBill.supplierName,
+              description: updatedBill.description,
+              date: updatedBill.date,
+              dueDate: updatedBill.dueDate,
+              totalAmount: updatedBill.totalAmount,
+              notes: updatedBill.notes,
+              status: nextStatus,
+            }
+          : bill
+      )
+    );
+  }, [supplierBills]);
+
+  const handlePaySupplierBill = useCallback(async (
+    billId: string,
+    payment: {
+      date: string;
+      amount: number;
+      fundingSource: InstallmentFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      notes?: string;
+    }
+  ) => {
+    const targetBill = supplierBills.find(bill => bill.id === billId);
+    if (!targetBill) return;
+
+    const newPayment: BillPayment = {
+      id: `PAY-${Date.now()}`,
+      ...payment,
+      paidBy: profile?.name,
+    };
+    const newPayments = [...targetBill.payments, newPayment];
+    const totalPaid = newPayments.reduce((s, p) => s + p.amount, 0);
+    const nextStatus: 'Lunas' | 'Belum Lunas' = totalPaid >= targetBill.totalAmount ? 'Lunas' : 'Belum Lunas';
+
+    const { error } = await supabase
+      .from('supplier_bills')
+      .update({ payments: newPayments, status: nextStatus })
+      .eq('id', billId);
+
+    if (error) {
+      alert(`Gagal menyimpan pembayaran tagihan pemasok: ${error.message}`);
+      return;
+    }
+
+    setSupplierBills(prev =>
+      prev.map(bill => (bill.id === billId ? { ...bill, payments: newPayments, status: nextStatus } : bill))
+    );
+  }, [supplierBills, profile]);
+
+  const handleBulkPaySupplierBills = useCallback(async (payload: {
+    allocations: Array<{ billId: string; amount: number }>;
+    date: string;
+    fundingSource: InstallmentFundingSource;
+    fundingAccountId?: string;
+    fundingAccountName?: string;
+    notes?: string;
+  }) => {
+    const validAllocations = payload.allocations.filter(a => a.amount > 0);
+    if (validAllocations.length === 0) return;
+    const allocMap = new Map<string, number>();
+    validAllocations.forEach(a => {
+      allocMap.set(a.billId, (allocMap.get(a.billId) || 0) + a.amount);
+    });
+    const baseTs = Date.now();
+    const isMulti = allocMap.size > 1;
+    let idx = 0;
+
+    const updates: Array<{
+      billId: string;
+      invoiceNumber: string;
+      payments: BillPayment[];
+      status: 'Lunas' | 'Belum Lunas';
+    }> = [];
+
+    supplierBills.forEach(bill => {
+      const payAmt = allocMap.get(bill.id);
+      if (!payAmt || payAmt <= 0) return;
+      const newPayment: BillPayment = {
+        id: `PAY-${baseTs}-${idx++}`,
+        date: payload.date,
+        amount: payAmt,
+        fundingSource: payload.fundingSource,
+        fundingAccountId: payload.fundingAccountId,
+        fundingAccountName: payload.fundingAccountName,
+        notes: payload.notes?.trim()
+          ? isMulti
+            ? `${payload.notes.trim()} (Multi-Nota)`
+            : payload.notes.trim()
+          : isMulti
+          ? 'Pembayaran Multi-Nota'
+          : undefined,
+        paidBy: profile?.name,
+      };
+      const newPayments = [...bill.payments, newPayment];
+      const totalPaid = newPayments.reduce((s, p) => s + p.amount, 0);
+      updates.push({
+        billId: bill.id,
+        invoiceNumber: bill.invoiceNumber,
+        payments: newPayments,
+        status: totalPaid >= bill.totalAmount ? 'Lunas' : 'Belum Lunas',
+      });
+    });
+
+    if (updates.length === 0) return;
+
+    const results = await Promise.all(
+      updates.map(async u => {
+        const { error } = await supabase
+          .from('supplier_bills')
+          .update({ payments: u.payments, status: u.status })
+          .eq('id', u.billId);
+        return { u, error };
+      })
+    );
+
+    const succeededMap = new Map<string, { payments: BillPayment[]; status: 'Lunas' | 'Belum Lunas' }>();
+    const errors: string[] = [];
+    results.forEach(({ u, error }) => {
+      if (error) {
+        errors.push(`${u.invoiceNumber || u.billId}: ${error.message}`);
+      } else {
+        succeededMap.set(u.billId, { payments: u.payments, status: u.status });
+      }
+    });
+
+    if (succeededMap.size > 0) {
+      setSupplierBills(prev =>
+        prev.map(bill => {
+          const patch = succeededMap.get(bill.id);
+          return patch ? { ...bill, ...patch } : bill;
+        })
+      );
+    }
+
+    if (errors.length > 0) {
+      alert(`Sebagian pembayaran tagihan gagal disimpan:\n${errors.join('\n')}`);
+    }
+  }, [supplierBills, profile]);
+
+  const handleUpdateSupplierBillPayment = useCallback(async (
+    billId: string,
+    paymentId: string,
+    payment: {
+      date: string;
+      amount: number;
+      fundingSource: InstallmentFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      notes?: string;
+    }
+  ) => {
+    const targetBill = supplierBills.find(bill => bill.id === billId);
+    if (!targetBill) return;
+
+    const newPayments = targetBill.payments.map(p =>
+      p.id === paymentId ? { ...p, ...payment } : p
+    );
+    const totalPaid = newPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
+    const nextStatus: 'Lunas' | 'Belum Lunas' = totalPaid >= targetBill.totalAmount ? 'Lunas' : 'Belum Lunas';
+
+    const { error } = await supabase
+      .from('supplier_bills')
+      .update({ payments: newPayments, status: nextStatus })
+      .eq('id', billId);
+
+    if (error) {
+      alert(`Gagal memperbarui riwayat pembayaran tagihan: ${error.message}`);
+      return;
+    }
+
+    setSupplierBills(prev =>
+      prev.map(bill => (bill.id === billId ? { ...bill, payments: newPayments, status: nextStatus } : bill))
+    );
+  }, [supplierBills]);
+
+  const handleDeleteSupplierBillPayment = useCallback(async (billId: string, paymentId: string) => {
+    const targetBill = supplierBills.find(bill => bill.id === billId);
+    if (!targetBill) return;
+
+    const newPayments = targetBill.payments.filter(p => p.id !== paymentId);
+    const totalPaid = newPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
+    const nextStatus: 'Lunas' | 'Belum Lunas' = totalPaid >= targetBill.totalAmount ? 'Lunas' : 'Belum Lunas';
+
+    const { error } = await supabase
+      .from('supplier_bills')
+      .update({ payments: newPayments, status: nextStatus })
+      .eq('id', billId);
+
+    if (error) {
+      alert(`Gagal menghapus pembayaran tagihan: ${error.message}`);
+      return;
+    }
+
+    setSupplierBills(prev =>
+      prev.map(bill => (bill.id === billId ? { ...bill, payments: newPayments, status: nextStatus } : bill))
+    );
+  }, [supplierBills]);
+
+  const handleDeleteSupplierBill = useCallback(async (billId: string) => {
+    const { error } = await supabase.from('supplier_bills').delete().eq('id', billId);
+    if (error) {
+      alert(`Gagal menghapus tagihan pemasok: ${error.message}`);
+      return;
+    }
+    setSupplierBills(prev => prev.filter(b => b.id !== billId));
+  }, []);
+
+  // --- Bank Installments Handlers (Synced with Debts) ---
+  const handleAddBankInstallment = useCallback(async (payload: {
+    debtId?: number;
+    syncToDebts: boolean;
+    name: string;
+    installmentType?: BankInstallmentType;
+    creditLimit: number;
+    remainingPrincipal: number;
+    tenorMonths?: number;
+    startDate?: string;
+    monthlyInstallment?: number;
+    priorPaidCount?: number;
+    dueDayOfMonth?: number;
+    nextDueDate?: string;
+    notes?: string;
+  }) => {
+    let linkedDebtId = payload.debtId;
+    if (!linkedDebtId && payload.syncToDebts) {
+      const { data: debtData, error: debtErr } = await supabase
+        .from('debts')
+        .insert({ name: payload.name, value: payload.remainingPrincipal })
+        .select()
+        .single();
+      if (!debtErr && debtData) {
+        linkedDebtId = debtData.id;
+      }
+    }
+
+    const derivedDueDay =
+      payload.dueDayOfMonth ||
+      (payload.startDate ? Number(payload.startDate.slice(8, 10)) : undefined) ||
+      (payload.nextDueDate ? Number(payload.nextDueDate.slice(8, 10)) : undefined);
+
+    const draftInstallment: BankInstallment = {
+      id: `BANK-${Date.now()}`,
+      debtId: linkedDebtId,
+      name: payload.name,
+      installmentType: payload.installmentType || 'flexible',
+      creditLimit: payload.creditLimit,
+      remainingPrincipal: payload.remainingPrincipal,
+      tenorMonths: payload.tenorMonths,
+      startDate: payload.startDate,
+      monthlyInstallment: payload.monthlyInstallment,
+      priorPaidCount: payload.priorPaidCount,
+      dueDayOfMonth: derivedDueDay,
+      nextDueDate: payload.nextDueDate,
+      notes: payload.notes,
+      payments: [],
+      status: payload.remainingPrincipal <= 0 ? 'Lunas' : 'Aktif',
+    };
+    const schedule = computeBankInstallmentSchedule(draftInstallment);
+    const newInstallment: BankInstallment = {
+      ...draftInstallment,
+      nextDueDate: payload.nextDueDate || schedule.computedNextDueDate || undefined,
+    };
+    const updated = [newInstallment, ...bankInstallments];
+    setBankInstallments(updated);
+    await saveAppSetting('bankInstallments', updated);
+  }, [bankInstallments, saveAppSetting]);
+
+  const handleUpdateBankInstallment = useCallback(async (updatedInst: BankInstallment) => {
+    let targetDebtId: number | undefined;
+    const newRemaining = Math.max(0, Number(updatedInst.remainingPrincipal || 0));
+
+    const updated = bankInstallments.map(inst => {
+      if (inst.id !== updatedInst.id) return inst;
+      targetDebtId = inst.debtId;
+      const merged: BankInstallment = {
+        ...inst,
+        name: updatedInst.name,
+        installmentType: updatedInst.installmentType || inst.installmentType || 'flexible',
+        creditLimit: Number(updatedInst.creditLimit || 0),
+        remainingPrincipal: newRemaining,
+        tenorMonths: updatedInst.tenorMonths,
+        startDate: updatedInst.startDate,
+        monthlyInstallment: updatedInst.monthlyInstallment,
+        priorPaidCount: updatedInst.priorPaidCount,
+        dueDayOfMonth: updatedInst.dueDayOfMonth,
+        nextDueDate: updatedInst.nextDueDate,
+        notes: updatedInst.notes,
+        status: newRemaining <= 0 ? ('Lunas' as const) : ('Aktif' as const),
+      };
+      if (merged.startDate && merged.tenorMonths && !updatedInst.nextDueDate) {
+        const sched = computeBankInstallmentSchedule(merged);
+        if (sched.computedNextDueDate) {
+          merged.nextDueDate = sched.computedNextDueDate;
+        }
+      }
+      return merged;
+    });
+
+    setBankInstallments(updated);
+    await saveAppSetting('bankInstallments', updated);
+
+    if (targetDebtId) {
+      await supabase.from('debts').update({ name: updatedInst.name, value: newRemaining }).eq('id', targetDebtId);
+    }
+  }, [bankInstallments, saveAppSetting]);
+
+  const handlePayBankInstallment = useCallback(async (
+    installmentId: string,
+    payment: {
+      date: string;
+      totalPaid: number;
+      principalPaid: number;
+      interestPaid: number;
+      fundingSource: InstallmentFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      installmentPeriod?: string;
+      installmentNumber?: number;
+      nextDueDate?: string;
+      notes?: string;
+    }
+  ) => {
+    let targetDebtId: number | undefined;
+    let newRemaining = 0;
+
+    const updated = bankInstallments.map(inst => {
+      if (inst.id !== installmentId) return inst;
+      targetDebtId = inst.debtId;
+      newRemaining = Math.max(0, inst.remainingPrincipal - payment.principalPaid);
+      const newPay = {
+        id: `BPAY-${Date.now()}`,
+        date: payment.date,
+        totalPaid: payment.totalPaid,
+        principalPaid: payment.principalPaid,
+        interestPaid: payment.interestPaid,
+        fundingSource: payment.fundingSource,
+        fundingAccountId: payment.fundingAccountId,
+        fundingAccountName: payment.fundingAccountName,
+        installmentPeriod: payment.installmentPeriod,
+        installmentNumber: payment.installmentNumber,
+        notes: payment.notes,
+        paidBy: profile?.name,
+      };
+      const nextInst: BankInstallment = {
+        ...inst,
+        remainingPrincipal: newRemaining,
+        nextDueDate: payment.nextDueDate !== undefined ? payment.nextDueDate : inst.nextDueDate,
+        payments: [...inst.payments, newPay],
+        status: newRemaining <= 0 ? ('Lunas' as const) : ('Aktif' as const),
+      };
+      if (nextInst.startDate && nextInst.tenorMonths && payment.nextDueDate === undefined) {
+        const sched = computeBankInstallmentSchedule(nextInst);
+        nextInst.nextDueDate = sched.computedNextDueDate || undefined;
+      }
+      return nextInst;
+    });
+
+    setBankInstallments(updated);
+    await saveAppSetting('bankInstallments', updated);
+
+    if (targetDebtId) {
+      await supabase.from('debts').update({ value: newRemaining }).eq('id', targetDebtId);
+    }
+  }, [bankInstallments, profile, saveAppSetting]);
+
+  const handleUpdateBankInstallmentPayment = useCallback(async (
+    installmentId: string,
+    paymentId: string,
+    payment: {
+      date: string;
+      totalPaid: number;
+      principalPaid: number;
+      interestPaid: number;
+      fundingSource: InstallmentFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      installmentPeriod?: string;
+      installmentNumber?: number;
+      notes?: string;
+    }
+  ) => {
+    let targetDebtId: number | undefined;
+    let newRemaining = 0;
+
+    const updated = bankInstallments.map(inst => {
+      if (inst.id !== installmentId) return inst;
+      const oldPay = inst.payments.find(p => p.id === paymentId);
+      if (!oldPay) return inst;
+      targetDebtId = inst.debtId;
+      const principalDiff = Number(payment.principalPaid || 0) - Number(oldPay.principalPaid || 0);
+      newRemaining = Math.max(0, Number(inst.remainingPrincipal || 0) - principalDiff);
+      const newPayments = inst.payments.map(p =>
+        p.id === paymentId ? { ...p, ...payment } : p
+      );
+      const nextInst: BankInstallment = {
+        ...inst,
+        remainingPrincipal: newRemaining,
+        payments: newPayments,
+        status: newRemaining <= 0 ? ('Lunas' as const) : ('Aktif' as const),
+      };
+      if (nextInst.startDate && nextInst.tenorMonths) {
+        const sched = computeBankInstallmentSchedule(nextInst);
+        nextInst.nextDueDate = sched.computedNextDueDate || undefined;
+      }
+      return nextInst;
+    });
+
+    setBankInstallments(updated);
+    await saveAppSetting('bankInstallments', updated);
+
+    if (targetDebtId) {
+      await supabase.from('debts').update({ value: newRemaining }).eq('id', targetDebtId);
+    }
+  }, [bankInstallments, saveAppSetting]);
+
+  const handleDeleteBankInstallmentPayment = useCallback(async (installmentId: string, paymentId: string) => {
+    let targetDebtId: number | undefined;
+    let newRemaining = 0;
+
+    const updated = bankInstallments.map(inst => {
+      if (inst.id !== installmentId) return inst;
+      const oldPay = inst.payments.find(p => p.id === paymentId);
+      if (!oldPay) return inst;
+      targetDebtId = inst.debtId;
+      newRemaining = Math.max(0, Number(inst.remainingPrincipal || 0) + Number(oldPay.principalPaid || 0));
+      const newPayments = inst.payments.filter(p => p.id !== paymentId);
+      const nextInst: BankInstallment = {
+        ...inst,
+        remainingPrincipal: newRemaining,
+        payments: newPayments,
+        status: newRemaining <= 0 ? ('Lunas' as const) : ('Aktif' as const),
+      };
+      if (nextInst.startDate && nextInst.tenorMonths) {
+        const sched = computeBankInstallmentSchedule(nextInst);
+        nextInst.nextDueDate = sched.computedNextDueDate || undefined;
+      }
+      return nextInst;
+    });
+
+    setBankInstallments(updated);
+    await saveAppSetting('bankInstallments', updated);
+
+    if (targetDebtId) {
+      await supabase.from('debts').update({ value: newRemaining }).eq('id', targetDebtId);
+    }
+  }, [bankInstallments, saveAppSetting]);
+
+  const handleDeleteBankInstallment = useCallback(async (installmentId: string) => {
+    const updated = bankInstallments.filter(b => b.id !== installmentId);
+    setBankInstallments(updated);
+    await saveAppSetting('bankInstallments', updated);
+  }, [bankInstallments, saveAppSetting]);
+
+  // --- Private / Non-Operational Expenses Handlers ---
+  const handleAddPrivateExpense = useCallback(async (item: Omit<PrivateExpenseItem, 'id'>) => {
+    const newItem: PrivateExpenseItem = {
+      ...item,
+      id: `PRIV-${Date.now()}`,
+      needsReimburse: Boolean(item.needsReimburse),
+      reimbursed: Boolean(item.reimbursed),
+      createdBy: profile?.name,
+    };
+    const { error } = await supabase.from('private_expenses').insert(newItem);
+    if (error) {
+      alert(`Gagal menambah pengeluaran pribadi/non-operasional: ${error.message}`);
+      return;
+    }
+    setPrivateExpenses(prev => (prev.some(p => p.id === newItem.id) ? prev : [newItem, ...prev]));
+  }, [profile]);
+
+  const handleUpdatePrivateExpense = useCallback(async (updatedItem: PrivateExpenseItem) => {
+    const { error } = await supabase
+      .from('private_expenses')
+      .update({
+        name: updatedItem.name,
+        category: updatedItem.category,
+        amount: updatedItem.amount,
+        date: updatedItem.date,
+        fundingSource: updatedItem.fundingSource,
+        fundingAccountId: updatedItem.fundingAccountId || null,
+        fundingAccountName: updatedItem.fundingAccountName || null,
+        guestOrEvent: updatedItem.guestOrEvent || null,
+        needsReimburse: Boolean(updatedItem.needsReimburse),
+        reimbursed: Boolean(updatedItem.reimbursed),
+        notes: updatedItem.notes || null,
+      })
+      .eq('id', updatedItem.id);
+    if (error) {
+      alert(`Gagal memperbarui pengeluaran pribadi/non-operasional: ${error.message}`);
+      return;
+    }
+    setPrivateExpenses(prev => prev.map(p => (p.id === updatedItem.id ? { ...p, ...updatedItem } : p)));
+  }, []);
+
+  const handleToggleReimbursePrivateExpense = useCallback(async (id: string) => {
+    const target = privateExpenses.find(p => p.id === id);
+    if (!target) return;
+    const nextReimbursed = !target.reimbursed;
+    const { error } = await supabase
+      .from('private_expenses')
+      .update({ reimbursed: nextReimbursed })
+      .eq('id', id);
+    if (error) {
+      alert(`Gagal memperbarui status reimburse: ${error.message}`);
+      return;
+    }
+    setPrivateExpenses(prev => prev.map(p => (p.id === id ? { ...p, reimbursed: nextReimbursed } : p)));
+  }, [privateExpenses]);
+
+  const handleDeletePrivateExpense = useCallback(async (id: string) => {
+    const { error } = await supabase.from('private_expenses').delete().eq('id', id);
+    if (error) {
+      alert(`Gagal menghapus pengeluaran pribadi/non-operasional: ${error.message}`);
+      return;
+    }
+    setPrivateExpenses(prev => prev.filter(p => p.id !== id));
+  }, []);
+
+  // --- Mutasi Antar Akun & Rekonsiliasi Saldo ---
+  const handleAddCashTransfer = useCallback(async (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => {
+    const newTransfer: CashTransferRecord = {
+      ...payload,
+      id: `TRF-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      createdBy: profile?.name,
+    };
+    const { error } = await supabase.from('cash_transfers').insert(newTransfer);
+    if (error) {
+      alert(`Gagal mencatat mutasi dana: ${error.message}`);
+      return;
+    }
+    setCashTransfers(prev => (prev.some(t => t.id === newTransfer.id) ? prev : [newTransfer, ...prev]));
+    alert('Mutasi dana berhasil dicatat.');
+  }, [profile]);
+
+  const handleDeleteCashTransfer = useCallback(async (id: string) => {
+    const { error } = await supabase.from('cash_transfers').delete().eq('id', id);
+    if (error) {
+      alert(`Gagal menghapus mutasi dana: ${error.message}`);
+      return;
+    }
+    setCashTransfers(prev => prev.filter(t => t.id !== id));
+
+    if (ownerTransactions.some(tx => tx.linkedTransferId === id)) {
+      const { error: txDelErr } = await supabase
+        .from('owner_transactions')
+        .delete()
+        .eq('linkedTransferId', id);
+      if (txDelErr) {
+        alert(`Mutasi dihapus, tapi gagal menghapus transaksi owner terkait: ${txDelErr.message}`);
+        return;
+      }
+      setOwnerTransactions(prev => prev.filter(tx => tx.linkedTransferId !== id));
+    }
+  }, [ownerTransactions]);
+
+  const handleSaveAccountBalanceMeta = useCallback(async (methodId: string, meta: AccountBalanceMeta) => {
+    const nextMeta: AccountBalanceMeta = {
+      ...meta,
+      lastRealCheckedBy: meta.lastRealBalance !== undefined ? (profile?.name || meta.lastRealCheckedBy) : meta.lastRealCheckedBy,
+    };
+    const updated = {
+      ...accountBalancesMeta,
+      [methodId]: nextMeta,
+    };
+    setAccountBalancesMeta(updated);
+    const ok = await saveAppSetting('accountBalancesMeta', updated);
+    if (ok) {
+      alert('Saldo awal & rekonsiliasi saldo real berhasil disimpan.');
+    }
+  }, [accountBalancesMeta, profile, saveAppSetting]);
+
+  // --- Keuangan Owner (Paket 1) ---
+  const handleSaveOwnerFinanceConfig = useCallback(async (nextConfig: OwnerFinanceConfig) => {
+    setOwnerFinanceConfig(nextConfig);
+    const ok = await saveAppSetting('ownerFinanceConfig', nextConfig);
+    if (ok) {
+      alert('Pengaturan Owner Dashboard berhasil disimpan.');
+    }
+  }, [saveAppSetting]);
+
+  const handlePayOwnerSalary = useCallback(async (payload: {
+    month: string;
+    date: string;
+    amount: number;
+    fundingSource: ExpenseFundingSource;
+    fundingAccountId?: string;
+    fundingAccountName?: string;
+    notes?: string;
+  }): Promise<boolean> => {
+    const txId = `OWN-${Date.now()}`;
+    const [yr, mo] = payload.month.split('-').map(Number);
+    const monthLabel = yr && mo
+      ? new Date(Date.UTC(yr, mo - 1, 15)).toLocaleDateString('id-ID', { month: 'long', year: 'numeric', timeZone: 'UTC' })
+      : payload.month;
+
+    const expenseInsert = {
+      name: `Gaji Owner (${monthLabel})`,
+      category: 'Gaji Owner',
+      amount: payload.amount,
+      date: payload.date,
+    };
+
+    const { data: expData, error: expErr } = await supabase
+      .from('expenses')
+      .insert(expenseInsert)
+      .select()
+      .single();
+
+    if (expErr || !expData) {
+      alert(`Gagal mencatat Gaji Owner ke Pengeluaran Operasional: ${expErr?.message || 'Unknown error'}`);
+      return false;
+    }
+
+    await upsertExpenseMetadataRow(expData.id, {
+      fundingSource: payload.fundingSource,
+      fundingAccountId: payload.fundingAccountId,
+      fundingAccountName: payload.fundingAccountName,
+      ownerTxId: txId,
+      notes: payload.notes || `Gaji Bulanan Owner ${monthLabel}`,
+      createdBy: profile?.name,
+    });
+
+    const newTx: OwnerTransaction = {
+      id: txId,
+      type: 'salary_paid',
+      month: payload.month,
+      date: payload.date,
+      amount: payload.amount,
+      fundingSource: payload.fundingSource,
+      fundingAccountId: payload.fundingAccountId,
+      fundingAccountName: payload.fundingAccountName,
+      linkedExpenseId: expData.id,
+      notes: payload.notes,
+      createdBy: profile?.name,
+      createdAt: new Date().toISOString(),
+    };
+
+    const { error: txErr } = await supabase.from('owner_transactions').insert(newTx);
+    if (txErr) {
+      alert(`Pengeluaran tercatat, tapi gagal menyimpan transaksi Gaji Owner: ${txErr.message}`);
+      return false;
+    }
+    setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    alert('Gaji Owner berhasil dibayarkan & otomatis tercatat di Pengeluaran Operasional.');
+    return true;
+  }, [profile, upsertExpenseMetadataRow]);
+
+  const handleAccrueOwnerSalary = useCallback(async (payload: {
+    month: string;
+    date: string;
+    amount: number;
+    notes?: string;
+  }): Promise<boolean> => {
+    const newTx: OwnerTransaction = {
+      id: `OWN-ACC-${Date.now()}`,
+      type: 'salary_accrual',
+      month: payload.month,
+      date: payload.date,
+      amount: payload.amount,
+      notes: payload.notes,
+      createdBy: profile?.name,
+      createdAt: new Date().toISOString(),
+    };
+    const { error } = await supabase.from('owner_transactions').insert(newTx);
+    if (error) {
+      alert(`Gagal mencatat gaji terhutang Owner: ${error.message}`);
+      return false;
+    }
+    setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    alert('Gaji terhutang Owner berhasil dicatat (saldo kas toko tidak dipotong sampai Anda melunasinya).');
+    return true;
+  }, [profile]);
+
+  const handleDeleteOwnerTransaction = useCallback(async (txId: string) => {
+    const target = ownerTransactions.find(t => t.id === txId);
+    if (!target) return;
+
+    if (target.linkedExpenseId) {
+      const { error } = await supabase.from('expenses').delete().eq('id', target.linkedExpenseId);
+      if (error) {
+        alert(`Gagal menghapus pengeluaran terkait di Pengeluaran Operasional: ${error.message}`);
+        return;
+      }
+      if (expenseMetadata[target.linkedExpenseId]) {
+        await deleteExpenseMetadataRow(target.linkedExpenseId);
+      }
+    }
+
+    if (target.linkedTransferId) {
+      const { error: trfDelErr } = await supabase.from('cash_transfers').delete().eq('id', target.linkedTransferId);
+      if (trfDelErr) {
+        alert(`Gagal menghapus mutasi Arus Kas terkait: ${trfDelErr.message}`);
+        return;
+      }
+      setCashTransfers(prev => prev.filter(t => t.id !== target.linkedTransferId));
+    }
+
+    const { error: txDelErr } = await supabase.from('owner_transactions').delete().eq('id', txId);
+    if (txDelErr) {
+      alert(`Gagal menghapus transaksi owner: ${txDelErr.message}`);
+      return;
+    }
+    setOwnerTransactions(prev => prev.filter(t => t.id !== txId));
+  }, [ownerTransactions, expenseMetadata, deleteExpenseMetadataRow]);
+
+  // --- Keuangan Owner (Paket 2: Tutup Buku, Bonus, Pemakaian Pos) ---
+  const handleCloseOwnerMonth = useCallback(async (
+    closing: Omit<OwnerMonthlyClosing, 'id' | 'closedAt' | 'closedBy'>
+  ): Promise<boolean> => {
+    if (ownerMonthlyClosings.some(c => c.month === closing.month)) {
+      alert(`Bulan ${closing.month} sudah berstatus Tutup Buku. Buka kembali tutup buku bulan tersebut jika ingin menghitung ulang.`);
+      return false;
+    }
+
+    const newClosing: OwnerMonthlyClosing = {
+      ...closing,
+      id: `CLS-${Date.now()}`,
+      closedAt: new Date().toISOString(),
+      closedBy: profile?.name,
+    };
+
+    const updated = [newClosing, ...ownerMonthlyClosings].sort((a, b) => b.month.localeCompare(a.month));
+    setOwnerMonthlyClosings(updated);
+    const ok = await saveAppSetting('ownerMonthlyClosings', updated);
+    if (ok) {
+      alert(`Tutup Buku periode ${closing.month} berhasil dikunci & saldo 4 pos alokasi telah diperbarui.`);
+    }
+    return ok;
+  }, [ownerMonthlyClosings, profile, saveAppSetting]);
+
+  const handleDeleteOwnerMonthlyClosing = useCallback(async (closingId: string) => {
+    const updated = ownerMonthlyClosings.filter(c => c.id !== closingId);
+    setOwnerMonthlyClosings(updated);
+    await saveAppSetting('ownerMonthlyClosings', updated);
+  }, [ownerMonthlyClosings, saveAppSetting]);
+
+  const handlePayoutOwnerBonus = useCallback(async (payload: {
+    month: string;
+    date: string;
+    amount: number;
+    fundingSource: ExpenseFundingSource;
+    fundingAccountId?: string;
+    fundingAccountName?: string;
+    notes?: string;
+  }): Promise<boolean> => {
+    const primaryCashMethod = paymentMethods.find(m => m.type === 'Tunai');
+    let fromAccountId: string | undefined;
+    let fromAccountName: string;
+
+    if (payload.fundingSource === 'Kas Laci') {
+      fromAccountId = primaryCashMethod?.id || 'cash-default';
+      fromAccountName = primaryCashMethod?.name || 'Kas Laci';
+    } else if (payload.fundingSource === 'Kas Dipegang Owner') {
+      fromAccountId = OWNER_HOLD_ACCOUNT_ID;
+      fromAccountName = OWNER_HOLD_ACCOUNT_NAME;
+    } else {
+      fromAccountId = payload.fundingAccountId || undefined;
+      fromAccountName = payload.fundingAccountName || 'Rekening Usaha';
+    }
+
+    const transferId = `TRF-BNS-${Date.now()}`;
+    const txId = `OWN-BNS-${Date.now()}`;
+
+    const newTransfer: CashTransferRecord = {
+      id: transferId,
+      date: payload.date,
+      timestamp: new Date().toISOString(),
+      transferType: 'Tarik Owner',
+      fromAccountId,
+      fromAccountName,
+      toAccountName: ownerFinanceConfig.ownerName || 'Owner',
+      amount: payload.amount,
+      adminFee: 0,
+      netAmount: payload.amount,
+      notes: payload.notes || `Pencairan Bonus Owner (${payload.month})`,
+      createdBy: profile?.name,
+    };
+
+    const { error: trfErr } = await supabase.from('cash_transfers').insert(newTransfer);
+    if (trfErr) {
+      alert(`Gagal mencatat mutasi Tarik Owner ke Arus Kas: ${trfErr.message}`);
+      return false;
+    }
+    setCashTransfers(prev => (prev.some(t => t.id === newTransfer.id) ? prev : [newTransfer, ...prev]));
+
+    const newTx: OwnerTransaction = {
+      id: txId,
+      type: 'bonus_payout',
+      bucket: 'bonus',
+      month: payload.month,
+      date: payload.date,
+      amount: payload.amount,
+      fundingSource: payload.fundingSource,
+      fundingAccountId: fromAccountId,
+      fundingAccountName: fromAccountName,
+      linkedTransferId: transferId,
+      notes: payload.notes,
+      createdBy: profile?.name,
+      createdAt: new Date().toISOString(),
+    };
+
+    const { error: txErr } = await supabase.from('owner_transactions').insert(newTx);
+    if (txErr) {
+      await supabase.from('cash_transfers').delete().eq('id', transferId);
+      setCashTransfers(prev => prev.filter(t => t.id !== transferId));
+      alert(`Gagal mencatat Pencairan Bonus Owner: ${txErr.message}`);
+      return false;
+    }
+    setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    alert('Pencairan Bonus Owner berhasil dicatat & otomatis sinkron ke mutasi Arus Kas.');
+    return true;
+  }, [paymentMethods, ownerFinanceConfig.ownerName, profile]);
+
+  // --- Keuangan Owner (Paket 3: Penarikan Prive Darurat) ---
+  const handleWithdrawOwnerPrive = useCallback(async (payload: {
+    month: string;
+    date: string;
+    amount: number;
+    fundingSource: ExpenseFundingSource;
+    fundingAccountId?: string;
+    fundingAccountName?: string;
+    notes?: string;
+  }): Promise<boolean> => {
+    const primaryCashMethod = paymentMethods.find(m => m.type === 'Tunai');
+    let fromAccountId: string | undefined;
+    let fromAccountName: string;
+
+    if (payload.fundingSource === 'Kas Laci') {
+      fromAccountId = primaryCashMethod?.id || 'cash-default';
+      fromAccountName = primaryCashMethod?.name || 'Kas Laci';
+    } else if (payload.fundingSource === 'Kas Dipegang Owner') {
+      fromAccountId = OWNER_HOLD_ACCOUNT_ID;
+      fromAccountName = OWNER_HOLD_ACCOUNT_NAME;
+    } else {
+      fromAccountId = payload.fundingAccountId || undefined;
+      fromAccountName = payload.fundingAccountName || 'Rekening Usaha';
+    }
+
+    const transferId = `TRF-PRV-${Date.now()}`;
+    const txId = `OWN-PRV-${Date.now()}`;
+
+    const newTransfer: CashTransferRecord = {
+      id: transferId,
+      date: payload.date,
+      timestamp: new Date().toISOString(),
+      transferType: 'Tarik Owner',
+      fromAccountId,
+      fromAccountName,
+      toAccountName: ownerFinanceConfig.ownerName || 'Owner',
+      amount: payload.amount,
+      adminFee: 0,
+      netAmount: payload.amount,
+      notes: payload.notes ? `Prive Darurat: ${payload.notes}` : `Penarikan Prive Darurat Owner (${payload.month})`,
+      createdBy: profile?.name,
+    };
+
+    const { error: trfErr } = await supabase.from('cash_transfers').insert(newTransfer);
+    if (trfErr) {
+      alert(`Gagal mencatat mutasi Tarik Owner (Prive) ke Arus Kas: ${trfErr.message}`);
+      return false;
+    }
+    setCashTransfers(prev => (prev.some(t => t.id === newTransfer.id) ? prev : [newTransfer, ...prev]));
+
+    const newTx: OwnerTransaction = {
+      id: txId,
+      type: 'prive',
+      month: payload.month,
+      date: payload.date,
+      amount: payload.amount,
+      fundingSource: payload.fundingSource,
+      fundingAccountId: fromAccountId,
+      fundingAccountName: fromAccountName,
+      linkedTransferId: transferId,
+      notes: payload.notes,
+      createdBy: profile?.name,
+      createdAt: new Date().toISOString(),
+    };
+
+    const { error: txErr } = await supabase.from('owner_transactions').insert(newTx);
+    if (txErr) {
+      await supabase.from('cash_transfers').delete().eq('id', transferId);
+      setCashTransfers(prev => prev.filter(t => t.id !== transferId));
+      alert(`Gagal mencatat Penarikan Prive Darurat: ${txErr.message}`);
+      return false;
+    }
+    setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    alert('Penarikan Prive Darurat berhasil dicatat & otomatis sinkron sebagai Tarik Owner di Arus Kas.');
+    return true;
+  }, [paymentMethods, ownerFinanceConfig.ownerName, profile]);
+
+  const handleUseOwnerAllocationBucket = useCallback(async (payload: {
+    bucket: Exclude<OwnerAllocationBucket, 'bonus'>;
+    month: string;
+    date: string;
+    amount: number;
+    recordOperationalExpense: boolean;
+    expenseCategory?: string;
+    expenseName?: string;
+    fundingSource?: ExpenseFundingSource;
+    fundingAccountId?: string;
+    fundingAccountName?: string;
+    notes?: string;
+    addFixedAsset?: {
+      name: string;
+      value: number;
+    };
+  }): Promise<boolean> => {
+    const txId = `OWN-POS-${Date.now()}`;
+    const bucketLabelMap: Record<Exclude<OwnerAllocationBucket, 'bonus'>, string> = {
+      reserve: 'Cadangan Usaha',
+      equipment: 'Investasi Mesin / Pengembangan',
+      buffer: 'Buffer Kewajiban & Kas',
+    };
+
+    let linkedExpenseId: number | undefined;
+    let usedFundingSource: ExpenseFundingSource | undefined;
+    let usedAccountId: string | undefined;
+    let usedAccountName: string | undefined;
+
+    if (payload.recordOperationalExpense) {
+      usedFundingSource = payload.fundingSource || 'Transfer Bank';
+      if (usedFundingSource === 'Kas Dipegang Owner') {
+        usedAccountId = OWNER_HOLD_ACCOUNT_ID;
+        usedAccountName = OWNER_HOLD_ACCOUNT_NAME;
+      } else if (usedFundingSource === 'Kas Laci') {
+        usedAccountId = undefined;
+        usedAccountName = 'Kas Laci';
+      } else {
+        usedAccountId = payload.fundingAccountId || undefined;
+        usedAccountName = payload.fundingAccountName || 'Rekening Usaha';
+      }
+
+      const { data: expData, error: expErr } = await supabase
+        .from('expenses')
+        .insert({
+          name: payload.expenseName?.trim() || `Pemakaian Pos ${bucketLabelMap[payload.bucket]}`,
+          category: payload.expenseCategory?.trim() || bucketLabelMap[payload.bucket],
+          amount: payload.amount,
+          date: payload.date,
+        })
+        .select()
+        .single();
+
+      if (expErr || !expData) {
+        alert(`Gagal mencatat pengeluaran operasional terkait pos alokasi: ${expErr?.message || 'Unknown error'}`);
+        return false;
+      }
+
+      linkedExpenseId = expData.id;
+      await upsertExpenseMetadataRow(expData.id, {
+        fundingSource: usedFundingSource,
+        fundingAccountId: usedAccountId,
+        fundingAccountName: usedAccountName,
+        ownerTxId: txId,
+        notes: payload.notes || `Sumber Alokasi: ${bucketLabelMap[payload.bucket]}`,
+        createdBy: profile?.name,
+      });
+    }
+
+    let assetAddedMsg = '';
+    if (payload.addFixedAsset && payload.addFixedAsset.name.trim() && payload.addFixedAsset.value > 0) {
+      const { error: assetErr } = await supabase.from('assets').insert({
+        name: payload.addFixedAsset.name.trim(),
+        value: Math.round(payload.addFixedAsset.value),
+      });
+      if (assetErr) {
+        alert(`Pemakaian pos tersimpan, tetapi gagal menambah ke Daftar Aset Tetap: ${assetErr.message}`);
+      } else {
+        assetAddedMsg = ' & otomatis masuk ke Daftar Aset Tetap';
+      }
+    }
+
+    const newTx: OwnerTransaction = {
+      id: txId,
+      type: 'reserve_usage',
+      bucket: payload.bucket,
+      month: payload.month,
+      date: payload.date,
+      amount: payload.amount,
+      fundingSource: usedFundingSource,
+      fundingAccountId: usedAccountId,
+      fundingAccountName: usedAccountName,
+      linkedExpenseId,
+      notes: payload.notes,
+      createdBy: profile?.name,
+      createdAt: new Date().toISOString(),
+    };
+
+    const { error: txErr } = await supabase.from('owner_transactions').insert(newTx);
+    if (txErr) {
+      alert(`Gagal mencatat pemakaian pos alokasi: ${txErr.message}`);
+      return false;
+    }
+    setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    alert(
+      payload.recordOperationalExpense
+        ? `Pemakaian pos ${bucketLabelMap[payload.bucket]} berhasil dicatat, masuk Pengeluaran Operasional${assetAddedMsg}.`
+        : `Pemakaian pos ${bucketLabelMap[payload.bucket]} berhasil dicatat pada saldo kantong alokasi${assetAddedMsg}.`
+    );
+    return true;
+  }, [profile, upsertExpenseMetadataRow]);
+  
+  const handleProductionMove = useCallback(async (orderId: string, from: ProductionStatus, to: ProductionStatus) => {
+    const statusMap: Record<ProductionStatus, ProductionStatusDisplay> = { queue: 'Dalam Antrian', printing: 'Proses Cetak', warehouse: 'Siap Ambil', delivered: 'Telah Dikirim' };
+    const nextStatus = statusMap[to];
+    const { error } = await supabase.from('receivables').update({ productionStatus: nextStatus }).eq('id', orderId);
+    if (error) {
+      alert(`Gagal pindah status: ${error.message}`);
+    } else {
+      setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, productionStatus: nextStatus } : r)));
+    }
+  }, []);
+
+  const handleDeliverOrder = useCallback(async (orderId: string, deliveryNote: string) => {
+    const updatePayload = {
+      productionStatus: 'Telah Dikirim' as ProductionStatusDisplay,
+      deliveryDate: new Date().toISOString().substring(0, 10),
+      deliveryNote: deliveryNote,
+    };
+    const { error } = await supabase.from('receivables').update(updatePayload).eq('id', orderId);
+    if (error) {
+      alert(`Gagal menyerahkan order: ${error.message}`);
+    } else {
+      setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, ...updatePayload } : r)));
+    }
+  }, []);
+
+  const handleCancelQueue = useCallback(async (orderId: string) => {
+    const { error } = await supabase.from('receivables').delete().eq('id', orderId);
+    if (error) {
+      alert(`Gagal batal antrian: ${error.message}`);
+    } else {
+      setReceivables(prev => prev.filter(r => r.id !== orderId));
+    }
+  }, []);
+
+  const handleConfirmInventoryCheck = useCallback(async (category?: InventoryCategory | 'Semua') => {
+      const nowIso = new Date().toISOString();
+      const actor = profile?.name || 'Petugas';
+      const nextByCategory = { ...(inventoryCheckStatus.byCategory || {}) };
+      if (!category || category === 'Semua') {
+          (['Bahan Baku', 'ATK', 'Kebersihan', 'Lain-Lain'] as InventoryCategory[]).forEach(cat => {
+              nextByCategory[cat] = { checkedAt: nowIso, checkedBy: actor };
+          });
+      } else {
+          nextByCategory[category] = { checkedAt: nowIso, checkedBy: actor };
+      }
+      const nextStatus: InventoryCheckStatus = {
+          lastCheckedAt: nowIso,
+          lastCheckedBy: actor,
+          byCategory: nextByCategory,
+      };
+      setInventoryCheckStatus(nextStatus);
+      await saveAppSetting('inventoryCheckStatus', nextStatus);
+  }, [inventoryCheckStatus, profile, saveAppSetting]);
+
+  const handleUseStock = useCallback(async (itemId: number, amountUsed: number, usageDate: string) => {
+      const item = inventory.find(i => i.id === itemId);
+      if (!item) return;
+      const newStock = Math.max(0, Number((item.stock - amountUsed).toFixed(2)));
+      const newHistory: StockUsageRecord = { date: usageDate, amountUsed };
+      const updatedHistory = [...(item.usageHistory || []), newHistory];
+      const { error } = await supabase.from('inventory').update({ stock: newStock, usageHistory: updatedHistory }).eq('id', itemId);
+      if (error) {
+          alert(`Gagal update stok: ${error.message}`);
+          return;
+      }
+      setInventory(prev => prev.map(i => (i.id === itemId ? { ...i, stock: newStock, usageHistory: updatedHistory } : i)));
+      const nowIso = new Date().toISOString();
+      const actor = profile?.name || 'Petugas';
+      const existingMeta = inventoryMetadata[itemId];
+      const category: InventoryCategory = existingMeta?.category || 'Bahan Baku';
+      const condition: InventoryCondition = existingMeta?.condition || 'Baik';
+      const metaEntry: InventoryItemMeta = {
+          category,
+          condition,
+          notes: existingMeta?.notes,
+          updatedAt: nowIso,
+          updatedBy: actor,
+      };
+      const tenantId = tenantIdRef.current;
+      const invMetaPayload = {
+          ...(tenantId ? { tenant_id: tenantId } : {}),
+          inventoryId: itemId,
+          category,
+          condition,
+          notes: existingMeta?.notes ?? null,
+          updatedAt: nowIso,
+          updatedBy: actor,
+      };
+      let { error: metaErr } = await supabase
+          .from('inventory_metadata')
+          .upsert(invMetaPayload, { onConflict: tenantId ? 'tenant_id,inventoryId' : 'inventoryId' });
+      if (metaErr && tenantId) {
+          const msg = (metaErr.message || '').toLowerCase();
+          if (msg.includes('on conflict') || msg.includes('constraint') || metaErr.code === '42P10') {
+              const retry = await supabase.from('inventory_metadata').upsert(invMetaPayload, { onConflict: 'inventoryId' });
+              metaErr = retry.error;
+          }
+      }
+      if (metaErr) {
+          alert(`Stok terupdate, tapi gagal menyimpan metadata inventori: ${metaErr.message}`);
+      } else {
+          setInventoryMetadata(prev => ({ ...prev, [itemId]: metaEntry }));
+      }
+      await handleConfirmInventoryCheck(category);
+  }, [inventory, inventoryMetadata, profile, handleConfirmInventoryCheck]);
+
+    const genericAddHandler = useCallback(async (table: string, newItem: any) => {
+        const { error } = await supabase.from(table).insert(newItem);
+        if (error) { alert(`Gagal menambah data: ${error.message}`); }
+    }, []);
+    
+  const handleAddProduct = useCallback(async (p: Omit<ProductData, 'id'>, costPrice?: number, costGroupId?: string) => {
+      const { data, error } = await supabase.from('products').insert(p).select().single();
+      if (error) {
+          alert(`Gagal menambah produk: ${error.message}`);
+          return;
+      }
+      if (data) {
+          setProducts(prev => (prev.some(i => i.id === data.id) ? prev : [...prev, data as ProductData]));
+          const numericCost = Number(costPrice || 0);
+          const cleanGroupId = costGroupId?.trim() || undefined;
+          if (cleanGroupId || numericCost > 0) {
+              const nowIso = new Date().toISOString();
+              const actor = profile?.name || 'Petugas';
+              const entry: ProductCostMeta = {
+                  costPrice: numericCost,
+                  ...(cleanGroupId ? { costGroupId: cleanGroupId } : {}),
+                  updatedAt: nowIso,
+                  updatedBy: actor,
+              };
+              const tenantId = tenantIdRef.current;
+              const costPayload = {
+                  ...(tenantId ? { tenant_id: tenantId } : {}),
+                  productId: data.id,
+                  costPrice: numericCost,
+                  costGroupId: cleanGroupId ?? null,
+                  updatedAt: nowIso,
+                  updatedBy: actor,
+              };
+              let { error: metaErr } = await supabase
+                  .from('product_cost_metadata')
+                  .upsert(costPayload, { onConflict: tenantId ? 'tenant_id,productId' : 'productId' });
+              if (metaErr && tenantId) {
+                  const msg = (metaErr.message || '').toLowerCase();
+                  if (msg.includes('on conflict') || msg.includes('constraint') || metaErr.code === '42P10') {
+                      const retry = await supabase.from('product_cost_metadata').upsert(costPayload, { onConflict: 'productId' });
+                      metaErr = retry.error;
+                  }
+              }
+              if (metaErr) {
+                  alert(`Produk ditambahkan, tapi gagal menyimpan modal bahan: ${metaErr.message}`);
+              } else {
+                  const nextMeta: Record<number, ProductCostMeta> = {
+                      ...productCostMetadataRef.current,
+                      [data.id]: entry,
+                  };
+                  productCostMetadataRef.current = nextMeta;
+                  setProductCostMetadata(nextMeta);
+              }
+          }
+      }
+  }, [profile]);
+  const handleAddCategory = (c: Omit<CategoryData, 'id'>) => genericAddHandler('categories', c);
+  const handleAddFinishing = (f: Omit<FinishingData, 'id'>) => genericAddHandler('finishings', f);
+  const handleAddCustomer = (c: Omit<CustomerData, 'id' | 'joinDate'>) => genericAddHandler('customers', { ...c, joinDate: new Date().toISOString() });
+  const handleAddSupplier = (s: Omit<SupplierData, 'id'>) => genericAddHandler('suppliers', s);
+  const handleAddEmployee = (e: Omit<EmployeeData, 'id' | 'joinDate'>) => genericAddHandler('employees', { ...e, joinDate: new Date().toISOString() });
+
+  const genericUpdateHandler = useCallback(async (table: string, updatedItem: {id: any}) => {
+      const { error } = await supabase.from(table).update(updatedItem).eq('id', updatedItem.id);
+      if (error) { alert(`Gagal update data: ${error.message}`); }
+  }, []);
+
+  const genericDeleteHandler = useCallback(async (table: string, id: number) => {
+      const { error } = await supabase.from(table).delete().eq('id', id);
+      if (error) { alert(`Gagal hapus data: ${error.message}`); }
+  }, []);
+
+  const handleUpdateProduct = useCallback(async (p: ProductData, costPrice?: number, costGroupId?: string) => {
+      const { error } = await supabase.from('products').update(p).eq('id', p.id);
+      if (error) {
+          alert(`Gagal update data: ${error.message}`);
+          return;
+      }
+      const cleanGroupId = costGroupId?.trim();
+      const nowIso = new Date().toISOString();
+      const actor = profile?.name || 'Petugas';
+      if (cleanGroupId) {
+          const prevEntry = productCostMetadataRef.current[p.id];
+          const resolvedCost = costPrice !== undefined ? Math.max(0, Number(costPrice) || 0) : Number(prevEntry?.costPrice || 0);
+          const entry: ProductCostMeta = {
+              costPrice: resolvedCost,
+              costGroupId: cleanGroupId,
+              updatedAt: nowIso,
+              updatedBy: actor,
+          };
+          const tenantId = tenantIdRef.current;
+          const costPayload = {
+              ...(tenantId ? { tenant_id: tenantId } : {}),
+              productId: p.id,
+              costPrice: resolvedCost,
+              costGroupId: cleanGroupId,
+              updatedAt: nowIso,
+              updatedBy: actor,
+          };
+          let { error: metaErr } = await supabase
+              .from('product_cost_metadata')
+              .upsert(costPayload, { onConflict: tenantId ? 'tenant_id,productId' : 'productId' });
+          if (metaErr && tenantId) {
+              const msg = (metaErr.message || '').toLowerCase();
+              if (msg.includes('on conflict') || msg.includes('constraint') || metaErr.code === '42P10') {
+                  const retry = await supabase.from('product_cost_metadata').upsert(costPayload, { onConflict: 'productId' });
+                  metaErr = retry.error;
+              }
+          }
+          if (metaErr) {
+              alert(`Produk terupdate, tapi gagal menyimpan modal bahan: ${metaErr.message}`);
+              return;
+          }
+          const nextMeta: Record<number, ProductCostMeta> = {
+              ...productCostMetadataRef.current,
+              [p.id]: entry,
+          };
+          productCostMetadataRef.current = nextMeta;
+          setProductCostMetadata(nextMeta);
+      } else if (costPrice !== undefined || costGroupId === '') {
+          const numericCost = Number(costPrice || 0);
+          if (numericCost > 0) {
+              const entry: ProductCostMeta = {
+                  costPrice: numericCost,
+                  updatedAt: nowIso,
+                  updatedBy: actor,
+              };
+              const tenantId = tenantIdRef.current;
+              const costPayload = {
+                  ...(tenantId ? { tenant_id: tenantId } : {}),
+                  productId: p.id,
+                  costPrice: numericCost,
+                  costGroupId: null,
+                  updatedAt: nowIso,
+                  updatedBy: actor,
+              };
+              let { error: metaErr } = await supabase
+                  .from('product_cost_metadata')
+                  .upsert(costPayload, { onConflict: tenantId ? 'tenant_id,productId' : 'productId' });
+              if (metaErr && tenantId) {
+                  const msg = (metaErr.message || '').toLowerCase();
+                  if (msg.includes('on conflict') || msg.includes('constraint') || metaErr.code === '42P10') {
+                      const retry = await supabase.from('product_cost_metadata').upsert(costPayload, { onConflict: 'productId' });
+                      metaErr = retry.error;
+                  }
+              }
+              if (metaErr) {
+                  alert(`Produk terupdate, tapi gagal menyimpan modal bahan: ${metaErr.message}`);
+                  return;
+              }
+              const nextMeta = { ...productCostMetadataRef.current, [p.id]: entry };
+              productCostMetadataRef.current = nextMeta;
+              setProductCostMetadata(nextMeta);
+          } else if (productCostMetadataRef.current[p.id]) {
+              const { error: metaDelErr } = await supabase
+                  .from('product_cost_metadata')
+                  .delete()
+                  .eq('productId', p.id);
+              if (metaDelErr) {
+                  alert(`Produk terupdate, tapi gagal menghapus modal bahan: ${metaDelErr.message}`);
+                  return;
+              }
+              const nextMeta = { ...productCostMetadataRef.current };
+              delete nextMeta[p.id];
+              productCostMetadataRef.current = nextMeta;
+              setProductCostMetadata(nextMeta);
+          }
+      }
+  }, [profile]);
+
+  const handleDeleteProduct = useCallback(async (id: number) => {
+      const { error } = await supabase.from('products').delete().eq('id', id);
+      if (error) {
+          alert(`Gagal hapus data: ${error.message}`);
+          return;
+      }
+      if (productCostMetadataRef.current[id]) {
+          const { error: metaDelErr } = await supabase
+              .from('product_cost_metadata')
+              .delete()
+              .eq('productId', id);
+          if (metaDelErr) {
+              alert(`Produk dihapus, tapi gagal menghapus metadata modal: ${metaDelErr.message}`);
+              return;
+          }
+          const nextMeta = { ...productCostMetadataRef.current };
+          delete nextMeta[id];
+          productCostMetadataRef.current = nextMeta;
+          setProductCostMetadata(nextMeta);
+      }
+  }, []);
+
+  const handleSaveProductCostGroup = useCallback(async (
+      groupInput: Omit<ProductCostGroup, 'id' | 'updatedAt' | 'updatedBy'> & { id?: string }
+  ) => {
+      const nowIso = new Date().toISOString();
+      const actor = profile?.name || 'Petugas';
+      const currentGroups = productCostGroupsRef.current;
+      let nextGroups: ProductCostGroup[];
+      if (groupInput.id) {
+          nextGroups = currentGroups.map(g =>
+              g.id === groupInput.id
+                  ? {
+                        ...g,
+                        name: groupInput.name.trim(),
+                        unitType: groupInput.unitType,
+                        costPrice: Math.max(0, Number(groupInput.costPrice) || 0),
+                        notes: groupInput.notes?.trim() || undefined,
+                        updatedAt: nowIso,
+                        updatedBy: actor,
+                    }
+                  : g
+          );
+      } else {
+          const newGroup: ProductCostGroup = {
+              id: `cg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: groupInput.name.trim(),
+              unitType: groupInput.unitType,
+              costPrice: Math.max(0, Number(groupInput.costPrice) || 0),
+              notes: groupInput.notes?.trim() || undefined,
+              updatedAt: nowIso,
+              updatedBy: actor,
+          };
+          nextGroups = [...currentGroups, newGroup];
+      }
+      productCostGroupsRef.current = nextGroups;
+      setProductCostGroups(nextGroups);
+      await saveAppSetting('productCostGroups', nextGroups);
+  }, [profile, saveAppSetting]);
+
+  const handleDeleteProductCostGroup = useCallback(async (groupId: string, keepLastPriceAsManual = true) => {
+      const nowIso = new Date().toISOString();
+      const actor = profile?.name || 'Petugas';
+      const targetGroup = productCostGroupsRef.current.find(g => g.id === groupId);
+      const nextGroups = productCostGroupsRef.current.filter(g => g.id !== groupId);
+      productCostGroupsRef.current = nextGroups;
+      setProductCostGroups(nextGroups);
+      await saveAppSetting('productCostGroups', nextGroups);
+
+      const currentMeta = productCostMetadataRef.current;
+      let metaChanged = false;
+      const nextMeta: Record<number, ProductCostMeta> = { ...currentMeta };
+      const upsertRows: Array<{ productId: number; costPrice: number; costGroupId: string | null; updatedAt: string; updatedBy: string }> = [];
+      const deleteIds: number[] = [];
+
+      (Object.entries(currentMeta) as Array<[string, ProductCostMeta]>).forEach(([idStr, meta]) => {
+          if (meta && meta.costGroupId === groupId) {
+              metaChanged = true;
+              const pid = Number(idStr);
+              const fallbackPrice = keepLastPriceAsManual && targetGroup
+                  ? Number(targetGroup.costPrice || meta.costPrice || 0)
+                  : Number(meta.costPrice || 0);
+              if (fallbackPrice > 0) {
+                  nextMeta[pid] = {
+                      costPrice: fallbackPrice,
+                      updatedAt: nowIso,
+                      updatedBy: actor,
+                  };
+                  upsertRows.push({
+                      productId: pid,
+                      costPrice: fallbackPrice,
+                      costGroupId: null,
+                      updatedAt: nowIso,
+                      updatedBy: actor,
+                  });
+              } else {
+                  delete nextMeta[pid];
+                  deleteIds.push(pid);
+              }
+          }
+      });
+
+      if (metaChanged) {
+          const dbOps: Promise<any>[] = [];
+          if (upsertRows.length > 0) {
+              const tenantId = tenantIdRef.current;
+              const rowsWithTenant = tenantId ? upsertRows.map(r => ({ ...r, tenant_id: tenantId })) : upsertRows;
+              dbOps.push(
+                  Promise.resolve(
+                      supabase.from('product_cost_metadata').upsert(rowsWithTenant, { onConflict: tenantId ? 'tenant_id,productId' : 'productId' }).then(async res => {
+                          if (res.error && tenantId) {
+                              const msg = (res.error.message || '').toLowerCase();
+                              if (msg.includes('on conflict') || msg.includes('constraint') || res.error.code === '42P10') {
+                                  return await supabase.from('product_cost_metadata').upsert(rowsWithTenant, { onConflict: 'productId' });
+                              }
+                          }
+                          return res;
+                      })
+                  )
+              );
+          }
+          if (deleteIds.length > 0) {
+              dbOps.push(
+                  Promise.resolve(
+                      supabase.from('product_cost_metadata').delete().in('productId', deleteIds)
+                  )
+              );
+          }
+          const results = await Promise.all(dbOps);
+          const firstErr = results.find(r => r?.error)?.error;
+          if (firstErr) {
+              alert(`Grup dihapus, tapi gagal memperbarui modal bahan produk: ${firstErr.message}`);
+              return;
+          }
+          productCostMetadataRef.current = nextMeta;
+          setProductCostMetadata(nextMeta);
+      }
+  }, [profile, saveAppSetting]);
+
+  const handleBulkUpdateProductCosts = useCallback(async (
+      updates: Array<{ productId: number; mode: 'group' | 'manual' | 'clear'; costGroupId?: string; costPrice?: number }>
+  ) => {
+      if (updates.length === 0) return;
+      const nowIso = new Date().toISOString();
+      const actor = profile?.name || 'Petugas';
+      const nextMeta: Record<number, ProductCostMeta> = { ...productCostMetadataRef.current };
+      const touchedIds = new Set<number>();
+
+      updates.forEach(u => {
+          touchedIds.add(u.productId);
+          if (u.mode === 'clear') {
+              delete nextMeta[u.productId];
+          } else if (u.mode === 'group' && u.costGroupId) {
+              const prev = nextMeta[u.productId];
+              nextMeta[u.productId] = {
+                  costPrice: Number(prev?.costPrice || 0),
+                  costGroupId: u.costGroupId,
+                  updatedAt: nowIso,
+                  updatedBy: actor,
+              };
+          } else if (u.mode === 'manual') {
+              const numericCost = Math.max(0, Number(u.costPrice) || 0);
+              if (numericCost > 0) {
+                  nextMeta[u.productId] = {
+                      costPrice: numericCost,
+                      updatedAt: nowIso,
+                      updatedBy: actor,
+                  };
+              } else {
+                  delete nextMeta[u.productId];
+              }
+          }
+      });
+
+      const upsertRows: Array<{ productId: number; costPrice: number; costGroupId: string | null; updatedAt: string; updatedBy: string }> = [];
+      const deleteIds: number[] = [];
+
+      touchedIds.forEach(pid => {
+          const entry = nextMeta[pid];
+          if (entry) {
+              upsertRows.push({
+                  productId: pid,
+                  costPrice: Number(entry.costPrice || 0),
+                  costGroupId: entry.costGroupId ?? null,
+                  updatedAt: entry.updatedAt || nowIso,
+                  updatedBy: entry.updatedBy || actor,
+              });
+          } else {
+              deleteIds.push(pid);
+          }
+      });
+
+      const dbOps: Promise<any>[] = [];
+      if (upsertRows.length > 0) {
+          const tenantId = tenantIdRef.current;
+          const rowsWithTenant = tenantId ? upsertRows.map(r => ({ ...r, tenant_id: tenantId })) : upsertRows;
+          dbOps.push(
+              Promise.resolve(
+                  supabase.from('product_cost_metadata').upsert(rowsWithTenant, { onConflict: tenantId ? 'tenant_id,productId' : 'productId' }).then(async res => {
+                      if (res.error && tenantId) {
+                          const msg = (res.error.message || '').toLowerCase();
+                          if (msg.includes('on conflict') || msg.includes('constraint') || res.error.code === '42P10') {
+                              return await supabase.from('product_cost_metadata').upsert(rowsWithTenant, { onConflict: 'productId' });
+                          }
+                      }
+                      return res;
+                  })
+              )
+          );
+      }
+      if (deleteIds.length > 0) {
+          dbOps.push(
+              Promise.resolve(
+                  supabase.from('product_cost_metadata').delete().in('productId', deleteIds)
+              )
+          );
+      }
+
+      const results = await Promise.all(dbOps);
+      const firstErr = results.find(r => r?.error)?.error;
+      if (firstErr) {
+          alert(`Gagal menyimpan pembaruan massal modal produk: ${firstErr.message}`);
+          return;
+      }
+
+      productCostMetadataRef.current = nextMeta;
+      setProductCostMetadata(nextMeta);
+  }, [profile]);
+
+  const handleAddInventoryItem = useCallback(async (
+      newItem: Omit<InventoryItem, 'id'>,
+      meta?: Partial<InventoryItemMeta>
+  ) => {
+      const { data, error } = await supabase.from('inventory').insert(newItem).select().single();
+      if (error) {
+          alert(`Gagal menambah barang inventori: ${error.message}`);
+          return;
+      }
+      const nowIso = new Date().toISOString();
+      const actor = profile?.name || 'Petugas';
+      const category: InventoryCategory = meta?.category || 'Bahan Baku';
+      const condition: InventoryCondition = meta?.condition || 'Baik';
+      const cleanNotes = meta?.notes || undefined;
+      if (data) {
+          setInventory(prev => (prev.some(i => i.id === data.id) ? prev : [...prev, data as InventoryItem]));
+          const entry: InventoryItemMeta = {
+              category,
+              condition,
+              notes: cleanNotes,
+              updatedAt: nowIso,
+              updatedBy: actor,
+          };
+          const tenantId = tenantIdRef.current;
+          const invMetaPayload = {
+              ...(tenantId ? { tenant_id: tenantId } : {}),
+              inventoryId: data.id,
+              category,
+              condition,
+              notes: cleanNotes ?? null,
+              updatedAt: nowIso,
+              updatedBy: actor,
+          };
+          let { error: metaErr } = await supabase
+              .from('inventory_metadata')
+              .upsert(invMetaPayload, { onConflict: tenantId ? 'tenant_id,inventoryId' : 'inventoryId' });
+          if (metaErr && tenantId) {
+              const msg = (metaErr.message || '').toLowerCase();
+              if (msg.includes('on conflict') || msg.includes('constraint') || metaErr.code === '42P10') {
+                  const retry = await supabase.from('inventory_metadata').upsert(invMetaPayload, { onConflict: 'inventoryId' });
+                  metaErr = retry.error;
+              }
+          }
+          if (metaErr) {
+              alert(`Barang inventori ditambahkan, tapi gagal menyimpan metadata: ${metaErr.message}`);
+          } else {
+              setInventoryMetadata(prev => ({ ...prev, [data.id]: entry }));
+          }
+      }
+      await handleConfirmInventoryCheck(category);
+  }, [profile, handleConfirmInventoryCheck]);
+
+  const handleUpdateInventoryItem = useCallback(async (
+      updatedItem: InventoryItem,
+      meta?: Partial<InventoryItemMeta>
+  ) => {
+      const { error } = await supabase
+          .from('inventory')
+          .update({
+              name: updatedItem.name,
+              sku: updatedItem.sku,
+              stock: updatedItem.stock,
+              unit: updatedItem.unit,
+              type: updatedItem.type,
+              usageHistory: updatedItem.usageHistory,
+          })
+          .eq('id', updatedItem.id);
+      if (error) {
+          alert(`Gagal update barang inventori: ${error.message}`);
+          return;
+      }
+      setInventory(prev => prev.map(i => (i.id === updatedItem.id ? { ...i, ...updatedItem } : i)));
+      const nowIso = new Date().toISOString();
+      const actor = profile?.name || 'Petugas';
+      const existingMeta = inventoryMetadata[updatedItem.id];
+      const category: InventoryCategory = meta?.category || existingMeta?.category || 'Bahan Baku';
+      const condition: InventoryCondition = meta?.condition ?? existingMeta?.condition ?? 'Baik';
+      const nextNotes = meta !== undefined && 'notes' in meta ? (meta.notes || undefined) : existingMeta?.notes;
+      const entry: InventoryItemMeta = {
+          category,
+          condition,
+          notes: nextNotes,
+          updatedAt: nowIso,
+          updatedBy: actor,
+      };
+      const tenantId = tenantIdRef.current;
+      const invMetaPayload = {
+          ...(tenantId ? { tenant_id: tenantId } : {}),
+          inventoryId: updatedItem.id,
+          category,
+          condition,
+          notes: nextNotes ?? null,
+          updatedAt: nowIso,
+          updatedBy: actor,
+      };
+      let { error: metaErr } = await supabase
+          .from('inventory_metadata')
+          .upsert(invMetaPayload, { onConflict: tenantId ? 'tenant_id,inventoryId' : 'inventoryId' });
+      if (metaErr && tenantId) {
+          const msg = (metaErr.message || '').toLowerCase();
+          if (msg.includes('on conflict') || msg.includes('constraint') || metaErr.code === '42P10') {
+              const retry = await supabase.from('inventory_metadata').upsert(invMetaPayload, { onConflict: 'inventoryId' });
+              metaErr = retry.error;
+          }
+      }
+      if (metaErr) {
+          alert(`Barang inventori diperbarui, tapi gagal menyimpan metadata: ${metaErr.message}`);
+      } else {
+          setInventoryMetadata(prev => ({ ...prev, [updatedItem.id]: entry }));
+      }
+      await handleConfirmInventoryCheck(category);
+  }, [inventoryMetadata, profile, handleConfirmInventoryCheck]);
+
+  const handleDeleteInventoryItem = useCallback(async (id: number) => {
+      const { error } = await supabase.from('inventory').delete().eq('id', id);
+      if (error) {
+          alert(`Gagal menghapus barang inventori: ${error.message}`);
+          return;
+      }
+      setInventory(prev => prev.filter(i => i.id !== id));
+      if (inventoryMetadata[id]) {
+          const { error: metaDelErr } = await supabase
+              .from('inventory_metadata')
+              .delete()
+              .eq('inventoryId', id);
+          if (metaDelErr) {
+              alert(`Barang dihapus, tapi gagal menghapus metadata inventori: ${metaDelErr.message}`);
+              return;
+          }
+          setInventoryMetadata(prev => {
+              if (!(id in prev)) return prev;
+              const next = { ...prev };
+              delete next[id];
+              return next;
+          });
+      }
+  }, [inventoryMetadata]);
+  const handleUpdateCategory = (c: CategoryData) => genericUpdateHandler('categories', c);
+  const handleDeleteCategory = (id: number) => genericDeleteHandler('categories', id);
+  const handleUpdateFinishing = (f: FinishingData) => genericUpdateHandler('finishings', f);
+  const handleDeleteFinishing = (id: number) => genericDeleteHandler('finishings', id);
+  const handleUpdateCustomer = (c: CustomerData) => genericUpdateHandler('customers', c);
+  const handleDeleteCustomer = (id: number) => genericDeleteHandler('customers', id);
+  const handleUpdateSupplier = (s: SupplierData) => genericUpdateHandler('suppliers', s);
+  const handleDeleteSupplier = (id: number) => genericDeleteHandler('suppliers', id);
+  const handleUpdateExpense = useCallback(async (e: ExpenseItem, metadata?: ExpenseMetadata) => {
+    const { error } = await supabase.from('expenses').update(e).eq('id', e.id);
+    if (error) {
+      alert(`Gagal update pengeluaran: ${error.message}`);
+      return;
+    }
+    if (metadata) {
+      const existingMeta = expenseMetadata[e.id];
+      const mergedMeta: ExpenseMetadata = {
+        ...existingMeta,
+        ...metadata,
+        purchaseId: existingMeta?.purchaseId,
+        ownerTxId: existingMeta?.ownerTxId,
+        createdBy: existingMeta?.createdBy || profile?.name,
+      };
+      await upsertExpenseMetadataRow(e.id, mergedMeta);
+
+      if (existingMeta?.ownerTxId) {
+        const { error: txErr } = await supabase
+          .from('owner_transactions')
+          .update({
+            amount: e.amount,
+            date: e.date,
+            fundingSource: metadata.fundingSource,
+            fundingAccountId: metadata.fundingAccountId || null,
+            fundingAccountName: metadata.fundingAccountName || null,
+            notes: metadata.notes || null,
+          })
+          .eq('id', existingMeta.ownerTxId);
+        if (txErr) {
+          alert(`Pengeluaran terupdate, tapi gagal menyinkronkan transaksi owner: ${txErr.message}`);
+        } else {
+          setOwnerTransactions(prev =>
+            prev.map(tx =>
+              tx.id === existingMeta.ownerTxId
+                ? {
+                    ...tx,
+                    amount: e.amount,
+                    date: e.date,
+                    fundingSource: metadata.fundingSource,
+                    fundingAccountId: metadata.fundingAccountId,
+                    fundingAccountName: metadata.fundingAccountName,
+                    notes: metadata.notes,
+                  }
+                : tx
+            )
+          );
+        }
+      }
+    } else if (expenseMetadata[e.id]?.ownerTxId) {
+      const linkedTxId = expenseMetadata[e.id].ownerTxId!;
+      const { error: txErr } = await supabase
+        .from('owner_transactions')
+        .update({ amount: e.amount, date: e.date })
+        .eq('id', linkedTxId);
+      if (txErr) {
+        alert(`Pengeluaran terupdate, tapi gagal menyinkronkan transaksi owner: ${txErr.message}`);
+      } else {
+        setOwnerTransactions(prev =>
+          prev.map(tx => (tx.id === linkedTxId ? { ...tx, amount: e.amount, date: e.date } : tx))
+        );
+      }
+    }
+  }, [expenseMetadata, profile, upsertExpenseMetadataRow]);
+
+  const handleDeleteExpense = useCallback(async (id: number) => {
+    const { error } = await supabase.from('expenses').delete().eq('id', id);
+    if (error) {
+      alert(`Gagal hapus data: ${error.message}`);
+      return;
+    }
+    const existingMeta = expenseMetadata[id];
+    if (existingMeta) {
+      await deleteExpenseMetadataRow(id);
+
+      if (existingMeta.ownerTxId) {
+        const { error: txDelErr } = await supabase
+          .from('owner_transactions')
+          .delete()
+          .eq('id', existingMeta.ownerTxId);
+        if (txDelErr) {
+          alert(`Pengeluaran dihapus, tapi gagal menghapus transaksi owner terkait: ${txDelErr.message}`);
+          return;
+        }
+        setOwnerTransactions(prev => prev.filter(tx => tx.id !== existingMeta.ownerTxId));
+      }
+    }
+  }, [expenseMetadata, deleteExpenseMetadataRow]);
+  const handleUpdateEmployee = (e: EmployeeData) => genericUpdateHandler('employees', e);
+  const handleDeleteEmployee = (id: number) => genericDeleteHandler('employees', id);
+  const handleAddSalary = (s: Omit<SalaryData, 'id'>) => genericAddHandler('salaries', s);
+  const handleUpdateSalary = (s: SalaryData) => genericUpdateHandler('salaries', s);
+  const handleDeleteSalary = (id: number) => genericDeleteHandler('salaries', id);
+
+  const handleAddAttendance = (a: Omit<AttendanceData, 'id'>) => genericAddHandler('attendance', a);
+  const handleUpdateAttendance = (a: AttendanceData) => genericUpdateHandler('attendance', a);
+  const handleDeleteAttendance = (id: number) => genericDeleteHandler('attendance', id);
+  const handleBulkDeleteAttendance = useCallback(async (ids: number[]) => {
+      if (ids.length === 0) return;
+      const { error } = await supabase.from('attendance').delete().in('id', ids);
+      if (error) { alert(`Gagal mereset absensi: ${error.message}`); }
+  }, []);
+
+  const handleProcessPayroll = useCallback(async (employeeId: number, startDate: string, endDate: string, baseSalary: number, overtimePay: number, bonuses: Bonus[], deductions: Deduction[], processedAttendance: AttendanceData[]) => {
+      const totalSalary = baseSalary + overtimePay + bonuses.reduce((s, b) => s + b.amount, 0) - deductions.reduce((s, d) => s + d.amount, 0);
+      const newRecord: Omit<PayrollRecord, 'id'> = { employeeId, startDate, endDate, baseSalary, overtimePay, bonuses, deductions, totalSalary, processedAttendance };
+      const { error } = await supabase.from('payroll_records').insert(newRecord);
+      if (error) { alert(`Gagal proses gaji: ${error?.message}`); }
+  }, []);
+  
+  const handleUpdatePayroll = (p: PayrollRecord) => genericUpdateHandler('payroll_records', p);
+  const handleRevertPayroll = (id: number) => genericDeleteHandler('payroll_records', id);
+  const handleDeletePayrollPermanently = useCallback(async (record: PayrollRecord) => {
+    if (!window.confirm("Anda yakin ingin menghapus riwayat Gaji Ini? Tindakan ini akan menghapus data absensi terkait secara permanen dan tidak dapat dibatalkan.")) {
+        return;
+    }
+
+    const attendanceIds = record.processedAttendance.map(a => a.id);
+
+    if (attendanceIds.length > 0) {
+        const { error: attError } = await supabase.from('attendance').delete().in('id', attendanceIds);
+        if (attError) {
+            alert(`Gagal menghapus data absensi terkait: ${attError.message}`);
+            return;
+        }
+    }
+
+    const { error: payrollError } = await supabase.from('payroll_records').delete().eq('id', record.id);
+    if (payrollError) {
+        alert(`Gagal menghapus riwayat gaji: ${payrollError.message}`);
+        return;
+    }
+    
+    alert("Riwayat gaji dan data absensi terkait berhasil dihapus permanen.");
+  }, []);
+
+  const handleAddLegacyMonthlyIncome = (i: Omit<LegacyMonthlyIncome, 'id'>) => genericAddHandler('legacy_data', i);
+  const handleUpdateLegacyMonthlyIncome = (i: LegacyMonthlyIncome) => genericUpdateHandler('legacy_data', i);
+  const handleDeleteLegacyMonthlyIncome = (id: number) => genericDeleteHandler('legacy_data', id);
+  
+  const handleAddLegacyMonthlyExpense = (e: Omit<LegacyMonthlyExpense, 'id'>) => genericAddHandler('legacy_expense', e);
+  const handleUpdateLegacyMonthlyExpense = (e: LegacyMonthlyExpense) => genericUpdateHandler('legacy_expense', e);
+  const handleDeleteLegacyMonthlyExpense = (id: number) => genericDeleteHandler('legacy_expense', id);
+
+  const handleAddLegacyReceivable = (r: Omit<LegacyReceivable, 'id'>) => genericAddHandler('legacy_receivables', r);
+  const handleUpdateLegacyReceivable = (r: LegacyReceivable) => genericUpdateHandler('legacy_receivables', r);
+  const handleDeleteLegacyReceivable = (id: number) => genericDeleteHandler('legacy_receivables', id);
+
+  const handlePayLegacyReceivable = useCallback(async (legacyItem: LegacyReceivable, paymentDetails: Payment, newDiscount: number) => {
+    // 1. Create a corresponding new order with a custom "Nota-XXXXX" ID
+    const notaNumber = legacyItem.nota_id.toString().padStart(5, '0');
+    const newNotaId = `Nota-${notaNumber}`;
+
+    const newOrder: SavedOrder = {
+        id: newNotaId, customer: legacyItem.customer, orderDate: legacyItem.order_date,
+        orderItems: [{
+            id: Date.now(), productId: null, finishing: 'Tanpa Finishing',
+            description: legacyItem.description,
+            length: legacyItem.length ? legacyItem.length.toString() : '0',
+            width: legacyItem.width ? legacyItem.width.toString() : '0',
+            qty: legacyItem.qty,
+        }],
+        details: legacyItem.description, totalPrice: legacyItem.amount,
+    };
+    
+    const { error: orderError } = await supabase.from('orders').insert(newOrder);
+    if (orderError) { alert(`Gagal membuat order baru dari data lama: ${orderError?.message}`); return; }
+    
+    // 2. Create a new receivable with payment info
+    const totalPaid = paymentDetails.amount;
+    let newPaymentStatus: PaymentStatus = totalPaid + newDiscount >= legacyItem.amount ? 'Lunas' : 'Belum Lunas';
+
+    const dueDate = new Date(legacyItem.order_date);
+    dueDate.setDate(dueDate.getDate() + notificationSettings.defaultDueDateDays);
+
+    const newReceivable: ReceivableItem = {
+        id: newOrder.id, customer: newOrder.customer, amount: newOrder.totalPrice,
+        due: dueDate.toISOString().substring(0, 10),
+        paymentStatus: newPaymentStatus,
+        productionStatus: 'Telah Dikirim', // Set as delivered since it's legacy data
+        payments: [paymentDetails],
+        discount: newDiscount,
+    };
+
+    const { error: receivableError } = await supabase.from('receivables').insert(newReceivable);
+    if (receivableError) { alert(`Order baru dibuat, tapi gagal membuat data pembayaran: ${receivableError.message}`); return; }
+
+    // 3. Delete the legacy receivable
+    const { error: deleteError } = await supabase.from('legacy_receivables').delete().eq('id', legacyItem.id);
+    if (deleteError) { alert(`Pembayaran berhasil, tapi gagal menghapus data piutang lama: ${deleteError.message}`); }
+
+  }, [notificationSettings]);
+
+  const handleAddAsset = (a: Omit<AssetItem, 'id'>) => genericAddHandler('assets', a);
+  const handleUpdateAsset = (a: AssetItem) => genericUpdateHandler('assets', a);
+  const handleDeleteAsset = (id: number) => genericDeleteHandler('assets', id);
+  const handleAddDebt = (d: Omit<DebtItem, 'id'>) => genericAddHandler('debts', d);
+  const handleUpdateDebt = (d: DebtItem) => genericUpdateHandler('debts', d);
+  const handleDeleteDebt = (id: number) => genericDeleteHandler('debts', id);
+  
+  const handleToggleSidebar = () => setSidebarOpen(prev => !prev);
+  const handleMenuClick = (menu: MenuKey) => {
+    setShowSuspendedExport(false);
+    if (menu !== 'settings') {
+      setSettingsInitialTab(undefined);
+    }
+    setActiveMenu(menu);
+  };
+  const handleLogout = async () => {
+    // @FIX: Corrected method call for compatibility.
+    await supabase.auth.signOut();
+  };
+
+  const displayStoreInfo: StoreInfo = React.useMemo(() => {
+    const resolved = resolveStoreBranding(
+      {
+        ...storeInfo,
+        logoUrl: resolvedLogoUrl || (storeInfo.logoUrl && !storeInfo.logoUrl.startsWith('storage:') ? storeInfo.logoUrl : ''),
+      },
+      tenantInfo?.name
+    );
+    return {
+      ...storeInfo,
+      name: resolved.displayName,
+      shortTitle: resolved.displayShortTitle,
+      slogan: resolved.slogan,
+      logoUrl: resolved.logoUrl,
+    };
+  }, [storeInfo, resolvedLogoUrl, tenantInfo?.name]);
+
+  const handlePlatformBrandingUpdated = useCallback((nextBranding: PlatformBranding) => {
+    const merged: PlatformBranding = { ...DEFAULT_PLATFORM_BRANDING, ...nextBranding };
+    setPlatformBranding(merged);
+    if (typeof document !== 'undefined') {
+      document.title = `${merged.platformName} - ${merged.platformSlogan}`;
+    }
+  }, []);
+
+  const renderContent = () => {
+    const userPermissions = profile ? menuPermissions[profile.level] : [];
+    const canAccessCurrentMenu = userPermissions.includes(activeMenu);
+    if (!canAccessCurrentMenu) {
+        const firstAccessible = MENU_ITEMS.find(item => userPermissions.includes(item.key));
+        if (firstAccessible) setActiveMenu(firstAccessible.key);
+        return <div>Mengalihkan...</div>;
+    }
+    switch (activeMenu) {
+      case 'dashboard': return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
+      case 'cashFlow': return <CashFlow receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} />;
+      case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
+      case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} />;
+      case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} />;
+      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} menuPermissions={userPermissions} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
+      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} />;
+      case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
+      case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} />;
+      case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
+      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} />;
+      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} />;
+      case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} />;
+      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
+      case 'settings': return <Settings users={users} branches={branches} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
+      default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
+    }
+  };
+
+  if (isDevRoute) {
+    return (
+      <DeveloperPortal
+        platformBranding={platformBranding}
+        onPlatformBrandingUpdated={handlePlatformBrandingUpdated}
+      />
+    );
+  }
+
+  if (isRegisterRoute) {
+    return <RegisterPage platformBranding={platformBranding} />;
+  }
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center h-screen bg-gray-100">
+        <div className="text-center">
+          <img src="/logo-square.svg" alt="Loading..." className="h-32 w-32 animate-pulse mx-auto" />
+          <p className="mt-4 text-gray-600 font-medium">Memuat aplikasi...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isSupabaseConfigured) {
+    return (
+      <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
+        <div className="bg-white rounded-xl shadow-lg max-w-lg w-full p-6 sm:p-8 space-y-4 text-center">
+          <div className="flex justify-center">
+            <img src={platformBranding.platformLogoUrl || '/logo-full.svg'} alt={`${platformBranding.platformName} Logo`} className="h-14 w-auto" />
+          </div>
+          <h1 className="text-xl font-bold text-gray-800">
+            Layanan Aplikasi Belum Siap
+          </h1>
+          <p className="text-sm text-gray-600">
+            Koneksi layanan server belum terhubung dengan lengkap. Silakan hubungi tim pengelola sistem untuk memeriksa konfigurasi aplikasi.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!session) {
+    if (isLoginRoute) {
+      return <Login platformBranding={platformBranding} />;
+    }
+    return <ExternalPortalRedirect />;
+  }
+
+  if (unprovisionedNotice) {
+    return (
+      <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
+        <div className="bg-white rounded-xl shadow-lg max-w-md w-full p-6 sm:p-8 text-center space-y-4 border border-gray-200">
+          <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mx-auto">
+            <ExclamationTriangleIcon className="h-6 w-6" />
+          </div>
+          <h1 className="text-lg font-bold text-gray-900">Akses Workspace Tidak Tersedia</h1>
+          <p className="text-sm text-gray-600">{unprovisionedNotice}</p>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full py-2.5 px-4 rounded-lg bg-gray-900 text-white text-sm font-semibold hover:bg-gray-800"
+          >
+            Keluar Akun
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (tenantInfo?.status === 'suspended' && profile && profile.level !== 'Admin') {
+    return (
+      <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
+        <div className="bg-white rounded-xl shadow-lg max-w-md w-full p-6 sm:p-8 text-center space-y-4">
+          <div className="w-12 h-12 rounded-full bg-red-100 text-red-600 flex items-center justify-center mx-auto">
+            <ExclamationTriangleIcon className="h-6 w-6" />
+          </div>
+          <h1 className="text-xl font-bold text-gray-900">Workspace Dinonaktifkan</h1>
+          <p className="text-sm text-gray-600">
+            Akses operasional untuk <strong>{displayStoreInfo.name}</strong> sedang ditangguhkan sementara.
+            Silakan hubungi Pemilik Toko / Admin untuk informasi lebih lanjut.
+          </p>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="w-full py-2.5 px-4 rounded-lg bg-gray-900 text-white text-sm font-semibold hover:bg-gray-800"
+          >
+            Keluar Akun
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const activeMenuItem = [...MENU_ITEMS, { key: 'settings', label: 'Pengaturan' }].find(item => item.key === activeMenu) || { label: 'Dashboard' };
+
+  const subscriptionWarning = (() => {
+    if (profile?.level !== 'Admin' || !tenantInfo || isExpiryBannerDismissed) return null;
+    const statusKey = (tenantInfo.status || '').toLowerCase();
+    const targetEnd = statusKey === 'trial'
+      ? (tenantInfo.trialEndsAt || tenantInfo.currentPeriodEnd)
+      : (tenantInfo.currentPeriodEnd || tenantInfo.trialEndsAt);
+    const remainingDays = targetEnd
+      ? Math.ceil((new Date(targetEnd).getTime() - Date.now()) / (1000 * 60 * 60 * 24))
+      : null;
+
+    if (statusKey === 'suspended') {
+      return {
+        tone: 'bg-red-50 border-b border-red-200 text-red-800',
+        text: 'Workspace Anda sedang dinonaktifkan. Hubungi layanan dukungan untuk aktivasi kembali.',
+      };
+    }
+    if (statusKey === 'past_due') {
+      return {
+        tone: 'bg-amber-50 border-b border-amber-200 text-amber-800',
+        text: 'Masa berlangganan workspace menunggu perpanjangan. Cek detail paket Anda di menu Pengaturan.',
+      };
+    }
+    if (remainingDays !== null && remainingDays <= 7) {
+      return {
+        tone: 'bg-amber-50 border-b border-amber-200 text-amber-900',
+        text: remainingDays <= 0
+          ? `Masa ${statusKey === 'trial' ? 'uji coba' : 'berlangganan'} workspace Anda telah berakhir.`
+          : `Masa ${statusKey === 'trial' ? 'uji coba' : 'berlangganan'} tersisa ${remainingDays} hari lagi.`,
+      };
+    }
+    return null;
+  })();
+
+  return (
+    <div className="flex h-screen bg-gray-100 font-sans">
+      <Sidebar 
+        activeMenu={activeMenu}
+        onMenuClick={handleMenuClick}
+        isOpen={isSidebarOpen}
+        currentUser={profile}
+        onLogout={handleLogout}
+        menuPermissions={menuPermissions}
+        storeInfo={displayStoreInfo}
+        resolvedLogoUrl={resolvedLogoUrl}
+      />
+      <div className="flex-1 flex flex-col overflow-hidden">
+        <Header 
+          title={activeMenuItem.label}
+          onToggleSidebar={handleToggleSidebar}
+          currentUser={profile}
+          onLogout={handleLogout}
+          onNavigateToSettings={() => {
+            setShowSuspendedExport(false);
+            setSettingsInitialTab(undefined);
+            setActiveMenu('settings');
+          }}
+          onNavigateToPage={handleMenuClick}
+          allOrders={allOrders}
+          customers={customers}
+          products={products}
+          expenses={expenses}
+          employees={employees}
+          menuPermissions={profile ? menuPermissions[profile.level] : []}
+          notifications={notifications}
+          onDismissNotification={handleDismissNotification}
+        />
+        {subscriptionWarning && (
+          <div className={`px-4 py-2 text-xs font-medium flex items-center justify-between gap-3 ${subscriptionWarning.tone}`}>
+            <span>{subscriptionWarning.text}</span>
+            <div className="flex items-center gap-3 flex-shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowSuspendedExport(false);
+                  setSettingsInitialTab('subscription');
+                  setActiveMenu('settings');
+                }}
+                className="underline font-bold hover:opacity-80"
+              >
+                Lihat Paket
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsExpiryBannerDismissed(true)}
+                className="opacity-70 hover:opacity-100 font-bold"
+                aria-label="Tutup pemberitahuan"
+              >
+                &times;
+              </button>
+            </div>
+          </div>
+        )}
+        <main className="flex-1 overflow-x-hidden overflow-y-auto bg-gray-100 p-4 sm:p-6 lg:p-8">
+          {tenantInfo?.status === 'suspended' && activeMenu !== 'settings' ? (
+            showSuspendedExport ? (
+              <SuspendedDataExportPanel
+                storeInfo={displayStoreInfo}
+                allOrders={allOrders}
+                receivables={receivables}
+                expenses={expenses}
+                purchases={purchases}
+                supplierBills={supplierBills}
+                bankInstallments={bankInstallments}
+                privateExpenses={privateExpenses}
+                customers={customers}
+                suppliers={suppliers}
+                products={products}
+                categories={categories}
+                finishings={finishings}
+                inventory={inventory}
+                employees={employees}
+                payrollRecords={payrollRecords}
+                assets={assets}
+                debts={debts}
+                legacyMonthlyIncomes={legacyMonthlyIncomes}
+                legacyMonthlyExpenses={legacyMonthlyExpenses}
+                legacyReceivables={legacyReceivables}
+                onOpenBilling={() => {
+                  setShowSuspendedExport(false);
+                  setSettingsInitialTab('subscription');
+                  setActiveMenu('settings');
+                }}
+              />
+            ) : (
+              <div className="max-w-xl mx-auto mt-10 bg-white rounded-xl shadow-md border border-red-200 p-6 sm:p-8 text-center space-y-4">
+                <div className="w-12 h-12 rounded-full bg-red-100 text-red-600 flex items-center justify-center mx-auto">
+                  <ExclamationTriangleIcon className="h-6 w-6" />
+                </div>
+                <h2 className="text-xl font-bold text-gray-900">Mode Terkunci — Workspace Dinonaktifkan</h2>
+                <p className="text-sm text-gray-600">
+                  Transaksi dan perubahan data pada <strong>{displayStoreInfo.name}</strong> dikunci sementara karena status langganan sedang ditangguhkan. Anda tetap dapat mengelola billing dan mengekspor seluruh data toko Anda.
+                </p>
+                <div className="flex flex-wrap justify-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSuspendedExport(false);
+                      setSettingsInitialTab('subscription');
+                      setActiveMenu('settings');
+                    }}
+                    className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700"
+                  >
+                    Buka Billing & Aktifkan Paket
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSuspendedExport(true)}
+                    className="px-4 py-2 rounded-lg border border-emerald-600 bg-emerald-50 text-emerald-800 text-sm font-semibold hover:bg-emerald-100"
+                  >
+                    Ekspor Data Toko (Excel / JSON)
+                  </button>
+                </div>
+              </div>
+            )
+          ) : (
+            profile && renderContent()
+          )}
+        </main>
+      </div>
+    </div>
+  );
+};
+
+export default App;

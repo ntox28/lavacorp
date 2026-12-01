@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aplikasi Digital Printing - Sistem POS & Produksi Percetakan</title>
+    <meta name="robots" content="noindex, nofollow, noarchive, nosnippet" />
+    <meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet" />
+    <meta name="description" content="Aplikasi manajemen order, produksi, kasir, dan keuangan percetakan multi-tenant." />
+    <meta property="og:title" content="Aplikasi Digital Printing - Sistem POS & Produksi Percetakan" />
+    <meta property="og:description" content="Aplikasi manajemen order, produksi, kasir, dan keuangan percetakan multi-tenant." />
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#db2777">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        theme: {
+          extend: {
+            colors: {
+              pink: {
+                50: 'rgb(var(--brand-50, 253 242 248) / <alpha-value>)',
+                100: 'rgb(var(--brand-100, 252 231 243) / <alpha-value>)',
+                200: 'rgb(var(--brand-200, 251 207 232) / <alpha-value>)',
+                300: 'rgb(var(--brand-300, 249 168 212) / <alpha-value>)',
+                400: 'rgb(var(--brand-400, 244 114 182) / <alpha-value>)',
+                500: 'rgb(var(--brand-500, 236 72 153) / <alpha-value>)',
+                600: 'rgb(var(--brand-600, 219 39 119) / <alpha-value>)',
+                700: 'rgb(var(--brand-700, 190 24 93) / <alpha-value>)',
+                800: 'rgb(var(--brand-800, 157 23 77) / <alpha-value>)',
+                900: 'rgb(var(--brand-900, 131 24 67) / <alpha-value>)',
+                950: 'rgb(var(--brand-950, 80 7 36) / <alpha-value>)',
+              }
+            }
+          }
+        }
+      };
+    </script>
+    <script type="importmap">
+{
+  "imports": {
+    "react/": "https://esm.sh/react@^19.1.1/",
+    "react": "https://esm.sh/react@^19.1.1",
+    "react-dom/": "https://esm.sh/react-dom@^19.1.1/",
+    "recharts": "https://esm.sh/recharts@^3.1.2",
+    "html-to-image": "https://esm.sh/html-to-image@1.11.11",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.2/package/xlsx.mjs",
+    "@supabase/supabase-js": "https://esm.sh/@supabase/supabase-js@2"
+  }
+}
+</script>
+<style>
+      [data-brand-light="true"] .bg-pink-600.text-white,
+      [data-brand-light="true"] .bg-pink-500.text-white,
+      [data-brand-light="true"] .bg-pink-700.text-white {
+        color: #111827 !important;
+      }
+      @media print {
+        body {
+            margin: 0;
+            padding: 0;
+        }
+        #sidebar, #header, .no-print {
+            display: none !important;
+        }
+        main {
+            padding: 0 !important;
+            overflow: visible !important;
+            height: auto !important;
+            max-height: none !important;
+        }
+        .bg-white.p-6.rounded-xl.shadow-md {
+            box-shadow: none !important;
+            border: none !important;
+            padding: 0 !important;
+        }
+        @page {
+            size: A4;
+            margin: 20mm;
+        }
+      }
+    </style>
+<link rel="stylesheet" href="/index.css">
+</head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/index.tsx"></script>
+  </body>
+</html>

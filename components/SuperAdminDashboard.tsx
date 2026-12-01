@@ -1,0 +1,2355 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  type AdminAuditLogItem,
+  type BillingAccountsConfig,
+  type BillingBankAccount,
+  type BillingEnforcementConfig,
+  type PaymentTransactionItem,
+  type PlatformBranding,
+  type SubscriptionInvoiceItem,
+  type SubscriptionPlanItem,
+  type SubscriptionShadowLogItem,
+  type SuperAdminStats,
+  type SuperAdminTenantItem,
+  type TenantInfo,
+} from '../types';
+import {
+  ShieldCheckIcon,
+  MagnifyingGlassIcon,
+  PencilIcon,
+  ArrowPathIcon,
+  CheckCircleIcon,
+  ExclamationTriangleIcon,
+  UsersIcon,
+  PhotoIcon,
+  SparklesIcon,
+  CreditCardIcon,
+  PlusCircleIcon,
+  TrashIcon,
+} from './Icons';
+import { isSafeImageUrl } from './storeBrandingUtils';
+
+interface SuperAdminDashboardProps {
+  getAccessToken: () => Promise<string | null>;
+  currentTenantId?: string | null;
+  platformBranding: PlatformBranding;
+  onPlatformBrandingUpdated: (branding: PlatformBranding) => void;
+  onCurrentTenantUpdated?: (tenant: TenantInfo) => void;
+}
+
+type SuperAdminTab = 'tenants' | 'billing' | 'plans' | 'shadow' | 'audit' | 'branding';
+
+const PLAN_LABELS: Record<string, { label: string; tone: string }> = {
+  trial: { label: 'Trial', tone: 'text-sky-700' },
+  basic: { label: 'Basic', tone: 'text-gray-800' },
+  pro: { label: 'Pro', tone: 'text-purple-700' },
+  enterprise: { label: 'Enterprise', tone: 'text-indigo-700' },
+};
+
+const STATUS_LABELS: Record<string, { label: string; tone: string }> = {
+  active: { label: 'Aktif', tone: 'text-emerald-700' },
+  trial: { label: 'Uji Coba', tone: 'text-blue-700' },
+  past_due: { label: 'Menunggu Bayar', tone: 'text-amber-700' },
+  suspended: { label: 'Ditangguhkan', tone: 'text-red-700' },
+};
+
+const INVOICE_STATUS_LABELS: Record<string, { label: string; tone: string }> = {
+  pending: { label: 'Pending', tone: 'text-amber-700' },
+  waiting_verification: { label: 'Menunggu Verifikasi', tone: 'text-blue-700 font-bold' },
+  paid: { label: 'Lunas', tone: 'text-emerald-700' },
+  rejected: { label: 'Ditolak', tone: 'text-red-700' },
+  expired: { label: 'Kedaluwarsa', tone: 'text-gray-500' },
+  cancelled: { label: 'Dibatalkan', tone: 'text-gray-500' },
+};
+
+const formatIdr = (amount: number): string =>
+  new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    minimumFractionDigits: 0,
+  }).format(Math.round(amount || 0));
+
+const formatDateId = (iso?: string | null): string => {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '-';
+  return d.toLocaleDateString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+};
+
+const formatDateTimeId = (iso?: string | null): string => {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '-';
+  return d.toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+};
+
+const toDateInputValue = (iso?: string | null): string => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toISOString().slice(0, 10);
+};
+
+const addDaysToDateString = (baseIso: string | null | undefined, days: number): string => {
+  const nowMs = Date.now();
+  const baseMs = baseIso ? new Date(baseIso).getTime() : 0;
+  const startMs = Number.isFinite(baseMs) && baseMs > nowMs ? baseMs : nowMs;
+  const target = new Date(startMs + days * 24 * 60 * 60 * 1000);
+  return target.toISOString().slice(0, 10);
+};
+
+const compressImageFile = async (file: File, maxDim = 256): Promise<string> => {
+  if (file.type === 'image/svg+xml') {
+    if (file.size > 200 * 1024) {
+      throw new Error('File SVG maksimal 200 KB.');
+    }
+    const svgText = await file.text();
+    if (/<script\b|\son[a-z]+\s*=|javascript:/i.test(svgText)) {
+      throw new Error('File SVG mengandung skrip yang tidak diperbolehkan.');
+    }
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgText)}`;
+  }
+
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Gagal membaca file gambar.'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Format gambar tidak valid atau rusak.'));
+    image.src = dataUrl;
+  });
+
+  const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+  const width = Math.max(1, Math.round(img.width * scale));
+  const height = Math.max(1, Math.round(img.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Browser tidak mendukung pemrosesan gambar.');
+  ctx.drawImage(img, 0, 0, width, height);
+  return canvas.toDataURL('image/png');
+};
+
+const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
+  getAccessToken,
+  currentTenantId,
+  platformBranding,
+  onPlatformBrandingUpdated,
+  onCurrentTenantUpdated,
+}) => {
+  const [activeTab, setActiveTab] = useState<SuperAdminTab>('tenants');
+  const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [callerEmail, setCallerEmail] = useState<string>('');
+  const [stats, setStats] = useState<SuperAdminStats>({
+    totalTenants: 0,
+    activeTenants: 0,
+    trialTenants: 0,
+    pastDueTenants: 0,
+    suspendedTenants: 0,
+    totalUsers: 0,
+    totalOrders: 0,
+  });
+  const [tenants, setTenants] = useState<SuperAdminTenantItem[]>([]);
+  const [errorMsg, setErrorMsg] = useState<string>('');
+  const [successMsg, setSuccessMsg] = useState<string>('');
+  const [busyTenantId, setBusyTenantId] = useState<string | null>(null);
+
+  // Stage 3 Billing State
+  const [plans, setPlans] = useState<SubscriptionPlanItem[]>([]);
+  const [billingAccounts, setBillingAccounts] = useState<BillingAccountsConfig>({
+    accounts: [],
+    qrisImageUrl: '',
+    instructions: '',
+  });
+  const [enforcement, setEnforcement] = useState<BillingEnforcementConfig>({
+    mode: 'shadow',
+    trialDays: 1,
+    gracePeriodDays: 1,
+    activeProvider: 'manual_transfer',
+  });
+  const [invoices, setInvoices] = useState<SubscriptionInvoiceItem[]>([]);
+  const [transactions, setTransactions] = useState<PaymentTransactionItem[]>([]);
+  const [shadowLogs, setShadowLogs] = useState<SubscriptionShadowLogItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditLogItem[]>([]);
+  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
+  const [busyInvoiceId, setBusyInvoiceId] = useState<string | null>(null);
+  const [rejectModalInvoice, setRejectModalInvoice] = useState<SubscriptionInvoiceItem | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [isSavingBillingConfig, setIsSavingBillingConfig] = useState(false);
+  const [editingPlanCode, setEditingPlanCode] = useState<string | null>(null);
+  const [planDrafts, setPlanDrafts] = useState<Record<string, SubscriptionPlanItem>>({});
+  const [isRunningShadow, setIsRunningShadow] = useState(false);
+  const [copiedAccountId, setCopiedAccountId] = useState<string | null>(null);
+
+  // Tenant Filters
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [planFilter, setPlanFilter] = useState<string>('all');
+
+  // Edit Tenant Modal
+  const [editingTenant, setEditingTenant] = useState<SuperAdminTenantItem | null>(null);
+  const [editForm, setEditForm] = useState({
+    name: '',
+    plan: 'trial',
+    status: 'trial',
+    maxUsers: '4',
+    maxBranches: '1',
+    trialEndsAt: '',
+    currentPeriodEnd: '',
+    reason: '',
+  });
+  const [isSavingTenant, setIsSavingTenant] = useState(false);
+
+  // Create Tenant / Akun Trial Modal
+  const [showCreateTenantModal, setShowCreateTenantModal] = useState(false);
+  const [createTenantForm, setCreateTenantForm] = useState({
+    storeName: '',
+    ownerName: '',
+    ownerEmail: '',
+    ownerPassword: '',
+    plan: 'trial',
+    status: 'trial',
+    durationDays: '1',
+    reason: 'Akun demo / trial dibuat pasca-permintaan WhatsApp',
+  });
+  const [isCreatingTenant, setIsCreatingTenant] = useState(false);
+  const [createdCredentialBanner, setCreatedCredentialBanner] = useState<{
+    storeName: string;
+    ownerName: string;
+    email: string;
+    password: string;
+    plan: string;
+    durationDays: number;
+  } | null>(null);
+  const [copiedCreds, setCopiedCreds] = useState(false);
+
+  // Platform Branding Form
+  const [brandingForm, setBrandingForm] = useState<PlatformBranding>({
+    platformName: platformBranding.platformName || 'PrintSaaS',
+    platformSlogan: platformBranding.platformSlogan || '',
+    platformLogoUrl: platformBranding.platformLogoUrl || '',
+    supportContact: platformBranding.supportContact || '',
+  });
+  const [isSavingBranding, setIsSavingBranding] = useState(false);
+
+  useEffect(() => {
+    setBrandingForm({
+      platformName: platformBranding.platformName || 'PrintSaaS',
+      platformSlogan: platformBranding.platformSlogan || '',
+      platformLogoUrl: platformBranding.platformLogoUrl || '',
+      supportContact: platformBranding.supportContact || '',
+    });
+  }, [platformBranding]);
+
+  const loadAllSuperAdminData = useCallback(
+    async (silent = false) => {
+      if (silent) {
+        setIsRefreshing(true);
+      } else {
+        setIsLoading(true);
+      }
+      setErrorMsg('');
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        }
+
+        const [overviewRes, billingRes] = await Promise.all([
+          fetch('/api/super-admin/overview', {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+          fetch('/api/super-admin/billing', {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+        ]);
+
+        const overviewJson = await overviewRes.json().catch(() => ({}));
+        if (!overviewRes.ok) {
+          throw new Error(overviewJson?.error || `Gagal memuat panel Super Admin (HTTP ${overviewRes.status}).`);
+        }
+
+        setCallerEmail(overviewJson.callerEmail || '');
+        if (overviewJson.stats) setStats(overviewJson.stats);
+        if (Array.isArray(overviewJson.tenants)) setTenants(overviewJson.tenants);
+        if (overviewJson.platformBranding) {
+          setBrandingForm({
+            platformName: overviewJson.platformBranding.platformName || 'PrintSaaS',
+            platformSlogan: overviewJson.platformBranding.platformSlogan || '',
+            platformLogoUrl: overviewJson.platformBranding.platformLogoUrl || '',
+            supportContact: overviewJson.platformBranding.supportContact || '',
+          });
+        }
+
+        const billingJson = await billingRes.json().catch(() => ({}));
+        if (billingRes.ok) {
+          if (Array.isArray(billingJson.plans)) {
+            setPlans(billingJson.plans);
+            const drafts: Record<string, SubscriptionPlanItem> = {};
+            for (const p of billingJson.plans as SubscriptionPlanItem[]) {
+              drafts[p.code] = { ...p };
+            }
+            setPlanDrafts(drafts);
+          }
+          if (billingJson.billingAccounts) setBillingAccounts(billingJson.billingAccounts);
+          if (billingJson.enforcement) setEnforcement(billingJson.enforcement);
+          if (Array.isArray(billingJson.invoices)) setInvoices(billingJson.invoices);
+          if (Array.isArray(billingJson.transactions)) setTransactions(billingJson.transactions);
+          if (Array.isArray(billingJson.shadowLogs)) setShadowLogs(billingJson.shadowLogs);
+          if (Array.isArray(billingJson.auditLogs)) setAuditLogs(billingJson.auditLogs);
+        }
+      } catch (err: unknown) {
+        setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat data Super Admin.');
+      } finally {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
+    },
+    [getAccessToken]
+  );
+
+  useEffect(() => {
+    void loadAllSuperAdminData(false);
+  }, [loadAllSuperAdminData]);
+
+  const filteredTenants = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return tenants.filter((t) => {
+      if (statusFilter !== 'all' && (t.status || '').toLowerCase() !== statusFilter) return false;
+      if (planFilter !== 'all' && (t.plan || '').toLowerCase() !== planFilter) return false;
+      if (!q) return true;
+      return (
+        (t.name || '').toLowerCase().includes(q) ||
+        (t.ownerEmail || '').toLowerCase().includes(q) ||
+        (t.ownerName || '').toLowerCase().includes(q) ||
+        (t.id || '').toLowerCase().includes(q)
+      );
+    });
+  }, [tenants, searchQuery, statusFilter, planFilter]);
+
+  const filteredInvoices = useMemo(() => {
+    if (invoiceStatusFilter === 'all') return invoices;
+    return invoices.filter((inv) => inv.status === invoiceStatusFilter);
+  }, [invoices, invoiceStatusFilter]);
+
+  const waitingVerificationCount = useMemo(
+    () => invoices.filter((inv) => inv.status === 'waiting_verification').length,
+    [invoices]
+  );
+
+  const patchTenant = async (
+    tenantId: string,
+    payload: {
+      name?: string;
+      plan?: string;
+      status?: string;
+      maxUsers?: number;
+      maxBranches?: number;
+      trialEndsAt?: string | null;
+      currentPeriodEnd?: string | null;
+      reason?: string;
+    },
+    feedbackLabel: string
+  ) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setBusyTenantId(tenantId);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch(`/api/super-admin/tenants/${encodeURIComponent(tenantId)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal memperbarui tenant (HTTP ${res.status}).`);
+      }
+
+      const updated: TenantInfo = json.tenant;
+      if (updated && currentTenantId && updated.id === currentTenantId) {
+        onCurrentTenantUpdated?.(updated);
+      }
+      setSuccessMsg(feedbackLabel);
+      await loadAllSuperAdminData(true);
+      return true;
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal memperbarui tenant.');
+      return false;
+    } finally {
+      setBusyTenantId(null);
+    }
+  };
+
+  const handleExtendTrial1Day = async (tenant: SuperAdminTenantItem) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setBusyTenantId(tenant.id);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+      const res = await fetch(`/api/super-admin/tenants/${encodeURIComponent(tenant.id)}/extend-trial`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ days: 1, reason: 'Perpanjang trial +1 hari untuk pengujian oleh Developer' }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error || 'Gagal memperpanjang trial.');
+
+      setSuccessMsg(`Trial "${tenant.name}" diperpanjang +1 hari hingga ${formatDateTimeId(json.trialEndsAt)}.`);
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal memperpanjang trial.');
+    } finally {
+      setBusyTenantId(null);
+    }
+  };
+
+  const openEditModal = (tenant: SuperAdminTenantItem) => {
+    setEditingTenant(tenant);
+    setEditForm({
+      name: tenant.name || '',
+      plan: (tenant.plan || 'trial').toLowerCase(),
+      status: (tenant.status || 'trial').toLowerCase(),
+      maxUsers: String(tenant.maxUsers ?? 4),
+      maxBranches: String(tenant.maxBranches ?? 1),
+      trialEndsAt: toDateInputValue(tenant.trialEndsAt),
+      currentPeriodEnd: toDateInputValue(tenant.currentPeriodEnd),
+      reason: '',
+    });
+  };
+
+  const handleSaveEditModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTenant) return;
+    const maxUsersNum = Number(editForm.maxUsers);
+    const maxBranchesNum = Number(editForm.maxBranches);
+    if (!Number.isInteger(maxUsersNum) || maxUsersNum < 1) {
+      setErrorMsg('Kuota anggota tim harus minimal 1.');
+      return;
+    }
+    if (!Number.isInteger(maxBranchesNum) || maxBranchesNum < 1) {
+      setErrorMsg('Kuota cabang harus minimal 1.');
+      return;
+    }
+    setIsSavingTenant(true);
+    const ok = await patchTenant(
+      editingTenant.id,
+      {
+        name: editForm.name.trim(),
+        plan: editForm.plan,
+        status: editForm.status,
+        maxUsers: maxUsersNum,
+        maxBranches: maxBranchesNum,
+        trialEndsAt: editForm.trialEndsAt || null,
+        currentPeriodEnd: editForm.currentPeriodEnd || null,
+        ...(editForm.reason.trim() ? { reason: editForm.reason.trim() } : {}),
+      },
+      `Pengaturan toko "${editForm.name.trim()}" berhasil diperbarui.`
+    );
+    setIsSavingTenant(false);
+    if (ok) setEditingTenant(null);
+  };
+
+  const handleCreateTenantSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+
+    const storeName = createTenantForm.storeName.trim();
+    const ownerName = createTenantForm.ownerName.trim();
+    const ownerEmail = createTenantForm.ownerEmail.trim().toLowerCase();
+    const ownerPassword = createTenantForm.ownerPassword;
+    const durationDays = Number(createTenantForm.durationDays) || 1;
+
+    if (storeName.length < 2 || ownerName.length < 2) {
+      setErrorMsg('Nama toko dan nama pemilik wajib diisi.');
+      return;
+    }
+    if (!ownerEmail || !ownerEmail.includes('@')) {
+      setErrorMsg('Format email pemilik tidak valid.');
+      return;
+    }
+    if (ownerPassword.length < 6) {
+      setErrorMsg('Password awal minimal 6 karakter.');
+      return;
+    }
+
+    setIsCreatingTenant(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch('/api/super-admin/tenants/create', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          storeName,
+          ownerName,
+          ownerEmail,
+          ownerPassword,
+          plan: createTenantForm.plan,
+          status: createTenantForm.status,
+          durationDays,
+          reason: createTenantForm.reason.trim() || undefined,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal membuat tenant baru (HTTP ${res.status}).`);
+      }
+
+      setCreatedCredentialBanner({
+        storeName,
+        ownerName,
+        email: ownerEmail,
+        password: ownerPassword,
+        plan: createTenantForm.plan,
+        durationDays,
+      });
+      setCopiedCreds(false);
+      setShowCreateTenantModal(false);
+      setCreateTenantForm({
+        storeName: '',
+        ownerName: '',
+        ownerEmail: '',
+        ownerPassword: '',
+        plan: 'trial',
+        status: 'trial',
+        durationDays: '1',
+        reason: 'Akun demo / trial dibuat pasca-permintaan WhatsApp',
+      });
+      setSuccessMsg(`Tenant "${storeName}" dan akun Owner (${ownerEmail}) berhasil dibuat.`);
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal membuat tenant baru.');
+    } finally {
+      setIsCreatingTenant(false);
+    }
+  };
+
+  const handleQuickExtend30Days = async (tenant: SuperAdminTenantItem) => {
+    const nextExpiry = addDaysToDateString(tenant.currentPeriodEnd || tenant.trialEndsAt, 30);
+    await patchTenant(
+      tenant.id,
+      {
+        status: 'active',
+        plan: tenant.plan === 'trial' ? 'basic' : tenant.plan,
+        currentPeriodEnd: nextExpiry,
+        reason: 'Perpanjangan cepat +30 hari dari panel Super Admin',
+      },
+      `Masa aktif "${tenant.name}" diperpanjang +30 hari hingga ${formatDateId(nextExpiry)}.`
+    );
+  };
+
+  const handleToggleSuspend = async (tenant: SuperAdminTenantItem) => {
+    const isCurrentlySuspended = tenant.status === 'suspended';
+    const nextStatus = isCurrentlySuspended ? 'active' : 'suspended';
+    await patchTenant(
+      tenant.id,
+      {
+        status: nextStatus,
+        reason: isCurrentlySuspended ? 'Aktivasi manual oleh Super Admin' : 'Penangguhan manual oleh Super Admin',
+      },
+      isCurrentlySuspended
+        ? `Toko "${tenant.name}" telah diaktifkan kembali.`
+        : `Toko "${tenant.name}" telah ditangguhkan sementara.`
+    );
+  };
+
+  // --- Invoice Approval / Rejection ---
+  const handleApproveInvoice = async (invoice: SubscriptionInvoiceItem) => {
+    if (
+      !window.confirm(
+        `Setujui pembayaran ${invoice.invoiceNumber} (${formatIdr(invoice.amount)}) dan aktifkan paket ${invoice.planCode.toUpperCase()} untuk "${invoice.tenantName || invoice.tenantId}"?`
+      )
+    ) {
+      return;
+    }
+    setErrorMsg('');
+    setSuccessMsg('');
+    setBusyInvoiceId(invoice.id);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+      const res = await fetch(`/api/super-admin/invoices/${encodeURIComponent(invoice.id)}/approve`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ reason: 'Pembayaran terverifikasi oleh Super Admin' }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error || `Gagal menyetujui pembayaran.`);
+
+      setSuccessMsg(
+        json?.result?.idempotent
+          ? `Tagihan ${invoice.invoiceNumber} sudah lunas sebelumnya (idempoten — masa aktif tidak digandakan).`
+          : `Pembayaran ${invoice.invoiceNumber} disetujui! Paket ${invoice.planCode.toUpperCase()} kini aktif.`
+      );
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyetujui tagihan.');
+    } finally {
+      setBusyInvoiceId(null);
+    }
+  };
+
+  const handleConfirmRejectInvoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectModalInvoice) return;
+    if (!rejectReason.trim()) {
+      setErrorMsg('Alasan penolakan wajib diisi.');
+      return;
+    }
+    setErrorMsg('');
+    setSuccessMsg('');
+    setBusyInvoiceId(rejectModalInvoice.id);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+      const res = await fetch(`/api/super-admin/invoices/${encodeURIComponent(rejectModalInvoice.id)}/reject`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ reason: rejectReason.trim() }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error || `Gagal menolak tagihan.`);
+
+      setSuccessMsg(`Bukti pembayaran ${rejectModalInvoice.invoiceNumber} ditolak.`);
+      setRejectModalInvoice(null);
+      setRejectReason('');
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menolak tagihan.');
+    } finally {
+      setBusyInvoiceId(null);
+    }
+  };
+
+  // --- Plans & Platform Bank Accounts ---
+  const handleSavePlan = async (code: string) => {
+    const draft = planDrafts[code];
+    if (!draft) return;
+    setErrorMsg('');
+    setSuccessMsg('');
+    setEditingPlanCode(code);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+      const res = await fetch(`/api/super-admin/plans/${encodeURIComponent(code)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          name: draft.name,
+          description: draft.description,
+          priceMonthly: Number(draft.priceMonthly),
+          maxBranches: Number(draft.maxBranches),
+          maxUsersPerBranch: Number(draft.maxUsersPerBranch),
+          enforceOnePerRole: Boolean(draft.enforceOnePerRole),
+          isActive: Boolean(draft.isActive),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error || `Gagal memperbarui paket.`);
+
+      setSuccessMsg(`Konfigurasi paket ${draft.name} berhasil disimpan.`);
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal memperbarui paket.');
+    } finally {
+      setEditingPlanCode(null);
+    }
+  };
+
+  const handleAddBankAccountRow = () => {
+    const newAcc: BillingBankAccount = {
+      id: `bank-${Date.now()}`,
+      bankName: '',
+      accountNumber: '',
+      accountHolder: '',
+      notes: '',
+      isActive: true,
+    };
+    setBillingAccounts((prev) => ({
+      ...prev,
+      accounts: [...(prev.accounts || []), newAcc],
+    }));
+  };
+
+  const handleRemoveBankAccountRow = (id: string) => {
+    setBillingAccounts((prev) => ({
+      ...prev,
+      accounts: prev.accounts.filter((a) => a.id !== id),
+    }));
+  };
+
+  const handleQrisFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const encoded = await compressImageFile(file, 640);
+      setBillingAccounts((prev) => ({ ...prev, qrisImageUrl: encoded }));
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal memproses gambar QRIS.');
+    }
+  };
+
+  const handleSaveBillingAccounts = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+    setIsSavingBillingConfig(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch('/api/super-admin/billing-accounts', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(billingAccounts),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error || `Gagal menyimpan rekening tujuan SaaS.`);
+
+      if (json.billingAccounts) setBillingAccounts(json.billingAccounts);
+      setSuccessMsg('Rekening transfer bank & QRIS platform berhasil disimpan.');
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan rekening SaaS.');
+    } finally {
+      setIsSavingBillingConfig(false);
+    }
+  };
+
+  const handleEvaluateShadow = async () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setIsRunningShadow(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+      const res = await fetch('/api/super-admin/lifecycle/evaluate-shadow', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json?.error || `Gagal menjalankan evaluasi shadow.`);
+
+      setSuccessMsg(
+        `Evaluasi Shadow Mode selesai: ${json.newlyLogged ?? 0} kandidat perubahan status baru dicatat (status tenant tetap aman tidak diubah).`
+      );
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menjalankan evaluasi shadow.');
+    } finally {
+      setIsRunningShadow(false);
+    }
+  };
+
+  const handleBrandingFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg('');
+    try {
+      const encoded = await compressImageFile(file, 256);
+      setBrandingForm((prev) => ({ ...prev, platformLogoUrl: encoded }));
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal memproses logo platform.');
+    }
+  };
+
+  const handleSaveBranding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+
+    const name = brandingForm.platformName.trim();
+    if (!name) {
+      setErrorMsg('Nama platform SaaS wajib diisi.');
+      return;
+    }
+    if (brandingForm.platformLogoUrl && !isSafeImageUrl(brandingForm.platformLogoUrl)) {
+      setErrorMsg('URL logo platform tidak valid. Gunakan HTTPS, path /, atau upload gambar.');
+      return;
+    }
+
+    setIsSavingBranding(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch('/api/super-admin/branding', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          platformName: name,
+          platformSlogan: brandingForm.platformSlogan.trim(),
+          platformLogoUrl: (brandingForm.platformLogoUrl || '').trim(),
+          supportContact: (brandingForm.supportContact || '').trim(),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal menyimpan brand platform (HTTP ${res.status}).`);
+      }
+      if (json.platformBranding) {
+        onPlatformBrandingUpdated(json.platformBranding);
+      }
+      setSuccessMsg('Brand platform SaaS berhasil diperbarui secara global.');
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan brand platform.');
+    } finally {
+      setIsSavingBranding(false);
+    }
+  };
+
+  const previewLogoUrl =
+    brandingForm.platformLogoUrl && isSafeImageUrl(brandingForm.platformLogoUrl)
+      ? brandingForm.platformLogoUrl
+      : '/logo-full.svg';
+
+  const tabClass = (key: SuperAdminTab) =>
+    `px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 ${
+      activeTab === key ? 'border-pink-600 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700'
+    }`;
+
+  return (
+    <div className="space-y-6">
+      {/* Header Banner */}
+      <div className="bg-white rounded-xl border border-gray-200 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div className="flex items-start gap-4">
+          <div className="w-12 h-12 rounded-xl bg-pink-600 text-white flex items-center justify-center flex-shrink-0">
+            <ShieldCheckIcon className="h-7 w-7" />
+          </div>
+          <div>
+            <h2 className="text-xl font-bold text-gray-900">Developer / Super Admin SaaS</h2>
+            <p className="text-sm text-gray-600 mt-1">
+              Kelola tenant, verifikasi pembayaran, harga paket, rekening SaaS, dan audit log platform.
+              {callerEmail && (
+                <span className="text-gray-500"> · {callerEmail}</span>
+              )}
+              <span className="text-gray-500"> · Mode: {enforcement.mode.toUpperCase()}</span>
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadAllSuperAdminData(true)}
+          disabled={isLoading || isRefreshing}
+          className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg border border-gray-300 bg-white text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+        >
+          <ArrowPathIcon className={`h-4 w-4 ${isRefreshing ? 'animate-spin' : ''}`} />
+          Muat Ulang
+        </button>
+      </div>
+
+      {/* Feedback Alerts */}
+      {errorMsg && (
+        <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl p-4 flex items-start gap-3 text-sm">
+          <ExclamationTriangleIcon className="h-5 w-5 text-red-600 flex-shrink-0 mt-0.5" />
+          <div className="flex-1">
+            <p className="font-semibold">Perhatian</p>
+            <p className="mt-0.5">{errorMsg}</p>
+          </div>
+        </div>
+      )}
+
+      {successMsg && (
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl p-4 flex items-start gap-3 text-sm">
+          <CheckCircleIcon className="h-5 w-5 text-emerald-600 flex-shrink-0 mt-0.5" />
+          <p className="font-medium flex-1">{successMsg}</p>
+        </div>
+      )}
+
+      {createdCredentialBanner && (
+        <div className="bg-slate-900 text-slate-100 rounded-xl p-4 sm:p-5 border border-slate-700 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                Akses Masuk Siap Dikirim ke WhatsApp Klien
+              </p>
+              <p className="text-sm font-semibold mt-0.5">
+                {createdCredentialBanner.storeName} ({createdCredentialBanner.ownerName}) — Paket{' '}
+                {createdCredentialBanner.plan.toUpperCase()} ({createdCredentialBanner.durationDays} hari)
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const loginUrl =
+                    typeof window !== 'undefined' ? `${window.location.origin}/login` : 'https://app.nalamedia.com/login';
+                  const text = [
+                    `Halo ${createdCredentialBanner.ownerName}, akun ${createdCredentialBanner.storeName} Anda sudah aktif.`,
+                    `Link Login: ${loginUrl}`,
+                    `Email: ${createdCredentialBanner.email}`,
+                    `Password: ${createdCredentialBanner.password}`,
+                    `Masa aktif awal: ${createdCredentialBanner.durationDays} hari.`,
+                  ].join('\n');
+                  void navigator.clipboard?.writeText(text).then(() => setCopiedCreds(true));
+                }}
+                className="px-3 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-semibold"
+              >
+                {copiedCreds ? 'Tersalin!' : 'Salin Pesan Login'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreatedCredentialBanner(null)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+          <div className="bg-slate-950 rounded-lg p-3 text-xs font-mono text-slate-300 space-y-1">
+            <p>
+              Link Login:{' '}
+              {typeof window !== 'undefined' ? `${window.location.origin}/login` : 'https://app.nalamedia.com/login'}
+            </p>
+            <p>Email: {createdCredentialBanner.email}</p>
+            <p>Password: {createdCredentialBanner.password}</p>
+          </div>
+        </div>
+      )}
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+        <div className="bg-white rounded-xl border border-gray-200 p-4">
+          <p className="text-xs font-medium text-gray-500">Total Toko</p>
+          <p className="text-2xl font-bold text-gray-900 mt-1 tabular-nums">{stats.totalTenants}</p>
+        </div>
+        <div className="bg-white rounded-xl border border-gray-200 p-4">
+          <p className="text-xs font-medium text-emerald-700">Paket Aktif</p>
+          <p className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">{stats.activeTenants}</p>
+        </div>
+        <div className="bg-white rounded-xl border border-gray-200 p-4">
+          <p className="text-xs font-medium text-blue-700">Uji Coba (Trial)</p>
+          <p className="text-2xl font-bold text-blue-700 mt-1 tabular-nums">{stats.trialTenants}</p>
+        </div>
+        <div className="bg-white rounded-xl border border-gray-200 p-4">
+          <p className="text-xs font-medium text-amber-700">Verifikasi Pembayaran</p>
+          <p className="text-2xl font-bold text-amber-700 mt-1 tabular-nums">{waitingVerificationCount}</p>
+        </div>
+        <div className="bg-white rounded-xl border border-gray-200 p-4 col-span-2 lg:col-span-1">
+          <p className="text-xs font-medium text-gray-500">Total Akun &amp; Order</p>
+          <p className="text-lg font-bold text-gray-900 mt-1 tabular-nums">
+            {stats.totalUsers} user · {stats.totalOrders} order
+          </p>
+        </div>
+      </div>
+
+      {/* Navigation Tabs */}
+      <div className="border-b border-gray-200 flex gap-2 overflow-x-auto">
+        <button type="button" onClick={() => setActiveTab('tenants')} className={tabClass('tenants')}>
+          <UsersIcon className="h-4 w-4" />
+          Daftar Toko ({tenants.length})
+        </button>
+        <button type="button" onClick={() => setActiveTab('billing')} className={tabClass('billing')}>
+          <CreditCardIcon className="h-4 w-4" />
+          Verifikasi Pembayaran ({waitingVerificationCount})
+        </button>
+        <button type="button" onClick={() => setActiveTab('plans')} className={tabClass('plans')}>
+          Paket &amp; Rekening SaaS
+        </button>
+        <button type="button" onClick={() => setActiveTab('shadow')} className={tabClass('shadow')}>
+          Shadow Mode ({shadowLogs.length})
+        </button>
+        <button type="button" onClick={() => setActiveTab('audit')} className={tabClass('audit')}>
+          Audit Log ({auditLogs.length})
+        </button>
+        <button type="button" onClick={() => setActiveTab('branding')} className={tabClass('branding')}>
+          <SparklesIcon className="h-4 w-4" />
+          Brand Platform
+        </button>
+      </div>
+
+      {/* Tab 1: Daftar Tenant */}
+      {activeTab === 'tenants' && (
+        <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+          <div className="p-4 border-b border-gray-200 flex flex-col md:flex-row gap-3 md:items-center md:justify-between">
+            <div className="relative flex-1 max-w-md">
+              <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cari nama toko, email owner, atau ID..."
+                className="w-full pl-9 pr-3 py-2 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+              />
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                aria-label="Filter status tenant"
+              >
+                <option value="all">Semua Status</option>
+                <option value="active">Aktif</option>
+                <option value="trial">Uji Coba (Trial)</option>
+                <option value="past_due">Menunggu Bayar</option>
+                <option value="suspended">Ditangguhkan</option>
+              </select>
+              <select
+                value={planFilter}
+                onChange={(e) => setPlanFilter(e.target.value)}
+                className="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                aria-label="Filter paket tenant"
+              >
+                <option value="all">Semua Paket</option>
+                <option value="trial">Trial</option>
+                <option value="basic">Basic</option>
+                <option value="pro">Pro</option>
+                <option value="enterprise">Enterprise</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMsg('');
+                  setShowCreateTenantModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold whitespace-nowrap shrink-0"
+              >
+                <PlusCircleIcon className="h-4 w-4" />
+                Buat Tenant / Akun Trial Baru
+              </button>
+            </div>
+          </div>
+
+          {isLoading ? (
+            <div className="p-10 text-center text-sm text-gray-500">Memuat daftar toko SaaS...</div>
+          ) : filteredTenants.length === 0 ? (
+            <div className="p-10 text-center text-sm text-gray-500">
+              Tidak ada toko yang cocok dengan filter pencarian.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-gray-200 text-sm">
+                <thead className="bg-gray-50 text-xs font-semibold text-gray-600 uppercase">
+                  <tr>
+                    <th className="px-4 py-3 text-left">Toko &amp; Owner</th>
+                    <th className="px-4 py-3 text-left">Paket &amp; Status</th>
+                    <th className="px-4 py-3 text-left">Cabang &amp; Tim</th>
+                    <th className="px-4 py-3 text-left">Masa Berlaku</th>
+                    <th className="px-4 py-3 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100 bg-white">
+                  {filteredTenants.map((tenant) => {
+                    const planMeta = PLAN_LABELS[(tenant.plan || '').toLowerCase()] || {
+                      label: tenant.plan || 'Trial',
+                      tone: 'text-gray-700',
+                    };
+                    const statusMeta = STATUS_LABELS[(tenant.status || '').toLowerCase()] || {
+                      label: tenant.status || '-',
+                      tone: 'text-gray-700',
+                    };
+                    const isSelfTenant = Boolean(currentTenantId && tenant.id === currentTenantId);
+                    const isBusy = busyTenantId === tenant.id;
+                    const expiryDate =
+                      tenant.status === 'trial'
+                        ? tenant.trialEndsAt || tenant.currentPeriodEnd
+                        : tenant.currentPeriodEnd || tenant.trialEndsAt;
+
+                    return (
+                      <tr key={tenant.id} className="hover:bg-gray-50">
+                        <td className="px-4 py-3 align-top">
+                          <p className="font-semibold text-gray-900">
+                            {tenant.name}
+                            {isSelfTenant && <span className="ml-2 text-xs text-pink-600 font-semibold">· Workspace Anda</span>}
+                          </p>
+                          <p className="text-xs text-gray-600 mt-0.5">
+                            {tenant.ownerName || 'Owner'}
+                            {tenant.ownerEmail ? ` · ${tenant.ownerEmail}` : ''}
+                          </p>
+                          <p className="text-[11px] text-gray-400 font-mono mt-0.5">
+                            {tenant.id.slice(0, 8)}... · Daftar {formatDateId(tenant.createdAt)}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3 align-top text-xs">
+                          <p className={`font-bold ${planMeta.tone}`}>{planMeta.label}</p>
+                          <p className={`font-semibold mt-0.5 ${statusMeta.tone}`}>{statusMeta.label}</p>
+                        </td>
+                        <td className="px-4 py-3 align-top text-xs text-gray-700 tabular-nums">
+                          <p className="font-semibold">
+                            {tenant.branchCount ?? 1} / {tenant.maxBranches ?? 1} cabang · {tenant.userCount} / {tenant.maxUsers ?? 4} akun
+                          </p>
+                          <p className="text-gray-500 mt-0.5">{tenant.orderCount} order</p>
+                        </td>
+                        <td className="px-4 py-3 align-top text-xs text-gray-700 tabular-nums">
+                          <p className="font-medium">{formatDateId(expiryDate)}</p>
+                          {tenant.status === 'trial' && tenant.trialEndsAt && (
+                            <p className="text-[11px] text-blue-600">Akhir Uji Coba</p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 align-top text-right">
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleExtendTrial1Day(tenant)}
+                              className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap"
+                              title="Perpanjang uji coba +1 hari untuk pengujian"
+                            >
+                              +1 Hari Trial
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleQuickExtend30Days(tenant)}
+                              className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              +30 Hari
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleToggleSuspend(tenant)}
+                              className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 whitespace-nowrap ${
+                                tenant.status === 'suspended'
+                                  ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                  : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                              }`}
+                            >
+                              {tenant.status === 'suspended' ? 'Aktifkan' : 'Suspend'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => openEditModal(tenant)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-gray-100 text-gray-800 border border-gray-200 hover:bg-gray-200 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <PencilIcon className="h-3.5 w-3.5" />
+                              Edit
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 2: Verifikasi Pembayaran & Invoice */}
+      {activeTab === 'billing' && (
+        <div className="space-y-6">
+          {/* Ringkasan Rekening & QRIS Aktif untuk Referensi Developer */}
+          <div className="bg-white rounded-xl border border-gray-200 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-gray-900 text-sm sm:text-base">
+                  Rekening Bank &amp; QRIS Penerimaan Aktif
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Nomor rekening dan gambar QRIS di bawah ini adalah tujuan pembayaran yang ditampilkan ke seluruh member.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('plans')}
+                className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 whitespace-nowrap"
+              >
+                Kelola Rekening &amp; QRIS
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+              <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {(billingAccounts.accounts || []).filter((a) => a.isActive !== false).length === 0 ? (
+                  <div className="sm:col-span-2 p-4 rounded-lg border border-dashed border-amber-300 bg-amber-50 text-xs text-amber-800">
+                    Belum ada rekening bank aktif. Klik &ldquo;Kelola Rekening &amp; QRIS&rdquo; untuk menambahkan rekening penerimaan.
+                  </div>
+                ) : (
+                  (billingAccounts.accounts || [])
+                    .filter((a) => a.isActive !== false)
+                    .map((acc) => (
+                      <div
+                        key={acc.id}
+                        className="border border-gray-200 rounded-lg p-3 bg-gray-50/70 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-gray-500">{acc.bankName}</p>
+                          <p className="font-mono text-sm font-bold text-gray-900 tabular-nums">{acc.accountNumber}</p>
+                          <p className="text-xs text-gray-700 truncate">a/n {acc.accountHolder}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(acc.accountNumber).then(() => {
+                              setCopiedAccountId(acc.id);
+                              setTimeout(() => setCopiedAccountId(null), 1500);
+                            });
+                          }}
+                          className="px-2.5 py-1 rounded border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-100 whitespace-nowrap"
+                        >
+                          {copiedAccountId === acc.id ? 'Tersalin' : 'Salin'}
+                        </button>
+                      </div>
+                    ))
+                )}
+              </div>
+
+              <div className="border border-gray-200 rounded-lg p-3 bg-gray-50/70 text-center">
+                <p className="text-xs font-semibold text-gray-700 mb-2">Gambar QRIS Aktif</p>
+                {billingAccounts.qrisImageUrl && isSafeImageUrl(billingAccounts.qrisImageUrl) ? (
+                  <img
+                    src={billingAccounts.qrisImageUrl}
+                    alt="QRIS Penerimaan SaaS"
+                    referrerPolicy="no-referrer"
+                    className="max-h-40 mx-auto object-contain rounded border border-gray-200 bg-white p-1"
+                  />
+                ) : (
+                  <p className="text-xs text-gray-400 py-6">QRIS belum diatur.</p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+            <div className="p-4 border-b border-gray-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-gray-900">Tagihan &amp; Konfirmasi Pembayaran SaaS</h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Cocokkan bukti pembayaran yang dikirim member ke WhatsApp Developer sebelum menyetujui. Persetujuan bersifat idempoten.
+                </p>
+              </div>
+              <select
+                value={invoiceStatusFilter}
+                onChange={(e) => setInvoiceStatusFilter(e.target.value)}
+                className="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                aria-label="Filter status invoice"
+              >
+                <option value="all">Semua Tagihan ({invoices.length})</option>
+                <option value="waiting_verification">Menunggu Verifikasi ({waitingVerificationCount})</option>
+                <option value="pending">Pending</option>
+                <option value="paid">Lunas</option>
+                <option value="rejected">Ditolak</option>
+              </select>
+            </div>
+
+            {filteredInvoices.length === 0 ? (
+              <div className="p-10 text-center text-sm text-gray-500">
+                Belum ada tagihan langganan yang cocok dengan filter ini.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200 text-xs">
+                  <thead className="bg-gray-50 text-gray-600 uppercase">
+                    <tr>
+                      <th className="px-4 py-3 text-left">Invoice</th>
+                      <th className="px-4 py-3 text-left">Toko &amp; Owner</th>
+                      <th className="px-4 py-3 text-left">Paket</th>
+                      <th className="px-4 py-3 text-right">Nominal</th>
+                      <th className="px-4 py-3 text-left">Konfirmasi &amp; Catatan</th>
+                      <th className="px-4 py-3 text-left">Status</th>
+                      <th className="px-4 py-3 text-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 bg-white">
+                    {filteredInvoices.map((inv) => {
+                      const st = INVOICE_STATUS_LABELS[inv.status] || { label: inv.status, tone: 'text-gray-700' };
+                      const canVerify = ['pending', 'waiting_verification'].includes(inv.status);
+                      const isRowBusy = busyInvoiceId === inv.id;
+                      const meta = (inv.metadata && typeof inv.metadata === 'object' ? inv.metadata : {}) as Record<
+                        string,
+                        unknown
+                      >;
+                      const channelLabel =
+                        inv.paymentChannel === 'qris' || meta.paymentChannel === 'qris'
+                          ? 'Pembayaran QRIS'
+                          : 'Transfer Manual';
+                      const reqName = typeof meta.requesterName === 'string' ? meta.requesterName.trim() : '';
+                      const reqCity = typeof meta.requesterCity === 'string' ? meta.requesterCity.trim() : '';
+                      const reqBiz = typeof meta.businessName === 'string' ? meta.businessName.trim() : '';
+
+                      return (
+                        <tr key={inv.id} className="hover:bg-gray-50">
+                          <td className="px-4 py-3 align-top font-mono font-semibold text-gray-900 whitespace-nowrap">
+                            {inv.invoiceNumber}
+                            <span className="block font-sans font-normal text-[11px] text-gray-500 mt-0.5">
+                              {formatDateTimeId(inv.createdAt)} · {channelLabel}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3 align-top">
+                            <p className="font-semibold text-gray-900">{inv.tenantName || '-'}</p>
+                            <p className="text-gray-500">{inv.ownerEmail || '-'}</p>
+                            {(reqName || reqCity || reqBiz) && (
+                              <p className="text-[11px] text-gray-600 mt-0.5">
+                                Pemohon: {reqName || '-'}
+                                {reqCity ? ` (${reqCity})` : ''}
+                                {reqBiz ? ` · ${reqBiz}` : ''}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 align-top uppercase font-bold text-gray-800 whitespace-nowrap">
+                            {inv.planCode}
+                          </td>
+                          <td className="px-4 py-3 align-top text-right font-bold text-gray-900 tabular-nums whitespace-nowrap">
+                            {formatIdr(inv.amount)}
+                          </td>
+                          <td className="px-4 py-3 align-top max-w-xs">
+                            {inv.paymentProofSignedUrl ? (
+                              <a
+                                href={inv.paymentProofSignedUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-pink-600 hover:underline font-semibold"
+                              >
+                                Buka Bukti Transfer
+                              </a>
+                            ) : inv.status === 'waiting_verification' ? (
+                              <span className="text-blue-700 font-semibold">Konfirmasi dikirim via WhatsApp</span>
+                            ) : (
+                              <span className="text-gray-400">Menunggu bukti via WhatsApp</span>
+                            )}
+                            {inv.paymentNote && <p className="text-gray-600 mt-0.5">{inv.paymentNote}</p>}
+                            {inv.rejectionReason && <p className="text-red-600 mt-0.5">Ditolak: {inv.rejectionReason}</p>}
+                          </td>
+                          <td className="px-4 py-3 align-top whitespace-nowrap">
+                            <span className={st.tone}>{st.label}</span>
+                            {inv.verifiedByEmail && (
+                              <span className="block text-[11px] text-gray-500 mt-0.5">oleh {inv.verifiedByEmail}</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                            {canVerify ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isRowBusy}
+                                  onClick={() => void handleApproveInvoice(inv)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                                >
+                                  Setujui
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isRowBusy}
+                                  onClick={() => {
+                                    setRejectModalInvoice(inv);
+                                    setRejectReason('');
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg border border-red-300 text-red-700 bg-white font-semibold hover:bg-red-50 disabled:opacity-50"
+                                >
+                                  Tolak
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-gray-400">-</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+            <div className="p-4 border-b border-gray-200 flex items-center justify-between">
+              <h4 className="font-bold text-gray-900 text-sm">Log Transaksi Pembayaran ({transactions.length})</h4>
+            </div>
+            {transactions.length === 0 ? (
+              <div className="p-8 text-center text-sm text-gray-500">Belum ada transaksi pembayaran tercatat.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200 text-xs">
+                  <thead className="bg-gray-50 text-gray-600 uppercase">
+                    <tr>
+                      <th className="px-4 py-2.5 text-left">Order ID</th>
+                      <th className="px-4 py-2.5 text-left">Metode</th>
+                      <th className="px-4 py-2.5 text-right">Nominal</th>
+                      <th className="px-4 py-2.5 text-left">Status</th>
+                      <th className="px-4 py-2.5 text-left">Waktu</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {transactions.slice(0, 50).map((tx) => {
+                      const methodLabel =
+                        tx.paymentType === 'qris'
+                          ? 'Pembayaran QRIS'
+                          : tx.provider === 'manual_transfer'
+                            ? 'Transfer Manual'
+                            : tx.provider;
+                      return (
+                        <tr key={tx.id} className="hover:bg-gray-50">
+                          <td className="px-4 py-2.5 font-mono text-gray-900">{tx.externalOrderId}</td>
+                          <td className="px-4 py-2.5 text-gray-700">{methodLabel}</td>
+                          <td className="px-4 py-2.5 text-right font-semibold tabular-nums">{formatIdr(tx.amount)}</td>
+                          <td className="px-4 py-2.5 font-semibold text-gray-800">{tx.status}</td>
+                          <td className="px-4 py-2.5 text-gray-500 tabular-nums">{formatDateTimeId(tx.createdAt)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: Paket & Rekening SaaS */}
+      {activeTab === 'plans' && (
+        <div className="space-y-8">
+          {/* Katalog Paket Dinamis */}
+          <div className="bg-white rounded-xl border border-gray-200 p-6 space-y-4">
+            <div>
+              <h3 className="text-lg font-bold text-gray-900">Konfigurasi Paket &amp; Harga Dinamis</h3>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Perubahan harga bulanan dan kuota langsung berlaku untuk checkout baru. Pembayaran tahunan masih dalam tahap mendatang.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {plans.map((plan) => {
+                const draft = planDrafts[plan.code] || plan;
+                const isSavingThis = editingPlanCode === plan.code;
+                return (
+                  <div key={plan.code} className="border border-gray-200 rounded-xl p-4 space-y-3 bg-gray-50/40">
+                    <div className="flex items-center justify-between border-b border-gray-200 pb-2">
+                      <span className="font-mono text-xs font-bold uppercase text-gray-600">{plan.code}</span>
+                      <label className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-700">
+                        <input
+                          type="checkbox"
+                          checked={draft.isActive}
+                          onChange={(e) =>
+                            setPlanDrafts((p) => ({ ...p, [plan.code]: { ...draft, isActive: e.target.checked } }))
+                          }
+                        />
+                        Aktif
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3 text-xs">
+                      <div>
+                        <label className="block font-semibold text-gray-700 mb-1">Nama Paket</label>
+                        <input
+                          type="text"
+                          value={draft.name}
+                          onChange={(e) =>
+                            setPlanDrafts((p) => ({ ...p, [plan.code]: { ...draft, name: e.target.value } }))
+                          }
+                          className="w-full px-2.5 py-1.5 border border-gray-300 rounded-md bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-gray-700 mb-1">Harga Bulanan (Rp)</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={draft.priceMonthly}
+                          onChange={(e) =>
+                            setPlanDrafts((p) => ({
+                              ...p,
+                              [plan.code]: { ...draft, priceMonthly: Number(e.target.value) },
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 border border-gray-300 rounded-md bg-white tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-gray-700 mb-1">Maks Cabang</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={draft.maxBranches}
+                          onChange={(e) =>
+                            setPlanDrafts((p) => ({
+                              ...p,
+                              [plan.code]: { ...draft, maxBranches: Number(e.target.value) },
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 border border-gray-300 rounded-md bg-white tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-gray-700 mb-1">Maks Akun / Cabang</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={draft.maxUsersPerBranch}
+                          onChange={(e) =>
+                            setPlanDrafts((p) => ({
+                              ...p,
+                              [plan.code]: { ...draft, maxUsersPerBranch: Number(e.target.value) },
+                            }))
+                          }
+                          className="w-full px-2.5 py-1.5 border border-gray-300 rounded-md bg-white tabular-nums"
+                        />
+                      </div>
+                    </div>
+                    <div className="text-xs">
+                      <label className="block font-semibold text-gray-700 mb-1">Deskripsi</label>
+                      <input
+                        type="text"
+                        value={draft.description}
+                        onChange={(e) =>
+                          setPlanDrafts((p) => ({ ...p, [plan.code]: { ...draft, description: e.target.value } }))
+                        }
+                        className="w-full px-2.5 py-1.5 border border-gray-300 rounded-md bg-white"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between pt-2">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-gray-700">
+                        <input
+                          type="checkbox"
+                          checked={draft.enforceOnePerRole}
+                          onChange={(e) =>
+                            setPlanDrafts((p) => ({
+                              ...p,
+                              [plan.code]: { ...draft, enforceOnePerRole: e.target.checked },
+                            }))
+                          }
+                        />
+                        Ketat 1 akun per role
+                      </label>
+                      <button
+                        type="button"
+                        disabled={isSavingThis}
+                        onClick={() => void handleSavePlan(plan.code)}
+                        className="px-3.5 py-1.5 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:opacity-50"
+                      >
+                        {isSavingThis ? 'Menyimpan...' : 'Simpan Paket'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Rekening Bank & QRIS Platform */}
+          <form onSubmit={handleSaveBillingAccounts} className="bg-white rounded-xl border border-gray-200 p-6 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-200 pb-4">
+              <div>
+                <h3 className="text-lg font-bold text-gray-900">Rekening Bank &amp; QRIS Penerimaan SaaS</h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Rekening &amp; gambar QRIS di sini tampil pada halaman Paket &amp; Langganan seluruh member saat memilih Transfer Manual atau Pembayaran QRIS.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleAddBankAccountRow}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-800 hover:bg-gray-50"
+              >
+                <PlusCircleIcon className="h-4 w-4" />
+                Tambah Rekening
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              {billingAccounts.accounts.length === 0 && (
+                <p className="text-xs text-gray-500 p-4 border border-dashed border-gray-300 rounded-lg text-center">
+                  Belum ada rekening bank SaaS. Klik &ldquo;Tambah Rekening&rdquo; di kanan atas.
+                </p>
+              )}
+              {billingAccounts.accounts.map((acc, index) => (
+                <div key={acc.id} className="grid grid-cols-1 sm:grid-cols-12 gap-3 p-3.5 border border-gray-200 rounded-lg bg-gray-50/50 items-end text-xs">
+                  <div className="sm:col-span-3">
+                    <label className="block font-semibold text-gray-700 mb-1">Bank / E-Wallet</label>
+                    <input
+                      type="text"
+                      value={acc.bankName}
+                      onChange={(e) =>
+                        setBillingAccounts((p) => ({
+                          ...p,
+                          accounts: p.accounts.map((item, i) => (i === index ? { ...item, bankName: e.target.value } : item)),
+                        }))
+                      }
+                      placeholder="BCA / Mandiri / BRI"
+                      className="w-full px-2.5 py-1.5 border border-gray-300 rounded-md bg-white"
+                      required
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block font-semibold text-gray-700 mb-1">No. Rekening</label>
+                    <input
+                      type="text"
+                      value={acc.accountNumber}
+                      onChange={(e) =>
+                        setBillingAccounts((p) => ({
+                          ...p,
+                          accounts: p.accounts.map((item, i) =>
+                            i === index ? { ...item, accountNumber: e.target.value } : item
+                          ),
+                        }))
+                      }
+                      placeholder="1234567890"
+                      className="w-full px-2.5 py-1.5 border border-gray-300 rounded-md bg-white font-mono"
+                      required
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block font-semibold text-gray-700 mb-1">Atas Nama</label>
+                    <input
+                      type="text"
+                      value={acc.accountHolder}
+                      onChange={(e) =>
+                        setBillingAccounts((p) => ({
+                          ...p,
+                          accounts: p.accounts.map((item, i) =>
+                            i === index ? { ...item, accountHolder: e.target.value } : item
+                          ),
+                        }))
+                      }
+                      placeholder="PT Platform SaaS"
+                      className="w-full px-2.5 py-1.5 border border-gray-300 rounded-md bg-white"
+                      required
+                    />
+                  </div>
+                  <div className="sm:col-span-2 flex items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 font-medium text-gray-700">
+                      <input
+                        type="checkbox"
+                        checked={acc.isActive !== false}
+                        onChange={(e) =>
+                          setBillingAccounts((p) => ({
+                            ...p,
+                            accounts: p.accounts.map((item, i) =>
+                              i === index ? { ...item, isActive: e.target.checked } : item
+                            ),
+                          }))
+                        }
+                      />
+                      Aktif
+                    </label>
+                  </div>
+                  <div className="sm:col-span-1 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveBankAccountRow(acc.id)}
+                      className="p-1.5 text-gray-500 hover:text-red-600"
+                      title="Hapus rekening"
+                    >
+                      <TrashIcon className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  Gambar QRIS SaaS (URL atau Upload)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={billingAccounts.qrisImageUrl || ''}
+                    onChange={(e) => setBillingAccounts((p) => ({ ...p, qrisImageUrl: e.target.value }))}
+                    placeholder="Opsional: https://... atau upload QRIS"
+                    className="flex-1 px-3 py-2 text-xs border border-gray-300 rounded-lg"
+                  />
+                  <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-gray-300 bg-gray-100 hover:bg-gray-200 text-xs font-semibold cursor-pointer whitespace-nowrap">
+                    <PhotoIcon className="h-4 w-4" />
+                    Upload QRIS
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleQrisFileChange}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Instruksi Pembayaran</label>
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={billingAccounts.instructions}
+                  onChange={(e) => setBillingAccounts((p) => ({ ...p, instructions: e.target.value }))}
+                  className="w-full px-3 py-2 text-xs border border-gray-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            {/* Pratinjau Rekening & Gambar QRIS Aktif */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
+              <div className="border border-gray-200 rounded-lg p-4 bg-gray-50/70 space-y-2.5">
+                <p className="text-xs font-bold uppercase tracking-wide text-gray-600">
+                  Pratinjau Rekening Aktif ({billingAccounts.accounts.filter((a) => a.isActive !== false).length})
+                </p>
+                {billingAccounts.accounts.filter((a) => a.isActive !== false).length === 0 ? (
+                  <p className="text-xs text-gray-400">Belum ada rekening bank aktif.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {billingAccounts.accounts
+                      .filter((a) => a.isActive !== false)
+                      .map((acc) => (
+                        <div key={acc.id} className="bg-white border border-gray-200 rounded-lg p-2.5 text-xs">
+                          <span className="font-semibold text-gray-700">{acc.bankName || 'Bank'}</span>
+                          <span className="mx-1.5 text-gray-300">·</span>
+                          <span className="font-mono font-bold text-gray-900">{acc.accountNumber || '-'}</span>
+                          <span className="block text-gray-600 mt-0.5">a/n {acc.accountHolder || '-'}</span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="border border-gray-200 rounded-lg p-4 bg-gray-50/70 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-bold uppercase tracking-wide text-gray-600">Pratinjau Gambar QRIS</p>
+                  {billingAccounts.qrisImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setBillingAccounts((p) => ({ ...p, qrisImageUrl: '' }))}
+                      className="text-xs font-semibold text-red-600 hover:underline"
+                    >
+                      Hapus QRIS
+                    </button>
+                  )}
+                </div>
+                {billingAccounts.qrisImageUrl && isSafeImageUrl(billingAccounts.qrisImageUrl) ? (
+                  <div className="bg-white border border-gray-200 rounded-lg p-3 text-center">
+                    <img
+                      src={billingAccounts.qrisImageUrl}
+                      alt="Pratinjau QRIS SaaS"
+                      referrerPolicy="no-referrer"
+                      className="max-h-56 mx-auto object-contain rounded"
+                    />
+                  </div>
+                ) : (
+                  <div className="bg-white border border-dashed border-gray-300 rounded-lg p-6 text-center text-xs text-gray-400">
+                    Belum ada gambar QRIS. Unggah gambar QRIS atau masukkan URL di atas.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-2 border-t border-gray-200">
+              <button
+                type="submit"
+                disabled={isSavingBillingConfig}
+                className="px-5 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50"
+              >
+                {isSavingBillingConfig ? 'Menyimpan...' : 'Simpan Rekening & QRIS'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Tab 4: Shadow Mode & Lifecycle */}
+      {activeTab === 'shadow' && (
+        <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+          <div className="p-5 border-b border-gray-200 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h3 className="text-lg font-bold text-gray-900">Evaluasi Shadow Mode &amp; Grace Period</h3>
+              <p className="text-xs text-gray-600 mt-0.5">
+                Mode saat ini: <strong>{enforcement.mode.toUpperCase()}</strong> · Trial {enforcement.trialDays} hari · Grace period {enforcement.gracePeriodDays} hari · Tidak mengubah status atau memblokir tenant otomatis.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isRunningShadow}
+              onClick={() => void handleEvaluateShadow()}
+              className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {isRunningShadow ? 'Mengevaluasi...' : 'Jalankan Evaluasi Shadow'}
+            </button>
+          </div>
+          {shadowLogs.length === 0 ? (
+            <div className="p-10 text-center text-sm text-gray-500">
+              Belum ada catatan kandidat evaluasi shadow. Klik &ldquo;Jalankan Evaluasi Shadow&rdquo; untuk memeriksa tenant yang melewati masa trial atau grace period.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-gray-200 text-xs">
+                <thead className="bg-gray-50 text-gray-600 uppercase">
+                  <tr>
+                    <th className="px-4 py-3 text-left">Toko</th>
+                    <th className="px-4 py-3 text-left">Status Saat Ini</th>
+                    <th className="px-4 py-3 text-left">Kandidat Status</th>
+                    <th className="px-4 py-3 text-left">Alasan</th>
+                    <th className="px-4 py-3 text-left">Waktu Evaluasi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {shadowLogs.map((log) => (
+                    <tr key={log.id} className="hover:bg-gray-50">
+                      <td className="px-4 py-3 font-semibold text-gray-900">{log.tenantName || log.tenantId}</td>
+                      <td className="px-4 py-3 text-gray-700">{log.currentStatus}</td>
+                      <td className="px-4 py-3 font-bold text-amber-700">{log.candidateStatus}</td>
+                      <td className="px-4 py-3 text-gray-600">{log.reason}</td>
+                      <td className="px-4 py-3 text-gray-500 tabular-nums">{formatDateTimeId(log.evaluatedAt)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 5: Audit Log */}
+      {activeTab === 'audit' && (
+        <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+          <div className="p-5 border-b border-gray-200">
+            <h3 className="text-lg font-bold text-gray-900">Audit Log Tindakan Administratif</h3>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Seluruh perubahan paket, approval/penolakan pembayaran, edit tenant, dan update konfigurasi tercatat secara permanen.
+            </p>
+          </div>
+          {auditLogs.length === 0 ? (
+            <div className="p-10 text-center text-sm text-gray-500">Belum ada catatan audit log.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-gray-200 text-xs">
+                <thead className="bg-gray-50 text-gray-600 uppercase">
+                  <tr>
+                    <th className="px-4 py-3 text-left">Waktu</th>
+                    <th className="px-4 py-3 text-left">Super Admin</th>
+                    <th className="px-4 py-3 text-left">Aksi</th>
+                    <th className="px-4 py-3 text-left">Target</th>
+                    <th className="px-4 py-3 text-left">Keterangan</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {auditLogs.map((a) => (
+                    <tr key={a.id} className="hover:bg-gray-50">
+                      <td className="px-4 py-3 text-gray-500 tabular-nums whitespace-nowrap">{formatDateTimeId(a.createdAt)}</td>
+                      <td className="px-4 py-3 text-gray-800">{a.actorEmail}</td>
+                      <td className="px-4 py-3 font-mono font-semibold text-gray-900">{a.action}</td>
+                      <td className="px-4 py-3 font-mono text-gray-600">
+                        {a.targetType}: {a.targetId.slice(0, 14)}
+                      </td>
+                      <td className="px-4 py-3 text-gray-600">{a.reason || '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tab 6: Brand Platform SaaS */}
+      {activeTab === 'branding' && (
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <form
+            onSubmit={handleSaveBranding}
+            className="lg:col-span-2 bg-white rounded-xl border border-gray-200 p-6 space-y-5"
+          >
+            <div>
+              <h3 className="text-lg font-bold text-gray-900">Identitas Global Platform SaaS</h3>
+              <p className="text-xs text-gray-500 mt-1">
+                Perubahan ini langsung tampil di halaman Login, judul tab browser, dan info layanan platform bagi semua tenant.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-1">Nama Platform SaaS *</label>
+                <input
+                  type="text"
+                  maxLength={60}
+                  required
+                  value={brandingForm.platformName}
+                  onChange={(e) => setBrandingForm((p) => ({ ...p, platformName: e.target.value }))}
+                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                />
+              </div>
+
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-1">Kontak Dukungan (Opsional)</label>
+                <input
+                  type="text"
+                  maxLength={100}
+                  value={brandingForm.supportContact || ''}
+                  onChange={(e) => setBrandingForm((p) => ({ ...p, supportContact: e.target.value }))}
+                  placeholder="WhatsApp / Email CS SaaS"
+                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1">Slogan Platform</label>
+              <input
+                type="text"
+                maxLength={120}
+                value={brandingForm.platformSlogan}
+                onChange={(e) => setBrandingForm((p) => ({ ...p, platformSlogan: e.target.value }))}
+                className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-gray-700 mb-1">Logo Platform</label>
+              <div className="flex flex-col sm:flex-row gap-3">
+                <input
+                  type="text"
+                  value={brandingForm.platformLogoUrl || ''}
+                  onChange={(e) => setBrandingForm((p) => ({ ...p, platformLogoUrl: e.target.value }))}
+                  placeholder="Kosongkan untuk logo default, atau isi https://..."
+                  className="flex-1 px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                />
+                <label className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-800 text-sm font-semibold cursor-pointer border border-gray-300">
+                  <PhotoIcon className="h-4 w-4" />
+                  Upload Logo
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                    onChange={handleBrandingFileChange}
+                    className="hidden"
+                  />
+                </label>
+                {brandingForm.platformLogoUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setBrandingForm((p) => ({ ...p, platformLogoUrl: '' }))}
+                    className="px-3 py-2 rounded-lg border border-gray-300 text-xs font-semibold text-gray-600 hover:bg-gray-50"
+                  >
+                    Reset Default
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="pt-2 flex justify-end">
+              <button
+                type="submit"
+                disabled={isSavingBranding}
+                className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {isSavingBranding ? 'Menyimpan...' : 'Simpan Brand Platform'}
+              </button>
+            </div>
+          </form>
+
+          <div className="bg-white rounded-xl border border-gray-200 p-6 flex flex-col justify-between">
+            <div>
+              <p className="text-xs font-bold uppercase tracking-wider text-gray-400">Pratinjau Halaman Login</p>
+              <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-6 text-center space-y-3">
+                <img
+                  src={previewLogoUrl}
+                  alt={brandingForm.platformName || 'Platform Logo'}
+                  className="h-14 w-auto mx-auto object-contain"
+                />
+                <h4 className="text-xl font-extrabold text-gray-900">{brandingForm.platformName || 'PrintSaaS'}</h4>
+                <p className="text-xs text-gray-600">
+                  {brandingForm.platformSlogan || 'Sistem POS & Produksi Percetakan'}
+                </p>
+                {brandingForm.supportContact && (
+                  <p className="text-[11px] text-pink-700 font-medium pt-2 border-t border-gray-200">
+                    Dukungan: {brandingForm.supportContact}
+                  </p>
+                )}
+              </div>
+            </div>
+            <p className="text-[11px] text-gray-500 mt-4">
+              Catatan: Branding tiap toko tetap diatur oleh Owner di Pengaturan &rarr; Toko &amp; Tema Warna.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Tolak Bukti Transfer */}
+      {rejectModalInvoice && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-gray-200 max-w-md w-full p-6 space-y-4">
+            <h3 className="text-lg font-bold text-gray-900">Tolak Bukti Pembayaran</h3>
+            <p className="text-xs text-gray-600">
+              Invoice <strong className="font-mono">{rejectModalInvoice.invoiceNumber}</strong> ({rejectModalInvoice.tenantName}). Berikan alasan jelas agar Owner dapat mengunggah bukti yang valid.
+            </p>
+            <form onSubmit={handleConfirmRejectInvoice} className="space-y-4">
+              <textarea
+                rows={3}
+                required
+                maxLength={500}
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+                placeholder="Contoh: Nominal transfer tidak sesuai atau mutasi belum masuk"
+                className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRejectModalInvoice(null)}
+                  className="px-4 py-2 rounded-lg border border-gray-300 text-sm font-medium text-gray-700"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyInvoiceId === rejectModalInvoice.id}
+                  className="px-4 py-2 rounded-lg bg-red-600 text-white text-sm font-semibold hover:bg-red-700 disabled:opacity-50"
+                >
+                  Tolak Bukti
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Edit Tenant */}
+      {editingTenant && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-gray-200 max-w-lg w-full overflow-hidden">
+            <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
+              <h3 className="text-lg font-bold text-gray-900">Kelola Toko / Paket SaaS</h3>
+              <button
+                type="button"
+                onClick={() => setEditingTenant(null)}
+                className="text-gray-400 hover:text-gray-600 text-xl font-bold"
+                aria-label="Tutup modal"
+              >
+                &times;
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditModal} className="p-6 space-y-4">
+              {currentTenantId && editingTenant.id === currentTenantId && (
+                <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg p-3 text-xs">
+                  Ini adalah workspace yang sedang Anda gunakan. Jika diubah menjadi <strong>Suspended</strong>, menu operasional dikunci namun Billing, Ekspor Data, dan Developer SaaS tetap terbuka.
+                </div>
+              )}
+
+              <div>
+                <label className="block text-sm font-semibold text-gray-700 mb-1">Nama Toko</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={100}
+                  value={editForm.name}
+                  onChange={(e) => setEditForm((p) => ({ ...p, name: e.target.value }))}
+                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Paket</label>
+                  <select
+                    value={editForm.plan}
+                    onChange={(e) => setEditForm((p) => ({ ...p, plan: e.target.value }))}
+                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                  >
+                    <option value="trial">Trial</option>
+                    <option value="basic">Basic</option>
+                    <option value="pro">Pro</option>
+                    <option value="enterprise">Enterprise</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Status</label>
+                  <select
+                    value={editForm.status}
+                    onChange={(e) => setEditForm((p) => ({ ...p, status: e.target.value }))}
+                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                  >
+                    <option value="trial">Trial</option>
+                    <option value="active">Aktif</option>
+                    <option value="past_due">Menunggu Bayar</option>
+                    <option value="suspended">Suspended</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Maks Akun</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    required
+                    value={editForm.maxUsers}
+                    onChange={(e) => setEditForm((p) => ({ ...p, maxUsers: e.target.value }))}
+                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg tabular-nums"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Maks Cabang</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    required
+                    value={editForm.maxBranches}
+                    onChange={(e) => setEditForm((p) => ({ ...p, maxBranches: e.target.value }))}
+                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Akhir Masa Trial</label>
+                  <input
+                    type="date"
+                    value={editForm.trialEndsAt}
+                    onChange={(e) => setEditForm((p) => ({ ...p, trialEndsAt: e.target.value }))}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Akhir Periode Aktif</label>
+                  <input
+                    type="date"
+                    value={editForm.currentPeriodEnd}
+                    onChange={(e) => setEditForm((p) => ({ ...p, currentPeriodEnd: e.target.value }))}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan Audit (Opsional)</label>
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={editForm.reason}
+                  onChange={(e) => setEditForm((p) => ({ ...p, reason: e.target.value }))}
+                  placeholder="Alasan perubahan manual"
+                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                />
+              </div>
+
+              <div className="pt-4 border-t border-gray-200 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingTenant(null)}
+                  className="px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingTenant}
+                  className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50"
+                >
+                  {isSavingTenant ? 'Menyimpan...' : 'Simpan Perubahan'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      {/* Modal Buat Tenant / Akun Trial Baru */}
+      {showCreateTenantModal && (
+        <div
+          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4"
+          onClick={() => setShowCreateTenantModal(false)}
+        >
+          <div
+            className="bg-white rounded-xl shadow-2xl max-w-lg w-full p-6 space-y-5 max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between border-b border-gray-200 pb-3">
+              <div>
+                <h3 className="text-lg font-bold text-gray-900">Buat Tenant / Akun Trial Baru</h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Buat workspace toko + akun Owner sekaligus setelah calon member menghubungi WhatsApp.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCreateTenantModal(false)}
+                className="text-gray-400 hover:text-gray-700 text-xl leading-none"
+                aria-label="Tutup modal buat tenant"
+              >
+                &times;
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateTenantSubmit} className="space-y-4" autoComplete="off">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Nama Usaha / Toko <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={100}
+                    placeholder="Contoh: Maju Jaya Print"
+                    value={createTenantForm.storeName}
+                    onChange={(e) => setCreateTenantForm((p) => ({ ...p, storeName: e.target.value }))}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Nama Pemilik / Admin <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={80}
+                    placeholder="Contoh: Budi"
+                    value={createTenantForm.ownerName}
+                    onChange={(e) => setCreateTenantForm((p) => ({ ...p, ownerName: e.target.value }))}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Email Login Owner <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    placeholder="budi@majujayaprint.com"
+                    value={createTenantForm.ownerEmail}
+                    onChange={(e) => setCreateTenantForm((p) => ({ ...p, ownerEmail: e.target.value }))}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Password Awal <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={6}
+                    maxLength={128}
+                    placeholder="Minimal 6 karakter"
+                    value={createTenantForm.ownerPassword}
+                    onChange={(e) => setCreateTenantForm((p) => ({ ...p, ownerPassword: e.target.value }))}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Paket Awal</label>
+                  <select
+                    value={createTenantForm.plan}
+                    onChange={(e) => {
+                      const nextPlan = e.target.value;
+                      setCreateTenantForm((p) => ({
+                        ...p,
+                        plan: nextPlan,
+                        status: nextPlan === 'trial' ? 'trial' : 'active',
+                        durationDays: nextPlan === 'trial' ? '1' : '30',
+                      }));
+                    }}
+                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                  >
+                    <option value="trial">Trial</option>
+                    <option value="basic">Basic</option>
+                    <option value="pro">Pro</option>
+                    <option value="enterprise">Enterprise</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Status Awal</label>
+                  <select
+                    value={createTenantForm.status}
+                    onChange={(e) => setCreateTenantForm((p) => ({ ...p, status: e.target.value }))}
+                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                  >
+                    <option value="trial">Trial</option>
+                    <option value="active">Aktif</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Durasi (Hari)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    required
+                    value={createTenantForm.durationDays}
+                    onChange={(e) => setCreateTenantForm((p) => ({ ...p, durationDays: e.target.value }))}
+                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan Audit</label>
+                <input
+                  type="text"
+                  maxLength={300}
+                  value={createTenantForm.reason}
+                  onChange={(e) => setCreateTenantForm((p) => ({ ...p, reason: e.target.value }))}
+                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                />
+              </div>
+
+              <div className="pt-4 border-t border-gray-200 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCreateTenantModal(false)}
+                  className="px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isCreatingTenant}
+                  className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50"
+                >
+                  {isCreatingTenant ? 'Membuat Akun...' : 'Buat Tenant & Akun Owner'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default SuperAdminDashboard;

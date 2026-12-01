@@ -1,0 +1,637 @@
+import React, { useMemo, useState } from 'react';
+import {
+  ResponsiveContainer,
+  ComposedChart,
+  Bar,
+  Line,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+} from 'recharts';
+import {
+  computeOwnerExecutiveSummary,
+  formatMonthLongId,
+  formatYmdId,
+  getBusinessCurrentMonth,
+  getBusinessTodayYmd,
+  type ComparisonMode,
+  type DeltaMetric,
+  type OwnerAnalyticsInput,
+  type SummaryPeriodScope,
+} from './ownerAnalyticsUtils';
+import {
+  CalendarDaysIcon,
+  CheckCircleIcon,
+  ExclamationTriangleIcon,
+  ChartBarIcon,
+} from './Icons';
+
+export type OwnerDashboardTabNavigateKey =
+  | 'overview'
+  | 'analytics'
+  | 'summary'
+  | 'closing'
+  | 'assetsDebts'
+  | 'transactions';
+
+interface OwnerDashboardOverviewTabProps {
+  analyticsInput: OwnerAnalyticsInput;
+  selectedMonth: string;
+  onChangeSelectedMonth: (ym: string) => void;
+  accessibleTabKeys: OwnerDashboardTabNavigateKey[];
+  onNavigateTab: (tab: OwnerDashboardTabNavigateKey) => void;
+}
+
+const formatCurrency = (val: number) =>
+  new Intl.NumberFormat('id-ID', {
+    style: 'currency',
+    currency: 'IDR',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  }).format(Math.round(val || 0));
+
+const formatCompactAxis = (val: number) => {
+  const abs = Math.abs(val);
+  if (abs >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(1)}M`;
+  if (abs >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}jt`;
+  if (abs >= 1_000) return `${(val / 1_000).toFixed(0)}rb`;
+  return `${val}`;
+};
+
+const renderDeltaBadge = (delta: DeltaMetric, compLabel: string) => {
+  if (!delta.available) {
+    return (
+      <p className="text-xs text-slate-500 mt-2">
+        {delta.unavailableReason || 'Data pembanding belum tersedia'}
+      </p>
+    );
+  }
+  if (delta.pct === null) {
+    return (
+      <p className="text-xs text-slate-500 mt-2 tabular-nums">
+        {delta.unavailableReason || 'Data pembanding belum tersedia'} · vs {compLabel}
+      </p>
+    );
+  }
+  const isPositive = (delta.diff || 0) >= 0;
+  const sign = isPositive ? '+' : '';
+  return (
+    <p
+      className={`text-xs font-semibold mt-2 tabular-nums ${
+        isPositive ? 'text-emerald-700' : 'text-rose-700'
+      }`}
+    >
+      {sign}
+      {delta.pct.toFixed(1)}% ({sign}
+      {formatCurrency(delta.diff || 0)})
+      <span className="font-normal text-slate-500 ml-1">vs {compLabel}</span>
+    </p>
+  );
+};
+
+const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
+  analyticsInput,
+  selectedMonth,
+  onChangeSelectedMonth,
+  accessibleTabKeys,
+  onNavigateTab,
+}) => {
+  const todayYmd = useMemo(() => getBusinessTodayYmd(analyticsInput.now), [analyticsInput.now]);
+  const defaultMonth = useMemo(() => getBusinessCurrentMonth(analyticsInput.now), [analyticsInput.now]);
+
+  const [scope, setScope] = useState<SummaryPeriodScope>('selected_month');
+  const [selectedYear, setSelectedYear] = useState<string>(() => todayYmd.slice(0, 4));
+  const [customStartDate, setCustomStartDate] = useState<string>(() => `${todayYmd.slice(0, 7)}-01`);
+  const [customEndDate, setCustomEndDate] = useState<string>(todayYmd);
+  const [compareMode, setCompareMode] = useState<ComparisonMode>('mom');
+
+  const availableYears = useMemo(() => {
+    const yrs = new Set<string>([todayYmd.slice(0, 4)]);
+    analyticsInput.allOrders.forEach(o => {
+      if (o.orderDate && /^\d{4}/.test(o.orderDate)) yrs.add(o.orderDate.slice(0, 4));
+    });
+    analyticsInput.legacyMonthlyIncomes.forEach(l => {
+      if (l.month_date && /^\d{4}/.test(l.month_date)) yrs.add(l.month_date.slice(0, 4));
+    });
+    return Array.from(yrs).sort((a, b) => b.localeCompare(a));
+  }, [analyticsInput.allOrders, analyticsInput.legacyMonthlyIncomes, todayYmd]);
+
+  const summary = useMemo(
+    () =>
+      computeOwnerExecutiveSummary(analyticsInput, {
+        scope,
+        selectedMonth: selectedMonth || defaultMonth,
+        selectedYear,
+        customStartDate,
+        customEndDate,
+        compareMode:
+          scope === 'selected_year' && compareMode === 'mom'
+            ? 'yoy'
+            : scope === 'custom_range' && compareMode === 'mom'
+            ? 'prev_period'
+            : compareMode,
+      }),
+    [analyticsInput, scope, selectedMonth, defaultMonth, selectedYear, customStartDate, customEndDate, compareMode]
+  );
+
+  const canGoAnalytics = accessibleTabKeys.includes('analytics');
+  const canGoClosing = accessibleTabKeys.includes('closing');
+
+  return (
+    <div className="space-y-6">
+      {/* Filter Periode & Pembanding */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h3 className="text-base font-bold text-slate-900">
+              Ringkasan Kondisi Bisnis
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Periode aktif: <strong className="text-slate-700">{summary.period.label}</strong>
+              {summary.period.comparisonRange.available && (
+                <> · Pembanding: {summary.period.comparisonRange.label}</>
+              )}
+            </p>
+          </div>
+          <div className="text-right">
+            <p className="text-xs font-medium text-slate-600 tabular-nums">
+              Hari bisnis s/d {formatYmdId(summary.todayYmd)}
+            </p>
+            <p className="text-[11px] text-slate-500">
+              Cut-off 07:00 WIB (00:00 UTC) · Tampilan WIB (Asia/Jakarta)
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+          {/* Scope Selector */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { id: 'selected_month', label: 'Bulan Dipilih' },
+                  { id: 'selected_year', label: 'Tahun' },
+                  { id: 'custom_range', label: 'Rentang Tanggal' },
+                  { id: 'all_time', label: 'Semua Periode' },
+                ] as const
+              ).map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setScope(opt.id)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                    scope === opt.id
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {scope === 'selected_month' && (
+              <input
+                type="month"
+                value={selectedMonth}
+                onChange={e => onChangeSelectedMonth(e.target.value)}
+                aria-label="Pilih Bulan Ringkasan"
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 bg-white focus:ring-2 focus:ring-pink-500"
+              />
+            )}
+
+            {scope === 'selected_year' && (
+              <select
+                value={selectedYear}
+                onChange={e => setSelectedYear(e.target.value)}
+                aria-label="Pilih Tahun Ringkasan"
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 bg-white focus:ring-2 focus:ring-pink-500"
+              >
+                {availableYears.map(yr => (
+                  <option key={yr} value={yr}>
+                    Tahun {yr}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {scope === 'custom_range' && (
+              <div className="flex items-center gap-1.5 text-xs">
+                <input
+                  type="date"
+                  value={customStartDate}
+                  onChange={e => setCustomStartDate(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs text-slate-800"
+                />
+                <span className="text-slate-400">s/d</span>
+                <input
+                  type="date"
+                  value={customEndDate}
+                  onChange={e => setCustomEndDate(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs text-slate-800"
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Comparison Selector */}
+          {scope !== 'all_time' && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Bandingkan ke:</span>
+              <select
+                value={compareMode}
+                onChange={e => setCompareMode(e.target.value as ComparisonMode)}
+                aria-label="Mode Pembanding"
+                className="px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 bg-white focus:ring-2 focus:ring-pink-500"
+              >
+                {scope === 'selected_month' && <option value="mom">Bulan Sebelumnya (MoM)</option>}
+                {scope === 'custom_range' && (
+                  <option value="prev_period">Durasi Sama Sebelumnya</option>
+                )}
+                <option value="yoy">Tahun Lalu (YoY)</option>
+                <option value="none">Tanpa Pembanding</option>
+              </select>
+            </div>
+          )}
+        </div>
+
+        {/* Catatan sumber data & range parsial */}
+        {(summary.dataSources.hasLegacyData || summary.dataSources.hasPartialRangeSkippedLegacy) && (
+          <div className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              {summary.dataSources.hasLegacyData
+                ? 'Menampilkan data gabungan Transaksi Sistem dan Rekap Bulanan Legacy (tanpa double counting nota legacy terkonversi).'
+                : 'Rentang tanggal parsial membatasi rekap bulanan Legacy karena data Legacy bersifat total bulanan.'}
+            </span>
+            {canGoAnalytics && (
+              <button
+                type="button"
+                onClick={() => onNavigateTab('analytics')}
+                className="text-pink-700 font-semibold hover:underline whitespace-nowrap"
+              >
+                Buka Analisis Mendalam →
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* 5 KPI Cards Utama */}
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-4">
+        {/* 1. Omzet Periode */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
+          <div>
+            <p className="text-xs font-semibold text-slate-500">Omzet Periode</p>
+            <p className="text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
+              {formatCurrency(summary.revenue.total)}
+            </p>
+            {renderDeltaBadge(summary.revenue.delta, summary.period.comparisonRange.label)}
+          </div>
+          <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 space-y-0.5 tabular-nums">
+            <div className="flex justify-between">
+              <span>Transaksi Sistem ({summary.revenue.orderCount} order)</span>
+              <span className="font-semibold text-slate-800">{formatCurrency(summary.revenue.system)}</span>
+            </div>
+            {summary.revenue.legacy > 0 && (
+              <div className="flex justify-between">
+                <span>Data Legacy Bulanan</span>
+                <span className="font-semibold text-slate-800">{formatCurrency(summary.revenue.legacy)}</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 2. Estimasi Laba Bersih */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-slate-500">Estimasi Laba Bersih</p>
+              <span className="text-[11px] font-semibold text-slate-600 tabular-nums">
+                Margin {summary.profit.netMarginPct.toFixed(1)}%
+              </span>
+            </div>
+            <p
+              className={`text-2xl font-bold mt-1.5 tabular-nums ${
+                summary.profit.estimatedNetProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+              }`}
+            >
+              {formatCurrency(summary.profit.estimatedNetProfit)}
+            </p>
+            {renderDeltaBadge(summary.profit.delta, summary.period.comparisonRange.label)}
+          </div>
+          <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-500 space-y-0.5 tabular-nums">
+            <div className="flex justify-between text-slate-600">
+              <span>Total Beban Usaha</span>
+              <span className="font-semibold text-slate-800">{formatCurrency(summary.profit.totalCosts)}</span>
+            </div>
+            <p className="leading-snug">{summary.profit.costBreakdownNote}</p>
+          </div>
+        </div>
+
+        {/* 3. Kas Aktif + Mutasi Periode */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
+          <div>
+            <p className="text-xs font-semibold text-slate-500">Kas Aktif Saat Ini</p>
+            <p className="text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
+              {formatCurrency(summary.cash.currentLiquidCash)}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+              Laci {formatCurrency(summary.cash.cashDrawerBalance)} · Bank {formatCurrency(summary.cash.totalBankBalance)}
+            </p>
+          </div>
+          <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 space-y-0.5 tabular-nums">
+            <div className="flex justify-between">
+              <span>Mutasi Masuk / Keluar</span>
+              <span
+                className={`font-semibold ${
+                  summary.cash.periodNetMutation >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                }`}
+              >
+                {summary.cash.periodNetMutation >= 0 ? '+' : ''}
+                {formatCurrency(summary.cash.periodNetMutation)}
+              </span>
+            </div>
+            <div className="flex justify-between text-slate-500">
+              <span>+{formatCurrency(summary.cash.periodInflow)}</span>
+              <span>-{formatCurrency(summary.cash.periodOutflow)}</span>
+            </div>
+            <p className="text-[10px] text-slate-400 pt-0.5">
+              Saldo kas aktif saat ini · histori saldo harian belum tersedia
+            </p>
+          </div>
+        </div>
+
+        {/* 4. Piutang Aktif + Mutasi Periode */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
+          <div>
+            <p className="text-xs font-semibold text-slate-500">Piutang Aktif Saat Ini</p>
+            <p className="text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
+              {formatCurrency(summary.receivables.currentActiveReceivables)}
+            </p>
+            {summary.receivables.overdueCount > 0 ? (
+              <p className="text-xs font-semibold text-rose-700 mt-1.5 tabular-nums">
+                {summary.receivables.overdueCount} nota jatuh tempo ({formatCurrency(summary.receivables.overdueAmount)})
+              </p>
+            ) : (
+              <p className="text-xs text-emerald-700 mt-1.5">Tidak ada piutang jatuh tempo</p>
+            )}
+          </div>
+          <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 space-y-0.5 tabular-nums">
+            <div className="flex justify-between">
+              <span>Periode: Terbit / Tertagih</span>
+              <span className="font-semibold text-slate-800">
+                {formatCurrency(summary.receivables.periodCollected)}
+              </span>
+            </div>
+            {summary.receivables.unprocessedOrdersCount > 0 && (
+              <p className="text-amber-700">
+                +{summary.receivables.unprocessedOrdersCount} order antrian ({formatCurrency(summary.receivables.unprocessedOrdersAmount)})
+              </p>
+            )}
+            <p className="text-[10px] text-slate-400 pt-0.5">
+              Saldo piutang aktif saat ini · histori saldo belum tersedia
+            </p>
+          </div>
+        </div>
+
+        {/* 5. Utang & Kewajiban Aktif + Mutasi Periode */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
+          <div>
+            <p className="text-xs font-semibold text-slate-500">Utang &amp; Kewajiban Aktif</p>
+            <p className="text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
+              {formatCurrency(summary.debts.currentTotalDebts)}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+              Supplier {formatCurrency(summary.debts.supplierDebt)} · Bank/Lain {formatCurrency(summary.debts.bankAndManualDebt)}
+            </p>
+          </div>
+          <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-600 space-y-0.5 tabular-nums">
+            <div className="flex justify-between">
+              <span>Faktur Baru / Dibayar Periode</span>
+              <span className="font-semibold text-slate-800">
+                {formatCurrency(summary.debts.periodNewSupplierBills)} / {formatCurrency(summary.debts.periodDebtPaid)}
+              </span>
+            </div>
+            {summary.debts.monthlyBankCommitment > 0 && (
+              <div className="flex justify-between text-indigo-700 font-medium">
+                <span>Acuan Cicilan Bank / Bln</span>
+                <span>{formatCurrency(summary.debts.monthlyBankCommitment)}</span>
+              </div>
+            )}
+            {summary.debts.ownerObligations > 0 && (
+              <div className="flex justify-between text-slate-500">
+                <span>Hak Gaji/Bonus Owner</span>
+                <span>{formatCurrency(summary.debts.ownerObligations)}</span>
+              </div>
+            )}
+            <p className="text-[10px] text-slate-400 pt-0.5">
+              Saldo utang aktif saat ini · histori saldo belum tersedia
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Grafik Mini Omzet & Estimasi Laba + Peringatan Penting & Status Closing */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        {/* Grafik Mini Omzet */}
+        <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+            <div>
+              <h4 className="text-sm font-bold text-slate-900">
+                Grafik Mini Omzet &amp; Estimasi Laba ({summary.period.label})
+              </h4>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {summary.miniChart.granularity === 'daily'
+                  ? 'Agregasi harian mengikuti tanggal bisnis (07:00 WIB / 00:00 UTC)'
+                  : 'Agregasi bulanan (menggabungkan Transaksi Sistem & Rekap Legacy penuh)'}
+              </p>
+            </div>
+            {canGoAnalytics && (
+              <button
+                type="button"
+                onClick={() => onNavigateTab('analytics')}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-pink-700 hover:underline whitespace-nowrap"
+              >
+                <ChartBarIcon className="h-4 w-4" />
+                Grafik 6–12 Bulan
+              </button>
+            )}
+          </div>
+
+          {summary.miniChart.points.length === 0 ? (
+            <div className="h-64 flex items-center justify-center border border-dashed border-slate-200 rounded-lg text-xs text-slate-500">
+              Belum ada data omzet pada periode ini.
+            </div>
+          ) : (
+            <div className="h-72 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={summary.miniChart.points} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+                  <XAxis
+                    dataKey="label"
+                    tick={{ fontSize: 11, fill: '#64748b' }}
+                    axisLine={{ stroke: '#cbd5e1' }}
+                    tickLine={false}
+                    minTickGap={16}
+                  />
+                  <YAxis
+                    tickFormatter={formatCompactAxis}
+                    tick={{ fontSize: 11, fill: '#64748b' }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={52}
+                  />
+                  <Tooltip
+                    formatter={(value: unknown, name: unknown) => [
+                      formatCurrency(Number(value || 0)),
+                      String(name || ''),
+                    ]}
+                    contentStyle={{
+                      fontSize: '12px',
+                      borderRadius: '8px',
+                      border: '1px solid #cbd5e1',
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: '12px' }} />
+                  <Bar
+                    dataKey="systemRevenue"
+                    name="Omzet Sistem"
+                    stackId="rev"
+                    fill="#db2777"
+                    radius={[3, 3, 0, 0]}
+                    maxBarSize={32}
+                  />
+                  {summary.dataSources.hasLegacyData && (
+                    <Bar
+                      dataKey="legacyRevenue"
+                      name="Omzet Legacy"
+                      stackId="rev"
+                      fill="#94a3b8"
+                      radius={[3, 3, 0, 0]}
+                      maxBarSize={32}
+                    />
+                  )}
+                  <Line
+                    type="monotone"
+                    dataKey="estimatedProfit"
+                    name="Est. Laba"
+                    stroke="#059669"
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </div>
+
+        {/* Kolom Kanan: Peringatan Penting + Status Closing Terakhir */}
+        <div className="xl:col-span-5 space-y-4">
+          {/* Status Closing Terakhir */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <CalendarDaysIcon className="h-4 w-4 text-slate-600" />
+                <h4 className="text-sm font-bold text-slate-900">Status Closing Terakhir</h4>
+              </div>
+              {canGoClosing && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('closing')}
+                  className="text-xs font-semibold text-pink-700 hover:underline whitespace-nowrap"
+                >
+                  Kelola Tutup Buku →
+                </button>
+              )}
+            </div>
+
+            {summary.closingStatus.latestClosing ? (
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-bold text-slate-900">
+                    {formatMonthLongId(summary.closingStatus.latestClosing.month)}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
+                    <CheckCircleIcon className="h-4 w-4" />
+                    Terkunci
+                  </span>
+                </div>
+                <p className="text-xs text-slate-600 tabular-nums">
+                  Laba Dibagi: <strong>{formatCurrency(summary.closingStatus.latestClosing.distributableProfit)}</strong>
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Ditutup pada {summary.closingStatus.latestClosingTimeWib} oleh{' '}
+                  {summary.closingStatus.latestClosing.closedBy || 'Owner'}
+                </p>
+              </div>
+            ) : (
+              <div className="border border-dashed border-slate-300 rounded-lg p-3.5 text-xs text-slate-600">
+                Belum ada arsip tutup buku bulanan yang dikunci.
+              </div>
+            )}
+
+            {summary.closingStatus.unclosedCompletedMonths.length > 0 && (
+              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                {summary.closingStatus.unclosedCompletedMonths.length} bulan selesai belum ditutup:{' '}
+                <strong>
+                  {summary.closingStatus.unclosedCompletedMonths
+                    .slice(0, 3)
+                    .map(m => formatMonthLongId(m))
+                    .join(', ')}
+                </strong>
+                .
+              </p>
+            )}
+          </div>
+
+          {/* Peringatan Penting */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h4 className="text-sm font-bold text-slate-900">Peringatan Penting</h4>
+            {summary.warnings.length === 0 ? (
+              <div className="flex items-center gap-2 text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg p-3">
+                <CheckCircleIcon className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span>Tidak ada peringatan mendesak untuk periode {summary.period.label}.</span>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {summary.warnings.map(w => {
+                  const boxTone =
+                    w.severity === 'critical'
+                      ? 'bg-rose-50 border-rose-200 text-rose-900'
+                      : w.severity === 'warning'
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-slate-50 border-slate-200 text-slate-800';
+                  const canNav = w.targetTab && accessibleTabKeys.includes(w.targetTab);
+                  return (
+                    <div key={w.id} className={`border rounded-lg p-3 text-xs space-y-1 ${boxTone}`}>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2">
+                          <ExclamationTriangleIcon className="h-4 w-4 shrink-0 mt-0.5" />
+                          <p className="font-semibold">{w.title}</p>
+                        </div>
+                        {canNav && w.ctaLabel && (
+                          <button
+                            type="button"
+                            onClick={() => onNavigateTab(w.targetTab!)}
+                            className="font-semibold underline whitespace-nowrap shrink-0"
+                          >
+                            {w.ctaLabel}
+                          </button>
+                        )}
+                      </div>
+                      <p className="pl-6 opacity-90 leading-relaxed">{w.detail}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default OwnerDashboardOverviewTab;
