@@ -352,9 +352,9 @@ async function authenticateSuperAdmin(req: Request, res: Response) {
   };
 }
 
-async function startServer() {
+export function createApiApp(): express.Express {
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
+  app.set('trust proxy', 1);
 
   app.use(express.json({ limit: '1mb' }));
 
@@ -2481,6 +2481,13 @@ async function startServer() {
     }
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
+  const PORT = Number(process.env.PORT) || 3000;
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2519,4 +2526,10 @@ async function startServer() {
   });
 }
 
-startServer();
+const isServerlessRuntime = Boolean(
+  process.env.VERCEL || process.env.VERCEL_ENV || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.NOW_REGION
+);
+
+if (!isServerlessRuntime) {
+  void startServer();
+}
