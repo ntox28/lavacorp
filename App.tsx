@@ -57,7 +57,7 @@ const normalizePathname = (rawPath: string): string => {
   return trimmed === '' ? '/' : trimmed.toLowerCase();
 };
 
-const EXTERNAL_LANDING_URL = 'https://nalamedia.com/aplikasi';
+const EXTERNAL_LANDING_URL = 'https://app.nalamedia.com/login';
 
 const ExternalPortalRedirect: React.FC = () => {
   useEffect(() => {
