@@ -1,4 +1,4 @@
-import type { BillingCycle, BillingProviderType } from '../../types';
+import type { BillingCycle, BillingProviderType } from '../../types.js';
 
 export type NormalizedPaymentStatus =
   | 'initiated'

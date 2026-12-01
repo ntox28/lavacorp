@@ -5,8 +5,8 @@ import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
 import type { Request, Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { BillingCycle, BillingProviderType } from './types';
-import { getPaymentProvider } from './server/payments/providerFactory';
+import type { BillingCycle, BillingProviderType } from './types.js';
+import { getPaymentProvider } from './server/payments/providerFactory.js';
 import {
   approveInvoicePayment,
   confirmManualWhatsappProof,
@@ -18,7 +18,7 @@ import {
   rejectManualInvoice,
   submitManualTransferProof,
   writeAdminAuditLog,
-} from './server/services/subscriptionService';
+} from './server/services/subscriptionService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -77,12 +77,23 @@ const DEFAULT_PLATFORM_BRANDING = {
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+function cleanEnvValue(value: string | undefined): string {
+  const trimmed = (value || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function getSuperAdminEmails(): Set<string> {
-  const raw = (process.env.SUPER_ADMIN_EMAILS || '').trim();
+  const raw = cleanEnvValue(process.env.SUPER_ADMIN_EMAILS);
   const parsed = raw
     ? raw
         .split(',')
-        .map((email) => email.trim().toLowerCase())
+        .map((email) => cleanEnvValue(email).toLowerCase())
         .filter((email) => EMAIL_REGEX.test(email))
     : DEFAULT_SUPER_ADMIN_EMAILS;
   return new Set(parsed.length > 0 ? parsed : DEFAULT_SUPER_ADMIN_EMAILS);
@@ -147,8 +158,8 @@ function inspectServiceRoleKey(key: string): { configured: boolean; isWrongAnonK
 }
 
 function getSupabaseAdmin(): { client: SupabaseClient | null; reason?: string } {
-  const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const supabaseUrl = cleanEnvValue(process.env.SUPABASE_URL) || cleanEnvValue(process.env.VITE_SUPABASE_URL);
+  const serviceRoleKey = cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
   if (!supabaseUrl || !serviceRoleKey) {
     return {
       client: null,
@@ -368,8 +379,8 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-    const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const supabaseUrl = cleanEnvValue(process.env.SUPABASE_URL) || cleanEnvValue(process.env.VITE_SUPABASE_URL);
+    const serviceRoleKey = cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
     const keyCheck = inspectServiceRoleKey(serviceRoleKey);
     res.json({
       ok: true,
@@ -1352,9 +1363,9 @@ export function createApiApp(): express.Express {
         return res.status(401).json({ isSuperAdmin: false, error: 'Token otentikasi tidak ditemukan.' });
       }
 
-      const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
-      const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-      const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+      const supabaseUrl = cleanEnvValue(process.env.SUPABASE_URL) || cleanEnvValue(process.env.VITE_SUPABASE_URL);
+      const serviceRoleKey = cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY);
+      const anonKey = cleanEnvValue(process.env.VITE_SUPABASE_ANON_KEY);
       const keyCheck = inspectServiceRoleKey(serviceRoleKey);
       const serviceRoleReady = Boolean(supabaseUrl && keyCheck.configured && !keyCheck.isWrongAnonKey);
 
@@ -2489,7 +2500,8 @@ async function startServer() {
   const PORT = Number(process.env.PORT) || 3000;
 
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = (await import(vitePkg)) as typeof import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

@@ -6,8 +6,8 @@ import type {
   BillingEnforcementConfig,
   BillingProviderType,
   SubscriptionPlanItem,
-} from '../../types';
-import { getPaymentProvider } from '../payments/providerFactory';
+} from '../../types.js';
+import { getPaymentProvider } from '../payments/providerFactory.js';
 
 export const DEFAULT_BILLING_ENFORCEMENT: BillingEnforcementConfig = {
   mode: 'shadow',

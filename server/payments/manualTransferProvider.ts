@@ -4,7 +4,7 @@ import type {
   CreateChargeResult,
   PaymentProvider,
   VerifiedWebhookResult,
-} from './types';
+} from './types.js';
 
 export class ManualTransferProvider implements PaymentProvider {
   readonly providerName = 'manual_transfer' as const;

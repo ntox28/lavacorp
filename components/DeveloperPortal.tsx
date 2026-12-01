@@ -73,7 +73,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
         verifiedEmailRef.current = null;
         isSuperAdminRef.current = false;
         setIsSuperAdmin(false);
-        setVerifyError(json?.error || 'Gagal memverifikasi otoritas Developer.');
+        setVerifyError(json?.error || `Gagal memverifikasi otoritas Developer (HTTP ${res.status}).`);
         return;
       }
       const allowed = Boolean(json?.isSuperAdmin);

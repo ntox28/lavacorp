@@ -6,7 +6,7 @@ import type {
   NormalizedPaymentStatus,
   PaymentProvider,
   VerifiedWebhookResult,
-} from './types';
+} from './types.js';
 
 function getMidtransConfig() {
   const serverKey = (process.env.MIDTRANS_SERVER_KEY || '').trim();

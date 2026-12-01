@@ -6,7 +6,7 @@ import type {
   NormalizedPaymentStatus,
   PaymentProvider,
   VerifiedWebhookResult,
-} from './types';
+} from './types.js';
 
 // Ephemeral per-process fallback only when env SIMULATION_WEBHOOK_SECRET is not set
 const EPHEMERAL_DEV_SECRET = crypto.randomBytes(32).toString('hex');

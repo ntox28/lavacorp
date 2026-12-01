@@ -1,8 +1,8 @@
-import type { BillingProviderType } from '../../types';
-import { ManualTransferProvider } from './manualTransferProvider';
-import { MidtransProvider } from './midtransProvider';
-import { SimulationProvider } from './simulationProvider';
-import type { PaymentProvider } from './types';
+import type { BillingProviderType } from '../../types.js';
+import { ManualTransferProvider } from './manualTransferProvider.js';
+import { MidtransProvider } from './midtransProvider.js';
+import { SimulationProvider } from './simulationProvider.js';
+import type { PaymentProvider } from './types.js';
 
 const providers: Record<BillingProviderType, PaymentProvider> = {
   manual_transfer: new ManualTransferProvider(),
