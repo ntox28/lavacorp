@@ -14,6 +14,7 @@ import {
 import { PencilIcon, TrashIcon, PlusCircleIcon, EyeIcon, EyeSlashIcon, SwatchIcon, PhotoIcon, KeyIcon, ShieldCheckIcon, SparklesIcon, UsersIcon } from './Icons';
 import BranchesManager from './BranchesManager';
 import TenantBillingPanel from './TenantBillingPanel';
+import BackupImportPanel from './BackupImportPanel';
 import { ALL_MENU_ITEMS } from '../constants';
 import {
     THEME_PRESETS,
@@ -780,6 +781,7 @@ interface SettingsProps {
     getAccessToken: () => Promise<string | null>;
     onBranchesChanged: () => Promise<void> | void;
     onRefreshTenant: () => Promise<void>;
+    onImportCompleted?: () => Promise<void> | void;
     onOpenSuspendedExport?: () => void;
     onCreateTeamMember: (payload: {
         name: string;
@@ -807,6 +809,7 @@ const TABS_ADMIN = [
     { key: 'branches', label: 'Manajemen Cabang' },
     { key: 'subscription', label: 'Paket & Langganan' },
     { key: 'notifications', label: 'Notifikasi & Piutang' },
+    { key: 'backupImport', label: 'Backup & Restore Data' },
 ];
 
 const TABS_USER = [
@@ -830,6 +833,7 @@ const Settings: React.FC<SettingsProps> = ({
     getAccessToken,
     onBranchesChanged,
     onRefreshTenant,
+    onImportCompleted,
     onOpenSuspendedExport,
     onCreateTeamMember,
     onResetTeamPassword,
@@ -1689,6 +1693,17 @@ const Settings: React.FC<SettingsProps> = ({
                         <NotificationSettingsManager
                             settings={notificationSettings}
                             onSave={onUpdateNotificationSettings}
+                        />
+                    )}
+
+                    {activeTab === 'backupImport' && currentUserLevel === 'Admin' && (
+                        <BackupImportPanel
+                            tenantInfo={tenantInfo}
+                            storeName={localStoreInfo.name}
+                            getAccessToken={getAccessToken}
+                            onImportCompleted={async () => {
+                                if (onImportCompleted) await onImportCompleted();
+                            }}
                         />
                     )}
                 </div>

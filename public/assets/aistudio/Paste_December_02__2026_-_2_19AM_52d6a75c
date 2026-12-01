@@ -1,0 +1,453 @@
+Berikut adalah ringkasan lengkap struktur database dan data aplikasi lama (Supabase / PostgreSQL — Single-Tenant) sebagai bahan acuan migrasi ke aplikasi baru berarsitektur multi-tenant / SaaS.
+Catatan Arsitektur Umum:
+Aplikasi lama bersifat single-tenant (tidak ada kolom tenant_id / organization_id / store_id di seluruh tabel).
+Seluruh tabel berada di schema public, dengan nama kolom mayoritas menggunakan camelCase berpetik ganda (mis. "orderDate", "totalAmount"), kecuali beberapa tabel legacy/sistem (legacy_*, app_sequences, app_settings) yang memakai snake_case.
+Autentikasi memakai auth.users (Supabase Auth) yang dipetakan ke public.profiles melalui kolom uuid.
+Aset gambar statis (logo) disimpan di Supabase Storage bucket publik (publik).
+1. Daftar Tabel Utama
+Total terdapat 30 tabel di schema public (21 tabel awal + 9 tabel hasil pemisahan dari app_settings Tahap 1–4) ditambah tabel autentikasi bawaan auth.users.
+No	Nama Tabel	Kelompok	Fungsi Singkat	Perkiraan Jumlah Baris
+1	auth.users	Auth (Sistem)	Akun login (email & password hash) bawaan Supabase Auth	[Perlu verifikasi di database SQL]
+2	profiles	Auth & User	Profil pengguna aplikasi (name, level/role) terhubung ke auth.users	[Perlu verifikasi di database SQL]
+3	categories	Master Data	Kategori produk & tipe satuan hitung (Per Luas / Per Buah)	[Perlu verifikasi di database SQL]
+4	products	Master Data	Daftar produk & 5 tingkatan harga jual per level pelanggan	[Perlu verifikasi di database SQL] (minimal ~109 produk tercatat di product_cost_metadata)
+5	product_cost_metadata	Master Data	HPP / harga modal bahan per produk & tautan grup modal (hasil migrasi Tahap 2)	109 baris (per verifikasi Tahap 2)
+6	finishings	Master Data	Layanan finishing, harga tambahan, & cakupan kategori produk	[Perlu verifikasi di database SQL]
+7	customers	Master Data	Data pelanggan, kontak, & level harga (End Customer s.d. Corporate)	[Perlu verifikasi di database SQL]
+8	suppliers	Master Data	Data pemasok bahan cetak, PIC, telepon, & spesialisasi	[Perlu verifikasi di database SQL]
+9	employees	HR & Payroll	Data karyawan, kontak, divisi, & tanggal bergabung	[Perlu verifikasi di database SQL]
+10	salaries	HR & Payroll	Tarif gaji pokok & lembur per karyawan	[Perlu verifikasi di database SQL]
+11	attendance	HR & Payroll	Catatan absensi harian (shift, jam masuk/keluar, lembur)	[Perlu verifikasi di database SQL]
+12	payroll_records	HR & Payroll	Riwayat penggajian yang sudah diproses (memuat snapshot absensi)	[Perlu verifikasi di database SQL]
+13	inventory	Inventori	Master stok barang/bahan baku, SKU, satuan, & riwayat pemakaian	[Perlu verifikasi di database SQL] (minimal ~8 item memiliki metadata)
+14	inventory_metadata	Inventori	Kategori, kondisi fisik, & catatan per item inventori (hasil migrasi Tahap 2)	8 baris (per verifikasi Tahap 2)
+15	orders	Penjualan	Transaksi order / nota penjualan beserta daftar item detail (orderItems)	[Perlu verifikasi di database SQL]
+16	receivables	Pembayaran & Produksi	Status piutang, riwayat cicilan pelanggan, diskon, & status papan produksi	[Perlu verifikasi di database SQL]
+17	expenses	Keuangan	Pengeluaran operasional toko (bahan, listrik, gaji, dll.)	[Perlu verifikasi di database SQL]
+18	expense_metadata	Keuangan	Sumber dana (Kas Laci/Transfer Bank/Kas Dipegang Owner), akun bank, & relasi pengeluaran (hasil migrasi Tahap 3)	2 baris (per verifikasi Tahap 3)
+19	purchases	Pembelian	Transaksi pembelian barang masuk (Lunas / Kredit) & detail item (hasil migrasi Tahap 1)	30 baris (per verifikasi Tahap 1)
+20	supplier_bills	Hutang Usaha	Tagihan/hutang pemasok dari pembelian kredit/manual & riwayat cicilannya (hasil migrasi Tahap 1)	32 baris (per verifikasi Tahap 1)
+21	private_expenses	Keuangan	Pengeluaran pribadi / non-operasional & status reimburse (hasil migrasi Tahap 4)	0 baris (per verifikasi Tahap 4)
+22	cash_drawer_logs	Kas & Arus Kas	Log setor kas laci & penyesuaian kas awal (hasil migrasi Tahap 4)	2 baris (per verifikasi Tahap 4)
+23	cash_transfers	Kas & Arus Kas	Mutasi antar akun (Pindah Akun, Suntik Modal, Tarik Owner) (hasil migrasi Tahap 4)	0 baris (per verifikasi Tahap 4)
+24	owner_transactions	Keuangan Owner	Transaksi gaji owner, accrual gaji, pencairan bonus, prive, & pemakaian pos alokasi (hasil migrasi Tahap 4)	0 baris (per verifikasi Tahap 4)
+25	assets	Neraca	Daftar aset tetap perusahaan	[Perlu verifikasi di database SQL]
+26	debts	Neraca	Daftar hutang usaha / bank / leasing (tersinkron dengan bankInstallments)	[Perlu verifikasi di database SQL]
+27	legacy_data	Data Historis	Rekap omzet/pendapatan bulanan dari sistem lama	[Perlu verifikasi di database SQL]
+28	legacy_expense	Data Historis	Rekap pengeluaran bulanan dari sistem lama	[Perlu verifikasi di database SQL]
+29	legacy_receivables	Data Historis	Piutang per nota dari sistem lama yang belum dilunasi	[Perlu verifikasi di database SQL]
+30	app_sequences	Konfigurasi	Counter penomoran nota otomatis (name = 'order_nota')	1 baris (order_nota) [Perlu verifikasi di database SQL]
+31	app_settings	Konfigurasi & Data JSON	Key-value JSONB untuk pengaturan toko, hak akses, metode bayar, cicilan bank (bankInstallments), tutup buku owner, dll.	~22 key (13 aktif + 9 cadangan lama Tahap 1–4) [Perlu verifikasi di database SQL]
+2. Kolom & Tipe Data per Tabel
+Keterangan: Untuk tabel awal (yang dibuat sebelum skrip Tahap 1–4), tipe kolom & constraint NOT NULL disimpulkan dari types.ts dan query di App.tsx, sehingga tipe presisi SQL (mis. integer vs bigint, numeric vs double precision, date vs text) ditandai [Perlu verifikasi di database SQL]. Untuk 9 tabel baru (Tahap 1–4), skema DDL diketahui pasti dari skrip migrasi SQL.
+A. Auth & Konfigurasi
+1. profiles
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer / bigint (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID numerik internal
+uuid	uuid / text [Perlu verifikasi di database SQL]	Opsional (nullable di kode)	Referensi ke auth.users.id; user baru sementara dibuat dengan crypto.randomUUID()
+name	text	Wajib	Nama tampilan pengguna
+level	text	Wajib	Role: 'Kasir' | 'Office' | 'Produksi' | 'Admin'
+2. app_sequences
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+name	text [Perlu verifikasi di database SQL]	Wajib (PK/Unique)	Saat ini digunakan nilai 'order_nota'
+current_value	integer / bigint [Perlu verifikasi di database SQL]	Wajib	Nomor urut nota berikutnya
+prefix	text	Opsional (default 'INV-')	Awalan nomor nota
+3. app_settings
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+key	text	Wajib (PK/Unique)	Nama kunci pengaturan (onConflict: 'key')
+value	jsonb / json [Perlu verifikasi di database SQL]	Wajib	Payload JSON sesuai key
+Rincian Key Aktif yang Masih Dipakai di app_settings (WAJIB ikut dimigrasi!):
+storeInfo (Object): { name, address, phone, email } — identitas toko (penting untuk entitas tenant/store baru).
+menuPermissions (Object): Record<UserLevel, string[]> — daftar permission menu/tab per role.
+notificationSettings (Object): { lowStockAlert, lowStockThreshold, receivableDueSoonAlert, receivableDueSoonDays, receivableOverdueAlert, newOrderInQueueAlert, defaultDueDateDays }.
+paymentMethods (Array): [{ id, name, type ('Tunai'|'Transfer Bank'|'QRIS'|'E-Wallet'), details }] — master rekening & metode bayar.
+finishingSpaceRules (Array): [{ finishingName, extraWidthMm, extraHeightMm, note? }] — aturan bleed/space Print Layout (juga di-cache di localStorage key nala_finishing_space_rules).
+inventoryCheckStatus (Object): { lastCheckedAt?, lastCheckedBy?, byCategory?: Record<InventoryCategory, { checkedAt, checkedBy }> }.
+productCostGroups (Array): [{ id, name, unitType ('Per Luas'|'Per Buah'), costPrice, notes?, updatedAt?, updatedBy? }] — grup modal bahan yang direferensikan product_cost_metadata.costGroupId.
+bankInstallments (Array — PENTING: Data Transaksional!): [{ id, debtId?, name, installmentType? ('flat'|'flexible'), creditLimit, remainingPrincipal, tenorMonths?, startDate?, monthlyInstallment?, priorPaidCount?, dueDayOfMonth?, nextDueDate?, notes?, status ('Aktif'|'Lunas'), payments: [{ id, date, totalPaid, principalPaid, interestPaid, fundingSource, fundingAccountId?, fundingAccountName?, installmentPeriod?, installmentNumber?, notes?, paidBy? }] }]. Sangat disarankan dipecah jadi tabel khusus di aplikasi SaaS baru.
+initialCash (Number): saldo kas laci pembuka / sisa terakhir.
+cashDrawerState (Object): { periodStartDate, periodStartAt, openingCash, settledCashInOnStartDate, settledCashOutOnStartDate, settledCashTransferInOnStartDate?, settledCashTransferOutOnStartDate? }.
+accountBalancesMeta (Object): Record<methodId, { openingBalance, openingDate, settledNetOnOpeningDate?, lastRealBalance?, lastRealCheckedAt?, lastRealCheckedBy?, notes? }>.
+ownerFinanceConfig (Object): { ownerName, monthlySalary, salaryPayDay, allocationPercents: { reserve, equipment, bonus, buffer }, lossCarryForwardMode ('carry_forward'|'absorb_reserve'), startPeriod? }.
+ownerMonthlyClosings (Array): [{ id, month, closedAt, closedBy?, accrualSales, totalAccrualCosts, rawProfit, priorLossApplied, distributableProfit, lossHandledMode, absorbedFromReserve, percents, allocations, cashNetInMonth, notes? }].
+(Key lama di app_settings yang sudah dipindahkan ke tabel khusus & hanya bersifat cadangan lama: purchases, supplierBills, productCostMetadata, inventoryMetadata, expenseMetadata, ownerTransactions, cashDrawerLogs, cashTransfers, privateExpenses — JANGAN dimigrasi ganda dari app_settings; ambil dari tabel khususnya masing-masing.)
+B. Master Data
+4. categories
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID kategori
+name	text	Wajib	Nama kategori (direferensikan oleh products.category sebagai teks)
+unitType	text	Wajib	'Per Luas' atau 'Per Buah'
+5. products
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID produk
+name	text	Wajib	Nama produk
+category	text	Wajib	Nama kategori (soft reference ke categories.name)
+price	jsonb [Perlu verifikasi di database SQL]	Wajib	{ endCustomer, retail, grosir, reseller, corporate } (angka)
+6. product_cost_metadata (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"productId"	integer	Wajib (PK)	Referensi 1-ke-1 ke products.id
+"costPrice"	double precision	Wajib (NOT NULL DEFAULT 0)	Harga modal/HPP manual
+"costGroupId"	text	Opsional	Referensi ke productCostGroups[].id di app_settings
+"updatedAt"	text	Opsional	ISO timestamp pembaruan
+"updatedBy"	text	Opsional	Nama user pengubah
+7. finishings
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID finishing
+name	text	Wajib	Nama finishing
+price	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Biaya tambahan finishing
+categoryIds	jsonb / integer[] [Perlu verifikasi di database SQL]	Opsional	Array ID kategori yang diizinkan memakai finishing ini
+8. customers
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID pelanggan
+name	text	Wajib	Nama pelanggan (direferensikan oleh orders.customer & receivables.customer sebagai teks!)
+contact	text	Wajib/Opsional [Perlu verifikasi di database SQL]	Nomor WA/telepon/kontak
+level	text	Wajib	'End Customer' | 'Retail' | 'Grosir' | 'Reseller' | 'Corporate'
+joinDate	text / timestamptz [Perlu verifikasi di database SQL]	Wajib	Diisi new Date().toISOString() saat insert
+9. suppliers
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID pemasok
+name	text	Wajib	Nama pemasok
+contactPerson	text	Opsional [Perlu verifikasi di database SQL]	Nama kontak PIC
+phone	text	Opsional [Perlu verifikasi di database SQL]	Nomor telepon
+specialty	text	Opsional [Perlu verifikasi di database SQL]	Bidang/spesialisasi bahan
+C. Inventori
+10. inventory
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID barang inventori
+name	text	Wajib	Nama bahan/barang
+sku	text	Wajib	Kode SKU (default generator INV-XXXXX jika kosong)
+stock	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Jumlah stok (mendukung desimal 2 angka)
+unit	text	Wajib	Satuan (Roll, Rim, Pcs, Liter, dll.)
+type	text	Wajib	'Bahan Baku' | 'Barang Jadi'
+usageHistory	jsonb [Perlu verifikasi di database SQL]	Opsional	Array [{ date: 'YYYY-MM-DD', amountUsed: number }]
+11. inventory_metadata (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"inventoryId"	integer	Wajib (PK)	Referensi 1-ke-1 ke inventory.id
+"category"	text	Wajib (NOT NULL DEFAULT 'Bahan Baku')	'Bahan Baku' | 'ATK' | 'Kebersihan' | 'Lain-Lain'
+"condition"	text	Opsional	'Baik' | 'Perlu Restock' | 'Rusak / Perlu Ganti'
+"notes"	text	Opsional	Catatan barang
+"updatedAt"	text	Opsional	ISO timestamp
+"updatedBy"	text	Opsional	Nama petugas
+D. Penjualan, Pembayaran & Produksi
+12. orders
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	text	Wajib (PK)	Nomor Nota, mis. INV-00001 atau Nota-00123 (hasil konversi piutang lama)
+customer	text	Wajib	Nama pelanggan (disimpan sebagai teks, bukan FK customer_id)
+orderDate	text / date [Perlu verifikasi di database SQL]	Wajib	Format 'YYYY-MM-DD'
+orderItems	jsonb [Perlu verifikasi di database SQL]	Wajib	Array OrderItemData: { id, productId, finishing, description, length, width, qty, customPrice?, unitPriceSnapshot?, finishingPriceSnapshot?, lineTotalSnapshot?, priceLockedAt?, costUnitSnapshot?, costGroupIdSnapshot?, costSnapshotSource?, costSnapshotAt? }
+details	text	Wajib	Ringkasan teks pesanan untuk tampilan kartu Kanban/daftar
+totalPrice	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Total nominal nota
+13. receivables
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	text	Wajib (PK)	Sama persis dengan orders.id (relasi 1-ke-1)
+customer	text	Wajib	Nama pelanggan (denormalisasi dari orders.customer)
+amount	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Nilai tagihan (disinkronkan dengan orders.totalPrice)
+due	text / date [Perlu verifikasi di database SQL]	Wajib	Tanggal jatuh tempo ('YYYY-MM-DD')
+paymentStatus	text	Wajib	'Belum Lunas' | 'Lunas'
+productionStatus	text	Wajib	'Dalam Antrian' | 'Proses Cetak' | 'Siap Ambil' | 'Telah Dikirim' | 'Data Lama'
+payments	jsonb [Perlu verifikasi di database SQL]	Opsional	Array Payment: [{ amount, date ('YYYY-MM-DD'), methodId, methodName }]
+discount	numeric / double precision [Perlu verifikasi di database SQL]	Opsional	Nominal diskon nota
+deliveryDate	text / date [Perlu verifikasi di database SQL]	Opsional	Tanggal penyerahan ('YYYY-MM-DD')
+deliveryNote	text	Opsional	Catatan/penerima penyerahan
+E. Pembelian, Pengeluaran, Kas & Keuangan Owner
+14. expenses
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	bigint / integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID pengeluaran operasional
+name	text	Wajib	Deskripsi/nama pengeluaran
+category	text	Wajib	Kategori pengeluaran (mis. 'Bahan Cetak, Kertas, Tinta, Dll', 'Gaji Owner', dll.)
+amount	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Nominal pengeluaran
+date	text / date [Perlu verifikasi di database SQL]	Wajib	Tanggal pengeluaran ('YYYY-MM-DD')
+15. expense_metadata (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"expenseId"	bigint	Wajib (PK)	Referensi 1-ke-1 ke expenses.id
+"fundingSource"	text	Wajib (NOT NULL DEFAULT 'Kas Laci')	'Kas Laci' | 'Transfer Bank' | 'Kas Dipegang Owner'
+"fundingAccountId"	text	Opsional	ID metode/rekening dari paymentMethods atau '__OWNER_HOLD__'
+"fundingAccountName"	text	Opsional	Nama rekening/akun
+"purchaseId"	text	Opsional	Referensi ke purchases.id (jika berasal dari pembelian Lunas)
+"ownerTxId"	text	Opsional	Referensi ke owner_transactions.id (jika berasal dari Gaji Owner / Pos Alokasi)
+"notes"	text	Opsional	Catatan tambahan
+"createdBy"	text	Opsional	Nama user pencatat
+16. purchases (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"id"	text	Wajib (PK)	Format PB-{timestamp}
+"invoiceNumber"	text	Wajib (NOT NULL)	Nomor faktur pembelian
+"date"	text	Wajib (NOT NULL)	'YYYY-MM-DD'
+"supplierId"	integer	Wajib (NOT NULL DEFAULT 0)	Referensi ke suppliers.id
+"supplierName"	text	Wajib (NOT NULL DEFAULT '')	Snapshot nama pemasok
+"items"	jsonb	Wajib (NOT NULL DEFAULT '[]')	Array PurchaseItem: [{ inventoryId, itemName, sku, unit, qty, unitPrice, subtotal }]
+"totalAmount"	double precision	Wajib (NOT NULL DEFAULT 0)	Total nilai faktur
+"paymentType"	text	Wajib (NOT NULL DEFAULT 'Lunas')	'Lunas' | 'Kredit'
+"fundingSource"	text	Opsional	Sumber dana (untuk Lunas / DP Kredit)
+"fundingAccountId"	text	Opsional	ID rekening sumber dana
+"fundingAccountName"	text	Opsional	Nama rekening sumber dana
+"dpAmount"	double precision	Opsional	Nominal DP (jika Kredit)
+"dueDate"	text	Opsional	Jatuh tempo ('YYYY-MM-DD')
+"expenseId"	bigint	Opsional	Tautan ke expenses.id (jika Lunas)
+"supplierBillId"	text	Opsional	Tautan ke supplier_bills.id (jika Kredit)
+"notes"	text	Opsional	Catatan pembelian
+"createdBy"	text	Opsional	Nama user pembuat
+"createdAt"	text	Wajib (NOT NULL DEFAULT '')	ISO timestamp
+17. supplier_bills (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"id"	text	Wajib (PK)	Format BILL-{timestamp} atau BILL-{ts}-{idx}
+"purchaseId"	text	Opsional	Tautan balik ke purchases.id (null jika input tagihan manual)
+"invoiceNumber"	text	Wajib (NOT NULL DEFAULT '')	Nomor faktur pemasok
+"supplierId"	integer	Wajib (NOT NULL DEFAULT 0)	Referensi ke suppliers.id
+"supplierName"	text	Wajib (NOT NULL DEFAULT '')	Snapshot nama pemasok
+"description"	text	Wajib (NOT NULL DEFAULT '')	Ringkasan barang/tagihan
+"date"	text	Wajib (NOT NULL)	Tanggal tagihan ('YYYY-MM-DD')
+"dueDate"	text	Wajib (NOT NULL DEFAULT '')	Jatuh tempo ('YYYY-MM-DD')
+"totalAmount"	double precision	Wajib (NOT NULL DEFAULT 0)	Total nominal tagihan
+"payments"	jsonb	Wajib (NOT NULL DEFAULT '[]')	Array BillPayment: [{ id, date, amount, fundingSource, fundingAccountId?, fundingAccountName?, notes?, paidBy? }]
+"status"	text	Wajib (NOT NULL DEFAULT 'Belum Lunas')	'Belum Lunas' | 'Lunas'
+"notes"	text	Opsional	Catatan tagihan
+18. private_expenses (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"id"	text	Wajib (PK)	Format PRIV-{timestamp}
+"name"	text	Wajib (NOT NULL DEFAULT '')	Nama pengeluaran pribadi/non-operasional
+"category"	text	Wajib (NOT NULL DEFAULT '')	Kategori
+"amount"	double precision	Wajib (NOT NULL DEFAULT 0)	Nominal
+"date"	text	Wajib (NOT NULL)	'YYYY-MM-DD'
+"fundingSource"	text	Wajib (NOT NULL DEFAULT 'Kas Laci')	'Kas Laci' | 'Transfer Bank' | 'Kas Dipegang Owner' | 'Uang Pribadi Owner'
+"fundingAccountId"	text	Opsional	ID akun
+"fundingAccountName"	text	Opsional	Nama akun
+"guestOrEvent"	text	Opsional	Nama tamu/acara
+"needsReimburse"	boolean	Wajib (NOT NULL DEFAULT false)	Perlu diganti toko atau tidak
+"reimbursed"	boolean	Wajib (NOT NULL DEFAULT false)	Status sudah reimburse
+"notes"	text	Opsional	Catatan
+"createdBy"	text	Opsional	Pencatat
+19. cash_drawer_logs (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"id"	text	Wajib (PK)	SETOR-{ts} atau LOG-{ts}
+"type"	text	Wajib (NOT NULL)	'Setor' | 'Penyesuaian Kas Awal'
+"timestamp"	text	Wajib (NOT NULL DEFAULT '')	ISO timestamp
+"periodStartDate"	text	Wajib (NOT NULL DEFAULT '')	'YYYY-MM-DD'
+"periodEndDate"	text	Wajib (NOT NULL DEFAULT '')	'YYYY-MM-DD'
+"openingCash"	double precision	Wajib (NOT NULL DEFAULT 0)	Kas awal periode
+"cashInTotal"	double precision	Wajib (NOT NULL DEFAULT 0)	Total kas masuk periode
+"cashOutTotal"	double precision	Wajib (NOT NULL DEFAULT 0)	Total kas keluar periode
+"nonCashTotal"	double precision	Wajib (NOT NULL DEFAULT 0)	Total non-tunai periode
+"expectedCash"	double precision	Wajib (NOT NULL DEFAULT 0)	Kas sistem yang diharapkan
+"physicalCash"	double precision	Opsional	Kas fisik hasil hitung kasir
+"discrepancy"	double precision	Opsional	Selisih fisik vs sistem
+"depositAmount"	double precision	Wajib (NOT NULL DEFAULT 0)	Nominal setor
+"remainingCash"	double precision	Wajib (NOT NULL DEFAULT 0)	Sisa kas laci pasca setor
+"recipient"	text	Opsional	Penerima setoran
+"depositMode"	text	Opsional	'owner_hold' | 'bank_account' | 'owner_prive'
+"depositToAccountId"	text	Opsional	ID rekening tujuan
+"depositToAccountName"	text	Opsional	Nama rekening tujuan
+"operator"	text	Opsional	Nama kasir/operator
+"notes"	text	Opsional	Catatan
+"breakdownByMethod"	jsonb	Opsional	Object Record<string, number> rincian per metode bayar
+"previousState"	jsonb	Opsional	Snapshot CashDrawerState sebelum aksi (dipakai fitur rollback/hapus log terbaru)
+20. cash_transfers (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"id"	text	Wajib (PK)	TRF-{ts}, TRF-BNS-{ts}, atau TRF-PRV-{ts}
+"date"	text	Wajib (NOT NULL)	'YYYY-MM-DD'
+"timestamp"	text	Wajib (NOT NULL DEFAULT '')	ISO timestamp
+"transferType"	text	Wajib (NOT NULL)	'Pindah Akun' | 'Suntik Modal' | 'Tarik Owner'
+"fromAccountId"	text	Opsional	ID akun asal
+"fromAccountName"	text	Opsional	Nama akun asal
+"toAccountId"	text	Opsional	ID akun tujuan
+"toAccountName"	text	Opsional	Nama akun tujuan
+"amount"	double precision	Wajib (NOT NULL DEFAULT 0)	Nominal kotor
+"adminFee"	double precision	Opsional	Biaya admin transfer
+"netAmount"	double precision	Wajib (NOT NULL DEFAULT 0)	Nominal bersih
+"notes"	text	Opsional	Catatan mutasi
+"createdBy"	text	Opsional	Pembuat
+21. owner_transactions (Skema DDL terverifikasi)
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+"id"	text	Wajib (PK)	OWN-{ts}, OWN-ACC-{ts}, OWN-BNS-{ts}, OWN-PRV-{ts}, OWN-POS-{ts}
+"type"	text	Wajib (NOT NULL)	'salary_paid' | 'salary_accrual' | 'bonus_payout' | 'prive' | 'reserve_usage'
+"bucket"	text	Opsional	'reserve' | 'equipment' | 'bonus' | 'buffer'
+"month"	text	Wajib (NOT NULL DEFAULT '')	Periode 'YYYY-MM'
+"date"	text	Wajib (NOT NULL)	Tanggal transaksi 'YYYY-MM-DD'
+"amount"	double precision	Wajib (NOT NULL DEFAULT 0)	Nominal
+"fundingSource"	text	Opsional	Sumber dana
+"fundingAccountId"	text	Opsional	ID akun sumber
+"fundingAccountName"	text	Opsional	Nama akun sumber
+"linkedExpenseId"	bigint	Opsional	Tautan ke expenses.id
+"linkedTransferId"	text	Opsional	Tautan ke cash_transfers.id
+"notes"	text	Opsional	Catatan
+"createdBy"	text	Opsional	Pembuat
+"createdAt"	text	Wajib (NOT NULL DEFAULT '')	ISO timestamp
+F. HR & Penggajian (Payroll)
+22. employees
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID karyawan
+name	text	Wajib	Nama karyawan
+contact	text	Opsional [Perlu verifikasi di database SQL]	Kontak karyawan
+division	text	Wajib	'Kasir' | 'Office' | 'Produksi'
+joinDate	text / timestamptz [Perlu verifikasi di database SQL]	Wajib	ISO string saat insert
+23. salaries
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID tarif gaji
+employeeId	integer	Wajib	Referensi ke employees.id
+division	text	Wajib	'Kasir' | 'Office' | 'Produksi'
+regularRate	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Tarif reguler
+overtimeRate	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Tarif lembur
+24. attendance
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID absensi
+salaryId	integer	Wajib	Referensi ke salaries.id
+date	text / date [Perlu verifikasi di database SQL]	Wajib	'YYYY-MM-DD'
+shift	text	Wajib	'Pagi' | 'Sore'
+clockIn	text	Wajib	Jam masuk (HH:mm)
+clockOut	text	Wajib	Jam keluar (HH:mm)
+isOvertime	boolean	Wajib	Status lembur
+overtimeHours	integer / numeric [Perlu verifikasi di database SQL]	Opsional	Jam lembur
+overtimeMinutes	integer / numeric [Perlu verifikasi di database SQL]	Opsional	Menit lembur
+overtimeNotes	text	Opsional	Catatan lembur
+25. payroll_records
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID slip/riwayat gaji
+employeeId	integer	Wajib	Referensi ke employees.id
+startDate	text / date [Perlu verifikasi di database SQL]	Wajib	Awal periode ('YYYY-MM-DD')
+endDate	text / date [Perlu verifikasi di database SQL]	Wajib	Akhir periode ('YYYY-MM-DD')
+baseSalary	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Gaji pokok terhitung
+overtimePay	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Upah lembur
+deductions	jsonb [Perlu verifikasi di database SQL]	Wajib	Array [{ amount, notes }]
+bonuses	jsonb [Perlu verifikasi di database SQL]	Wajib	Array [{ amount, notes }]
+totalSalary	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Total gaji bersih
+processedAttendance	jsonb [Perlu verifikasi di database SQL]	Wajib	Snapshot array AttendanceData[] yang sudah diproses
+G. Neraca & Data Historis (Legacy)
+26. assets & 27. debts
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID aset / hutang
+name	text	Wajib	Nama aset tetap / nama hutang
+value	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Nilai rupiah saat ini (debts.value ikut di-update otomatis oleh bankInstallments jika debtId terhubung)
+28. legacy_data & 29. legacy_expense
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID baris
+month_date	text / date [Perlu verifikasi di database SQL]	Wajib	Tanggal/bulan rekap historis
+amount	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Nominal rekap
+description	text	Opsional	Keterangan
+30. legacy_receivables
+Kolom	Tipe Data	Wajib / Opsional	Keterangan
+id	integer (auto) [Perlu verifikasi di database SQL]	Wajib (PK)	ID baris
+nota_id	text	Wajib	Nomor nota sistem lama (saat dibayar dikonversi jadi Nota-{padStart(5,'0')} di orders & receivables, lalu baris ini dihapus)
+customer	text	Wajib	Nama pelanggan
+order_date	text / date [Perlu verifikasi di database SQL]	Wajib	Tanggal order lama
+description	text	Wajib	Uraian item
+length	numeric / double precision [Perlu verifikasi di database SQL]	Opsional (nullable)	Panjang
+width	numeric / double precision [Perlu verifikasi di database SQL]	Opsional (nullable)	Lebar
+qty	numeric / integer [Perlu verifikasi di database SQL]	Wajib	Jumlah
+amount	numeric / double precision [Perlu verifikasi di database SQL]	Wajib	Nilai piutang
+3. Relasi Antar-Tabel (Foreign Key / Referensi)
+Catatan Penting: Sebagian besar relasi di aplikasi lama bersifat logical reference (dikelola di kode aplikasi, bukan hard Foreign Key SQL — terutama untuk tabel Tahap 1–4 dan referensi berbasis nama/teks). Status constraint FK fisik pada tabel lama [Perlu verifikasi di database SQL].
+Tabel Anak / Sumber	Kolom Penghubung	Tabel Induk / Target	Tipe Relasi	Sifat Referensi
+profiles	uuid	auth.users.id	1-ke-1	Referensi UUID Auth [Perlu verifikasi FK di SQL]
+products	category	categories.name	Banyak-ke-1	Berbasis nama teks (bukan category_id!)
+product_cost_metadata	productId	products.id	1-ke-1	Logical PK-to-PK
+product_cost_metadata	costGroupId	app_settings['productCostGroups'].id	Banyak-ke-1	Logical ref ke JSON array
+finishings	categoryIds[] (JSON/array)	categories.id	Banyak-ke-Banyak	Array ID di dalam kolom
+inventory_metadata	inventoryId	inventory.id	1-ke-1	Logical PK-to-PK
+orders	customer	customers.name	Banyak-ke-1	Berbasis nama teks (bukan customer_id!)
+orders	orderItems[].productId (JSONB)	products.id	Banyak-ke-1	Di dalam JSONB; bisa null untuk item manual/legacy
+orders	orderItems[].finishing (JSONB)	finishings.name	Banyak-ke-1	Berbasis nama teks ('Tanpa Finishing' atau nama finishing)
+orders	orderItems[].costGroupIdSnapshot	app_settings['productCostGroups'].id	Banyak-ke-1	Snapshot historis (opsional)
+receivables	id	orders.id	1-ke-1	Shared Primary Key (receivables.id = orders.id); order belum diproses tidak punya baris receivables
+receivables	customer	customers.name	Banyak-ke-1	Denormalisasi teks
+receivables	payments[].methodId (JSONB)	app_settings['paymentMethods'].id	Banyak-ke-1	Logical ref ke master metode bayar
+expenses	(induk) ← expense_metadata.expenseId	expense_metadata	1-ke-1	Logical PK-to-PK
+expense_metadata	purchaseId	purchases.id	1-ke-1 (opsional)	Terisi jika pengeluaran berasal dari pembelian Lunas
+expense_metadata	ownerTxId	owner_transactions.id	1-ke-1 (opsional)	Terisi jika pengeluaran berasal dari Gaji Owner / Pos Alokasi
+expense_metadata	fundingAccountId	app_settings['paymentMethods'].id atau '__OWNER_HOLD__'	Banyak-ke-1	Logical ref akun dana
+purchases	supplierId	suppliers.id	Banyak-ke-1	Logical ref (0 jika tidak terkait)
+purchases	expenseId	expenses.id	1-ke-1 (opsional)	Terisi saat paymentType = 'Lunas'
+purchases	supplierBillId	supplier_bills.id	1-ke-1 (opsional)	Terisi saat paymentType = 'Kredit'
+purchases	items[].inventoryId (JSONB)	inventory.id	Banyak-ke-1	Di dalam JSONB
+supplier_bills	purchaseId	purchases.id	1-ke-1 (opsional)	Relasi balik ke pembelian
+supplier_bills	supplierId	suppliers.id	Banyak-ke-1	Logical ref
+supplier_bills	payments[].fundingAccountId (JSONB)	app_settings['paymentMethods'].id atau '__OWNER_HOLD__'	Banyak-ke-1	Logical ref akun dana
+owner_transactions	linkedExpenseId	expenses.id	1-ke-1 (opsional)	Untuk salary_paid & reserve_usage (yg masuk operasional)
+owner_transactions	linkedTransferId	cash_transfers.id	1-ke-1 (opsional)	Untuk bonus_payout & prive
+cash_transfers	fromAccountId, toAccountId	app_settings['paymentMethods'].id atau '__OWNER_HOLD__'	Banyak-ke-1	Logical ref akun asal & tujuan
+cash_drawer_logs	depositToAccountId	app_settings['paymentMethods'].id	Banyak-ke-1	Logical ref rekening tujuan setor
+private_expenses	fundingAccountId	app_settings['paymentMethods'].id atau '__OWNER_HOLD__'	Banyak-ke-1	Logical ref akun dana
+app_settings['bankInstallments']	[].debtId (JSONB)	debts.id	1-ke-1 (opsional)	Sinkronisasi sisa pokok ke neraca hutang
+salaries	employeeId	employees.id	Banyak-ke-1 / 1-ke-1	Logical/FK [Perlu verifikasi FK di SQL]
+attendance	salaryId	salaries.id	Banyak-ke-1	Logical/FK [Perlu verifikasi FK di SQL]
+payroll_records	employeeId	employees.id	Banyak-ke-1	Logical/FK [Perlu verifikasi FK di SQL]
+payroll_records	processedAttendance[].id (JSONB)	attendance.id	1-ke-Banyak (snapshot)	Saat hapus permanen payroll, ID di array ini dipakai untuk DELETE ke attendance
+4. Kolom Identitas, Aturan Unik & Risiko Bentrok Multi-Tenant
+A. Pola Primary Key & Unique Key Saat Ini
+Pola PK	Tabel	Risiko Saat Digabung ke Sistem Multi-Tenant (SaaS)
+Auto-increment Integer (id)	profiles, categories, products, finishings, customers, suppliers, employees, salaries, attendance, payroll_records, inventory, expenses, assets, debts, legacy_data, legacy_expense, legacy_receivables	Tinggi jika ID dipertahankan mentah antar tenant — id = 1, 2, 3 pasti bentrok antar tenant. Di sistem SaaS baru, perlu remapping ID (mis. ke UUID baru atau auto-increment baru + simpan legacy_id) dan perbarui seluruh referensi di tabel anak serta di dalam kolom JSONB (orderItems[].productId, purchases.items[].inventoryId, finishings.categoryIds, bankInstallments[].debtId, payroll_records.processedAttendance[].id).
+Shared Integer PK (1-ke-1)	product_cost_metadata.productId, inventory_metadata.inventoryId, expense_metadata.expenseId	Wajib mengikuti hasil remapping ID tabel induk (products, inventory, expenses).
+Nomor Nota Bisnis (text PK)	orders.id, receivables.id (mis. INV-00001, Nota-00012)	Sangat Tinggi jika dijadikan PK global! Dua tenant berbeda bisa sama-sama punya INV-00001. Di SaaS baru, gunakan surrogate PK (UUID) lalu pasang composite unique (tenant_id, invoice_number).
+Timestamp String ID (text PK)	purchases.id (PB-...), supplier_bills.id (BILL-...), private_expenses.id (PRIV-...), cash_drawer_logs.id (SETOR-.../LOG-...), cash_transfers.id (TRF-...), owner_transactions.id (OWN-...)	Risiko bentrok rendah antar tenant (karena milidetik), namun formatnya tidak standar SaaS. Lebih aman dipetakan ke UUID baru atau composite PK (tenant_id, id) sambil memperbarui tautan purchaseId, supplierBillId, ownerTxId, linkedTransferId.
+Global Key Name (text PK)	app_settings.key, app_sequences.name ('order_nota')	Pasti Bentrok 100% jika tidak dipartisi per tenant. Wajib diubah menjadi (tenant_id, key) dan (tenant_id, name).
+Email Auth	auth.users.email	Unik secara global di Supabase Auth. Jika 1 user kelak bisa mengakses >1 toko/tenant di SaaS baru, pisahkan relasi users ↔ tenant_memberships (tenant_id, user_id, role).
+Nama / Kode Bisnis	customers.name, categories.name, finishings.name, inventory.sku, purchases.invoiceNumber, supplier_bills.invoiceNumber, legacy_receivables.nota_id	Di aplikasi lama belum terlihat constraint UNIQUE SQL eksplisit [Perlu verifikasi di database SQL], namun karena orders.customer & products.category berelasi via nama teks, duplikasi nama atau beda huruf besar/kecil/spasi dapat menyebabkan orphan reference saat dinormalisasi ke FK ID.
+5. Catatan Format Khusus, Zona Waktu & Urutan Migrasi
+A. Format Tanggal & Zona Waktu (Kritis!)
+Tanggal Bisnis (YYYY-MM-DD):
+Kolom orders.orderDate, receivables.due, receivables.deliveryDate, receivables.payments[].date, expenses.date, purchases.date, purchases.dueDate, supplier_bills.date, supplier_bills.dueDate, supplier_bills.payments[].date, private_expenses.date, cash_transfers.date, owner_transactions.date, attendance.date, payroll_records.startDate/endDate disimpan sebagai string YYYY-MM-DD.
+Konvensi Cut-off Hari Bisnis: Di aplikasi lama, helper tanggal default memakai new Date().toISOString().substring(0, 10) (mengikuti 00:00 UTC = 07:00 WIB). Dashboard Owner secara eksplisit menyinkronkan agregasi harian pada batas 07:00 WIB / 00:00 UTC dengan tampilan WIB (Asia/Jakarta). Pastikan saat migrasi ke tipe DATE / TIMESTAMPTZ di aplikasi baru tidak terjadi pergeseran -1 hari akibat konversi timezone.
+Timestamp ISO-8601 UTC:
+Kolom createdAt, updatedAt, timestamp, closedAt, joinDate, periodStartAt, priceLockedAt, costSnapshotAt disimpan sebagai string ISO UTC (2026-xx-xxTxx:xx:xx.xxxZ).
+Periode Bulanan (YYYY-MM):
+Digunakan pada owner_transactions.month, ownerMonthlyClosings[].month, dan bankInstallments[].payments[].installmentPeriod.
+B. Daftar Enum / Nilai Status Penting
+profiles.level: 'Kasir' | 'Office' | 'Produksi' | 'Admin'
+categories.unitType & productCostGroups[].unitType: 'Per Luas' | 'Per Buah'
+customers.level: 'End Customer' | 'Retail' | 'Grosir' | 'Reseller' | 'Corporate'
+employees.division & salaries.division: 'Kasir' | 'Office' | 'Produksi'
+attendance.shift: 'Pagi' | 'Sore'
+inventory.type: 'Bahan Baku' | 'Barang Jadi'
+inventory_metadata.category: 'Bahan Baku' | 'ATK' | 'Kebersihan' | 'Lain-Lain'
+inventory_metadata.condition: 'Baik' | 'Perlu Restock' | 'Rusak / Perlu Ganti'
+receivables.paymentStatus: 'Belum Lunas' | 'Lunas'
+receivables.productionStatus: 'Dalam Antrian' | 'Proses Cetak' | 'Siap Ambil' | 'Telah Dikirim' | 'Data Lama'
+purchases.paymentType: 'Lunas' | 'Kredit'
+supplier_bills.status: 'Belum Lunas' | 'Lunas'
+expense_metadata.fundingSource: 'Kas Laci' | 'Transfer Bank' | 'Kas Dipegang Owner'
+supplier_bills.payments[].fundingSource & bankInstallments[].payments[].fundingSource: 'Kas Laci' | 'Transfer Bank' | 'Kas Dipegang Owner' | 'Dana Owner' | 'Sistem Lama (Sudah Tercatat)'
+private_expenses.fundingSource: 'Kas Laci' | 'Transfer Bank' | 'Kas Dipegang Owner' | 'Uang Pribadi Owner'
+paymentMethods[].type: 'Tunai' | 'Transfer Bank' | 'QRIS' | 'E-Wallet'
+cash_drawer_logs.type: 'Setor' | 'Penyesuaian Kas Awal'
+cash_drawer_logs.depositMode: 'owner_hold' | 'bank_account' | 'owner_prive'
+cash_transfers.transferType: 'Pindah Akun' | 'Suntik Modal' | 'Tarik Owner'
+owner_transactions.type: 'salary_paid' | 'salary_accrual' | 'bonus_payout' | 'prive' | 'reserve_usage'
+owner_transactions.bucket: 'reserve' | 'equipment' | 'bonus' | 'buffer'
+bankInstallments[].installmentType: 'flat' | 'flexible' (data lama yang kosong dianggap 'flexible')
+bankInstallments[].status: 'Aktif' | 'Lunas'
+ID Akun Khusus (Hardcoded di kode):
+'cash-default' → default metode Tunai / Kas Laci
+'__OWNER_HOLD__' → kantong virtual Kas Dipegang Owner (OWNER_HOLD_ACCOUNT_ID)
+C. Perilaku Khusus & Ketergantungan Data yang Perlu Diperhatikan
+Stok Inventori Tidak Otomatis Bertambah dari purchases: Modul pembelian saat ini hanya mengambil daftar item dari inventory untuk pencatatan keuangan; perubahan stok fisik dilakukan manual.
+Order Belum Diproses vs Sudah Diproses: Status "Order Belum Diproses" diturunkan di frontend (App.tsx) dari: semua baris orders yang tidak memiliki receivables dengan productionStatus !== 'Dalam Antrian'.
+Konversi legacy_receivables: Saat piutang lama dibayar, aplikasi membuat record baru di orders & receivables dengan prefix Nota- (bukan INV-), lalu menghapus barisnya di legacy_receivables. Laporan Keuangan membedakan transaksi hasil pelunasan piutang lama dengan mengecek id.startsWith('Nota-').
+Snapshot Harga & HPP pada orders.orderItems: Order terbaru memiliki field snapshot (unitPriceSnapshot, costUnitSnapshot, dll.), sedangkan order lama bernilai undefined (fallback ke harga/modal master saat ini). Pertahankan nilai null/undefined apa adanya (jangan isi 0 saat migrasi) agar logika fallback di laporan tidak rusak.
+RLS & Keamanan Saat Ini: Kebijakan RLS tabel baru saat ini menggunakan TO authenticated USING (true) WITH CHECK (true) (bebas akses bagi seluruh user login karena single-tenant). Di SaaS baru, seluruh policy wajib diganti dengan isolasi tenant_id. (Status RLS & index pada 21 tabel awal: [Perlu verifikasi di database SQL].)
+D. Urutan Migrasi Induk-ke-Anak yang Direkomendasikan
+Jalankan migrasi data dalam urutan lapisan berikut agar seluruh pemetaan ID (old_id → new_uuid) dan Foreign Key tetap konsisten:
+Lapisan 0 — Tenant & Auth:
+Buat entitas tenants / stores dari app_settings['storeInfo'] + pengaturan (menuPermissions, notificationSettings, ownerFinanceConfig, finishingSpaceRules, inventoryCheckStatus, cashDrawerState, initialCash).
+Migrasi auth.users → profiles (termasuk pemetaan role ke tenant).
+Migrasi app_sequences (order_nota) & app_settings['paymentMethods'] + accountBalancesMeta.
+Lapisan 1 — Master Data Induk:
+categories → app_settings['productCostGroups']
+products → product_cost_metadata
+finishings (remap categoryIds)
+customers, suppliers
+inventory → inventory_metadata
+employees → salaries
+assets, debts → app_settings['bankInstallments'] (remap debtId)
+Lapisan 2 — Transaksi Inti & Operasional:
+orders (remap customer jika dinormalisasi + remap orderItems[].productId & costGroupIdSnapshot) → receivables (tautkan ke orders.id & remap payments[].methodId)
+attendance (remap salaryId) → payroll_records (remap employeeId & processedAttendance[].id)
+expenses → cash_transfers → owner_transactions (remap linkedExpenseId & linkedTransferId)
+purchases (remap supplierId, expenseId, items[].inventoryId) ↔ supplier_bills (remap supplierId, purchaseId, lalu sinkronkan balik purchases.supplierBillId)
+expense_metadata (terakhir setelah expenses, purchases, dan owner_transactions selesai agar semua referensi expenseId, purchaseId, ownerTxId valid)
+Lapisan 3 — Log, Pengeluaran Pribadi & Data Historis:
+cash_drawer_logs, private_expenses, app_settings['ownerMonthlyClosings']
+legacy_data, legacy_expense, legacy_receivables
+E. Item yang Masih [Perlu verifikasi di database SQL] Sebelum Migrasi Final
+Sebelum menulis skrip ETL final, jalankan inspeksi cepat di SQL Editor Supabase lama (information_schema.columns, pg_indexes, pg_constraints, pg_policies, serta SELECT COUNT(*) per tabel) untuk memverifikasi:
+Jumlah baris aktual pada 21 tabel awal + auth.users + isi app_settings.
+Tipe kolom presisi & constraint NOT NULL / UNIQUE / FOREIGN KEY / DEFAULT pada 21 tabel awal.
+Apakah ada kolom tambahan di DB lama (seperti created_at otomatis dari Supabase) yang tidak dipakai/dideklarasikan di types.ts.
+Apakah ada anomali data relasi teks (mis. orders.customer yang namanya tidak ada di customers, atau products.category yang tidak cocok dengan categories.name).

@@ -19,6 +19,13 @@ import {
   submitManualTransferProof,
   writeAdminAuditLog,
 } from './server/services/subscriptionService.js';
+import {
+  ACTIVE_APP_SETTINGS_KEYS,
+  BACKUP_TABLE_SPEC_MAP,
+  IMPORTABLE_TABLES_ALLOWLIST,
+  RESET_ORDER_TABLES,
+  coerceColumnValue,
+} from './shared/backupImportSchema.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -367,7 +374,7 @@ export function createApiApp(): express.Express {
   const app = express();
   app.set('trust proxy', 1);
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   app.use((_req: Request, res: Response, next) => {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
@@ -2489,6 +2496,461 @@ export function createApiApp(): express.Express {
       }
     } catch (err: unknown) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+    }
+  });
+
+  // ============================================================================
+  // TENANT EXCEL BACKUP IMPORT ROUTES (Hanya Admin/Owner Toko Aktif)
+  // ============================================================================
+  app.get('/api/tenant/import-backup/status', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res);
+      if (!ctx) return;
+      const { adminClient, callerProfile, tenant } = ctx;
+      const tenantId = callerProfile.tenant_id as string;
+
+      const countTables = [
+        'categories',
+        'products',
+        'finishings',
+        'customers',
+        'suppliers',
+        'inventory',
+        'employees',
+        'orders',
+        'receivables',
+        'expenses',
+        'attendance',
+      ];
+
+      const [countResults, defaultBranchRes, storeInfoRes] = await Promise.all([
+        Promise.all(
+          countTables.map(async (tbl) => {
+            const { count, error } = await adminClient
+              .from(tbl)
+              .select('*', { count: 'exact', head: true })
+              .eq('tenant_id', tenantId);
+            return { table: tbl, count: error ? 0 : (count || 0) };
+          })
+        ),
+        adminClient
+          .from('branches')
+          .select('id, name, code')
+          .eq('tenant_id', tenantId)
+          .eq('is_active', true)
+          .order('is_default', { ascending: false })
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle(),
+        adminClient
+          .from('app_settings')
+          .select('value')
+          .eq('tenant_id', tenantId)
+          .eq('key', 'storeInfo')
+          .maybeSingle(),
+      ]);
+
+      const existingCounts: Record<string, number> = {};
+      let totalExistingKeyRows = 0;
+      for (const item of countResults) {
+        existingCounts[item.table] = item.count;
+        totalExistingKeyRows += item.count;
+      }
+
+      return res.json({
+        ok: true,
+        tenantId,
+        tenantName: tenant.name,
+        defaultBranchId: defaultBranchRes.data?.id || null,
+        defaultBranchName: defaultBranchRes.data?.name || 'Cabang Pusat',
+        existingCounts,
+        totalExistingKeyRows,
+        existingStoreInfo:
+          storeInfoRes.data?.value && typeof storeInfoRes.data.value === 'object'
+            ? storeInfoRes.data.value
+            : null,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memeriksa status data toko aktif.',
+      });
+    }
+  });
+
+  app.get('/api/tenant/export-backup/table', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      if (!ctx) return;
+      const { adminClient, callerProfile } = ctx;
+      const tenantId = callerProfile.tenant_id as string;
+
+      const rawTable = typeof req.query?.table === 'string' ? req.query.table.trim() : '';
+      const isAllowedExportTable = rawTable === 'profiles' || IMPORTABLE_TABLES_ALLOWLIST.has(rawTable);
+      if (!rawTable || !isAllowedExportTable) {
+        return res.status(400).json({ error: 'Jenis data tidak valid untuk diekspor.' });
+      }
+
+      const spec = BACKUP_TABLE_SPEC_MAP[rawTable];
+      if (!spec) {
+        return res.status(400).json({ error: 'Konfigurasi data tidak ditemukan.' });
+      }
+
+      const rawOffset = Number(req.query?.offset ?? 0);
+      const rawLimit = Number(req.query?.limit ?? 1000);
+      const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.trunc(rawOffset) : 0;
+      const limit = Number.isFinite(rawLimit) ? Math.min(1000, Math.max(1, Math.trunc(rawLimit))) : 1000;
+
+      const selectCols =
+        rawTable === 'profiles'
+          ? 'id, uuid, name, level, position, email, created_at'
+          : spec.pkMode === 'auto_id'
+          ? ['id', ...spec.columns.map((c) => c.name)].map((c) => `"${c}"`).join(', ')
+          : spec.columns.map((c) => `"${c.name}"`).join(', ');
+
+      const orderCol = spec.pkMode === 'auto_id' || rawTable === 'profiles'
+        ? 'id'
+        : spec.compositePkCol || spec.columns[0].name;
+
+      const { data, count, error } = await adminClient
+        .from(rawTable)
+        .select(selectCols, { count: 'exact' })
+        .eq('tenant_id', tenantId)
+        .order(orderCol, { ascending: true })
+        .range(offset, offset + limit - 1);
+
+      if (error) {
+        return res.status(500).json({ error: `Gagal mengambil data ${spec.displayName}.` });
+      }
+
+      const rows = Array.isArray(data) ? data : [];
+      const totalCount = typeof count === 'number' ? count : offset + rows.length;
+      const hasMore = offset + rows.length < totalCount;
+
+      return res.json({
+        ok: true,
+        table: rawTable,
+        rows,
+        totalCount,
+        hasMore,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menyiapkan data cadangan.',
+      });
+    }
+  });
+
+  app.post('/api/tenant/import-backup/reset', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res);
+      if (!ctx) return;
+      const { adminClient, callerProfile, tenant } = ctx;
+      const tenantId = callerProfile.tenant_id as string;
+
+      if (req.body?.confirmReset !== true) {
+        return res.status(400).json({ error: 'Konfirmasi pembersihan data wajib dikirim.' });
+      }
+
+      const mode = req.body?.mode === 'standalone_reset' ? 'standalone_reset' : 'before_import';
+
+      if (mode === 'standalone_reset') {
+        const typedName = typeof req.body?.confirmStoreName === 'string' ? req.body.confirmStoreName.trim() : '';
+        const { data: storeInfoRow } = await adminClient
+          .from('app_settings')
+          .select('value')
+          .eq('tenant_id', tenantId)
+          .eq('key', 'storeInfo')
+          .maybeSingle();
+
+        const allowedNames = new Set<string>();
+        if (tenant.name && tenant.name.trim()) allowedNames.add(tenant.name.trim());
+        const storeInfoObj =
+          storeInfoRow?.value && typeof storeInfoRow.value === 'object'
+            ? (storeInfoRow.value as { name?: unknown })
+            : null;
+        if (typeof storeInfoObj?.name === 'string' && storeInfoObj.name.trim()) {
+          allowedNames.add(storeInfoObj.name.trim());
+        }
+
+        if (!typedName || !allowedNames.has(typedName)) {
+          return res.status(400).json({
+            error: 'Nama toko konfirmasi tidak sesuai. Ketik nama toko dengan tepat untuk melanjutkan reset.',
+          });
+        }
+      }
+
+      const clearedTables: string[] = [];
+      const errors: Array<{ table: string; error: string }> = [];
+
+      // Hapus seluruh data operasional tenant ini secara berurutan (anak -> induk),
+      // tidak menyentuh tenants, branches, profiles (tim toko), maupun data tenant lain.
+      for (const table of RESET_ORDER_TABLES) {
+        let query = adminClient.from(table).delete().eq('tenant_id', tenantId);
+        if (table === 'app_settings') {
+          if (mode === 'standalone_reset') {
+            query = query.not('key', 'in', '("themeSettings","storeInfo")');
+          } else {
+            query = query.neq('key', 'themeSettings');
+          }
+        }
+        const { error } = await query;
+        if (error) {
+          errors.push({ table, error: error.message });
+        } else {
+          clearedTables.push(table);
+        }
+      }
+
+      // Pada reset penuh mandiri, siapkan kembali nomor nota mulai 1 dan metode bayar dasar Tunai
+      if (mode === 'standalone_reset') {
+        await Promise.all([
+          adminClient.from('app_sequences').upsert(
+            { name: 'order_nota', tenant_id: tenantId, current_value: 1, prefix: 'INV-' },
+            { onConflict: 'tenant_id,name' }
+          ),
+          adminClient.from('app_settings').upsert(
+            {
+              key: 'paymentMethods',
+              tenant_id: tenantId,
+              value: [{ id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }],
+            },
+            { onConflict: 'tenant_id,key' }
+          ),
+        ]);
+      }
+
+      return res.json({
+        ok: errors.length === 0,
+        clearedTables,
+        errors,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal membersihkan data operasional toko.',
+      });
+    }
+  });
+
+  app.post('/api/tenant/import-backup/batch', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res);
+      if (!ctx) return;
+      const { adminClient, callerProfile } = ctx;
+      const tenantId = callerProfile.tenant_id as string;
+
+      const rawTable = typeof req.body?.table === 'string' ? req.body.table.trim() : '';
+      if (!rawTable || !IMPORTABLE_TABLES_ALLOWLIST.has(rawTable)) {
+        return res.status(400).json({ error: `Tabel "${rawTable}" tidak diizinkan untuk impor backup.` });
+      }
+
+      const spec = BACKUP_TABLE_SPEC_MAP[rawTable];
+      if (!spec || spec.pkMode === 'skip_profiles') {
+        return res.status(400).json({ error: `Spesifikasi tabel "${rawTable}" tidak valid.` });
+      }
+
+      const rawRows = req.body?.rows;
+      if (!Array.isArray(rawRows) || rawRows.length === 0) {
+        return res.status(400).json({ error: 'Batch baris tidak boleh kosong.' });
+      }
+      if (rawRows.length > 500) {
+        return res.status(400).json({ error: 'Maksimal 500 baris per permintaan batch.' });
+      }
+
+      let defaultBranchId: string | null = null;
+      if (rawTable === 'orders') {
+        const { data: branchRow } = await adminClient
+          .from('branches')
+          .select('id')
+          .eq('tenant_id', tenantId)
+          .eq('is_active', true)
+          .order('is_default', { ascending: false })
+          .order('created_at', { ascending: true })
+          .limit(1)
+          .maybeSingle();
+        defaultBranchId = branchRow?.id || null;
+      }
+
+      interface PreparedBatchRow {
+        rowNumber: number;
+        oldId: number | string | null;
+        payload: Record<string, unknown>;
+      }
+
+      const prepared: PreparedBatchRow[] = [];
+      const rowErrors: Array<{ rowNumber: number; error: string }> = [];
+
+      for (let i = 0; i < rawRows.length; i++) {
+        const entry = rawRows[i];
+        if (!entry || typeof entry !== 'object') {
+          rowErrors.push({ rowNumber: i + 1, error: 'Format baris bukan objek valid.' });
+          continue;
+        }
+        const entryObj = entry as Record<string, unknown>;
+        const rowNumber =
+          typeof entryObj.__rowNumber === 'number' && Number.isFinite(entryObj.__rowNumber)
+            ? entryObj.__rowNumber
+            : i + 1;
+        const oldId =
+          typeof entryObj.__oldId === 'number' || typeof entryObj.__oldId === 'string'
+            ? entryObj.__oldId
+            : null;
+        const sourceData =
+          entryObj.data && typeof entryObj.data === 'object'
+            ? (entryObj.data as Record<string, unknown>)
+            : entryObj;
+
+        // Filter ketat app_settings hanya untuk key aktif SaaS
+        if (rawTable === 'app_settings') {
+          const settingKey = typeof sourceData.key === 'string' ? sourceData.key.trim() : '';
+          if (!ACTIVE_APP_SETTINGS_KEYS.has(settingKey)) {
+            continue;
+          }
+        }
+
+        const sanitized: Record<string, unknown> = {
+          tenant_id: tenantId,
+        };
+
+        if (rawTable === 'orders' && defaultBranchId) {
+          sanitized.branch_id = defaultBranchId;
+        }
+
+        let rowValid = true;
+        for (const col of spec.columns) {
+          const coerced = coerceColumnValue(sourceData[col.name], col);
+          if (!coerced.ok) {
+            rowErrors.push({ rowNumber, error: coerced.error });
+            rowValid = false;
+            break;
+          }
+          sanitized[col.name] = coerced.value;
+        }
+
+        if (!rowValid) continue;
+
+        // Pastikan kolom id tidak pernah dikirim untuk tabel auto_id agar bebas bentrok antar tenant
+        if (spec.pkMode === 'auto_id') {
+          delete sanitized.id;
+        }
+
+        prepared.push({ rowNumber, oldId, payload: sanitized });
+      }
+
+      if (prepared.length === 0) {
+        return res.json({
+          ok: rowErrors.length === 0,
+          table: rawTable,
+          insertedCount: 0,
+          failedCount: rowErrors.length,
+          idMappings: [],
+          rowErrors,
+        });
+      }
+
+      let insertedCount = 0;
+      const idMappings: Array<{ oldId: number | string; newId: number }> = [];
+
+      if (spec.pkMode === 'auto_id') {
+        const writeAutoChunk = async (chunk: PreparedBatchRow[]): Promise<void> => {
+          const { data, error } = await adminClient
+            .from(rawTable)
+            .insert(chunk.map((item) => item.payload))
+            .select('id');
+
+          if (!error && Array.isArray(data)) {
+            insertedCount += data.length;
+            if (spec.needsIdMap) {
+              for (let idx = 0; idx < Math.min(chunk.length, data.length); idx++) {
+                const oldKey = chunk[idx].oldId;
+                const newIdVal = Number((data[idx] as { id?: unknown }).id);
+                if (oldKey !== null && Number.isFinite(newIdVal)) {
+                  idMappings.push({ oldId: oldKey, newId: newIdVal });
+                }
+              }
+            }
+            return;
+          }
+
+          if (chunk.length > 50) {
+            for (let s = 0; s < chunk.length; s += 50) {
+              await writeAutoChunk(chunk.slice(s, s + 50));
+            }
+            return;
+          }
+
+          if (chunk.length > 1) {
+            for (const single of chunk) {
+              await writeAutoChunk([single]);
+            }
+            return;
+          }
+
+          rowErrors.push({
+            rowNumber: chunk[0].rowNumber,
+            error: error?.message || 'Gagal menyimpan baris.',
+          });
+        };
+
+        await writeAutoChunk(prepared);
+      } else {
+        // Composite PK (tenant_id, compositePkCol): deduplikasi dalam 1 batch agar upsert Postgres tidak error
+        const pkCol = spec.compositePkCol!;
+        const dedupMap = new Map<string, PreparedBatchRow>();
+        for (const item of prepared) {
+          const pkVal = String(item.payload[pkCol] ?? '');
+          dedupMap.set(pkVal, item);
+        }
+        const dedupedRows = Array.from(dedupMap.values());
+        const onConflictTarget = `tenant_id,${pkCol}`;
+
+        const writeUpsertChunk = async (chunk: PreparedBatchRow[]): Promise<void> => {
+          const { error } = await adminClient
+            .from(rawTable)
+            .upsert(
+              chunk.map((item) => item.payload),
+              { onConflict: onConflictTarget }
+            );
+
+          if (!error) {
+            insertedCount += chunk.length;
+            return;
+          }
+
+          if (chunk.length > 50) {
+            for (let s = 0; s < chunk.length; s += 50) {
+              await writeUpsertChunk(chunk.slice(s, s + 50));
+            }
+            return;
+          }
+
+          if (chunk.length > 1) {
+            for (const single of chunk) {
+              await writeUpsertChunk([single]);
+            }
+            return;
+          }
+
+          rowErrors.push({
+            rowNumber: chunk[0].rowNumber,
+            error: error?.message || 'Gagal menyimpan baris.',
+          });
+        };
+
+        await writeUpsertChunk(dedupedRows);
+      }
+
+      return res.json({
+        ok: rowErrors.length === 0,
+        table: rawTable,
+        insertedCount,
+        failedCount: rowErrors.length,
+        idMappings,
+        rowErrors,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Terjadi kesalahan saat memproses batch impor.',
+      });
     }
   });
 
