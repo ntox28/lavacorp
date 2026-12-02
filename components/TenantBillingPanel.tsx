@@ -15,6 +15,7 @@ import {
   ArrowPathIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
+  MagnifyingGlassIcon,
 } from './Icons';
 
 interface TenantBillingPanelProps {
@@ -162,6 +163,11 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
   const [isBusy, setIsBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  // Local UI state for QRIS zoom modal & image download
+  const [isQrisPreviewOpen, setIsQrisPreviewOpen] = useState(false);
+  const [isDownloadingQris, setIsDownloadingQris] = useState(false);
+  const [qrisDownloadStatus, setQrisDownloadStatus] = useState<'idle' | 'done' | 'error'>('idle');
+
   const requestFormRef = useRef<HTMLDivElement | null>(null);
   const activeInvoiceRef = useRef<HTMLDivElement | null>(null);
 
@@ -267,6 +273,85 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
         : '',
     [billingAccounts.qrisImageUrl]
   );
+
+  useEffect(() => {
+    if (!isQrisPreviewOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsQrisPreviewOpen(false);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isQrisPreviewOpen]);
+
+  const handleDownloadQris = useCallback(async () => {
+    if (!safeQrisUrl || isDownloadingQris) return;
+    setIsDownloadingQris(true);
+    setQrisDownloadStatus('idle');
+
+    const safeInvoiceSlug = (selectedInvoice?.invoiceNumber || 'Pembayaran')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 40);
+
+    const resolveExtFromMime = (mime: string): string => {
+      const lower = (mime || '').toLowerCase();
+      if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
+      if (lower.includes('webp')) return 'webp';
+      if (lower.includes('svg')) return 'svg';
+      return 'png';
+    };
+
+    const triggerBlobDownload = (blob: Blob, ext: string) => {
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `QRIS_${safeInvoiceSlug}.${ext}`;
+      link.style.display = 'none';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+    };
+
+    try {
+      if (safeQrisUrl.startsWith('data:')) {
+        const mimeMatch = safeQrisUrl.match(/^data:([^;,]+)[;,]/i);
+        const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+        const ext = resolveExtFromMime(mime);
+        const res = await fetch(safeQrisUrl);
+        const blob = await res.blob();
+        triggerBlobDownload(blob, ext);
+        setQrisDownloadStatus('done');
+        setTimeout(() => setQrisDownloadStatus('idle'), 2200);
+        return;
+      }
+
+      const res = await fetch(safeQrisUrl, { mode: 'cors' });
+      if (!res.ok) throw new Error('Fetch gagal');
+      const blob = await res.blob();
+      const ext = resolveExtFromMime(blob.type || '');
+      triggerBlobDownload(blob, ext);
+      setQrisDownloadStatus('done');
+      setTimeout(() => setQrisDownloadStatus('idle'), 2200);
+    } catch {
+      try {
+        const fallbackLink = document.createElement('a');
+        fallbackLink.href = safeQrisUrl;
+        fallbackLink.download = `QRIS_${safeInvoiceSlug}.png`;
+        fallbackLink.target = '_blank';
+        fallbackLink.rel = 'noopener noreferrer';
+        document.body.appendChild(fallbackLink);
+        fallbackLink.click();
+        document.body.removeChild(fallbackLink);
+        setQrisDownloadStatus('done');
+        setTimeout(() => setQrisDownloadStatus('idle'), 2200);
+      } catch {
+        setQrisDownloadStatus('error');
+        setTimeout(() => setQrisDownloadStatus('idle'), 2500);
+      }
+    } finally {
+      setIsDownloadingQris(false);
+    }
+  }, [safeQrisUrl, isDownloadingQris, selectedInvoice?.invoiceNumber]);
 
   const buildRequestMessage = useCallback(
     (planCode: string, planName: string, method: PaymentChannel, nameVal: string, cityVal: string, bizVal: string) => {
@@ -953,17 +1038,17 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
 
       {/* Panel Pembayaran Invoice Aktif */}
       {selectedInvoice && ['pending', 'waiting_verification', 'rejected'].includes(selectedInvoice.status) && (
-        <div ref={activeInvoiceRef} className="border border-gray-200 rounded-xl p-6 bg-gray-50/70 space-y-5">
-          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-gray-200 pb-4">
-            <div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-gray-500">
+        <div ref={activeInvoiceRef} className="border border-gray-200 rounded-xl p-3.5 sm:p-6 bg-gray-50/70 space-y-4 sm:space-y-5 min-w-0">
+          <div className="flex flex-wrap items-start justify-between gap-3 sm:gap-4 border-b border-gray-200 pb-4">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-gray-500">
                 <span className="font-mono font-semibold text-gray-800">{selectedInvoice.invoiceNumber}</span>
                 <span aria-hidden="true">·</span>
                 <span className="font-semibold text-gray-700">{getChannelLabel(selectedInvoice)}</span>
                 <span aria-hidden="true">·</span>
                 <span>Jatuh tempo {formatDateTimeId(selectedInvoice.dueAt)}</span>
               </div>
-              <h4 className="text-lg font-bold text-gray-900 mt-1">
+              <h4 className="text-base sm:text-lg font-bold text-gray-900 mt-1">
                 Tagihan Paket {selectedInvoice.planCode.toUpperCase()} —{' '}
                 <span className="tabular-nums">{formatIdr(selectedInvoice.amount)}</span>
               </h4>
@@ -974,7 +1059,7 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
                   type="button"
                   disabled={isBusy}
                   onClick={() => void handleCancelInvoice(selectedInvoice.id)}
-                  className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-100 whitespace-nowrap shrink-0"
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-100 whitespace-nowrap shrink-0"
                 >
                   Batalkan Tagihan
                 </button>
@@ -1010,29 +1095,82 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
 
           {/* Mode Pembayaran Transfer Manual atau QRIS + Kirim Bukti via WhatsApp */}
           {['pending', 'rejected'].includes(selectedInvoice.status) && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6 min-w-0">
               {/* Kolom Kiri: Rekening Bank atau QRIS */}
-              <div className="bg-white border border-gray-200 rounded-lg p-5 space-y-4">
-                <h5 className="text-sm font-bold text-gray-900">
-                  {selectedInvoiceChannel === 'qris'
-                    ? 'Pembayaran QRIS Resmi'
-                    : 'Rekening Tujuan Transfer Manual'}
-                </h5>
-                <p className="text-xs text-gray-600">{billingAccounts.instructions}</p>
+              <div className="bg-white border border-gray-200 rounded-xl p-3.5 sm:p-5 space-y-3.5 sm:space-y-4 min-w-0">
+                <div>
+                  <h5 className="text-sm font-bold text-gray-900">
+                    {selectedInvoiceChannel === 'qris'
+                      ? 'Pembayaran QRIS Resmi'
+                      : 'Rekening Tujuan Transfer Manual'}
+                  </h5>
+                  {billingAccounts.instructions && (
+                    <p className="text-xs text-gray-600 mt-1">{billingAccounts.instructions}</p>
+                  )}
+                </div>
 
                 {selectedInvoiceChannel === 'qris' ? (
-                  <div className="space-y-3">
+                  <div className="space-y-3 min-w-0">
                     {safeQrisUrl ? (
-                      <div className="border border-gray-200 rounded-lg p-4 text-center bg-gray-50">
-                        <p className="text-xs font-semibold text-gray-700 mb-2">
-                          Scan QRIS Pembayaran ({formatIdr(selectedInvoice.amount)})
-                        </p>
-                        <img
-                          src={safeQrisUrl}
-                          alt="QRIS Pembayaran Langganan"
-                          referrerPolicy="no-referrer"
-                          className="max-h-72 mx-auto object-contain rounded border border-gray-200 bg-white p-2"
-                        />
+                      <div className="rounded-xl border border-gray-200 bg-gray-50/70 p-3 sm:p-4 text-center space-y-3">
+                        <div className="space-y-0.5">
+                          <p className="text-xs font-semibold text-gray-700">
+                            Scan QRIS Pembayaran
+                          </p>
+                          <p className="text-sm sm:text-base font-bold text-gray-900 tabular-nums">
+                            {formatIdr(selectedInvoice.amount)}
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setIsQrisPreviewOpen(true)}
+                          className="group block w-full max-w-[260px] sm:max-w-[280px] mx-auto rounded-xl border border-gray-200 hover:border-pink-400 bg-white p-2.5 sm:p-3 shadow-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-pink-500"
+                          aria-label="Perbesar gambar QRIS pembayaran"
+                        >
+                          <img
+                            src={safeQrisUrl}
+                            alt="QRIS Pembayaran Langganan"
+                            referrerPolicy="no-referrer"
+                            className="w-full max-h-64 sm:max-h-72 mx-auto object-contain rounded-lg"
+                          />
+                          <span className="mt-2 inline-flex items-center justify-center gap-1 text-[11px] font-medium text-gray-500 group-hover:text-pink-600 transition-colors">
+                            <MagnifyingGlassIcon className="h-3.5 w-3.5" />
+                            Ketuk gambar untuk memperbesar
+                          </span>
+                        </button>
+
+                        <div className="grid grid-cols-2 gap-2.5 w-full max-w-[280px] mx-auto pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setIsQrisPreviewOpen(true)}
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 py-2 rounded-lg border border-gray-300 bg-white hover:bg-gray-100 active:bg-gray-200 text-xs sm:text-sm font-semibold text-gray-800 transition-colors whitespace-nowrap"
+                          >
+                            <MagnifyingGlassIcon className="h-4 w-4 shrink-0 text-gray-600" />
+                            <span>Perbesar</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isDownloadingQris}
+                            onClick={() => void handleDownloadQris()}
+                            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-3 py-2 rounded-lg bg-pink-600 hover:bg-pink-700 active:bg-pink-800 text-xs sm:text-sm font-semibold text-white transition-colors disabled:opacity-60 whitespace-nowrap"
+                          >
+                            <ArrowDownTrayIcon className="h-4 w-4 shrink-0" />
+                            <span>
+                              {isDownloadingQris
+                                ? 'Mengunduh...'
+                                : qrisDownloadStatus === 'done'
+                                  ? 'Tersimpan'
+                                  : 'Download'}
+                            </span>
+                          </button>
+                        </div>
+
+                        {qrisDownloadStatus === 'error' && (
+                          <p className="text-[11px] text-red-600">
+                            Gagal mengunduh otomatis. Gunakan tombol Perbesar lalu simpan gambar.
+                          </p>
+                        )}
                       </div>
                     ) : (
                       <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
@@ -1071,7 +1209,7 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
                     )}
                   </div>
                 ) : (
-                  <div className="space-y-3">
+                  <div className="space-y-3 min-w-0">
                     {activePlatformAccounts.length === 0 ? (
                       <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
                         Rekening bank platform belum diisi oleh Developer. Hubungi WhatsApp: {developerWaDisplay}.
@@ -1108,13 +1246,39 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
                         <summary className="font-semibold text-gray-700 cursor-pointer">
                           Atau Bayar Menggunakan QRIS
                         </summary>
-                        <div className="mt-3 text-center">
-                          <img
-                            src={safeQrisUrl}
-                            alt="QRIS Pembayaran Langganan"
-                            referrerPolicy="no-referrer"
-                            className="max-h-56 mx-auto object-contain rounded border border-gray-200 bg-white p-1"
-                          />
+                        <div className="mt-3 text-center space-y-2.5">
+                          <button
+                            type="button"
+                            onClick={() => setIsQrisPreviewOpen(true)}
+                            className="block w-full max-w-[230px] mx-auto rounded-lg border border-gray-200 hover:border-pink-400 bg-white p-2 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-pink-500"
+                            aria-label="Perbesar gambar QRIS pembayaran"
+                          >
+                            <img
+                              src={safeQrisUrl}
+                              alt="QRIS Pembayaran Langganan"
+                              referrerPolicy="no-referrer"
+                              className="w-full max-h-56 mx-auto object-contain rounded"
+                            />
+                          </button>
+                          <div className="grid grid-cols-2 gap-2 w-full max-w-[240px] mx-auto">
+                            <button
+                              type="button"
+                              onClick={() => setIsQrisPreviewOpen(true)}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 py-2 rounded-lg border border-gray-300 bg-white hover:bg-gray-100 text-xs font-semibold text-gray-800 whitespace-nowrap"
+                            >
+                              <MagnifyingGlassIcon className="h-4 w-4 shrink-0 text-gray-600" />
+                              <span>Perbesar</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isDownloadingQris}
+                              onClick={() => void handleDownloadQris()}
+                              className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-3 py-2 rounded-lg bg-pink-600 hover:bg-pink-700 text-xs font-semibold text-white disabled:opacity-60 whitespace-nowrap"
+                            >
+                              <ArrowDownTrayIcon className="h-4 w-4 shrink-0" />
+                              <span>{qrisDownloadStatus === 'done' ? 'Tersimpan' : 'Download'}</span>
+                            </button>
+                          </div>
                         </div>
                       </details>
                     )}
@@ -1123,7 +1287,7 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
               </div>
 
               {/* Kolom Kanan: Kirim Bukti ke WhatsApp Developer (Tanpa Upload File) */}
-              <div className="bg-white border border-gray-200 rounded-lg p-5 space-y-4">
+              <div className="bg-white border border-gray-200 rounded-xl p-3.5 sm:p-5 space-y-4 min-w-0">
                 <div>
                   <h5 className="text-sm font-bold text-gray-900">Kirim Bukti Pembayaran via WhatsApp</h5>
                   <p className="text-xs text-gray-600 mt-1">
@@ -1276,6 +1440,101 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Modal Preview Besar QRIS Pembayaran */}
+      {isQrisPreviewOpen && safeQrisUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Pratinjau Besar QRIS Pembayaran"
+          onClick={() => setIsQrisPreviewOpen(false)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl w-full max-w-md max-h-[92dvh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header Modal */}
+            <div className="px-4 py-3.5 border-b border-gray-200 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <h4 className="text-sm sm:text-base font-bold text-gray-900 truncate">
+                  QRIS Pembayaran Resmi
+                </h4>
+                {selectedInvoice && (
+                  <p className="text-xs text-gray-500 truncate mt-0.5 tabular-nums">
+                    <span className="font-mono font-semibold text-gray-700">{selectedInvoice.invoiceNumber}</span>
+                    <span aria-hidden="true"> · </span>
+                    <span className="font-bold text-pink-700">{formatIdr(selectedInvoice.amount)}</span>
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsQrisPreviewOpen(false)}
+                aria-label="Tutup preview QRIS"
+                className="min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl text-gray-500 hover:text-gray-800 hover:bg-gray-100 active:bg-gray-200 transition-colors shrink-0"
+              >
+                <svg className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+
+            {/* Area Gambar QRIS Besar */}
+            <div className="p-4 sm:p-5 bg-white flex-1 overflow-y-auto flex flex-col items-center justify-center gap-3">
+              {selectedInvoice && (
+                <div className="w-full rounded-xl bg-gray-50 border border-gray-200 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                  <span className="text-gray-600 font-medium">
+                    Paket {selectedInvoice.planCode.toUpperCase()}
+                  </span>
+                  <span className="text-sm sm:text-base font-extrabold text-gray-900 tabular-nums">
+                    {formatIdr(selectedInvoice.amount)}
+                  </span>
+                </div>
+              )}
+
+              <div className="w-full rounded-xl border border-gray-200 bg-white p-3 flex items-center justify-center">
+                <img
+                  src={safeQrisUrl}
+                  alt="QRIS Pembayaran Langganan Ukuran Besar"
+                  referrerPolicy="no-referrer"
+                  className="w-full max-w-[340px] max-h-[56dvh] object-contain mx-auto"
+                />
+              </div>
+
+              <p className="text-[11px] text-gray-500 text-center">
+                Arahkan kamera aplikasi pembayaran atau simpan gambar QRIS untuk di-scan dari galeri HP Anda.
+              </p>
+            </div>
+
+            {/* Footer Aksi Modal */}
+            <div className="px-4 py-3 border-t border-gray-200 bg-gray-50 flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                disabled={isDownloadingQris}
+                onClick={() => void handleDownloadQris()}
+                className="flex-1 inline-flex items-center justify-center gap-2 min-h-[44px] px-4 py-2 rounded-xl bg-pink-600 hover:bg-pink-700 active:bg-pink-800 text-white text-sm font-semibold transition-colors disabled:opacity-60"
+              >
+                <ArrowDownTrayIcon className="h-4 w-4 shrink-0" />
+                <span>
+                  {isDownloadingQris
+                    ? 'Mengunduh...'
+                    : qrisDownloadStatus === 'done'
+                      ? 'QRIS Tersimpan'
+                      : 'Download QRIS'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsQrisPreviewOpen(false)}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-gray-300 bg-white hover:bg-gray-100 text-sm font-semibold text-gray-700 transition-colors shrink-0"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

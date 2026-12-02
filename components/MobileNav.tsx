@@ -1,0 +1,422 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
+import { type MenuItem, type MenuKey, type MenuPermissions, type Profile, type StoreInfo } from '../types';
+import {
+  CreditCardIcon,
+  CurrencyDollarIcon,
+  HomeIcon,
+  MagnifyingGlassIcon,
+  ShoppingCartIcon,
+  Squares2X2Icon,
+  WrenchScrewdriverIcon,
+} from './Icons';
+import { resolveStoreBranding } from './storeBrandingUtils';
+
+interface MobileNavProps {
+  activeMenu: MenuKey;
+  onMenuClick: (menu: MenuKey) => void;
+  currentUser: Profile | null;
+  onLogout: () => void;
+  menuPermissions: MenuPermissions;
+  storeInfo?: StoreInfo | null;
+  resolvedLogoUrl?: string;
+}
+
+const getInitials = (text: string, fallback = 'TC'): string => {
+  const cleaned = (text || '').trim();
+  if (!cleaned) return fallback;
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
+};
+
+const SHORTCUT_KEYS_ORDER: MenuKey[] = [
+  'receivables',
+  'inventory',
+  'expenses',
+  'purchases',
+  'printLayout',
+  'ownerFinance',
+  'reports',
+  'masterData',
+];
+
+const SHORTCUT_SHORT_LABELS: Partial<Record<MenuKey, string>> = {
+  receivables: 'Pembayaran',
+  inventory: 'Stok',
+  expenses: 'Pengeluaran',
+  purchases: 'Pembelian',
+  printLayout: 'Layout Otomatis',
+  ownerFinance: 'Owner Dashboard',
+  reports: 'Laporan',
+  masterData: 'Data Master',
+  cashFlow: 'Arus Kas',
+};
+
+const MobileNav: React.FC<MobileNavProps> = ({
+  activeMenu,
+  onMenuClick,
+  currentUser,
+  onLogout,
+  menuPermissions,
+  storeInfo,
+  resolvedLogoUrl,
+}) => {
+  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [menuSearch, setMenuSearch] = useState('');
+
+  useEffect(() => {
+    if (!isDrawerOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsDrawerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isDrawerOpen]);
+
+  const currentUserLevel = currentUser?.level;
+  const accessibleMenuKeys = useMemo(
+    () => (currentUserLevel ? menuPermissions[currentUserLevel] || [] : []),
+    [currentUserLevel, menuPermissions]
+  );
+
+  const accessibleMenuItems = useMemo(
+    () => MENU_ITEMS.filter((item) => accessibleMenuKeys.includes(item.key)),
+    [accessibleMenuKeys]
+  );
+
+  const canSeeSettings = accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
+
+  const allDrawerItems = useMemo<MenuItem[]>(
+    () => (canSeeSettings ? [...accessibleMenuItems, SETTINGS_MENU_ITEM] : accessibleMenuItems),
+    [accessibleMenuItems, canSeeSettings]
+  );
+
+  const primaryBottomItems = useMemo(() => {
+    const items: Array<{ key: MenuKey; label: string; icon: React.ReactNode }> = [];
+
+    if (accessibleMenuKeys.includes('dashboard')) {
+      items.push({ key: 'dashboard', label: 'Dashboard', icon: <HomeIcon className="h-6 w-6" /> });
+    }
+    if (accessibleMenuKeys.includes('sales')) {
+      items.push({ key: 'sales', label: 'Order', icon: <ShoppingCartIcon className="h-6 w-6" /> });
+    }
+    if (accessibleMenuKeys.includes('production')) {
+      items.push({ key: 'production', label: 'Produksi', icon: <WrenchScrewdriverIcon className="h-6 w-6" /> });
+    }
+    if (accessibleMenuKeys.includes('cashFlow')) {
+      items.push({ key: 'cashFlow', label: 'Kas / Bayar', icon: <CurrencyDollarIcon className="h-6 w-6" /> });
+    } else if (accessibleMenuKeys.includes('receivables')) {
+      items.push({ key: 'receivables', label: 'Bayar', icon: <CreditCardIcon className="h-6 w-6" /> });
+    }
+
+    return items.slice(0, 4);
+  }, [accessibleMenuKeys]);
+
+  const primaryBottomKeySet = useMemo(
+    () => new Set<MenuKey>(primaryBottomItems.map((item) => item.key)),
+    [primaryBottomItems]
+  );
+
+  const quickShortcuts = useMemo(() => {
+    const list: MenuItem[] = [];
+    for (const key of SHORTCUT_KEYS_ORDER) {
+      if (!accessibleMenuKeys.includes(key)) continue;
+      if (primaryBottomKeySet.has(key)) continue;
+      const found = MENU_ITEMS.find((m) => m.key === key);
+      if (found) list.push(found);
+      if (list.length >= 6) break;
+    }
+    return list;
+  }, [accessibleMenuKeys, primaryBottomKeySet]);
+
+  const normalizedQuery = menuSearch.trim().toLowerCase();
+
+  const filteredDrawerItems = useMemo(() => {
+    if (!normalizedQuery) return allDrawerItems;
+    return allDrawerItems.filter((item) => {
+      if (item.label.toLowerCase().includes(normalizedQuery)) return true;
+      if (item.tabs?.some((tab) => tab.label.toLowerCase().includes(normalizedQuery))) return true;
+      return false;
+    });
+  }, [allDrawerItems, normalizedQuery]);
+
+  if (!currentUser) return null;
+
+  const resolvedBranding = resolveStoreBranding(storeInfo);
+  const brandTitle = resolvedBranding.displayShortTitle;
+  const effectiveLogoUrl = resolvedLogoUrl || resolvedBranding.logoUrl;
+  const storeInitials = getInitials(brandTitle, 'TC');
+  const userInitials = getInitials(currentUser.name || 'User', 'US');
+
+  const isMenuButtonActive = isDrawerOpen || !primaryBottomKeySet.has(activeMenu);
+
+  const handleSelectMenu = (key: MenuKey) => {
+    onMenuClick(key);
+    setIsDrawerOpen(false);
+    setMenuSearch('');
+  };
+
+  return (
+    <>
+      {/* Mobile Menu / Lainnya Bottom Sheet Drawer */}
+      {isDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 md:hidden no-print flex flex-col justify-end bg-black/50 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Menu Navigasi"
+          onClick={() => setIsDrawerOpen(false)}
+        >
+          <div
+            className="w-full bg-white rounded-t-2xl shadow-2xl max-h-[86dvh] flex flex-col overflow-hidden pb-[env(safe-area-inset-bottom)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Grab handle */}
+            <div className="flex justify-center pt-2.5 pb-1 flex-shrink-0">
+              <span className="w-10 h-1.5 rounded-full bg-gray-300" aria-hidden="true" />
+            </div>
+
+            {/* Sheet Header */}
+            <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-gray-100 flex-shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                {effectiveLogoUrl ? (
+                  <img
+                    src={effectiveLogoUrl}
+                    alt={brandTitle}
+                    className="h-10 w-10 rounded-lg object-contain bg-gray-50 border border-gray-100 flex-shrink-0"
+                  />
+                ) : (
+                  <div className="h-10 w-10 rounded-lg bg-pink-600 text-white font-bold text-sm flex items-center justify-center flex-shrink-0">
+                    {storeInitials}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <p className="text-base font-bold text-gray-900 truncate leading-tight">
+                    {brandTitle}
+                  </p>
+                  <p className="text-xs text-gray-500 truncate mt-0.5">
+                    Pilih menu aplikasi
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsDrawerOpen(false)}
+                className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-gray-500 hover:text-gray-800 hover:bg-gray-100 active:bg-gray-200 transition-colors flex-shrink-0"
+                aria-label="Tutup menu"
+              >
+                <svg className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+
+            {/* Instant Search / Filter Menu */}
+            <div className="px-4 py-3 border-b border-gray-100 bg-white flex-shrink-0">
+              <div className="relative">
+                <MagnifyingGlassIcon className="h-5 w-5 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={menuSearch}
+                  onChange={(e) => setMenuSearch(e.target.value)}
+                  placeholder="Cari menu cepat (mis. Stok, Laporan, Gaji)..."
+                  className="w-full min-h-[44px] pl-10 pr-10 py-2.5 text-sm text-gray-900 bg-gray-100 border border-gray-200 rounded-xl placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:bg-white focus:border-pink-500"
+                  aria-label="Filter daftar menu"
+                />
+                {menuSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setMenuSearch('')}
+                    className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[40px] min-w-[40px] flex items-center justify-center text-gray-400 hover:text-gray-700 rounded-lg"
+                    aria-label="Hapus pencarian"
+                  >
+                    <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Scrollable Drawer Content */}
+            <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-5">
+              {/* Pintasan Cepat */}
+              {!normalizedQuery && quickShortcuts.length > 0 && (
+                <section>
+                  <h2 className="text-xs font-semibold text-gray-500 mb-2.5 px-0.5">
+                    Pintasan Cepat
+                  </h2>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {quickShortcuts.map((item) => {
+                      const isActive = activeMenu === item.key;
+                      const shortLabel = SHORTCUT_SHORT_LABELS[item.key] || item.label;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => handleSelectMenu(item.key)}
+                          className={`min-h-[52px] px-3.5 py-2.5 rounded-xl border flex items-center gap-3 text-left transition-colors ${
+                            isActive
+                              ? 'bg-pink-600 border-pink-600 text-white shadow-sm'
+                              : 'bg-gray-50 border-gray-200 text-gray-800 hover:bg-pink-50 hover:border-pink-200 active:bg-pink-100'
+                          }`}
+                        >
+                          <span className={`h-6 w-6 flex-shrink-0 ${isActive ? 'text-white' : 'text-pink-600'}`}>
+                            {item.icon}
+                          </span>
+                          <span className="text-sm font-semibold leading-tight truncate">
+                            {shortLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Semua Menu Navigasi */}
+              <section>
+                <h2 className="text-xs font-semibold text-gray-500 mb-2 px-0.5">
+                  {normalizedQuery ? `Hasil Pencarian (${filteredDrawerItems.length})` : 'Semua Menu'}
+                </h2>
+                {filteredDrawerItems.length > 0 ? (
+                  <div className="space-y-1.5">
+                    {filteredDrawerItems.map((item) => {
+                      const isActive = activeMenu === item.key;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => handleSelectMenu(item.key)}
+                          className={`w-full min-h-[48px] px-3.5 py-2.5 rounded-xl flex items-center gap-3.5 text-left transition-colors ${
+                            isActive
+                              ? 'bg-pink-600 text-white shadow-sm'
+                              : 'text-gray-800 hover:bg-gray-100 active:bg-pink-50'
+                          }`}
+                        >
+                          <span className={`h-6 w-6 flex-shrink-0 ${isActive ? 'text-white' : 'text-gray-500'}`}>
+                            {item.icon}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-semibold leading-snug truncate">
+                              {item.label}
+                            </p>
+                            {normalizedQuery && item.tabs && item.tabs.length > 0 && (
+                              <p className={`text-xs truncate mt-0.5 ${isActive ? 'text-pink-100' : 'text-gray-500'}`}>
+                                {item.tabs.map((t) => t.label).join(' · ')}
+                              </p>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="py-8 text-center text-sm text-gray-500 bg-gray-50 rounded-xl border border-gray-100">
+                    Menu "{menuSearch}" tidak ditemukan.
+                  </div>
+                )}
+              </section>
+            </div>
+
+            {/* Account & Logout Footer */}
+            <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-gray-200 bg-gray-50 flex-shrink-0">
+              <div className="flex items-center gap-3 min-w-0 flex-1">
+                <div className="h-10 w-10 rounded-full bg-pink-100 text-pink-700 font-bold text-sm flex items-center justify-center flex-shrink-0">
+                  {userInitials}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-semibold text-gray-900 truncate">
+                    {currentUser.name || 'Pengguna'}
+                  </p>
+                  <p className="text-xs text-gray-500 truncate">
+                    {currentUser.position ? `${currentUser.level} · ${currentUser.position}` : currentUser.level}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsDrawerOpen(false);
+                  onLogout();
+                }}
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-red-50 hover:bg-red-100 active:bg-red-200 border border-red-200 text-red-700 text-sm font-semibold transition-colors flex-shrink-0"
+              >
+                Keluar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fixed Bottom Navigation Bar (Mobile < 768px) */}
+      <nav
+        id="mobile-bottom-nav"
+        aria-label="Navigasi Utama Mobile"
+        className="md:hidden no-print fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-gray-200 shadow-[0_-4px_16px_rgba(15,23,42,0.06)] pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="flex items-stretch justify-around h-16 max-w-screen-md mx-auto px-1">
+          {primaryBottomItems.map((item) => {
+            const isActive = !isDrawerOpen && activeMenu === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => handleSelectMenu(item.key)}
+                className={`relative flex-1 min-w-0 min-h-[52px] flex flex-col items-center justify-center gap-1 px-1 py-1.5 rounded-lg transition-colors ${
+                  isActive
+                    ? 'text-pink-600 font-semibold'
+                    : 'text-gray-600 hover:text-gray-900 active:bg-gray-100'
+                }`}
+                aria-current={isActive ? 'page' : undefined}
+              >
+                {isActive && (
+                  <span
+                    className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-pink-600"
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="h-6 w-6 flex items-center justify-center flex-shrink-0">
+                  {item.icon}
+                </span>
+                <span className="text-[11px] leading-tight truncate max-w-full">
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => setIsDrawerOpen((prev) => !prev)}
+            className={`relative flex-1 min-w-0 min-h-[52px] flex flex-col items-center justify-center gap-1 px-1 py-1.5 rounded-lg transition-colors ${
+              isMenuButtonActive
+                ? 'text-pink-600 font-semibold'
+                : 'text-gray-600 hover:text-gray-900 active:bg-gray-100'
+            }`}
+            aria-expanded={isDrawerOpen}
+            aria-label="Menu Lainnya"
+          >
+            {isMenuButtonActive && (
+              <span
+                className="absolute top-0 left-1/2 -translate-x-1/2 w-8 h-0.5 rounded-full bg-pink-600"
+                aria-hidden="true"
+              />
+            )}
+            <span className="h-6 w-6 flex items-center justify-center flex-shrink-0">
+              <Squares2X2Icon className="h-6 w-6" />
+            </span>
+            <span className="text-[11px] leading-tight truncate max-w-full">
+              Menu
+            </span>
+          </button>
+        </div>
+      </nav>
+    </>
+  );
+};
+
+export default MobileNav;

@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { BellIcon, UserCircleIcon } from './Icons';
-import { type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type NotificationItem } from '../types';
+import { BellIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
+import { type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type NotificationItem, type StoreInfo } from '../types';
 import CommandPalette from './CommandPalette';
+import { resolveStoreBranding } from './storeBrandingUtils';
 
 // --- Notification Pop-up Component ---
 // This component renders the notification list when the bell icon is clicked.
@@ -29,7 +30,7 @@ const NotificationsPopup: React.FC<{
     
     return (
     <div 
-        className="absolute top-full right-0 mt-2 w-80 max-w-sm bg-white rounded-lg shadow-lg border z-50"
+        className="absolute top-full right-0 mt-2 w-[min(20rem,calc(100vw-1.5rem))] max-w-sm bg-white rounded-lg shadow-lg border z-50"
         aria-label="Notification Popup"
     >
         <div className="p-3 border-b">
@@ -92,12 +93,22 @@ interface HeaderProps {
   menuPermissions: string[];
   notifications: NotificationItem[];
   onDismissNotification: (id: string) => void;
+  storeInfo?: StoreInfo | null;
+  resolvedLogoUrl?: string;
 }
+
+const getInitials = (text: string, fallback = 'TC'): string => {
+  const cleaned = (text || '').trim();
+  if (!cleaned) return fallback;
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[1][0]).toUpperCase();
+};
 
 const Header: React.FC<HeaderProps> = ({ 
     title, onToggleSidebar, currentUser, onLogout, onNavigateToSettings, 
     onNavigateToPage, allOrders, customers, products, expenses, employees, menuPermissions,
-    notifications, onDismissNotification
+    notifications, onDismissNotification, storeInfo, resolvedLogoUrl
 }) => {
   const [isNotificationsOpen, setNotificationsOpen] = useState(false);
   const [isProfileOpen, setProfileOpen] = useState(false);
@@ -133,18 +144,61 @@ const Header: React.FC<HeaderProps> = ({
 
   if (!currentUser) return null;
 
+  const resolvedBranding = resolveStoreBranding(storeInfo);
+  const brandTitle = resolvedBranding.displayShortTitle;
+  const effectiveLogoUrl = resolvedLogoUrl || resolvedBranding.logoUrl;
+  const storeInitials = getInitials(brandTitle, 'TC');
+
   return (
     <>
-    <header id="header" className="h-20 bg-white border-b flex items-center justify-between px-4 sm:px-6 lg:px-8 flex-shrink-0">
-      <div className="flex items-center">
-         <button onClick={onToggleSidebar} className="text-gray-500 hover:text-gray-700 focus:outline-none mr-4">
+    <header id="header" className="h-16 md:h-20 bg-white border-b flex items-center justify-between gap-2 px-3 sm:px-6 lg:px-8 flex-shrink-0 min-w-0">
+      <div className="flex items-center min-w-0 flex-1 gap-2.5 md:gap-0">
+         <button
+           onClick={onToggleSidebar}
+           className="hidden md:inline-flex items-center justify-center min-h-[40px] min-w-[40px] text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-lg focus:outline-none mr-3 flex-shrink-0"
+           aria-label="Toggle sidebar"
+         >
           <svg className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h16" />
           </svg>
         </button>
-        <h1 className="text-xl md:text-2xl font-bold text-gray-800">{title}</h1>
+
+        {/* Compact mobile store identity */}
+        <div className="md:hidden flex-shrink-0">
+          {effectiveLogoUrl ? (
+            <img
+              src={effectiveLogoUrl}
+              alt={brandTitle}
+              className="h-9 w-9 rounded-lg object-contain bg-gray-50 border border-gray-100"
+            />
+          ) : (
+            <div className="h-9 w-9 rounded-lg bg-pink-600 text-white font-bold text-xs flex items-center justify-center shadow-sm">
+              {storeInitials}
+            </div>
+          )}
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <p className="md:hidden text-[11px] font-semibold text-pink-600 leading-tight truncate">
+            {brandTitle}
+          </p>
+          <h1 className="text-base sm:text-xl md:text-2xl font-bold text-gray-800 leading-tight truncate">
+            {title}
+          </h1>
+        </div>
       </div>
-      <div className="flex items-center space-x-4">
+
+      <div className="flex items-center gap-1 sm:gap-3 flex-shrink-0">
+        {/* Mobile search trigger for existing CommandPalette */}
+        <button
+          type="button"
+          onClick={() => setCommandPaletteOpen(true)}
+          className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-full focus:outline-none"
+          aria-label="Buka pencarian"
+        >
+          <MagnifyingGlassIcon className="h-6 w-6" />
+        </button>
+
         <div className="relative hidden md:block w-64">
             <button
                 onClick={() => setCommandPaletteOpen(true)}
@@ -159,14 +213,14 @@ const Header: React.FC<HeaderProps> = ({
         <div className="relative" ref={notificationRef}>
           <button 
             onClick={() => setNotificationsOpen(prev => !prev)}
-            className="relative p-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-full focus:outline-none"
+            className="relative min-h-[44px] min-w-[44px] flex items-center justify-center p-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-full focus:outline-none"
             aria-label="Notifikasi"
             aria-haspopup="true"
             aria-expanded={isNotificationsOpen}
           >
             <BellIcon />
             {notifications.length > 0 && (
-              <span className="absolute top-0 right-0 h-2.5 w-2.5 mt-1 mr-1 bg-red-500 rounded-full border-2 border-white"></span>
+              <span className="absolute top-1.5 right-1.5 h-2.5 w-2.5 bg-red-500 rounded-full border-2 border-white"></span>
             )}
           </button>
           {isNotificationsOpen && (
@@ -181,7 +235,7 @@ const Header: React.FC<HeaderProps> = ({
         <div className="relative" ref={profileRef}>
           <button 
             onClick={() => setProfileOpen(prev => !prev)}
-            className="p-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-full focus:outline-none"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center p-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-full focus:outline-none"
             aria-label="Profil Pengguna"
             aria-haspopup="true"
             aria-expanded={isProfileOpen}
@@ -189,7 +243,7 @@ const Header: React.FC<HeaderProps> = ({
             <UserCircleIcon />
           </button>
           {isProfileOpen && currentUser && (
-            <div className="absolute top-full right-0 mt-2 w-56 bg-white rounded-md shadow-lg border z-50">
+            <div className="absolute top-full right-0 mt-2 w-56 max-w-[calc(100vw-1.5rem)] bg-white rounded-md shadow-lg border z-50">
               <div className="p-3 border-b">
                   <p className="font-semibold text-gray-800 truncate">{currentUser.name}</p>
                   <p className="text-sm text-gray-500">{currentUser.level}</p>
@@ -202,7 +256,7 @@ const Header: React.FC<HeaderProps> = ({
                           onNavigateToSettings();
                           setProfileOpen(false);
                       }}
-                      className="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"
+                      className="flex items-center min-h-[44px] px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"
                   >
                       Profil Saya
                   </a>
@@ -213,7 +267,7 @@ const Header: React.FC<HeaderProps> = ({
                           onLogout();
                           setProfileOpen(false);
                       }}
-                      className="block px-4 py-2 text-sm text-red-600 hover:bg-red-50"
+                      className="flex items-center min-h-[44px] px-4 py-2 text-sm text-red-600 hover:bg-red-50"
                   >
                       Keluar
                   </a>

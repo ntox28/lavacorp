@@ -78,7 +78,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       id="sidebar"
-      className={`bg-white text-gray-700 flex flex-col shadow-lg ${baseTransition} ${
+      className={`hidden md:flex bg-white text-gray-700 flex-col flex-shrink-0 shadow-lg ${baseTransition} ${
         isOpen ? 'w-64' : 'w-20'
       }`}
     >

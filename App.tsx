@@ -1,6 +1,6 @@
 
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { Suspense, useState, useCallback, useEffect } from 'react';
 import Sidebar from './components/Sidebar';
 import Dashboard from './components/Dashboard';
 import Sales from './components/Sales';
@@ -14,11 +14,13 @@ import Reports from './components/Reports';
 import CashFlow from './components/CashFlow';
 import Settings from './components/Settings';
 import Header from './components/Header';
+import MobileNav from './components/MobileNav';
 import Payroll from './components/Payroll';
 import Login from './components/Login';
 import RegisterPage from './components/RegisterPage';
-import DeveloperPortal from './components/DeveloperPortal';
 import PrintLayout from './components/PrintLayout';
+
+const DeveloperPortal = React.lazy(() => import('./components/DeveloperPortal'));
 import Purchases from './components/Purchases';
 import OwnerFinance from './components/OwnerFinance';
 import SuspendedDataExportPanel from './components/SuspendedDataExportPanel';
@@ -55,34 +57,6 @@ import { ShoppingCartIcon, ExclamationTriangleIcon, CreditCardIcon } from './com
 const normalizePathname = (rawPath: string): string => {
   const trimmed = (rawPath || '/').replace(/\/+$/, '');
   return trimmed === '' ? '/' : trimmed.toLowerCase();
-};
-
-const ADMIN_DOMAIN_URL = 'https://admin.nalamedia.com';
-
-const AdminDomainRedirect: React.FC = () => {
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (window.self === window.top) {
-      window.location.replace(ADMIN_DOMAIN_URL);
-    }
-  }, []);
-
-  return (
-    <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
-      <div className="max-w-md w-full bg-slate-900 rounded-2xl border border-slate-800 shadow-2xl p-6 sm:p-8 text-center space-y-4">
-        <h1 className="text-lg font-bold text-white">Mengalihkan ke Portal Developer</h1>
-        <p className="text-sm text-slate-300">
-          Akses Developer Console tersedia melalui subdomain resmi <span className="font-semibold text-white">admin.nalamedia.com</span>.
-        </p>
-        <a
-          href={ADMIN_DOMAIN_URL}
-          className="inline-flex items-center justify-center w-full py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors"
-        >
-          Buka admin.nalamedia.com
-        </a>
-      </div>
-    </div>
-  );
 };
 
 console.log("Build: Script is being parsed and component is about to be created.");
@@ -292,13 +266,16 @@ const App: React.FC = () => {
   const [unprovisionedNotice, setUnprovisionedNotice] = useState<string>('');
   const [isExpiryBannerDismissed, setIsExpiryBannerDismissed] = useState<boolean>(false);
 
-  const isAdminDomain =
-    typeof window !== 'undefined' && window.location.hostname === 'admin.nalamedia.com';
-  const isAppDomain =
-    typeof window !== 'undefined' && window.location.hostname === 'app.nalamedia.com';
+  const currentHostname =
+    typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
+  const isAdminDomain = currentHostname === 'admin.nalamedia.com';
+  const isAppDomain = currentHostname === 'app.nalamedia.com';
 
-  const isDevPath = currentPathname === '/dev' || currentPathname === '/dev/admin';
-  const shouldRedirectToAdminDomain = !isAdminDomain && isAppDomain && isDevPath;
+  const isDevPath =
+    currentPathname === '/dev' ||
+    currentPathname === '/dev/admin' ||
+    currentPathname.startsWith('/dev/');
+  const isBlockedDevPathOnAppDomain = isAppDomain && isDevPath;
   const isDevRoute = isAdminDomain || (!isAppDomain && isDevPath);
   const isRegisterRoute = !isAdminDomain && currentPathname === '/register';
 
@@ -319,11 +296,17 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    if (!isAdminDomain && !isDevRoute && !shouldRedirectToAdminDomain && !isRegisterRoute && !isLoading && !session && currentPathname === '/') {
+    if (isBlockedDevPathOnAppDomain && !isLoading) {
+      const targetPath = session ? '/' : '/login';
+      window.history.replaceState({}, '', targetPath);
+      setCurrentPathname(targetPath);
+      return;
+    }
+    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isLoading && !session && currentPathname === '/') {
       window.history.replaceState({}, '', '/login');
       setCurrentPathname('/login');
     }
-  }, [isAdminDomain, isDevRoute, shouldRedirectToAdminDomain, isRegisterRoute, isLoading, session, currentPathname]);
+  }, [isAdminDomain, isBlockedDevPathOnAppDomain, isDevRoute, isRegisterRoute, isLoading, session, currentPathname]);
   const [noteCounter, setNoteCounter] = useState(1);
   const [notePrefix, setNotePrefix] = useState('INV-');
   const [initialCash, setInitialCash] = useState<number>(0);
@@ -843,7 +826,7 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (isAdminDomain || isDevRoute || shouldRedirectToAdminDomain || isRegisterRoute) {
+    if (isAdminDomain || isDevRoute || isRegisterRoute) {
       setIsLoading(false);
       return;
     }
@@ -990,7 +973,10 @@ const App: React.FC = () => {
         clearAllData();
         if (typeof window !== 'undefined' && !isAdminDomain) {
           const activePath = normalizePathname(window.location.pathname);
-          if (activePath !== '/register' && activePath !== '/dev' && activePath !== '/dev/admin') {
+          const isAllowedLocalDevPath =
+            !isAppDomain &&
+            (activePath === '/dev' || activePath === '/dev/admin' || activePath.startsWith('/dev/'));
+          if (activePath !== '/register' && !isAllowedLocalDevPath) {
             window.history.replaceState({}, '', '/login');
             setCurrentPathname('/login');
           }
@@ -1009,7 +995,7 @@ const App: React.FC = () => {
       console.log("Cleaning up auth subscription.");
       subscription.unsubscribe();
     };
-  }, [fetchAllData, fetchBranches, clearAllData, isAdminDomain, isDevRoute, shouldRedirectToAdminDomain, isRegisterRoute]);
+  }, [fetchAllData, fetchBranches, clearAllData, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute]);
 
   // --- Recalculate Derived State ---
   useEffect(() => {
@@ -4733,16 +4719,23 @@ const App: React.FC = () => {
     }
   };
 
-  if (shouldRedirectToAdminDomain) {
-    return <AdminDomainRedirect />;
-  }
-
   if (isDevRoute) {
     return (
-      <DeveloperPortal
-        platformBranding={platformBranding}
-        onPlatformBrandingUpdated={handlePlatformBrandingUpdated}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center p-4">
+            <div className="text-center space-y-3">
+              <div className="w-10 h-10 rounded-full border-2 border-slate-700 border-t-pink-500 animate-spin mx-auto" />
+              <p className="text-sm text-slate-400">Memuat Portal Developer...</p>
+            </div>
+          </div>
+        }
+      >
+        <DeveloperPortal
+          platformBranding={platformBranding}
+          onPlatformBrandingUpdated={handlePlatformBrandingUpdated}
+        />
+      </Suspense>
     );
   }
 
@@ -4864,7 +4857,7 @@ const App: React.FC = () => {
   })();
 
   return (
-    <div className="flex h-screen bg-gray-100 font-sans">
+    <div className="flex h-[100dvh] w-full overflow-x-hidden bg-gray-100 font-sans">
       <Sidebar 
         activeMenu={activeMenu}
         onMenuClick={handleMenuClick}
@@ -4875,7 +4868,7 @@ const App: React.FC = () => {
         storeInfo={displayStoreInfo}
         resolvedLogoUrl={resolvedLogoUrl}
       />
-      <div className="flex-1 flex flex-col overflow-hidden">
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
         <Header 
           title={activeMenuItem.label}
           onToggleSidebar={handleToggleSidebar}
@@ -4895,10 +4888,12 @@ const App: React.FC = () => {
           menuPermissions={profile ? menuPermissions[profile.level] : []}
           notifications={notifications}
           onDismissNotification={handleDismissNotification}
+          storeInfo={displayStoreInfo}
+          resolvedLogoUrl={resolvedLogoUrl}
         />
         {subscriptionWarning && (
-          <div className={`px-4 py-2 text-xs font-medium flex items-center justify-between gap-3 ${subscriptionWarning.tone}`}>
-            <span>{subscriptionWarning.text}</span>
+          <div className={`px-3 sm:px-4 py-2 text-xs font-medium flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 ${subscriptionWarning.tone}`}>
+            <span className="min-w-0 flex-1">{subscriptionWarning.text}</span>
             <div className="flex items-center gap-3 flex-shrink-0">
               <button
                 type="button"
@@ -4907,14 +4902,14 @@ const App: React.FC = () => {
                   setSettingsInitialTab('subscription');
                   setActiveMenu('settings');
                 }}
-                className="underline font-bold hover:opacity-80"
+                className="underline font-bold hover:opacity-80 min-h-[32px] inline-flex items-center"
               >
                 Lihat Paket
               </button>
               <button
                 type="button"
                 onClick={() => setIsExpiryBannerDismissed(true)}
-                className="opacity-70 hover:opacity-100 font-bold"
+                className="opacity-70 hover:opacity-100 font-bold min-h-[32px] min-w-[32px] inline-flex items-center justify-center"
                 aria-label="Tutup pemberitahuan"
               >
                 &times;
@@ -4922,7 +4917,7 @@ const App: React.FC = () => {
             </div>
           </div>
         )}
-        <main className="flex-1 overflow-x-hidden overflow-y-auto bg-gray-100 p-4 sm:p-6 lg:p-8">
+        <main className="flex-1 min-w-0 overflow-x-hidden overflow-y-auto bg-gray-100 p-3 sm:p-6 lg:p-8 pb-24 md:pb-8">
           {tenantInfo?.status === 'suspended' && activeMenu !== 'settings' ? (
             showSuspendedExport ? (
               <SuspendedDataExportPanel
@@ -4989,6 +4984,15 @@ const App: React.FC = () => {
           )}
         </main>
       </div>
+      <MobileNav
+        activeMenu={activeMenu}
+        onMenuClick={handleMenuClick}
+        currentUser={profile}
+        onLogout={handleLogout}
+        menuPermissions={menuPermissions}
+        storeInfo={displayStoreInfo}
+        resolvedLogoUrl={resolvedLogoUrl}
+      />
     </div>
   );
 };

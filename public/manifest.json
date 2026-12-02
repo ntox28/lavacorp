@@ -1,0 +1,18 @@
+{
+  "name": "Aplikasi Digital Printing",
+  "short_name": "Aplikasi Digital Printing",
+  "description": "Aplikasi POS, Produksi & Keuangan Percetakan",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#db2777",
+  "icons": [
+    {
+      "src": "/logo-square.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

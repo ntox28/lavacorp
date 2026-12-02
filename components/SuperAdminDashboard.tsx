@@ -4,6 +4,8 @@ import {
   type BillingAccountsConfig,
   type BillingBankAccount,
   type BillingEnforcementConfig,
+  type DeveloperPermissions,
+  type DeveloperRole,
   type PaymentTransactionItem,
   type PlatformBranding,
   type SubscriptionInvoiceItem,
@@ -14,20 +16,22 @@ import {
   type TenantInfo,
 } from '../types';
 import {
-  ShieldCheckIcon,
   MagnifyingGlassIcon,
   PencilIcon,
-  ArrowPathIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
-  UsersIcon,
   PhotoIcon,
   SparklesIcon,
   CreditCardIcon,
   PlusCircleIcon,
   TrashIcon,
+  BriefcaseIcon,
+  ChartBarIcon,
 } from './Icons';
 import { isSafeImageUrl } from './storeBrandingUtils';
+import DevMemberAuditTab from './DevMemberAuditTab';
+import DevTeamTab from './DevTeamTab';
+import DevPortalNav, { type DeveloperPortalTab } from './DevPortalNav';
 
 interface SuperAdminDashboardProps {
   getAccessToken: () => Promise<string | null>;
@@ -35,9 +39,28 @@ interface SuperAdminDashboardProps {
   platformBranding: PlatformBranding;
   onPlatformBrandingUpdated: (branding: PlatformBranding) => void;
   onCurrentTenantUpdated?: (tenant: TenantInfo) => void;
+  developerRole?: DeveloperRole;
+  developerFullName?: string;
+  developerPermissions?: DeveloperPermissions;
+  sessionEmail?: string;
+  onLogout?: () => void;
 }
 
-type SuperAdminTab = 'tenants' | 'billing' | 'plans' | 'shadow' | 'audit' | 'branding';
+type SuperAdminTab = DeveloperPortalTab;
+
+const DEFAULT_SUPPORT_PERMISSIONS: DeveloperPermissions = {
+  isOwnerSuperAdmin: false,
+  canManageTeam: false,
+  canManagePlansAndAccounts: false,
+  canManageBranding: false,
+  canRunShadowMode: false,
+  canManageTenants: false,
+  canAuditMemberData: false,
+  canVerifyPayments: true,
+  canCreateTrial: false,
+  canExtendTrial: false,
+  canReadAuditLogs: true,
+};
 
 const PLAN_LABELS: Record<string, { label: string; tone: string }> = {
   trial: { label: 'Trial', tone: 'text-sky-700' },
@@ -152,11 +175,21 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   platformBranding,
   onPlatformBrandingUpdated,
   onCurrentTenantUpdated,
+  developerRole: propRole,
+  developerFullName: propFullName,
+  developerPermissions: propPermissions,
+  sessionEmail,
+  onLogout,
 }) => {
   const [activeTab, setActiveTab] = useState<SuperAdminTab>('tenants');
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [callerEmail, setCallerEmail] = useState<string>('');
+  const [callerEmail, setCallerEmail] = useState<string>(sessionEmail || '');
+  const [callerRole, setCallerRole] = useState<DeveloperRole>(propRole || 'support_admin');
+  const [callerFullName, setCallerFullName] = useState<string>(propFullName || '');
+  const [permissions, setPermissions] = useState<DeveloperPermissions>(
+    propPermissions || DEFAULT_SUPPORT_PERMISSIONS
+  );
   const [stats, setStats] = useState<SuperAdminStats>({
     totalTenants: 0,
     activeTenants: 0,
@@ -287,6 +320,15 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         }
 
         setCallerEmail(overviewJson.callerEmail || '');
+        if (overviewJson.callerRole === 'super_admin' || overviewJson.callerRole === 'support_admin') {
+          setCallerRole(overviewJson.callerRole);
+        }
+        if (typeof overviewJson.callerFullName === 'string') {
+          setCallerFullName(overviewJson.callerFullName);
+        }
+        if (overviewJson.permissions && typeof overviewJson.permissions === 'object') {
+          setPermissions(overviewJson.permissions as DeveloperPermissions);
+        }
         if (overviewJson.stats) setStats(overviewJson.stats);
         if (Array.isArray(overviewJson.tenants)) setTenants(overviewJson.tenants);
         if (overviewJson.platformBranding) {
@@ -328,6 +370,22 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   useEffect(() => {
     void loadAllSuperAdminData(false);
   }, [loadAllSuperAdminData]);
+
+  useEffect(() => {
+    if (propRole) setCallerRole(propRole);
+    if (propFullName) setCallerFullName(propFullName);
+    if (propPermissions) setPermissions(propPermissions);
+  }, [propRole, propFullName, propPermissions]);
+
+  // Pastikan tab terlarang tidak pernah terbuka untuk Admin / Operator Support
+  useEffect(() => {
+    if (
+      !permissions.isOwnerSuperAdmin &&
+      ['member_audit', 'team', 'plans', 'shadow', 'branding'].includes(activeTab)
+    ) {
+      setActiveTab('tenants');
+    }
+  }, [permissions.isOwnerSuperAdmin, activeTab]);
 
   const filteredTenants = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -852,215 +910,230 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       ? brandingForm.platformLogoUrl
       : '/logo-full.svg';
 
-  const tabClass = (key: SuperAdminTab) =>
-    `px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 ${
-      activeTab === key ? 'border-pink-600 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700'
-    }`;
+  const effectiveEmail = callerEmail || sessionEmail || '';
 
   return (
-    <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="bg-white rounded-xl border border-gray-200 p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div className="flex items-start gap-4">
-          <div className="w-12 h-12 rounded-xl bg-pink-600 text-white flex items-center justify-center flex-shrink-0">
-            <ShieldCheckIcon className="h-7 w-7" />
-          </div>
-          <div>
-            <h2 className="text-xl font-bold text-gray-900">Developer / Super Admin SaaS</h2>
-            <p className="text-sm text-gray-600 mt-1">
-              Kelola tenant, verifikasi pembayaran, harga paket, rekening SaaS, dan audit log platform.
-              {callerEmail && (
-                <span className="text-gray-500"> · {callerEmail}</span>
-              )}
-              <span className="text-gray-500"> · Mode: {enforcement.mode.toUpperCase()}</span>
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={() => void loadAllSuperAdminData(true)}
-          disabled={isLoading || isRefreshing}
-          className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg border border-gray-300 bg-white text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50 whitespace-nowrap shrink-0"
-        >
-          <ArrowPathIcon className={`h-4 w-4 ${isRefreshing ? 'animate-spin' : ''}`} />
-          Muat Ulang
-        </button>
-      </div>
-
-      {/* Feedback Alerts */}
-      {errorMsg && (
-        <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl p-4 flex items-start gap-3 text-sm">
-          <ExclamationTriangleIcon className="h-5 w-5 text-red-600 flex-shrink-0 mt-0.5" />
-          <div className="flex-1">
-            <p className="font-semibold">Perhatian</p>
-            <p className="mt-0.5">{errorMsg}</p>
-          </div>
-        </div>
-      )}
-
-      {successMsg && (
-        <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl p-4 flex items-start gap-3 text-sm">
-          <CheckCircleIcon className="h-5 w-5 text-emerald-600 flex-shrink-0 mt-0.5" />
-          <p className="font-medium flex-1">{successMsg}</p>
-        </div>
-      )}
-
-      {createdCredentialBanner && (
-        <div className="bg-slate-900 text-slate-100 rounded-xl p-4 sm:p-5 border border-slate-700 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <p className="text-xs font-bold uppercase tracking-wider text-emerald-400">
-                Akses Masuk Siap Dikirim ke WhatsApp Klien
-              </p>
-              <p className="text-sm font-semibold mt-0.5">
-                {createdCredentialBanner.storeName} ({createdCredentialBanner.ownerName}) — Paket{' '}
-                {createdCredentialBanner.plan.toUpperCase()} ({createdCredentialBanner.durationDays} hari)
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const loginUrl =
-                    typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
-                      ? `${window.location.origin}/login`
-                      : 'https://app.nalamedia.com/login';
-                  const text = [
-                    `Halo ${createdCredentialBanner.ownerName}, akun ${createdCredentialBanner.storeName} Anda sudah aktif.`,
-                    `Link Login: ${loginUrl}`,
-                    `Email: ${createdCredentialBanner.email}`,
-                    `Password: ${createdCredentialBanner.password}`,
-                    `Masa aktif awal: ${createdCredentialBanner.durationDays} hari.`,
-                  ].join('\n');
-                  void navigator.clipboard?.writeText(text).then(() => setCopiedCreds(true));
-                }}
-                className="px-3 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-semibold"
-              >
-                {copiedCreds ? 'Tersalin!' : 'Salin Pesan Login'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setCreatedCredentialBanner(null)}
-                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300"
-              >
-                Tutup
-              </button>
+    <DevPortalNav
+      activeTab={activeTab}
+      onSelectTab={setActiveTab}
+      permissions={permissions}
+      callerRole={callerRole}
+      callerFullName={callerFullName}
+      callerEmail={effectiveEmail}
+      platformBranding={platformBranding}
+      tenantsCount={tenants.length}
+      waitingVerificationCount={waitingVerificationCount}
+      shadowLogsCount={shadowLogs.length}
+      auditLogsCount={auditLogs.length}
+      isRefreshing={isRefreshing}
+      isLoading={isLoading}
+      onRefresh={() => void loadAllSuperAdminData(true)}
+      onLogout={onLogout}
+    >
+      <div className="space-y-4 sm:space-y-5 min-w-0">
+        {/* Feedback Alerts */}
+        {errorMsg && (
+          <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl p-3.5 sm:p-4 flex items-start gap-3 text-sm">
+            <ExclamationTriangleIcon className="h-5 w-5 text-red-600 flex-shrink-0 mt-0.5" />
+            <div className="flex-1 min-w-0">
+              <p className="font-semibold">Perhatian</p>
+              <p className="mt-0.5 break-words">{errorMsg}</p>
             </div>
           </div>
-          <div className="bg-slate-950 rounded-lg p-3 text-xs font-mono text-slate-300 space-y-1">
-            <p>
-              Link Login:{' '}
-              {typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
-                ? `${window.location.origin}/login`
-                : 'https://app.nalamedia.com/login'}
-            </p>
-            <p>Email: {createdCredentialBanner.email}</p>
-            <p>Password: {createdCredentialBanner.password}</p>
+        )}
+
+        {successMsg && (
+          <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl p-3.5 sm:p-4 flex items-start gap-3 text-sm">
+            <CheckCircleIcon className="h-5 w-5 text-emerald-600 flex-shrink-0 mt-0.5" />
+            <p className="font-medium flex-1 break-words">{successMsg}</p>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* KPI Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-gray-500">Total Toko</p>
-          <p className="text-2xl font-bold text-gray-900 mt-1 tabular-nums">{stats.totalTenants}</p>
-        </div>
-        <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-emerald-700">Paket Aktif</p>
-          <p className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">{stats.activeTenants}</p>
-        </div>
-        <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-blue-700">Uji Coba (Trial)</p>
-          <p className="text-2xl font-bold text-blue-700 mt-1 tabular-nums">{stats.trialTenants}</p>
-        </div>
-        <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-amber-700">Verifikasi Pembayaran</p>
-          <p className="text-2xl font-bold text-amber-700 mt-1 tabular-nums">{waitingVerificationCount}</p>
-        </div>
-        <div className="bg-white rounded-xl border border-gray-200 p-4 col-span-2 lg:col-span-1">
-          <p className="text-xs font-medium text-gray-500">Total Akun &amp; Order</p>
-          <p className="text-lg font-bold text-gray-900 mt-1 tabular-nums">
-            {stats.totalUsers} user · {stats.totalOrders} order
-          </p>
-        </div>
-      </div>
+        {createdCredentialBanner && (
+          <div className="bg-slate-900 text-slate-100 rounded-xl p-4 sm:p-5 border border-slate-700 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                  Akses Masuk Siap Dikirim ke WhatsApp Klien
+                </p>
+                <p className="text-sm font-semibold mt-0.5">
+                  {createdCredentialBanner.storeName} ({createdCredentialBanner.ownerName}) — Paket{' '}
+                  {createdCredentialBanner.plan.toUpperCase()} ({createdCredentialBanner.durationDays} hari)
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const loginUrl =
+                      typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
+                        ? `${window.location.origin}/login`
+                        : 'https://app.nalamedia.com/login';
+                    const text = [
+                      `Halo ${createdCredentialBanner.ownerName}, akun ${createdCredentialBanner.storeName} Anda sudah aktif.`,
+                      `Link Login: ${loginUrl}`,
+                      `Email: ${createdCredentialBanner.email}`,
+                      `Password: ${createdCredentialBanner.password}`,
+                      `Masa aktif awal: ${createdCredentialBanner.durationDays} hari.`,
+                    ].join('\n');
+                    void navigator.clipboard?.writeText(text).then(() => setCopiedCreds(true));
+                  }}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-semibold"
+                >
+                  {copiedCreds ? 'Tersalin!' : 'Salin Pesan Login'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCreatedCredentialBanner(null)}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+            <div className="bg-slate-950 rounded-lg p-3 text-xs font-mono text-slate-300 space-y-1 break-all">
+              <p>
+                Link Login:{' '}
+                {typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
+                  ? `${window.location.origin}/login`
+                  : 'https://app.nalamedia.com/login'}
+              </p>
+              <p>Email: {createdCredentialBanner.email}</p>
+              <p>Password: {createdCredentialBanner.password}</p>
+            </div>
+          </div>
+        )}
 
-      {/* Navigation Tabs */}
-      <div className="border-b border-gray-200 flex gap-2 overflow-x-auto">
-        <button type="button" onClick={() => setActiveTab('tenants')} className={tabClass('tenants')}>
-          <UsersIcon className="h-4 w-4" />
-          Daftar Toko ({tenants.length})
-        </button>
-        <button type="button" onClick={() => setActiveTab('billing')} className={tabClass('billing')}>
-          <CreditCardIcon className="h-4 w-4" />
-          Verifikasi Pembayaran ({waitingVerificationCount})
-        </button>
-        <button type="button" onClick={() => setActiveTab('plans')} className={tabClass('plans')}>
-          Paket &amp; Rekening SaaS
-        </button>
-        <button type="button" onClick={() => setActiveTab('shadow')} className={tabClass('shadow')}>
-          Shadow Mode ({shadowLogs.length})
-        </button>
-        <button type="button" onClick={() => setActiveTab('audit')} className={tabClass('audit')}>
-          Audit Log ({auditLogs.length})
-        </button>
-        <button type="button" onClick={() => setActiveTab('branding')} className={tabClass('branding')}>
-          <SparklesIcon className="h-4 w-4" />
-          Brand Platform
-        </button>
-      </div>
+        {/* Tab 1: Daftar Tenant */}
+        {activeTab === 'tenants' && (
+          <div className="space-y-4 sm:space-y-5">
+            {/* Ringkasan Statistik Modern */}
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
+              <div className="bg-white rounded-xl border border-gray-200 p-3.5 sm:p-4 flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-pink-50 text-pink-600 flex items-center justify-center shrink-0">
+                  <BriefcaseIcon className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-gray-500 truncate">Total Toko</p>
+                  <p className="text-xl font-bold text-gray-900 tabular-nums leading-tight mt-0.5">
+                    {stats.totalTenants}
+                  </p>
+                </div>
+              </div>
 
-      {/* Tab 1: Daftar Tenant */}
-      {activeTab === 'tenants' && (
-        <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
-          <div className="p-4 border-b border-gray-200 flex flex-col md:flex-row gap-3 md:items-center md:justify-between">
-            <div className="relative flex-1 max-w-md">
+              <div className="bg-white rounded-xl border border-gray-200 p-3.5 sm:p-4 flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+                  <CheckCircleIcon className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-emerald-700 truncate">Paket Aktif</p>
+                  <p className="text-xl font-bold text-emerald-700 tabular-nums leading-tight mt-0.5">
+                    {stats.activeTenants}
+                  </p>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-gray-200 p-3.5 sm:p-4 flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
+                  <SparklesIcon className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-sky-700 truncate">Uji Coba</p>
+                  <p className="text-xl font-bold text-sky-700 tabular-nums leading-tight mt-0.5">
+                    {stats.trialTenants}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('billing')}
+                className="bg-white rounded-xl border border-gray-200 hover:border-amber-300 p-3.5 sm:p-4 flex items-center gap-3 text-left transition-colors"
+              >
+                <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+                  <CreditCardIcon className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-amber-700 truncate">Verifikasi Bayar</p>
+                  <p className="text-xl font-bold text-amber-700 tabular-nums leading-tight mt-0.5">
+                    {waitingVerificationCount}
+                  </p>
+                </div>
+              </button>
+
+              <div className="bg-white rounded-xl border border-gray-200 p-3.5 sm:p-4 flex items-center gap-3 col-span-2 lg:col-span-1">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+                  <ChartBarIcon className="h-5 w-5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-gray-500 truncate">Akun &amp; Order</p>
+                  <p className="text-sm sm:text-base font-bold text-gray-900 tabular-nums leading-tight mt-0.5 truncate">
+                    {stats.totalUsers} user · {stats.totalOrders} order
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+          <div className="p-4 border-b border-gray-200 flex flex-col lg:flex-row gap-3 lg:items-center lg:justify-between">
+            <div className="relative flex-1 lg:max-w-md">
               <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Cari nama toko, email owner, atau ID..."
-                className="w-full pl-9 pr-3 py-2 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                className="w-full pl-9 pr-3 min-h-[42px] text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
               />
             </div>
-            <div className="flex flex-wrap gap-2">
-              <select
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                className="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white"
-                aria-label="Filter status tenant"
-              >
-                <option value="all">Semua Status</option>
-                <option value="active">Aktif</option>
-                <option value="trial">Uji Coba (Trial)</option>
-                <option value="past_due">Menunggu Bayar</option>
-                <option value="suspended">Ditangguhkan</option>
-              </select>
-              <select
-                value={planFilter}
-                onChange={(e) => setPlanFilter(e.target.value)}
-                className="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white"
-                aria-label="Filter paket tenant"
-              >
-                <option value="all">Semua Paket</option>
-                <option value="trial">Trial</option>
-                <option value="basic">Basic</option>
-                <option value="pro">Pro</option>
-                <option value="enterprise">Enterprise</option>
-              </select>
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMsg('');
-                  setShowCreateTenantModal(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold whitespace-nowrap shrink-0"
-              >
-                <PlusCircleIcon className="h-4 w-4" />
-                Buat Tenant / Akun Trial Baru
-              </button>
+            <div className="flex flex-col sm:flex-row flex-wrap gap-2">
+              <div className="grid grid-cols-2 sm:flex gap-2">
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg bg-white"
+                  aria-label="Filter status tenant"
+                >
+                  <option value="all">Semua Status</option>
+                  <option value="active">Aktif</option>
+                  <option value="trial">Uji Coba (Trial)</option>
+                  <option value="past_due">Menunggu Bayar</option>
+                  <option value="suspended">Ditangguhkan</option>
+                </select>
+                <select
+                  value={planFilter}
+                  onChange={(e) => setPlanFilter(e.target.value)}
+                  className="px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg bg-white"
+                  aria-label="Filter paket tenant"
+                >
+                  <option value="all">Semua Paket</option>
+                  <option value="trial">Trial</option>
+                  <option value="basic">Basic</option>
+                  <option value="pro">Pro</option>
+                  <option value="enterprise">Enterprise</option>
+                </select>
+              </div>
+              {permissions.canCreateTrial && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg('');
+                    if (!permissions.isOwnerSuperAdmin) {
+                      setCreateTenantForm((p) => ({
+                        ...p,
+                        plan: 'trial',
+                        status: 'trial',
+                        durationDays: '1',
+                      }));
+                    }
+                    setShowCreateTenantModal(true);
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[42px] rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold whitespace-nowrap shrink-0"
+                >
+                  <PlusCircleIcon className="h-4 w-4" />
+                  {permissions.isOwnerSuperAdmin ? 'Buat Tenant / Akun Trial Baru' : 'Buat Akun Trial Baru'}
+                </button>
+              )}
             </div>
           </div>
 
@@ -1071,115 +1144,249 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               Tidak ada toko yang cocok dengan filter pencarian.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="min-w-full divide-y divide-gray-200 text-sm">
-                <thead className="bg-gray-50 text-xs font-semibold text-gray-600 uppercase">
-                  <tr>
-                    <th className="px-4 py-3 text-left">Toko &amp; Owner</th>
-                    <th className="px-4 py-3 text-left">Paket &amp; Status</th>
-                    <th className="px-4 py-3 text-left">Cabang &amp; Tim</th>
-                    <th className="px-4 py-3 text-left">Masa Berlaku</th>
-                    <th className="px-4 py-3 text-right">Aksi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 bg-white">
-                  {filteredTenants.map((tenant) => {
-                    const planMeta = PLAN_LABELS[(tenant.plan || '').toLowerCase()] || {
-                      label: tenant.plan || 'Trial',
-                      tone: 'text-gray-700',
-                    };
-                    const statusMeta = STATUS_LABELS[(tenant.status || '').toLowerCase()] || {
-                      label: tenant.status || '-',
-                      tone: 'text-gray-700',
-                    };
-                    const isSelfTenant = Boolean(currentTenantId && tenant.id === currentTenantId);
-                    const isBusy = busyTenantId === tenant.id;
-                    const expiryDate =
-                      tenant.status === 'trial'
-                        ? tenant.trialEndsAt || tenant.currentPeriodEnd
-                        : tenant.currentPeriodEnd || tenant.trialEndsAt;
+            <>
+              {/* Mobile & Tablet Card View (< lg) */}
+              <div className="divide-y divide-gray-200 lg:hidden">
+                {filteredTenants.map((tenant) => {
+                  const planMeta = PLAN_LABELS[(tenant.plan || '').toLowerCase()] || {
+                    label: tenant.plan || 'Trial',
+                    tone: 'text-gray-700',
+                  };
+                  const statusMeta = STATUS_LABELS[(tenant.status || '').toLowerCase()] || {
+                    label: tenant.status || '-',
+                    tone: 'text-gray-700',
+                  };
+                  const isSelfTenant = Boolean(currentTenantId && tenant.id === currentTenantId);
+                  const isBusy = busyTenantId === tenant.id;
+                  const expiryDate =
+                    tenant.status === 'trial'
+                      ? tenant.trialEndsAt || tenant.currentPeriodEnd
+                      : tenant.currentPeriodEnd || tenant.trialEndsAt;
 
-                    return (
-                      <tr key={tenant.id} className="hover:bg-gray-50">
-                        <td className="px-4 py-3 align-top">
-                          <p className="font-semibold text-gray-900">
+                  return (
+                    <div key={tenant.id} className="p-4 space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-bold text-gray-900 truncate">
                             {tenant.name}
-                            {isSelfTenant && <span className="ml-2 text-xs text-pink-600 font-semibold">· Workspace Anda</span>}
+                            {isSelfTenant && <span className="ml-1.5 text-xs text-pink-600 font-semibold">· Workspace Anda</span>}
                           </p>
-                          <p className="text-xs text-gray-600 mt-0.5">
+                          <p className="text-xs text-gray-600 truncate mt-0.5">
                             {tenant.ownerName || 'Owner'}
                             {tenant.ownerEmail ? ` · ${tenant.ownerEmail}` : ''}
                           </p>
-                          <p className="text-[11px] text-gray-400 font-mono mt-0.5">
-                            {tenant.id.slice(0, 8)}... · Daftar {formatDateId(tenant.createdAt)}
-                          </p>
-                        </td>
-                        <td className="px-4 py-3 align-top text-xs">
+                        </div>
+                        <div className="text-right shrink-0 text-xs">
                           <p className={`font-bold ${planMeta.tone}`}>{planMeta.label}</p>
-                          <p className={`font-semibold mt-0.5 ${statusMeta.tone}`}>{statusMeta.label}</p>
-                        </td>
-                        <td className="px-4 py-3 align-top text-xs text-gray-700 tabular-nums">
-                          <p className="font-semibold">
-                            {tenant.branchCount ?? 1} / {tenant.maxBranches ?? 1} cabang · {tenant.userCount} / {tenant.maxUsers ?? 4} akun
+                          <p className={`font-semibold ${statusMeta.tone}`}>{statusMeta.label}</p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 text-xs bg-gray-50 rounded-lg p-3 border border-gray-100 tabular-nums">
+                        <div>
+                          <p className="text-gray-500">Cabang &amp; Tim</p>
+                          <p className="font-semibold text-gray-900 mt-0.5">
+                            {tenant.branchCount ?? 1}/{tenant.maxBranches ?? 1} cabang · {tenant.userCount}/{tenant.maxUsers ?? 4} akun
                           </p>
-                          <p className="text-gray-500 mt-0.5">{tenant.orderCount} order</p>
-                        </td>
-                        <td className="px-4 py-3 align-top text-xs text-gray-700 tabular-nums">
-                          <p className="font-medium">{formatDateId(expiryDate)}</p>
-                          {tenant.status === 'trial' && tenant.trialEndsAt && (
-                            <p className="text-[11px] text-blue-600">Akhir Uji Coba</p>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 align-top text-right">
-                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <p className="text-[11px] text-gray-500">{tenant.orderCount} order</p>
+                        </div>
+                        <div>
+                          <p className="text-gray-500">Masa Berlaku</p>
+                          <p className="font-semibold text-gray-900 mt-0.5">{formatDateId(expiryDate)}</p>
+                          <p className="text-[11px] text-gray-500">Daftar {formatDateId(tenant.createdAt)}</p>
+                        </div>
+                      </div>
+
+                      {(permissions.canExtendTrial || permissions.canManageTenants) && (
+                        <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 pt-1">
+                          {permissions.canExtendTrial && (
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleExtendTrial1Day(tenant)}
-                              className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap"
-                              title="Perpanjang uji coba +1 hari untuk pengujian"
+                              className="min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100 disabled:opacity-50"
                             >
                               +1 Hari Trial
                             </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleQuickExtend30Days(tenant)}
-                              className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
-                            >
-                              +30 Hari
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleToggleSuspend(tenant)}
-                              className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 whitespace-nowrap ${
-                                tenant.status === 'suspended'
-                                  ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
-                                  : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
-                              }`}
-                            >
-                              {tenant.status === 'suspended' ? 'Aktifkan' : 'Suspend'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => openEditModal(tenant)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-gray-100 text-gray-800 border border-gray-200 hover:bg-gray-200 disabled:opacity-50 whitespace-nowrap"
-                            >
-                              <PencilIcon className="h-3.5 w-3.5" />
-                              Edit
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                          )}
+                          {permissions.canManageTenants && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleQuickExtend30Days(tenant)}
+                                className="min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50"
+                              >
+                                +30 Hari
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleToggleSuspend(tenant)}
+                                className={`min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg border disabled:opacity-50 ${
+                                  tenant.status === 'suspended'
+                                    ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                    : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                                }`}
+                              >
+                                {tenant.status === 'suspended' ? 'Aktifkan' : 'Suspend'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => openEditModal(tenant)}
+                                className="inline-flex items-center justify-center gap-1 min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg bg-gray-100 text-gray-800 border border-gray-200 hover:bg-gray-200 disabled:opacity-50"
+                              >
+                                <PencilIcon className="h-3.5 w-3.5" />
+                                Edit
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Table View (>= lg) */}
+              <div className="hidden lg:block overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200 text-sm">
+                  <thead className="bg-gray-50 text-xs font-semibold text-gray-600 uppercase">
+                    <tr>
+                      <th className="px-4 py-3 text-left">Toko &amp; Owner</th>
+                      <th className="px-4 py-3 text-left">Paket &amp; Status</th>
+                      <th className="px-4 py-3 text-left">Cabang &amp; Tim</th>
+                      <th className="px-4 py-3 text-left">Masa Berlaku</th>
+                      <th className="px-4 py-3 text-right">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 bg-white">
+                    {filteredTenants.map((tenant) => {
+                      const planMeta = PLAN_LABELS[(tenant.plan || '').toLowerCase()] || {
+                        label: tenant.plan || 'Trial',
+                        tone: 'text-gray-700',
+                      };
+                      const statusMeta = STATUS_LABELS[(tenant.status || '').toLowerCase()] || {
+                        label: tenant.status || '-',
+                        tone: 'text-gray-700',
+                      };
+                      const isSelfTenant = Boolean(currentTenantId && tenant.id === currentTenantId);
+                      const isBusy = busyTenantId === tenant.id;
+                      const expiryDate =
+                        tenant.status === 'trial'
+                          ? tenant.trialEndsAt || tenant.currentPeriodEnd
+                          : tenant.currentPeriodEnd || tenant.trialEndsAt;
+
+                      return (
+                        <tr key={tenant.id} className="hover:bg-gray-50">
+                          <td className="px-4 py-3 align-top">
+                            <p className="font-semibold text-gray-900">
+                              {tenant.name}
+                              {isSelfTenant && <span className="ml-2 text-xs text-pink-600 font-semibold">· Workspace Anda</span>}
+                            </p>
+                            <p className="text-xs text-gray-600 mt-0.5">
+                              {tenant.ownerName || 'Owner'}
+                              {tenant.ownerEmail ? ` · ${tenant.ownerEmail}` : ''}
+                            </p>
+                            <p className="text-[11px] text-gray-400 font-mono mt-0.5">
+                              {tenant.id.slice(0, 8)}... · Daftar {formatDateId(tenant.createdAt)}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3 align-top text-xs">
+                            <p className={`font-bold ${planMeta.tone}`}>{planMeta.label}</p>
+                            <p className={`font-semibold mt-0.5 ${statusMeta.tone}`}>{statusMeta.label}</p>
+                          </td>
+                          <td className="px-4 py-3 align-top text-xs text-gray-700 tabular-nums">
+                            <p className="font-semibold">
+                              {tenant.branchCount ?? 1} / {tenant.maxBranches ?? 1} cabang · {tenant.userCount} / {tenant.maxUsers ?? 4} akun
+                            </p>
+                            <p className="text-gray-500 mt-0.5">{tenant.orderCount} order</p>
+                          </td>
+                          <td className="px-4 py-3 align-top text-xs text-gray-700 tabular-nums">
+                            <p className="font-medium">{formatDateId(expiryDate)}</p>
+                            {tenant.status === 'trial' && tenant.trialEndsAt && (
+                              <p className="text-[11px] text-blue-600">Akhir Uji Coba</p>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 align-top text-right">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {permissions.canExtendTrial && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleExtendTrial1Day(tenant)}
+                                  className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100 disabled:opacity-50 whitespace-nowrap"
+                                  title="Perpanjang uji coba +1 hari untuk pengujian"
+                                >
+                                  +1 Hari Trial
+                                </button>
+                              )}
+                              {permissions.canManageTenants && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleQuickExtend30Days(tenant)}
+                                    className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
+                                  >
+                                    +30 Hari
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleToggleSuspend(tenant)}
+                                    className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 whitespace-nowrap ${
+                                      tenant.status === 'suspended'
+                                        ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+                                        : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                                    }`}
+                                  >
+                                    {tenant.status === 'suspended' ? 'Aktifkan' : 'Suspend'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => openEditModal(tenant)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-gray-100 text-gray-800 border border-gray-200 hover:bg-gray-200 disabled:opacity-50 whitespace-nowrap"
+                                  >
+                                    <PencilIcon className="h-3.5 w-3.5" />
+                                    Edit
+                                  </button>
+                                </>
+                              )}
+                              {!permissions.canExtendTrial && !permissions.canManageTenants && (
+                                <span className="text-xs text-gray-400">Hanya Lihat</span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
-        </div>
+            </div>
+          </div>
+        )}
+
+      {/* Tab Audit Data Member (Super Admin Owner Only) */}
+      {activeTab === 'member_audit' && permissions.canAuditMemberData && (
+        <DevMemberAuditTab
+          getAccessToken={getAccessToken}
+          onAuditChanged={() => void loadAllSuperAdminData(true)}
+        />
+      )}
+
+      {/* Tab Tim Developer (Super Admin Owner Only) */}
+      {activeTab === 'team' && permissions.canManageTeam && (
+        <DevTeamTab
+          getAccessToken={getAccessToken}
+          currentUserEmail={callerEmail}
+          onTeamChanged={() => void loadAllSuperAdminData(true)}
+        />
       )}
 
       {/* Tab 2: Verifikasi Pembayaran & Invoice */}
@@ -1196,13 +1403,15 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   Nomor rekening dan gambar QRIS di bawah ini adalah tujuan pembayaran yang ditampilkan ke seluruh member.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('plans')}
-                className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 whitespace-nowrap"
-              >
-                Kelola Rekening &amp; QRIS
-              </button>
+              {permissions.canManagePlansAndAccounts && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('plans')}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 whitespace-nowrap"
+                >
+                  Kelola Rekening &amp; QRIS
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
@@ -1284,118 +1493,209 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 Belum ada tagihan langganan yang cocok dengan filter ini.
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-200 text-xs">
-                  <thead className="bg-gray-50 text-gray-600 uppercase">
-                    <tr>
-                      <th className="px-4 py-3 text-left">Invoice</th>
-                      <th className="px-4 py-3 text-left">Toko &amp; Owner</th>
-                      <th className="px-4 py-3 text-left">Paket</th>
-                      <th className="px-4 py-3 text-right">Nominal</th>
-                      <th className="px-4 py-3 text-left">Konfirmasi &amp; Catatan</th>
-                      <th className="px-4 py-3 text-left">Status</th>
-                      <th className="px-4 py-3 text-right">Aksi</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 bg-white">
-                    {filteredInvoices.map((inv) => {
-                      const st = INVOICE_STATUS_LABELS[inv.status] || { label: inv.status, tone: 'text-gray-700' };
-                      const canVerify = ['pending', 'waiting_verification'].includes(inv.status);
-                      const isRowBusy = busyInvoiceId === inv.id;
-                      const meta = (inv.metadata && typeof inv.metadata === 'object' ? inv.metadata : {}) as Record<
-                        string,
-                        unknown
-                      >;
-                      const channelLabel =
-                        inv.paymentChannel === 'qris' || meta.paymentChannel === 'qris'
-                          ? 'Pembayaran QRIS'
-                          : 'Transfer Manual';
-                      const reqName = typeof meta.requesterName === 'string' ? meta.requesterName.trim() : '';
-                      const reqCity = typeof meta.requesterCity === 'string' ? meta.requesterCity.trim() : '';
-                      const reqBiz = typeof meta.businessName === 'string' ? meta.businessName.trim() : '';
+              <>
+                {/* Mobile Card View for Invoices (< lg) */}
+                <div className="divide-y divide-gray-200 lg:hidden">
+                  {filteredInvoices.map((inv) => {
+                    const st = INVOICE_STATUS_LABELS[inv.status] || { label: inv.status, tone: 'text-gray-700' };
+                    const canVerify = ['pending', 'waiting_verification'].includes(inv.status);
+                    const isRowBusy = busyInvoiceId === inv.id;
+                    const meta = (inv.metadata && typeof inv.metadata === 'object' ? inv.metadata : {}) as Record<
+                      string,
+                      unknown
+                    >;
+                    const channelLabel =
+                      inv.paymentChannel === 'qris' || meta.paymentChannel === 'qris'
+                        ? 'Pembayaran QRIS'
+                        : 'Transfer Manual';
+                    const reqName = typeof meta.requesterName === 'string' ? meta.requesterName.trim() : '';
+                    const reqCity = typeof meta.requesterCity === 'string' ? meta.requesterCity.trim() : '';
 
-                      return (
-                        <tr key={inv.id} className="hover:bg-gray-50">
-                          <td className="px-4 py-3 align-top font-mono font-semibold text-gray-900 whitespace-nowrap">
-                            {inv.invoiceNumber}
-                            <span className="block font-sans font-normal text-[11px] text-gray-500 mt-0.5">
-                              {formatDateTimeId(inv.createdAt)} · {channelLabel}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3 align-top">
-                            <p className="font-semibold text-gray-900">{inv.tenantName || '-'}</p>
-                            <p className="text-gray-500">{inv.ownerEmail || '-'}</p>
-                            {(reqName || reqCity || reqBiz) && (
-                              <p className="text-[11px] text-gray-600 mt-0.5">
-                                Pemohon: {reqName || '-'}
-                                {reqCity ? ` (${reqCity})` : ''}
-                                {reqBiz ? ` · ${reqBiz}` : ''}
-                              </p>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 align-top uppercase font-bold text-gray-800 whitespace-nowrap">
-                            {inv.planCode}
-                          </td>
-                          <td className="px-4 py-3 align-top text-right font-bold text-gray-900 tabular-nums whitespace-nowrap">
-                            {formatIdr(inv.amount)}
-                          </td>
-                          <td className="px-4 py-3 align-top max-w-xs">
-                            {inv.paymentProofSignedUrl ? (
-                              <a
-                                href={inv.paymentProofSignedUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-pink-600 hover:underline font-semibold"
-                              >
-                                Buka Bukti Transfer
-                              </a>
-                            ) : inv.status === 'waiting_verification' ? (
-                              <span className="text-blue-700 font-semibold">Konfirmasi dikirim via WhatsApp</span>
-                            ) : (
-                              <span className="text-gray-400">Menunggu bukti via WhatsApp</span>
-                            )}
-                            {inv.paymentNote && <p className="text-gray-600 mt-0.5">{inv.paymentNote}</p>}
-                            {inv.rejectionReason && <p className="text-red-600 mt-0.5">Ditolak: {inv.rejectionReason}</p>}
-                          </td>
-                          <td className="px-4 py-3 align-top whitespace-nowrap">
+                    return (
+                      <div key={inv.id} className="p-4 space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="font-mono text-xs font-bold text-gray-900">{inv.invoiceNumber}</p>
+                            <p className="font-bold text-sm text-gray-900 truncate mt-0.5">{inv.tenantName || '-'}</p>
+                            <p className="text-xs text-gray-500 truncate">{inv.ownerEmail || '-'}</p>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <p className="text-sm font-bold text-gray-900 tabular-nums">{formatIdr(inv.amount)}</p>
+                            <p className="text-xs font-bold uppercase text-gray-700">{inv.planCode}</p>
+                          </div>
+                        </div>
+
+                        <div className="text-xs bg-gray-50 rounded-lg p-3 border border-gray-100 space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-gray-500">{channelLabel}</span>
                             <span className={st.tone}>{st.label}</span>
-                            {inv.verifiedByEmail && (
-                              <span className="block text-[11px] text-gray-500 mt-0.5">oleh {inv.verifiedByEmail}</span>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 align-top text-right whitespace-nowrap">
-                            {canVerify ? (
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  disabled={isRowBusy}
-                                  onClick={() => void handleApproveInvoice(inv)}
-                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                          </div>
+                          <p className="text-[11px] text-gray-500 tabular-nums">{formatDateTimeId(inv.createdAt)}</p>
+                          {(reqName || reqCity) && (
+                            <p className="text-gray-600">
+                              Pemohon: {reqName || '-'}
+                              {reqCity ? ` (${reqCity})` : ''}
+                            </p>
+                          )}
+                          {inv.paymentProofSignedUrl && (
+                            <a
+                              href={inv.paymentProofSignedUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-block text-pink-600 hover:underline font-semibold pt-0.5"
+                            >
+                              Buka Bukti Transfer
+                            </a>
+                          )}
+                          {inv.paymentNote && <p className="text-gray-600">{inv.paymentNote}</p>}
+                          {inv.rejectionReason && <p className="text-red-600">Ditolak: {inv.rejectionReason}</p>}
+                          {inv.verifiedByEmail && (
+                            <p className="text-[11px] text-gray-500">Diverifikasi oleh {inv.verifiedByEmail}</p>
+                          )}
+                        </div>
+
+                        {canVerify && (
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={() => void handleApproveInvoice(inv)}
+                              className="min-h-[42px] px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              Setujui
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isRowBusy}
+                              onClick={() => {
+                                setRejectModalInvoice(inv);
+                                setRejectReason('');
+                              }}
+                              className="min-h-[42px] px-3 py-2 rounded-lg border border-red-300 text-red-700 bg-white text-xs font-semibold hover:bg-red-50 disabled:opacity-50"
+                            >
+                              Tolak
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop Table View for Invoices (>= lg) */}
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="min-w-full divide-y divide-gray-200 text-xs">
+                    <thead className="bg-gray-50 text-gray-600 uppercase">
+                      <tr>
+                        <th className="px-4 py-3 text-left">Invoice</th>
+                        <th className="px-4 py-3 text-left">Toko &amp; Owner</th>
+                        <th className="px-4 py-3 text-left">Paket</th>
+                        <th className="px-4 py-3 text-right">Nominal</th>
+                        <th className="px-4 py-3 text-left">Konfirmasi &amp; Catatan</th>
+                        <th className="px-4 py-3 text-left">Status</th>
+                        <th className="px-4 py-3 text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100 bg-white">
+                      {filteredInvoices.map((inv) => {
+                        const st = INVOICE_STATUS_LABELS[inv.status] || { label: inv.status, tone: 'text-gray-700' };
+                        const canVerify = ['pending', 'waiting_verification'].includes(inv.status);
+                        const isRowBusy = busyInvoiceId === inv.id;
+                        const meta = (inv.metadata && typeof inv.metadata === 'object' ? inv.metadata : {}) as Record<
+                          string,
+                          unknown
+                        >;
+                        const channelLabel =
+                          inv.paymentChannel === 'qris' || meta.paymentChannel === 'qris'
+                            ? 'Pembayaran QRIS'
+                            : 'Transfer Manual';
+                        const reqName = typeof meta.requesterName === 'string' ? meta.requesterName.trim() : '';
+                        const reqCity = typeof meta.requesterCity === 'string' ? meta.requesterCity.trim() : '';
+                        const reqBiz = typeof meta.businessName === 'string' ? meta.businessName.trim() : '';
+
+                        return (
+                          <tr key={inv.id} className="hover:bg-gray-50">
+                            <td className="px-4 py-3 align-top font-mono font-semibold text-gray-900 whitespace-nowrap">
+                              {inv.invoiceNumber}
+                              <span className="block font-sans font-normal text-[11px] text-gray-500 mt-0.5">
+                                {formatDateTimeId(inv.createdAt)} · {channelLabel}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 align-top">
+                              <p className="font-semibold text-gray-900">{inv.tenantName || '-'}</p>
+                              <p className="text-gray-500">{inv.ownerEmail || '-'}</p>
+                              {(reqName || reqCity || reqBiz) && (
+                                <p className="text-[11px] text-gray-600 mt-0.5">
+                                  Pemohon: {reqName || '-'}
+                                  {reqCity ? ` (${reqCity})` : ''}
+                                  {reqBiz ? ` · ${reqBiz}` : ''}
+                                </p>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 align-top uppercase font-bold text-gray-800 whitespace-nowrap">
+                              {inv.planCode}
+                            </td>
+                            <td className="px-4 py-3 align-top text-right font-bold text-gray-900 tabular-nums whitespace-nowrap">
+                              {formatIdr(inv.amount)}
+                            </td>
+                            <td className="px-4 py-3 align-top max-w-xs">
+                              {inv.paymentProofSignedUrl ? (
+                                <a
+                                  href={inv.paymentProofSignedUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-pink-600 hover:underline font-semibold"
                                 >
-                                  Setujui
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isRowBusy}
-                                  onClick={() => {
-                                    setRejectModalInvoice(inv);
-                                    setRejectReason('');
-                                  }}
-                                  className="px-2.5 py-1.5 rounded-lg border border-red-300 text-red-700 bg-white font-semibold hover:bg-red-50 disabled:opacity-50"
-                                >
-                                  Tolak
-                                </button>
-                              </div>
-                            ) : (
-                              <span className="text-gray-400">-</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                                  Buka Bukti Transfer
+                                </a>
+                              ) : inv.status === 'waiting_verification' ? (
+                                <span className="text-blue-700 font-semibold">Konfirmasi dikirim via WhatsApp</span>
+                              ) : (
+                                <span className="text-gray-400">Menunggu bukti via WhatsApp</span>
+                              )}
+                              {inv.paymentNote && <p className="text-gray-600 mt-0.5">{inv.paymentNote}</p>}
+                              {inv.rejectionReason && <p className="text-red-600 mt-0.5">Ditolak: {inv.rejectionReason}</p>}
+                            </td>
+                            <td className="px-4 py-3 align-top whitespace-nowrap">
+                              <span className={st.tone}>{st.label}</span>
+                              {inv.verifiedByEmail && (
+                                <span className="block text-[11px] text-gray-500 mt-0.5">oleh {inv.verifiedByEmail}</span>
+                              )}
+                            </td>
+                            <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                              {canVerify ? (
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isRowBusy}
+                                    onClick={() => void handleApproveInvoice(inv)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold hover:bg-emerald-700 disabled:opacity-50"
+                                  >
+                                    Setujui
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isRowBusy}
+                                    onClick={() => {
+                                      setRejectModalInvoice(inv);
+                                      setRejectReason('');
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg border border-red-300 text-red-700 bg-white font-semibold hover:bg-red-50 disabled:opacity-50"
+                                  >
+                                    Tolak
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-gray-400">-</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </div>
 
@@ -1406,45 +1706,73 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
             {transactions.length === 0 ? (
               <div className="p-8 text-center text-sm text-gray-500">Belum ada transaksi pembayaran tercatat.</div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="min-w-full divide-y divide-gray-200 text-xs">
-                  <thead className="bg-gray-50 text-gray-600 uppercase">
-                    <tr>
-                      <th className="px-4 py-2.5 text-left">Order ID</th>
-                      <th className="px-4 py-2.5 text-left">Metode</th>
-                      <th className="px-4 py-2.5 text-right">Nominal</th>
-                      <th className="px-4 py-2.5 text-left">Status</th>
-                      <th className="px-4 py-2.5 text-left">Waktu</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100">
-                    {transactions.slice(0, 50).map((tx) => {
-                      const methodLabel =
-                        tx.paymentType === 'qris'
-                          ? 'Pembayaran QRIS'
-                          : tx.provider === 'manual_transfer'
-                            ? 'Transfer Manual'
-                            : tx.provider;
-                      return (
-                        <tr key={tx.id} className="hover:bg-gray-50">
-                          <td className="px-4 py-2.5 font-mono text-gray-900">{tx.externalOrderId}</td>
-                          <td className="px-4 py-2.5 text-gray-700">{methodLabel}</td>
-                          <td className="px-4 py-2.5 text-right font-semibold tabular-nums">{formatIdr(tx.amount)}</td>
-                          <td className="px-4 py-2.5 font-semibold text-gray-800">{tx.status}</td>
-                          <td className="px-4 py-2.5 text-gray-500 tabular-nums">{formatDateTimeId(tx.createdAt)}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              <>
+                {/* Mobile Card View (< md) */}
+                <div className="divide-y divide-gray-200 md:hidden">
+                  {transactions.slice(0, 50).map((tx) => {
+                    const methodLabel =
+                      tx.paymentType === 'qris'
+                        ? 'Pembayaran QRIS'
+                        : tx.provider === 'manual_transfer'
+                          ? 'Transfer Manual'
+                          : tx.provider;
+                    return (
+                      <div key={tx.id} className="p-4 space-y-1.5 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-mono font-semibold text-gray-900 break-all">{tx.externalOrderId}</span>
+                          <span className="font-bold text-gray-900 tabular-nums shrink-0">{formatIdr(tx.amount)}</span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 text-gray-600">
+                          <span>{methodLabel}</span>
+                          <span className="font-semibold text-gray-800">{tx.status}</span>
+                        </div>
+                        <p className="text-[11px] text-gray-400 tabular-nums">{formatDateTimeId(tx.createdAt)}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop Table View (>= md) */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="min-w-full divide-y divide-gray-200 text-xs">
+                    <thead className="bg-gray-50 text-gray-600 uppercase">
+                      <tr>
+                        <th className="px-4 py-2.5 text-left">Order ID</th>
+                        <th className="px-4 py-2.5 text-left">Metode</th>
+                        <th className="px-4 py-2.5 text-right">Nominal</th>
+                        <th className="px-4 py-2.5 text-left">Status</th>
+                        <th className="px-4 py-2.5 text-left">Waktu</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {transactions.slice(0, 50).map((tx) => {
+                        const methodLabel =
+                          tx.paymentType === 'qris'
+                            ? 'Pembayaran QRIS'
+                            : tx.provider === 'manual_transfer'
+                              ? 'Transfer Manual'
+                              : tx.provider;
+                        return (
+                          <tr key={tx.id} className="hover:bg-gray-50">
+                            <td className="px-4 py-2.5 font-mono text-gray-900">{tx.externalOrderId}</td>
+                            <td className="px-4 py-2.5 text-gray-700">{methodLabel}</td>
+                            <td className="px-4 py-2.5 text-right font-semibold tabular-nums">{formatIdr(tx.amount)}</td>
+                            <td className="px-4 py-2.5 font-semibold text-gray-800">{tx.status}</td>
+                            <td className="px-4 py-2.5 text-gray-500 tabular-nums">{formatDateTimeId(tx.createdAt)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </div>
         </div>
       )}
 
-      {/* Tab 3: Paket & Rekening SaaS */}
-      {activeTab === 'plans' && (
+      {/* Tab 3: Paket & Rekening SaaS (Super Admin Owner Only) */}
+      {activeTab === 'plans' && permissions.canManagePlansAndAccounts && (
         <div className="space-y-8">
           {/* Katalog Paket Dinamis */}
           <div className="bg-white rounded-xl border border-gray-200 p-6 space-y-4">
@@ -1785,12 +2113,12 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         </div>
       )}
 
-      {/* Tab 4: Shadow Mode & Lifecycle */}
-      {activeTab === 'shadow' && (
+      {/* Tab 4: Shadow Mode & Lifecycle (Super Admin Owner Only) */}
+      {activeTab === 'shadow' && permissions.canRunShadowMode && (
         <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
-          <div className="p-5 border-b border-gray-200 flex flex-wrap items-center justify-between gap-4">
+          <div className="p-4 sm:p-5 border-b border-gray-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div>
-              <h3 className="text-lg font-bold text-gray-900">Evaluasi Shadow Mode &amp; Grace Period</h3>
+              <h3 className="text-base sm:text-lg font-bold text-gray-900">Evaluasi Shadow Mode &amp; Grace Period</h3>
               <p className="text-xs text-gray-600 mt-0.5">
                 Mode saat ini: <strong>{enforcement.mode.toUpperCase()}</strong> · Trial {enforcement.trialDays} hari · Grace period {enforcement.gracePeriodDays} hari · Tidak mengubah status atau memblokir tenant otomatis.
               </p>
@@ -1799,7 +2127,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               type="button"
               disabled={isRunningShadow}
               onClick={() => void handleEvaluateShadow()}
-              className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="min-h-[42px] px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               {isRunningShadow ? 'Mengevaluasi...' : 'Jalankan Evaluasi Shadow'}
             </button>
@@ -1809,30 +2137,46 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               Belum ada catatan kandidat evaluasi shadow. Klik &ldquo;Jalankan Evaluasi Shadow&rdquo; untuk memeriksa tenant yang melewati masa trial atau grace period.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="min-w-full divide-y divide-gray-200 text-xs">
-                <thead className="bg-gray-50 text-gray-600 uppercase">
-                  <tr>
-                    <th className="px-4 py-3 text-left">Toko</th>
-                    <th className="px-4 py-3 text-left">Status Saat Ini</th>
-                    <th className="px-4 py-3 text-left">Kandidat Status</th>
-                    <th className="px-4 py-3 text-left">Alasan</th>
-                    <th className="px-4 py-3 text-left">Waktu Evaluasi</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100">
-                  {shadowLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-gray-50">
-                      <td className="px-4 py-3 font-semibold text-gray-900">{log.tenantName || log.tenantId}</td>
-                      <td className="px-4 py-3 text-gray-700">{log.currentStatus}</td>
-                      <td className="px-4 py-3 font-bold text-amber-700">{log.candidateStatus}</td>
-                      <td className="px-4 py-3 text-gray-600">{log.reason}</td>
-                      <td className="px-4 py-3 text-gray-500 tabular-nums">{formatDateTimeId(log.evaluatedAt)}</td>
+            <>
+              <div className="divide-y divide-gray-200 md:hidden">
+                {shadowLogs.map((log) => (
+                  <div key={log.id} className="p-4 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-bold text-gray-900">{log.tenantName || log.tenantId}</p>
+                      <span className="font-bold text-amber-700">
+                        {log.currentStatus} &rarr; {log.candidateStatus}
+                      </span>
+                    </div>
+                    <p className="text-gray-600">{log.reason}</p>
+                    <p className="text-[11px] text-gray-400 tabular-nums">{formatDateTimeId(log.evaluatedAt)}</p>
+                  </div>
+                ))}
+              </div>
+              <div className="hidden md:block overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200 text-xs">
+                  <thead className="bg-gray-50 text-gray-600 uppercase">
+                    <tr>
+                      <th className="px-4 py-3 text-left">Toko</th>
+                      <th className="px-4 py-3 text-left">Status Saat Ini</th>
+                      <th className="px-4 py-3 text-left">Kandidat Status</th>
+                      <th className="px-4 py-3 text-left">Alasan</th>
+                      <th className="px-4 py-3 text-left">Waktu Evaluasi</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {shadowLogs.map((log) => (
+                      <tr key={log.id} className="hover:bg-gray-50">
+                        <td className="px-4 py-3 font-semibold text-gray-900">{log.tenantName || log.tenantId}</td>
+                        <td className="px-4 py-3 text-gray-700">{log.currentStatus}</td>
+                        <td className="px-4 py-3 font-bold text-amber-700">{log.candidateStatus}</td>
+                        <td className="px-4 py-3 text-gray-600">{log.reason}</td>
+                        <td className="px-4 py-3 text-gray-500 tabular-nums">{formatDateTimeId(log.evaluatedAt)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -1840,47 +2184,103 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       {/* Tab 5: Audit Log */}
       {activeTab === 'audit' && (
         <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
-          <div className="p-5 border-b border-gray-200">
-            <h3 className="text-lg font-bold text-gray-900">Audit Log Tindakan Administratif</h3>
+          <div className="p-4 sm:p-5 border-b border-gray-200">
+            <h3 className="text-base sm:text-lg font-bold text-gray-900">Audit Log Tindakan Administratif</h3>
             <p className="text-xs text-gray-500 mt-0.5">
-              Seluruh perubahan paket, approval/penolakan pembayaran, edit tenant, dan update konfigurasi tercatat secara permanen.
+              Seluruh perubahan paket, approval/penolakan pembayaran, edit tenant, pembersihan Audit Data Member, dan pengelolaan Tim Developer tercatat permanen beserta akun pelakunya.
             </p>
           </div>
           {auditLogs.length === 0 ? (
             <div className="p-10 text-center text-sm text-gray-500">Belum ada catatan audit log.</div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="min-w-full divide-y divide-gray-200 text-xs">
-                <thead className="bg-gray-50 text-gray-600 uppercase">
-                  <tr>
-                    <th className="px-4 py-3 text-left">Waktu</th>
-                    <th className="px-4 py-3 text-left">Super Admin</th>
-                    <th className="px-4 py-3 text-left">Aksi</th>
-                    <th className="px-4 py-3 text-left">Target</th>
-                    <th className="px-4 py-3 text-left">Keterangan</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100">
-                  {auditLogs.map((a) => (
-                    <tr key={a.id} className="hover:bg-gray-50">
-                      <td className="px-4 py-3 text-gray-500 tabular-nums whitespace-nowrap">{formatDateTimeId(a.createdAt)}</td>
-                      <td className="px-4 py-3 text-gray-800">{a.actorEmail}</td>
-                      <td className="px-4 py-3 font-mono font-semibold text-gray-900">{a.action}</td>
-                      <td className="px-4 py-3 font-mono text-gray-600">
-                        {a.targetType}: {a.targetId.slice(0, 14)}
-                      </td>
-                      <td className="px-4 py-3 text-gray-600">{a.reason || '-'}</td>
+            <>
+              {/* Mobile Card View for Audit Log (< md) */}
+              <div className="divide-y divide-gray-200 md:hidden">
+                {auditLogs.map((a) => {
+                  const actorRoleLabel =
+                    a.actorRole === 'super_admin'
+                      ? 'Super Admin'
+                      : a.actorRole === 'support_admin'
+                        ? 'Admin Support'
+                        : null;
+                  return (
+                    <div key={a.id} className="p-4 space-y-1.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="font-mono font-bold text-gray-900 break-all">{a.action}</span>
+                        <span className="text-[11px] text-gray-400 tabular-nums shrink-0">
+                          {formatDateTimeId(a.createdAt)}
+                        </span>
+                      </div>
+                      <p className="text-gray-800 break-all">
+                        {a.actorEmail}
+                        {actorRoleLabel && (
+                          <span className="ml-1.5 font-semibold text-pink-700">· {actorRoleLabel}</span>
+                        )}
+                      </p>
+                      <p className="font-mono text-[11px] text-gray-500">
+                        {a.targetType}: {a.targetId.slice(0, 18)}
+                      </p>
+                      {a.reason && <p className="text-gray-600">{a.reason}</p>}
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Table View for Audit Log (>= md) */}
+              <div className="hidden md:block overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200 text-xs">
+                  <thead className="bg-gray-50 text-gray-600 uppercase">
+                    <tr>
+                      <th className="px-4 py-3 text-left">Waktu</th>
+                      <th className="px-4 py-3 text-left">Pelaku &amp; Peran</th>
+                      <th className="px-4 py-3 text-left">Aksi</th>
+                      <th className="px-4 py-3 text-left">Target</th>
+                      <th className="px-4 py-3 text-left">Keterangan</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {auditLogs.map((a) => {
+                      const actorRoleLabel =
+                        a.actorRole === 'super_admin'
+                          ? 'Super Admin'
+                          : a.actorRole === 'support_admin'
+                            ? 'Admin Support'
+                            : null;
+                      return (
+                        <tr key={a.id} className="hover:bg-gray-50">
+                          <td className="px-4 py-3 text-gray-500 tabular-nums whitespace-nowrap">
+                            {formatDateTimeId(a.createdAt)}
+                          </td>
+                          <td className="px-4 py-3 text-gray-800">
+                            <p className="font-medium">{a.actorEmail}</p>
+                            {actorRoleLabel && (
+                              <p
+                                className={`text-[11px] font-semibold ${
+                                  a.actorRole === 'super_admin' ? 'text-pink-700' : 'text-blue-700'
+                                }`}
+                              >
+                                {actorRoleLabel}
+                              </p>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 font-mono font-semibold text-gray-900">{a.action}</td>
+                          <td className="px-4 py-3 font-mono text-gray-600">
+                            {a.targetType}: {a.targetId.slice(0, 14)}
+                          </td>
+                          <td className="px-4 py-3 text-gray-600">{a.reason || '-'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       )}
 
-      {/* Tab 6: Brand Platform SaaS */}
-      {activeTab === 'branding' && (
+      {/* Tab 6: Brand Platform SaaS (Super Admin Owner Only) */}
+      {activeTab === 'branding' && permissions.canManageBranding && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <form
             onSubmit={handleSaveBranding}
@@ -2272,11 +2672,12 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">Paket Awal</label>
                   <select
-                    value={createTenantForm.plan}
+                    value={permissions.isOwnerSuperAdmin ? createTenantForm.plan : 'trial'}
+                    disabled={!permissions.isOwnerSuperAdmin}
                     onChange={(e) => {
                       const nextPlan = e.target.value;
                       setCreateTenantForm((p) => ({
@@ -2286,40 +2687,53 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                         durationDays: nextPlan === 'trial' ? '1' : '30',
                       }));
                     }}
-                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                    className="w-full px-2.5 min-h-[42px] text-sm border border-gray-300 rounded-lg bg-white disabled:bg-gray-100"
                   >
                     <option value="trial">Trial</option>
-                    <option value="basic">Basic</option>
-                    <option value="pro">Pro</option>
-                    <option value="enterprise">Enterprise</option>
+                    {permissions.isOwnerSuperAdmin && (
+                      <>
+                        <option value="basic">Basic</option>
+                        <option value="pro">Pro</option>
+                        <option value="enterprise">Enterprise</option>
+                      </>
+                    )}
                   </select>
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">Status Awal</label>
                   <select
-                    value={createTenantForm.status}
+                    value={permissions.isOwnerSuperAdmin ? createTenantForm.status : 'trial'}
+                    disabled={!permissions.isOwnerSuperAdmin}
                     onChange={(e) => setCreateTenantForm((p) => ({ ...p, status: e.target.value }))}
-                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                    className="w-full px-2.5 min-h-[42px] text-sm border border-gray-300 rounded-lg bg-white disabled:bg-gray-100"
                   >
                     <option value="trial">Trial</option>
-                    <option value="active">Aktif</option>
+                    {permissions.isOwnerSuperAdmin && <option value="active">Aktif</option>}
                   </select>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Durasi (Hari)</label>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Durasi (Hari){!permissions.isOwnerSuperAdmin ? ' (Maks 14)' : ''}
+                  </label>
                   <input
                     type="number"
                     min={1}
-                    max={3650}
+                    max={permissions.isOwnerSuperAdmin ? 3650 : 14}
                     required
                     value={createTenantForm.durationDays}
                     onChange={(e) => setCreateTenantForm((p) => ({ ...p, durationDays: e.target.value }))}
-                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg tabular-nums"
+                    className="w-full px-2.5 min-h-[42px] text-sm border border-gray-300 rounded-lg tabular-nums"
                   />
                 </div>
               </div>
+
+              {!permissions.isOwnerSuperAdmin && (
+                <p className="text-[11px] text-blue-700 bg-blue-50 border border-blue-200 rounded-lg px-3 py-2">
+                  Peran Admin / Operator Support hanya dapat membuat akun Uji Coba (Trial) maksimal 14 hari.
+                </p>
+              )}
 
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan Audit</label>
@@ -2328,22 +2742,22 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   maxLength={300}
                   value={createTenantForm.reason}
                   onChange={(e) => setCreateTenantForm((p) => ({ ...p, reason: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                  className="w-full px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg"
                 />
               </div>
 
-              <div className="pt-4 border-t border-gray-200 flex justify-end gap-2">
+              <div className="pt-4 border-t border-gray-200 flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setShowCreateTenantModal(false)}
-                  className="px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                  className="min-h-[42px] px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={isCreatingTenant}
-                  className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50"
+                  className="min-h-[42px] px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50"
                 >
                   {isCreatingTenant ? 'Membuat Akun...' : 'Buat Tenant & Akun Owner'}
                 </button>
@@ -2352,7 +2766,8 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           </div>
         </div>
       )}
-    </div>
+      </div>
+    </DevPortalNav>
   );
 };
 

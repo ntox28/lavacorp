@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
-import { type PlatformBranding } from '../types';
+import {
+  type DeveloperPermissions,
+  type DeveloperRole,
+  type PlatformBranding,
+} from '../types';
 import SuperAdminDashboard from './SuperAdminDashboard';
 import { EyeIcon, EyeSlashIcon, ShieldCheckIcon, ExclamationTriangleIcon } from './Icons';
 
@@ -16,6 +20,10 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   const [isChecking, setIsChecking] = useState(true);
   const [sessionEmail, setSessionEmail] = useState<string | null>(null);
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [developerRole, setDeveloperRole] = useState<DeveloperRole>('support_admin');
+  const [developerFullName, setDeveloperFullName] = useState<string>('');
+  const [developerPermissions, setDeveloperPermissions] = useState<DeveloperPermissions | undefined>(undefined);
+  const [deniedReason, setDeniedReason] = useState('');
   const [verifyError, setVerifyError] = useState('');
 
   const hasInitialCheckDoneRef = useRef(false);
@@ -45,6 +53,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
       setIsChecking(true);
     }
     setVerifyError('');
+    setDeniedReason('');
     try {
       const { data, error } = await supabase.auth.getSession();
       if (error || !data?.session?.user) {
@@ -52,6 +61,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
         isSuperAdminRef.current = false;
         setSessionEmail(null);
         setIsSuperAdmin(false);
+        setDeveloperPermissions(undefined);
         return;
       }
 
@@ -73,6 +83,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
         verifiedEmailRef.current = null;
         isSuperAdminRef.current = false;
         setIsSuperAdmin(false);
+        setDeveloperPermissions(undefined);
         setVerifyError(json?.error || `Gagal memverifikasi otoritas Developer (HTTP ${res.status}).`);
         return;
       }
@@ -80,6 +91,14 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
       verifiedEmailRef.current = allowed ? normalizedEmail : null;
       isSuperAdminRef.current = allowed;
       setIsSuperAdmin(allowed);
+      if (allowed) {
+        setDeveloperRole(json?.role === 'super_admin' ? 'super_admin' : 'support_admin');
+        setDeveloperFullName(typeof json?.fullName === 'string' ? json.fullName : '');
+        setDeveloperPermissions(json?.permissions || undefined);
+      } else {
+        setDeveloperPermissions(undefined);
+        setDeniedReason(typeof json?.deniedReason === 'string' ? json.deniedReason : '');
+      }
     } catch {
       if (!isSuperAdminRef.current) {
         setIsSuperAdmin(false);
@@ -100,6 +119,8 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
         isSuperAdminRef.current = false;
         setSessionEmail(null);
         setIsSuperAdmin(false);
+        setDeveloperPermissions(undefined);
+        setDeniedReason('');
         setVerifyError('');
         setIsChecking(false);
         return;
@@ -147,6 +168,8 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
     await supabase.auth.signOut();
     setSessionEmail(null);
     setIsSuperAdmin(false);
+    setDeveloperPermissions(undefined);
+    setDeniedReason('');
     setEmail('');
     setPassword('');
   };
@@ -170,15 +193,15 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
             <ShieldCheckIcon className="h-6 w-6" />
             <span className="text-xs font-bold uppercase tracking-widest">Developer Portal</span>
           </div>
-          <h1 className="text-xl font-bold text-center text-white">Super Admin Console</h1>
+          <h1 className="text-xl font-bold text-center text-white">Portal Tim Developer</h1>
           <p className="text-xs text-slate-400 text-center mt-1 mb-6">
-            Akses terisolasi khusus Tim Developer {platformBranding.platformName || 'PrintSaaS'}
+            Akses terisolasi khusus Super Admin &amp; Tim Support {platformBranding.platformName || 'PrintSaaS'}
           </p>
 
           <form onSubmit={handleDeveloperLogin} className="space-y-4" autoComplete="off">
             <div>
               <label htmlFor="dev-email" className="block text-xs font-semibold text-slate-300 mb-1">
-                Email Developer
+                Email Tim Developer
               </label>
               <input
                 id="dev-email"
@@ -187,7 +210,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="developer@nalamedia.com"
-                className="w-full px-3.5 py-2.5 text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-pink-500"
+                className="w-full px-3.5 min-h-[44px] text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-pink-500"
               />
             </div>
 
@@ -202,12 +225,12 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3.5 py-2.5 pr-10 text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-pink-500"
+                  className="w-full px-3.5 min-h-[44px] pr-11 text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-pink-500"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-200"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-200"
                   aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
                 >
                   {showPassword ? <EyeSlashIcon className="h-5 w-5" /> : <EyeIcon className="h-5 w-5" />}
@@ -224,7 +247,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
             <button
               type="submit"
               disabled={isSubmitting}
-              className="w-full py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors disabled:opacity-50"
+              className="w-full min-h-[44px] py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors disabled:opacity-50"
             >
               {isSubmitting ? 'Memverifikasi...' : 'Masuk Developer Console'}
             </button>
@@ -250,6 +273,8 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
               <>
                 Login untuk <span className="font-semibold text-white">{sessionEmail}</span> berhasil, tetapi server gagal memverifikasi otoritas Developer:
               </>
+            ) : deniedReason ? (
+              deniedReason
             ) : (
               <>
                 Akun <span className="font-semibold text-white">{sessionEmail}</span> tidak terdaftar dalam otoritas Tim Developer / Super Admin.
@@ -266,7 +291,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
               <button
                 type="button"
                 onClick={() => void verifyDeveloperSession()}
-                className="w-full py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors"
+                className="w-full min-h-[44px] py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors"
               >
                 Coba Verifikasi Ulang
               </button>
@@ -274,7 +299,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
             <button
               type="button"
               onClick={handleLogout}
-              className="w-full py-2.5 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold transition-colors"
+              className="w-full min-h-[44px] py-2.5 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-sm font-semibold transition-colors"
             >
               Keluar Akun
             </button>
@@ -285,41 +310,18 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   }
 
   return (
-    <div className="min-h-screen bg-slate-100">
-      <header className="bg-slate-900 text-white border-b border-slate-800">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-8 h-8 rounded-lg bg-pink-600 flex items-center justify-center">
-              <ShieldCheckIcon className="h-5 w-5 text-white" />
-            </div>
-            <div>
-              <p className="text-sm font-bold leading-tight">
-                {platformBranding.platformName || 'PrintSaaS'} — Portal Developer
-              </p>
-              <p className="text-[11px] text-slate-400">
-                Terisolasi dari aplikasi POS · Login sebagai {sessionEmail}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-100 transition-colors"
-          >
-            Keluar
-          </button>
-        </div>
-      </header>
-
-      <main className="max-w-7xl mx-auto p-4 sm:p-6 lg:p-8">
-        <SuperAdminDashboard
-          getAccessToken={getAccessToken}
-          platformBranding={platformBranding}
-          onPlatformBrandingUpdated={onPlatformBrandingUpdated}
-        />
-      </main>
-    </div>
+    <SuperAdminDashboard
+      getAccessToken={getAccessToken}
+      platformBranding={platformBranding}
+      onPlatformBrandingUpdated={onPlatformBrandingUpdated}
+      developerRole={developerRole}
+      developerFullName={developerFullName}
+      developerPermissions={developerPermissions}
+      sessionEmail={sessionEmail}
+      onLogout={handleLogout}
+    />
   );
 };
 
 export default DeveloperPortal;
+

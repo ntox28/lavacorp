@@ -387,6 +387,71 @@ export interface TenantInfo {
   createdAt?: string | null;
 }
 
+export type DeveloperRole = 'super_admin' | 'support_admin';
+export type TenantRetentionStatus = 'none' | 'keep_archived' | 'storage_purged';
+
+export interface DeveloperPermissions {
+  isOwnerSuperAdmin: boolean;
+  canManageTeam: boolean;
+  canManagePlansAndAccounts: boolean;
+  canManageBranding: boolean;
+  canRunShadowMode: boolean;
+  canManageTenants: boolean;
+  canAuditMemberData: boolean;
+  canVerifyPayments: boolean;
+  canCreateTrial: boolean;
+  canExtendTrial: boolean;
+  canReadAuditLogs: boolean;
+}
+
+export interface DeveloperTeamMemberItem {
+  id: string;
+  userId?: string | null;
+  email: string;
+  fullName: string;
+  role: DeveloperRole;
+  canCreateTrial: boolean;
+  canExtendTrial: boolean;
+  isActive: boolean;
+  notes?: string | null;
+  createdByEmail?: string | null;
+  lastLoginAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MemberAuditItem {
+  tenantId: string;
+  tenantName: string;
+  ownerName?: string | null;
+  ownerEmail?: string | null;
+  plan: string;
+  status: string;
+  createdAt?: string | null;
+  trialEndsAt?: string | null;
+  currentPeriodEnd?: string | null;
+  gracePeriodEndsAt?: string | null;
+  expiredAt?: string | null;
+  graceEndsAt?: string | null;
+  daysPastGrace: number;
+  eligible: boolean;
+  eligibilityCode: string;
+  eligibilityReason: string;
+  dataRetentionStatus: TenantRetentionStatus;
+  dataRetentionNote?: string | null;
+  dataRetentionUpdatedAt?: string | null;
+  dataRetentionUpdatedBy?: string | null;
+  storagePurgedAt?: string | null;
+  storagePurgedBy?: string | null;
+  userCount: number;
+  branchCount: number;
+  orderCount: number;
+  storageFileCount: number;
+  storageBytes: number;
+  hasLogoReference: boolean;
+  invoiceProofCount: number;
+}
+
 export interface SuperAdminTenantItem extends TenantInfo {
   ownerUserId?: string | null;
   ownerEmail?: string | null;
@@ -394,6 +459,10 @@ export interface SuperAdminTenantItem extends TenantInfo {
   userCount: number;
   branchCount?: number;
   orderCount: number;
+  dataRetentionStatus?: TenantRetentionStatus;
+  dataRetentionNote?: string | null;
+  storagePurgedAt?: string | null;
+  storagePurgedBy?: string | null;
 }
 
 export interface SuperAdminStats {
@@ -533,6 +602,7 @@ export interface SubscriptionShadowLogItem {
 export interface AdminAuditLogItem {
   id: number;
   actorEmail: string;
+  actorRole?: string | null;
   action: string;
   targetType: string;
   targetId: string;

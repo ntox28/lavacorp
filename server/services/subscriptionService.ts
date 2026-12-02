@@ -47,6 +47,7 @@ export async function writeAdminAuditLog(
   params: {
     actorUserId?: string | null;
     actorEmail: string;
+    actorRole?: string | null;
     action: string;
     targetType: string;
     targetId: string;
@@ -59,6 +60,7 @@ export async function writeAdminAuditLog(
   await adminClient.from('admin_audit_logs').insert({
     actor_user_id: params.actorUserId || null,
     actor_email: params.actorEmail,
+    actor_role: params.actorRole || null,
     action: params.action,
     target_type: params.targetType,
     target_id: params.targetId,
@@ -420,6 +422,7 @@ export async function approveInvoicePayment(
     invoiceId: string;
     actorUserId?: string | null;
     actorEmail: string;
+    actorRole?: string | null;
     paymentType?: string;
     externalTransactionId?: string | null;
     reason?: string | null;
@@ -458,6 +461,7 @@ export async function approveInvoicePayment(
       p_actor_email: params.actorEmail,
       p_raw_payload: {
         approvedBy: params.actorEmail,
+        approvedByRole: params.actorRole || null,
         reason: params.reason || null,
         approvedAt: new Date().toISOString(),
       },
@@ -471,6 +475,7 @@ export async function approveInvoicePayment(
   await writeAdminAuditLog(adminClient, {
     actorUserId: params.actorUserId,
     actorEmail: params.actorEmail,
+    actorRole: params.actorRole || null,
     action: rpcResult?.idempotent ? 'invoice_approve_idempotent' : 'invoice_approved',
     targetType: 'subscription_invoice',
     targetId: beforeInv.id,
@@ -493,6 +498,7 @@ export async function rejectManualInvoice(
     invoiceId: string;
     actorUserId: string;
     actorEmail: string;
+    actorRole?: string | null;
     reason: string;
     ipAddress?: string | null;
   }
@@ -539,6 +545,7 @@ export async function rejectManualInvoice(
   await writeAdminAuditLog(adminClient, {
     actorUserId: params.actorUserId,
     actorEmail: params.actorEmail,
+    actorRole: params.actorRole || null,
     action: 'invoice_rejected',
     targetType: 'subscription_invoice',
     targetId: beforeInv.id,

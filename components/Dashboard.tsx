@@ -19,16 +19,16 @@ interface StatCardProps {
 
 const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient }) => (
   <div 
-    className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
+    className={`min-w-0 p-4 sm:p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
     onClick={onClick}
   >
-    <div className="flex justify-between items-start">
-        <div>
-          <p className="text-lg font-medium text-white/90">{title}</p>
-          <p className="text-3xl lg:text-4xl font-bold text-white mt-1">{value}</p>
+    <div className="flex justify-between items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="text-sm sm:text-base lg:text-lg font-medium text-white/90 leading-snug">{title}</p>
+          <p className="text-2xl sm:text-3xl lg:text-4xl font-bold text-white mt-1 tabular-nums break-words leading-tight">{value}</p>
         </div>
-        <div className="p-3 rounded-full bg-black/20">
-          {React.cloneElement(icon, { className: "h-7 w-7 text-white" })}
+        <div className="p-2.5 sm:p-3 rounded-full bg-black/20 flex-shrink-0">
+          {React.cloneElement(icon, { className: "h-6 w-6 sm:h-7 sm:w-7 text-white" })}
         </div>
     </div>
   </div>
@@ -285,7 +285,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
   const TabButton: React.FC<{ label: string; tabKey: string }> = ({ label, tabKey }) => (
     <button
       onClick={() => setActiveTab(tabKey)}
-      className={`px-4 py-2 text-sm font-medium rounded-t-lg transition-colors duration-200 ${
+      className={`min-h-[44px] px-4 py-2 text-sm font-medium rounded-t-lg whitespace-nowrap flex-shrink-0 transition-colors duration-200 ${
         activeTab === tabKey
           ? 'bg-white border border-gray-200 border-b-0 text-pink-600 shadow-sm'
           : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
@@ -296,78 +296,82 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
   );
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5 sm:space-y-6 min-w-0">
       {accessibleTabs.length > 1 && (
-        <div className="flex space-x-2 border-b border-gray-200">
+        <div className="flex gap-2 border-b border-gray-200 overflow-x-auto">
             {accessibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
         </div>
       )}
 
       {activeTab === 'penjualan' && (
-        <div className="space-y-8">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+        <div className="space-y-5 sm:space-y-8 min-w-0">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
             <StatCard icon={<CurrencyDollarIcon />} title="Pemasukan Hari Ini" value={formatCurrency(incomeToday)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-cyan-500 to-blue-500" />
             <StatCard icon={<ShoppingCartIcon />} title="Jumlah Transaksi" value={`${transactionsToday}`} onClick={() => onNavigate('sales')} gradient="bg-gradient-to-br from-violet-500 to-purple-500" />
             <StatCard icon={<UsersIcon />} title="Piutang Aktif" value={formatCurrency(activeReceivablesAmount)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-amber-500 to-orange-500" />
             <StatCard icon={<ReceiptTaxIcon />} title="Pengeluaran Hari Ini" value={formatCurrency(expensesToday)} onClick={() => onNavigate('expenses')} gradient="bg-gradient-to-br from-rose-500 to-red-500" />
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-            <div className="lg:col-span-2 bg-white p-6 rounded-xl shadow-md h-96 hover:shadow-lg transition-shadow duration-300">
-              <h3 className="font-bold text-lg text-gray-700 mb-4">Grafik Penjualan (30 Hari Terakhir)</h3>
-              <ResponsiveContainer width="100%" height="90%">
-                <AreaChart data={salesChartData} margin={{ top: 5, right: 20, left: -10, bottom: 5 }}>
-                    <defs>
-                        <linearGradient id="salesGradient" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#ec4899" stopOpacity={0.8}/>
-                            <stop offset="95%" stopColor="#ec4899" stopOpacity={0}/>
-                        </linearGradient>
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                    <XAxis dataKey="name" tick={{ fill: '#6B7280' }} axisLine={{ stroke: '#D1D5DB' }} />
-                    <YAxis tickFormatter={(value) => `Rp ${Number(value)/1000000} Jt`} tick={{ fill: '#6B7280' }} axisLine={{ stroke: '#D1D5DB' }} />
-                    <Tooltip
-                        cursor={{ stroke: '#ec4899', strokeWidth: 1, strokeDasharray: '3 3' }}
-                        contentStyle={{ backgroundColor: 'rgba(255, 255, 255, 0.8)', border: '1px solid #ddd', borderRadius: '0.5rem', backdropFilter: 'blur(5px)' }}
-                        formatter={(value: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(value)}
-                    />
-                    <Area type="monotone" dataKey="Penjualan" stroke="#ec4899" strokeWidth={2} fillOpacity={1} fill="url(#salesGradient)" />
-                </AreaChart>
-              </ResponsiveContainer>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-8 min-w-0">
+            <div className="min-w-0 lg:col-span-2 bg-white p-4 sm:p-6 rounded-xl shadow-md h-80 sm:h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
+              <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4">Grafik Penjualan (30 Hari Terakhir)</h3>
+              <div className="flex-1 min-h-0 min-w-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={salesChartData} margin={{ top: 5, right: 12, left: -12, bottom: 5 }}>
+                      <defs>
+                          <linearGradient id="salesGradient" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#ec4899" stopOpacity={0.8}/>
+                              <stop offset="95%" stopColor="#ec4899" stopOpacity={0}/>
+                          </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                      <XAxis dataKey="name" tick={{ fill: '#6B7280', fontSize: 11 }} axisLine={{ stroke: '#D1D5DB' }} />
+                      <YAxis tickFormatter={(value) => `Rp ${Number(value)/1000000} Jt`} tick={{ fill: '#6B7280', fontSize: 11 }} axisLine={{ stroke: '#D1D5DB' }} />
+                      <Tooltip
+                          cursor={{ stroke: '#ec4899', strokeWidth: 1, strokeDasharray: '3 3' }}
+                          contentStyle={{ backgroundColor: 'rgba(255, 255, 255, 0.92)', border: '1px solid #ddd', borderRadius: '0.5rem', backdropFilter: 'blur(5px)' }}
+                          formatter={(value: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(value)}
+                      />
+                      <Area type="monotone" dataKey="Penjualan" stroke="#ec4899" strokeWidth={2} fillOpacity={1} fill="url(#salesGradient)" />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
             </div>
             
-            <div className="bg-white p-6 rounded-xl shadow-md h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
-                <h3 className="font-bold text-lg text-gray-700 mb-4 flex items-center"><CurrencyDollarIcon className="mr-2 text-pink-600" />Arus Keuangan Hari Ini</h3>
+            <div className="min-w-0 bg-white p-4 sm:p-6 rounded-xl shadow-md h-80 sm:h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
+                <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4 flex items-center"><CurrencyDollarIcon className="mr-2 text-pink-600 flex-shrink-0" />Arus Keuangan Hari Ini</h3>
                 {financialFlowData.length > 0 ? (
-                    <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                            <Pie
-                                data={financialFlowData}
-                                cx="50%"
-                                cy="50%"
-                                labelLine={false}
-                                outerRadius={80}
-                                fill="#8884d8"
-                                dataKey="value"
-                                nameKey="name"
-                                label={({ name, percent }) => `${name} (${(percent * 100).toFixed(0)}%)`}
-                            >
-                                {financialFlowData.map((entry, index) => (
-                                    <Cell key={`cell-${index}`} fill={PIE_COLORS_FINANCE[index % PIE_COLORS_FINANCE.length]} />
-                                ))}
-                            </Pie>
-                            <Tooltip formatter={(value: number) => [formatCurrency(value), '']} />
-                        </PieChart>
-                    </ResponsiveContainer>
+                    <div className="flex-1 min-h-0 min-w-0">
+                      <ResponsiveContainer width="100%" height="100%">
+                          <PieChart>
+                              <Pie
+                                  data={financialFlowData}
+                                  cx="50%"
+                                  cy="45%"
+                                  labelLine={false}
+                                  outerRadius={70}
+                                  fill="#8884d8"
+                                  dataKey="value"
+                                  nameKey="name"
+                              >
+                                  {financialFlowData.map((entry, index) => (
+                                      <Cell key={`cell-${index}`} fill={PIE_COLORS_FINANCE[index % PIE_COLORS_FINANCE.length]} />
+                                  ))}
+                              </Pie>
+                              <Tooltip formatter={(value: number) => [formatCurrency(value), '']} />
+                              <Legend wrapperStyle={{ fontSize: '12px' }} />
+                          </PieChart>
+                      </ResponsiveContainer>
+                    </div>
                 ) : (
                     <div className="flex items-center justify-center h-full text-center text-gray-500"><p>Belum ada aktivitas keuangan hari ini.</p></div>
                 )}
             </div>
           </div>
-           <div className="bg-white p-6 rounded-xl shadow-md hover:shadow-lg transition-shadow duration-300">
-             <h3 className="font-bold text-lg text-gray-700 mb-4">Aktivitas Pembayaran Terbaru Hari Ini</h3>
+           <div className="min-w-0 bg-white p-4 sm:p-6 rounded-xl shadow-md hover:shadow-lg transition-shadow duration-300">
+             <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-4">Aktivitas Pembayaran Terbaru Hari Ini</h3>
              {recentPayments.length > 0 ? (
-                <div className="overflow-x-auto">
+                <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
                     <table className="min-w-full text-sm">
                         <thead className="bg-gray-50">
                             <tr>
@@ -401,80 +405,74 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
       )}
 
       {activeTab === 'produksi' && (
-        <div className="space-y-8">
-           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+        <div className="space-y-5 sm:space-y-8 min-w-0">
+           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
             <StatCard icon={<ShoppingCartIcon />} title="Order Hari Ini" value={`${totalItemsToday} Item`} onClick={() => onNavigate('sales')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" />
             <StatCard icon={<WrenchScrewdriverIcon />} title="Order Perlu Proses" value={`${itemsToProcess} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" />
             <StatCard icon={<CubeIcon />} title="Item Selesai" value={`${itemsFinished} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" />
             <StatCard icon={<HomeIcon />} title="Order Delivered Hari Ini" value={`${itemsDeliveredToday} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" />
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-            <div className="lg:col-span-2 bg-white p-6 rounded-xl shadow-md h-96 hover:shadow-lg transition-shadow duration-300">
-              <h3 className="font-bold text-lg text-gray-700 mb-4">Grafik Order Produksi (30 Hari Terakhir)</h3>
-              <ResponsiveContainer width="100%" height="90%">
-                <AreaChart data={productionOrdersChartData} margin={{ top: 5, right: 20, left: -10, bottom: 5 }}>
-                  <defs>
-                        <linearGradient id="productionGradient" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.8}/>
-                            <stop offset="95%" stopColor="#3b82f6" stopOpacity={0}/>
-                        </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="name" tick={{ fill: '#6B7280' }} axisLine={{ stroke: '#D1D5DB' }} />
-                  <YAxis tickFormatter={(value) => `${value} order`} tick={{ fill: '#6B7280' }} axisLine={{ stroke: '#D1D5DB' }} />
-                  <Tooltip
-                        cursor={{ stroke: '#3b82f6', strokeWidth: 1, strokeDasharray: '3 3' }}
-                        contentStyle={{ backgroundColor: 'rgba(255, 255, 255, 0.8)', border: '1px solid #ddd', borderRadius: '0.5rem', backdropFilter: 'blur(5px)' }}
-                  />
-                  <Area type="monotone" dataKey="Order Masuk" stroke="#3b82f6" strokeWidth={2} fillOpacity={1} fill="url(#productionGradient)" />
-                </AreaChart>
-              </ResponsiveContainer>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-8 min-w-0">
+            <div className="min-w-0 lg:col-span-2 bg-white p-4 sm:p-6 rounded-xl shadow-md h-80 sm:h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
+              <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4">Grafik Order Produksi (30 Hari Terakhir)</h3>
+              <div className="flex-1 min-h-0 min-w-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={productionOrdersChartData} margin={{ top: 5, right: 12, left: -12, bottom: 5 }}>
+                    <defs>
+                          <linearGradient id="productionGradient" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.8}/>
+                              <stop offset="95%" stopColor="#3b82f6" stopOpacity={0}/>
+                          </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="name" tick={{ fill: '#6B7280', fontSize: 11 }} axisLine={{ stroke: '#D1D5DB' }} />
+                    <YAxis tickFormatter={(value) => `${value} order`} tick={{ fill: '#6B7280', fontSize: 11 }} axisLine={{ stroke: '#D1D5DB' }} />
+                    <Tooltip
+                          cursor={{ stroke: '#3b82f6', strokeWidth: 1, strokeDasharray: '3 3' }}
+                          contentStyle={{ backgroundColor: 'rgba(255, 255, 255, 0.92)', border: '1px solid #ddd', borderRadius: '0.5rem', backdropFilter: 'blur(5px)' }}
+                    />
+                    <Area type="monotone" dataKey="Order Masuk" stroke="#3b82f6" strokeWidth={2} fillOpacity={1} fill="url(#productionGradient)" />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
             </div>
             
-             <div className="bg-white p-6 rounded-xl shadow-md h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
-                <h3 className="font-bold text-lg text-gray-700 mb-4">Status Produksi Hari Ini</h3>
+             <div className="min-w-0 bg-white p-4 sm:p-6 rounded-xl shadow-md h-80 sm:h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
+                <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4">Status Produksi Hari Ini</h3>
                 {pieChartData.length > 0 ? (
-                    <ResponsiveContainer width="100%" height="100%">
-                        <PieChart>
-                            <Pie
-                                data={pieChartData}
-                                cx="50%"
-                                cy="50%"
-                                labelLine={false}
-                                outerRadius={80}
-                                fill="#8884d8"
-                                dataKey="value"
-                                nameKey="name"
-                                label={({ cx, cy, midAngle, innerRadius, outerRadius, percent, index }) => {
-                                    const RADIAN = Math.PI / 180;
-                                    const radius = innerRadius + (outerRadius - innerRadius) * 1.3;
-                                    const x = cx + radius * Math.cos(-midAngle * RADIAN);
-                                    const y = cy + radius * Math.sin(-midAngle * RADIAN);
-                                    return (
-                                        <text x={x} y={y} fill="#6B7280" textAnchor={x > cx ? 'start' : 'end'} dominantBaseline="central" fontSize={12}>
-                                            {`${pieChartData[index].name} (${(percent * 100).toFixed(0)}%)`}
-                                        </text>
-                                    );
-                                }}
-                            >
-                                {pieChartData.map((entry, index) => (
-                                    <Cell key={`cell-${index}`} fill={PIE_COLORS_PRODUCTION[index % PIE_COLORS_PRODUCTION.length]} />
-                                ))}
-                            </Pie>
-                            <Tooltip formatter={(value: number) => `${value} item`} />
-                        </PieChart>
-                    </ResponsiveContainer>
+                    <div className="flex-1 min-h-0 min-w-0">
+                      <ResponsiveContainer width="100%" height="100%">
+                          <PieChart>
+                              <Pie
+                                  data={pieChartData}
+                                  cx="50%"
+                                  cy="45%"
+                                  labelLine={false}
+                                  outerRadius={70}
+                                  fill="#8884d8"
+                                  dataKey="value"
+                                  nameKey="name"
+                              >
+                                  {pieChartData.map((entry, index) => (
+                                      <Cell key={`cell-${index}`} fill={PIE_COLORS_PRODUCTION[index % PIE_COLORS_PRODUCTION.length]} />
+                                  ))}
+                              </Pie>
+                              <Tooltip formatter={(value: number) => `${value} item`} />
+                              <Legend wrapperStyle={{ fontSize: '12px' }} />
+                          </PieChart>
+                      </ResponsiveContainer>
+                    </div>
                 ) : (
                     <div className="flex items-center justify-center h-full text-center text-gray-500"><p>Tidak ada data produksi aktif.</p></div>
                 )}
             </div>
           </div>
 
-          <div className="bg-white p-6 rounded-xl shadow-md hover:shadow-lg transition-shadow duration-300">
-             <h3 className="font-bold text-lg text-gray-700 mb-4">Aktivitas Order Terbaru Hari Ini</h3>
+          <div className="min-w-0 bg-white p-4 sm:p-6 rounded-xl shadow-md hover:shadow-lg transition-shadow duration-300">
+             <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-4">Aktivitas Order Terbaru Hari Ini</h3>
              {recentProductionActivity.length > 0 ? (
-                <div className="overflow-x-auto">
+                <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
                     <table className="min-w-full text-sm">
                         <thead className="bg-gray-50">
                             <tr>

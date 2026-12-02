@@ -334,7 +334,142 @@ async function authenticateTenantAdmin(
   };
 }
 
-async function authenticateSuperAdmin(req: Request, res: Response) {
+type DeveloperRoleType = 'super_admin' | 'support_admin';
+
+interface DeveloperPermissionsResult {
+  isOwnerSuperAdmin: boolean;
+  canManageTeam: boolean;
+  canManagePlansAndAccounts: boolean;
+  canManageBranding: boolean;
+  canRunShadowMode: boolean;
+  canManageTenants: boolean;
+  canAuditMemberData: boolean;
+  canVerifyPayments: boolean;
+  canCreateTrial: boolean;
+  canExtendTrial: boolean;
+  canReadAuditLogs: boolean;
+}
+
+function buildDeveloperPermissions(
+  role: DeveloperRoleType,
+  canCreateTrial: boolean,
+  canExtendTrial: boolean
+): DeveloperPermissionsResult {
+  const isOwner = role === 'super_admin';
+  return {
+    isOwnerSuperAdmin: isOwner,
+    canManageTeam: isOwner,
+    canManagePlansAndAccounts: isOwner,
+    canManageBranding: isOwner,
+    canRunShadowMode: isOwner,
+    canManageTenants: isOwner,
+    canAuditMemberData: isOwner,
+    canVerifyPayments: true,
+    canCreateTrial: isOwner || Boolean(canCreateTrial),
+    canExtendTrial: isOwner || Boolean(canExtendTrial),
+    canReadAuditLogs: true,
+  };
+}
+
+async function resolveDeveloperAccess(
+  adminClient: SupabaseClient | null,
+  authUser: { id: string; email?: string | null; user_metadata?: Record<string, unknown> },
+  options?: { touchLastLogin?: boolean }
+): Promise<
+  | {
+      allowed: true;
+      role: DeveloperRoleType;
+      fullName: string;
+      memberId: string | null;
+      permissions: DeveloperPermissionsResult;
+    }
+  | {
+      allowed: false;
+      reason: string;
+    }
+> {
+  const callerEmail = (authUser.email || '').trim().toLowerCase();
+  if (!callerEmail) {
+    return { allowed: false, reason: 'Email akun tidak ditemukan.' };
+  }
+
+  if (adminClient) {
+    const { data: teamByEmail, error: teamErr } = await adminClient
+      .from('developer_team_members')
+      .select('id, user_id, email, full_name, role, can_create_trial, can_extend_trial, is_active')
+      .eq('email', callerEmail)
+      .maybeSingle();
+
+    let teamRow = !teamErr ? teamByEmail : null;
+    if (!teamRow && !teamErr && authUser.id) {
+      const { data: teamByUid } = await adminClient
+        .from('developer_team_members')
+        .select('id, user_id, email, full_name, role, can_create_trial, can_extend_trial, is_active')
+        .eq('user_id', authUser.id)
+        .maybeSingle();
+      teamRow = teamByUid || null;
+    }
+
+    if (teamRow) {
+      if (teamRow.is_active === false) {
+        return {
+          allowed: false,
+          reason: 'Akun Tim Developer Anda sedang dinonaktifkan oleh Super Admin.',
+        };
+      }
+      const role: DeveloperRoleType = teamRow.role === 'super_admin' ? 'super_admin' : 'support_admin';
+      const permissions = buildDeveloperPermissions(
+        role,
+        Boolean(teamRow.can_create_trial),
+        Boolean(teamRow.can_extend_trial)
+      );
+
+      if (options?.touchLastLogin || (!teamRow.user_id && authUser.id)) {
+        const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        if (!teamRow.user_id && authUser.id) patch.user_id = authUser.id;
+        if (options?.touchLastLogin) patch.last_login_at = new Date().toISOString();
+        void adminClient.from('developer_team_members').update(patch).eq('id', teamRow.id);
+      }
+
+      return {
+        allowed: true,
+        role,
+        fullName: teamRow.full_name || callerEmail,
+        memberId: teamRow.id,
+        permissions,
+      };
+    }
+  }
+
+  // Fallback ke allowlist env SUPER_ADMIN_EMAILS agar Owner tidak pernah terkunci
+  if (getSuperAdminEmails().has(callerEmail)) {
+    const metaName =
+      typeof authUser.user_metadata?.full_name === 'string' && authUser.user_metadata.full_name.trim()
+        ? authUser.user_metadata.full_name.trim()
+        : 'Super Admin';
+    return {
+      allowed: true,
+      role: 'super_admin',
+      fullName: metaName,
+      memberId: null,
+      permissions: buildDeveloperPermissions('super_admin', true, true),
+    };
+  }
+
+  return {
+    allowed: false,
+    reason: 'Akses ditolak. Akun Anda tidak terdaftar sebagai anggota Tim Developer.',
+  };
+}
+
+async function authenticateSuperAdmin(
+  req: Request,
+  res: Response,
+  options?: {
+    requiredRole?: 'super_admin' | 'any';
+    permission?: 'create_trial' | 'extend_trial';
+  }
+) {
   const { client: adminClient, reason } = getSupabaseAdmin();
   if (!adminClient) {
     res.status(503).json({
@@ -357,9 +492,30 @@ async function authenticateSuperAdmin(req: Request, res: Response) {
   }
 
   const callerEmail = (userData.user.email || '').trim().toLowerCase();
-  const allowlist = getSuperAdminEmails();
-  if (!callerEmail || !allowlist.has(callerEmail)) {
-    res.status(403).json({ error: 'Akses ditolak. Akun Anda bukan Super Admin platform.' });
+  const access = await resolveDeveloperAccess(adminClient, userData.user);
+  if (access.allowed === false) {
+    res.status(403).json({ error: 'reason' in access ? access.reason : 'Akses ditolak.' });
+    return null;
+  }
+
+  if (options?.requiredRole === 'super_admin' && access.role !== 'super_admin') {
+    res.status(403).json({
+      error: 'Akses ditolak. Fitur ini khusus untuk Super Admin (Owner).',
+    });
+    return null;
+  }
+
+  if (options?.permission === 'create_trial' && !access.permissions.canCreateTrial) {
+    res.status(403).json({
+      error: 'Akses ditolak. Akun Support Anda tidak memiliki izin membuat akun trial.',
+    });
+    return null;
+  }
+
+  if (options?.permission === 'extend_trial' && !access.permissions.canExtendTrial) {
+    res.status(403).json({
+      error: 'Akses ditolak. Akun Support Anda tidak memiliki izin memperpanjang masa trial.',
+    });
     return null;
   }
 
@@ -367,7 +523,227 @@ async function authenticateSuperAdmin(req: Request, res: Response) {
     adminClient,
     callerUser: userData.user,
     callerEmail,
+    callerRole: access.role,
+    callerFullName: access.fullName,
+    memberId: access.memberId,
+    permissions: access.permissions,
   };
+}
+
+function evaluateTenantCleanupEligibilityLocal(
+  tenant: {
+    status?: string | null;
+    trial_ends_at?: string | null;
+    current_period_end?: string | null;
+    past_due_since?: string | null;
+    grace_period_ends_at?: string | null;
+    cancelled_at?: string | null;
+  },
+  graceDaysRaw: number
+): {
+  eligible: boolean;
+  code: string;
+  reason: string;
+  expiredAt: string | null;
+  graceEndsAt: string | null;
+  daysPastGrace: number;
+} {
+  const graceDays = Math.max(1, Number.isFinite(graceDaysRaw) ? Math.floor(graceDaysRaw) : 1);
+  const graceMs = graceDays * 24 * 60 * 60 * 1000;
+  const nowMs = Date.now();
+  const status = String(tenant.status || 'trial').trim().toLowerCase();
+
+  const toMs = (iso?: string | null): number | null => {
+    if (!iso) return null;
+    const ms = new Date(iso).getTime();
+    return Number.isFinite(ms) ? ms : null;
+  };
+
+  let expiredAt: string | null = null;
+  let graceEndsAt: string | null = null;
+
+  if (status === 'active') {
+    const periodMs = toMs(tenant.current_period_end);
+    if (periodMs === null || periodMs >= nowMs) {
+      return {
+        eligible: false,
+        code: 'active',
+        reason: 'Tenant masih berstatus aktif dalam masa langganan.',
+        expiredAt: tenant.current_period_end || null,
+        graceEndsAt: tenant.grace_period_ends_at || null,
+        daysPastGrace: 0,
+      };
+    }
+    expiredAt = tenant.current_period_end || null;
+    graceEndsAt = tenant.grace_period_ends_at || new Date(periodMs + graceMs).toISOString();
+  } else if (status === 'trial') {
+    const trialMs = toMs(tenant.trial_ends_at);
+    if (trialMs === null || trialMs >= nowMs) {
+      return {
+        eligible: false,
+        code: 'trial_active',
+        reason: 'Tenant masih dalam masa uji coba (trial) aktif.',
+        expiredAt: tenant.trial_ends_at || null,
+        graceEndsAt: tenant.grace_period_ends_at || null,
+        daysPastGrace: 0,
+      };
+    }
+    expiredAt = tenant.trial_ends_at || null;
+    graceEndsAt = tenant.grace_period_ends_at || new Date(trialMs + graceMs).toISOString();
+  } else if (status === 'past_due') {
+    expiredAt = tenant.current_period_end || tenant.trial_ends_at || tenant.past_due_since || null;
+    const expMs = toMs(expiredAt);
+    graceEndsAt = tenant.grace_period_ends_at || (expMs !== null ? new Date(expMs + graceMs).toISOString() : null);
+  } else if (status === 'suspended') {
+    const periodMs = toMs(tenant.current_period_end);
+    const trialMs = toMs(tenant.trial_ends_at);
+    if ((periodMs !== null && periodMs > nowMs) || (trialMs !== null && trialMs > nowMs)) {
+      return {
+        eligible: false,
+        code: 'suspended_with_remaining_time',
+        reason: 'Tenant suspended sementara tetapi masih memiliki sisa masa langganan/trial.',
+        expiredAt: tenant.current_period_end || tenant.trial_ends_at || null,
+        graceEndsAt: tenant.grace_period_ends_at || null,
+        daysPastGrace: 0,
+      };
+    }
+    expiredAt =
+      tenant.current_period_end || tenant.trial_ends_at || tenant.past_due_since || tenant.cancelled_at || null;
+    const expMs = toMs(expiredAt);
+    graceEndsAt = tenant.grace_period_ends_at || (expMs !== null ? new Date(expMs + graceMs).toISOString() : null);
+  } else {
+    return {
+      eligible: false,
+      code: 'unsupported_status',
+      reason: `Status tenant (${status}) tidak memenuhi syarat pembersihan.`,
+      expiredAt: null,
+      graceEndsAt: null,
+      daysPastGrace: 0,
+    };
+  }
+
+  const graceEndMs = toMs(graceEndsAt);
+  if (graceEndMs === null) {
+    return {
+      eligible: false,
+      code: 'missing_expiry',
+      reason: 'Tanggal berakhir langganan/masa tenggang belum tercatat sehingga tidak dapat dihapus otomatis.',
+      expiredAt,
+      graceEndsAt: null,
+      daysPastGrace: 0,
+    };
+  }
+
+  if (graceEndMs >= nowMs) {
+    return {
+      eligible: false,
+      code: 'in_grace_period',
+      reason: 'Tenant masih berada dalam masa tenggang (grace period).',
+      expiredAt,
+      graceEndsAt,
+      daysPastGrace: 0,
+    };
+  }
+
+  const daysPastGrace = Math.max(1, Math.floor((nowMs - graceEndMs) / (24 * 60 * 60 * 1000)));
+  return {
+    eligible: true,
+    code: 'eligible',
+    reason: 'Memenuhi syarat: masa aktif telah berakhir dan melewati masa tenggang.',
+    expiredAt,
+    graceEndsAt,
+    daysPastGrace,
+  };
+}
+
+async function listStorageObjectsRecursive(
+  adminClient: SupabaseClient,
+  bucket: string,
+  folderPath: string,
+  depth = 0
+): Promise<Array<{ path: string; size: number }>> {
+  if (depth > 5) return [];
+  const results: Array<{ path: string; size: number }> = [];
+  const { data, error } = await adminClient.storage.from(bucket).list(folderPath, { limit: 1000 });
+  if (error || !Array.isArray(data)) return results;
+
+  for (const entry of data) {
+    if (!entry?.name) continue;
+    const fullPath = folderPath ? `${folderPath}/${entry.name}` : entry.name;
+    if (entry.id === null) {
+      const nested = await listStorageObjectsRecursive(adminClient, bucket, fullPath, depth + 1);
+      results.push(...nested);
+    } else {
+      const sizeRaw = Number((entry.metadata as Record<string, unknown> | null)?.size || 0);
+      results.push({ path: fullPath, size: Number.isFinite(sizeRaw) ? sizeRaw : 0 });
+    }
+  }
+  return results;
+}
+
+async function removeTenantStorageAssets(
+  adminClient: SupabaseClient,
+  tenantId: string,
+  extraPaths?: { logoUrl?: string | null; proofPaths?: string[] }
+): Promise<{ removedLogos: number; removedProofs: number; removedBytes: number; errors: string[] }> {
+  const errors: string[] = [];
+  const [logoObjects, proofObjects] = await Promise.all([
+    listStorageObjectsRecursive(adminClient, 'store-logos', tenantId),
+    listStorageObjectsRecursive(adminClient, 'billing-proofs', tenantId),
+  ]);
+
+  const logoPathSet = new Set(logoObjects.map((o) => o.path));
+  const proofPathSet = new Set(proofObjects.map((o) => o.path));
+
+  if (extraPaths?.logoUrl && typeof extraPaths.logoUrl === 'string') {
+    const match = extraPaths.logoUrl.match(/\/storage\/v1\/object\/(?:public|sign)\/store-logos\/([^?]+)/);
+    if (match && match[1]) {
+      try {
+        const decoded = decodeURIComponent(match[1]);
+        if (decoded.startsWith(`${tenantId}/`)) {
+          logoPathSet.add(decoded);
+        }
+      } catch {
+        // abaikan URL tidak valid
+      }
+    }
+  }
+
+  for (const p of extraPaths?.proofPaths || []) {
+    if (typeof p === 'string' && p.trim() && p.trim().startsWith(`${tenantId}/`)) {
+      proofPathSet.add(p.trim());
+    }
+  }
+
+  let removedLogos = 0;
+  let removedProofs = 0;
+  const removedBytes =
+    logoObjects.reduce((s, o) => s + o.size, 0) +
+    proofObjects.reduce((s, o) => s + o.size, 0);
+
+  const logoPaths = Array.from(logoPathSet);
+  for (let i = 0; i < logoPaths.length; i += 100) {
+    const batch = logoPaths.slice(i, i + 100);
+    const { error } = await adminClient.storage.from('store-logos').remove(batch);
+    if (error) {
+      errors.push(`store-logos: ${error.message}`);
+    } else {
+      removedLogos += batch.length;
+    }
+  }
+
+  const proofPaths = Array.from(proofPathSet);
+  for (let i = 0; i < proofPaths.length; i += 100) {
+    const batch = proofPaths.slice(i, i + 100);
+    const { error } = await adminClient.storage.from('billing-proofs').remove(batch);
+    if (error) {
+      errors.push(`billing-proofs: ${error.message}`);
+    } else {
+      removedProofs += batch.length;
+    }
+  }
+
+  return { removedLogos, removedProofs, removedBytes, errors };
 }
 
 export function createApiApp(): express.Express {
@@ -1403,11 +1779,23 @@ export function createApiApp(): express.Express {
       }
 
       const callerEmail = (userData.user.email || '').trim().toLowerCase();
-      const isSuperAdmin = Boolean(callerEmail && getSuperAdminEmails().has(callerEmail));
+      const access = await resolveDeveloperAccess(adminClient, userData.user, { touchLastLogin: true });
+
+      if (access.allowed === false) {
+        return res.json({
+          isSuperAdmin: false,
+          deniedReason: 'reason' in access ? access.reason : 'Akses ditolak.',
+          serviceRoleReady,
+          keyRoleValid: !keyCheck.isWrongAnonKey,
+        });
+      }
 
       return res.json({
-        isSuperAdmin,
-        email: isSuperAdmin ? callerEmail : undefined,
+        isSuperAdmin: true,
+        role: access.role,
+        fullName: access.fullName,
+        permissions: access.permissions,
+        email: callerEmail,
         serviceRoleReady,
         keyRoleValid: !keyCheck.isWrongAnonKey,
       });
@@ -1417,18 +1805,18 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Ringkasan tenant, statistik SaaS, dan branding platform untuk Super Admin
+  // Ringkasan tenant, statistik SaaS, dan branding platform untuk Tim Developer
   app.get('/api/super-admin/overview', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
       if (!ctx) return;
-      const { adminClient, callerEmail } = ctx;
+      const { adminClient, callerEmail, callerRole, callerFullName, permissions } = ctx;
 
       const [tenantsRes, profilesRes, branchesRes, ordersRes, brandingRes] = await Promise.all([
         adminClient
           .from('tenants')
           .select(
-            'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at'
+            'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, data_retention_status, data_retention_note, storage_purged_at, storage_purged_by, created_at'
           )
           .order('created_at', { ascending: false }),
         adminClient
@@ -1506,6 +1894,10 @@ export function createApiApp(): express.Express {
           autoRenew: Boolean(t.auto_renew),
           cancelledAt: t.cancelled_at,
           cancelAtPeriodEnd: Boolean(t.cancel_at_period_end),
+          dataRetentionStatus: t.data_retention_status || 'none',
+          dataRetentionNote: t.data_retention_note || null,
+          storagePurgedAt: t.storage_purged_at || null,
+          storagePurgedBy: t.storage_purged_by || null,
           createdAt: t.created_at,
           ownerUserId: t.owner_user_id,
           ownerName: ownerFromUid?.name || ownerFallback?.name || null,
@@ -1540,6 +1932,9 @@ export function createApiApp(): express.Express {
 
       return res.json({
         callerEmail,
+        callerRole,
+        callerFullName,
+        permissions,
         stats,
         tenants,
         platformBranding,
@@ -1550,12 +1945,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Update brand SaaS global (platform_settings key='branding')
+  // Update brand SaaS global (khusus Super Admin Owner)
   app.patch('/api/super-admin/branding', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const platformName = typeof req.body?.platformName === 'string' ? req.body.platformName.trim() : '';
       const platformSlogan = typeof req.body?.platformSlogan === 'string' ? req.body.platformSlogan.trim() : '';
@@ -1600,6 +1995,7 @@ export function createApiApp(): express.Express {
       await writeAdminAuditLog(adminClient, {
         actorUserId: callerUser.id,
         actorEmail: callerEmail,
+        actorRole: callerRole,
         action: 'platform_branding_updated',
         targetType: 'platform_settings',
         targetId: 'branding',
@@ -1614,12 +2010,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Update paket, status, kuota user, dan masa berlaku tenant tertentu (manual override dengan audit log)
+  // Update paket, status, kuota user, dan masa berlaku tenant tertentu (khusus Super Admin Owner)
   app.patch('/api/super-admin/tenants/:tenantId', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const tenantId = String(req.params.tenantId || '').trim();
       if (!UUID_REGEX.test(tenantId)) {
@@ -1728,6 +2124,7 @@ export function createApiApp(): express.Express {
         writeAdminAuditLog(adminClient, {
           actorUserId: callerUser.id,
           actorEmail: callerEmail,
+          actorRole: callerRole,
           action: 'tenant_manual_updated',
           targetType: 'tenant',
           targetId: tenantId,
@@ -1776,12 +2173,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin Billing Monitoring (Invoices, Transaksi, Paket, Rekening SaaS, Shadow Logs, Audit Logs)
+  // Super Admin / Support Billing Monitoring (Invoices, Transaksi, Paket, Rekening SaaS, Shadow Logs, Audit Logs)
   app.get('/api/super-admin/billing', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
       if (!ctx) return;
-      const { adminClient } = ctx;
+      const { adminClient, callerRole } = ctx;
 
       const [plansRes, platformCfg, tenantsRes, profilesRes, invoicesRes, txRes, shadowRes, auditRes] =
         await Promise.all([
@@ -1791,7 +2188,9 @@ export function createApiApp(): express.Express {
           adminClient.from('profiles').select('tenant_id, uuid, level, email'),
           adminClient.from('subscription_invoices').select('*').order('created_at', { ascending: false }).limit(200),
           adminClient.from('payment_transactions').select('*').order('created_at', { ascending: false }).limit(200),
-          adminClient.from('subscription_shadow_logs').select('*').order('evaluated_at', { ascending: false }).limit(100),
+          callerRole === 'super_admin'
+            ? adminClient.from('subscription_shadow_logs').select('*').order('evaluated_at', { ascending: false }).limit(100)
+            : Promise.resolve({ data: [] as any[], error: null }),
           adminClient.from('admin_audit_logs').select('*').order('created_at', { ascending: false }).limit(150),
         ]);
 
@@ -1895,6 +2294,7 @@ export function createApiApp(): express.Express {
         auditLogs: (auditRes.data || []).map((a) => ({
           id: a.id,
           actorEmail: a.actor_email,
+          actorRole: a.actor_role || null,
           action: a.action,
           targetType: a.target_type,
           targetId: a.target_id,
@@ -1909,12 +2309,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin kelola harga & kuota paket secara dinamis
+  // Super Admin kelola harga & kuota paket secara dinamis (khusus Super Admin Owner)
   app.patch('/api/super-admin/plans/:code', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const code = String(req.params.code || '').trim().toLowerCase();
       if (!ALLOWED_TENANT_PLANS.has(code)) {
@@ -1980,6 +2380,7 @@ export function createApiApp(): express.Express {
       await writeAdminAuditLog(adminClient, {
         actorUserId: callerUser.id,
         actorEmail: callerEmail,
+        actorRole: callerRole,
         action: 'plan_updated',
         targetType: 'subscription_plan',
         targetId: code,
@@ -2004,12 +2405,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin kelola rekening transfer bank / QRIS SaaS resmi (platform_settings key='billing_accounts')
+  // Super Admin kelola rekening transfer bank / QRIS SaaS resmi (khusus Super Admin Owner)
   app.patch('/api/super-admin/billing-accounts', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const rawAccounts = Array.isArray(req.body?.accounts) ? req.body.accounts : [];
       const qrisImageUrl = typeof req.body?.qrisImageUrl === 'string' ? req.body.qrisImageUrl.trim() : '';
@@ -2054,6 +2455,7 @@ export function createApiApp(): express.Express {
       await writeAdminAuditLog(adminClient, {
         actorUserId: callerUser.id,
         actorEmail: callerEmail,
+        actorRole: callerRole,
         action: 'billing_accounts_updated',
         targetType: 'platform_settings',
         targetId: 'billing_accounts',
@@ -2067,12 +2469,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin menyetujui bukti pembayaran manual (idempoten via apply_verified_subscription_payment)
+  // Super Admin / Support menyetujui bukti pembayaran manual (idempoten via apply_verified_subscription_payment)
   app.post('/api/super-admin/invoices/:invoiceId/approve', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const invoiceId = String(req.params.invoiceId || '').trim();
       if (!UUID_REGEX.test(invoiceId)) return res.status(400).json({ error: 'ID tagihan tidak valid.' });
@@ -2090,8 +2492,11 @@ export function createApiApp(): express.Express {
         invoiceId,
         actorUserId: callerUser.id,
         actorEmail: callerEmail,
+        actorRole: callerRole,
         paymentType,
-        reason: reason || `Disetujui Super Admin setelah cek konfirmasi (${paymentType === 'qris' ? 'QRIS' : 'Transfer Manual'})`,
+        reason:
+          reason ||
+          `Disetujui ${callerRole === 'super_admin' ? 'Super Admin' : 'Admin Support'} setelah cek konfirmasi (${paymentType === 'qris' ? 'QRIS' : 'Transfer Manual'})`,
         ipAddress: req.ip || null,
       });
 
@@ -2101,12 +2506,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin menolak bukti transfer manual dengan alasan
+  // Super Admin / Support menolak bukti transfer manual dengan alasan
   app.post('/api/super-admin/invoices/:invoiceId/reject', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const invoiceId = String(req.params.invoiceId || '').trim();
       if (!UUID_REGEX.test(invoiceId)) return res.status(400).json({ error: 'ID tagihan tidak valid.' });
@@ -2116,6 +2521,7 @@ export function createApiApp(): express.Express {
         invoiceId,
         actorUserId: callerUser.id,
         actorEmail: callerEmail,
+        actorRole: callerRole,
         reason,
         ipAddress: req.ip || null,
       });
@@ -2126,19 +2532,22 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin memperpanjang masa trial tenant (untuk pengujian)
+  // Super Admin / Support (dengan izin can_extend_trial) memperpanjang masa trial tenant
   app.post('/api/super-admin/tenants/:tenantId/extend-trial', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any', permission: 'extend_trial' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const tenantId = String(req.params.tenantId || '').trim();
       if (!UUID_REGEX.test(tenantId)) return res.status(400).json({ error: 'ID tenant tidak valid.' });
 
       const days = Number(req.body?.days || 1);
-      if (!Number.isInteger(days) || days < 1 || days > 90) {
-        return res.status(400).json({ error: 'Jumlah hari perpanjangan trial harus 1 - 90 hari.' });
+      const maxDays = callerRole === 'super_admin' ? 90 : 14;
+      if (!Number.isInteger(days) || days < 1 || days > maxDays) {
+        return res.status(400).json({
+          error: `Jumlah hari perpanjangan trial harus 1 - ${maxDays} hari.`,
+        });
       }
 
       const { data: beforeTenant } = await adminClient
@@ -2171,7 +2580,7 @@ export function createApiApp(): express.Express {
 
       const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
         ? req.body.reason.trim().slice(0, 300)
-        : `Perpanjang masa uji coba +${days} hari oleh Developer`;
+        : `Perpanjang masa uji coba +${days} hari oleh ${callerRole === 'super_admin' ? 'Super Admin' : 'Admin Support'}`;
 
       await Promise.all([
         adminClient.from('subscription_history').insert({
@@ -2188,6 +2597,7 @@ export function createApiApp(): express.Express {
         writeAdminAuditLog(adminClient, {
           actorUserId: callerUser.id,
           actorEmail: callerEmail,
+          actorRole: callerRole,
           action: 'tenant_trial_extended',
           targetType: 'tenant',
           targetId: tenantId,
@@ -2204,12 +2614,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin jalankan evaluasi shadow mode (hanya mencatat kandidat tanpa mengubah status tenant)
+  // Super Admin jalankan evaluasi shadow mode (khusus Super Admin Owner)
   app.post('/api/super-admin/lifecycle/evaluate-shadow', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const platformCfg = await getBillingPlatformConfigs(adminClient);
       const graceDays = Math.max(1, Number(platformCfg.enforcement.gracePeriodDays || 1));
@@ -2224,6 +2634,7 @@ export function createApiApp(): express.Express {
       await writeAdminAuditLog(adminClient, {
         actorUserId: callerUser.id,
         actorEmail: callerEmail,
+        actorRole: callerRole,
         action: 'lifecycle_shadow_evaluated',
         targetType: 'system',
         targetId: 'subscription_shadow_logs',
@@ -2237,12 +2648,12 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin membuat workspace tenant baru + akun Owner awal (onboarding terkontrol pasca-demo WhatsApp)
+  // Super Admin / Support (dengan izin can_create_trial) membuat workspace tenant baru + akun Owner awal
   app.post('/api/super-admin/tenants/create', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateSuperAdmin(req, res);
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any', permission: 'create_trial' });
       if (!ctx) return;
-      const { adminClient, callerUser, callerEmail } = ctx;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
       const storeName = typeof req.body?.storeName === 'string' ? req.body.storeName.trim() : '';
       const ownerName = typeof req.body?.ownerName === 'string' ? req.body.ownerName.trim() : '';
@@ -2254,7 +2665,7 @@ export function createApiApp(): express.Express {
       const reason =
         typeof req.body?.reason === 'string' && req.body.reason.trim()
           ? req.body.reason.trim().slice(0, 300)
-          : 'Pembuatan tenant & akun owner baru oleh Super Admin';
+          : `Pembuatan tenant & akun owner baru oleh ${callerRole === 'super_admin' ? 'Super Admin' : 'Admin Support'}`;
 
       if (!storeName || storeName.length < 2 || storeName.length > 100) {
         return res.status(400).json({ error: 'Nama usaha wajib diisi (2 - 100 karakter).' });
@@ -2277,16 +2688,32 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'Status awal tenant hanya boleh trial atau active.' });
       }
 
+      // Admin Support hanya boleh membuat akun paket Trial dengan durasi maksimal 14 hari
+      if (callerRole !== 'super_admin') {
+        if (rawPlan !== 'trial' || targetStatus !== 'trial') {
+          return res.status(403).json({
+            error: 'Admin Support hanya diizinkan membuat akun Uji Coba (Trial). Paket berbayar khusus Super Admin.',
+          });
+        }
+      }
+
       const defaultDuration = rawPlan === 'trial' ? 1 : 30;
+      const maxDurationAllowed = callerRole === 'super_admin' ? 3650 : 14;
       const durationDays =
-        Number.isInteger(durationDaysRaw) && durationDaysRaw >= 1 && durationDaysRaw <= 3650
+        Number.isInteger(durationDaysRaw) && durationDaysRaw >= 1 && durationDaysRaw <= maxDurationAllowed
           ? durationDaysRaw
           : defaultDuration;
 
-      // Pastikan email belum dipakai profil lain atau daftar developer
-      if (getSuperAdminEmails().has(ownerEmail)) {
+      // Pastikan email belum dipakai profil lain atau daftar Tim Developer
+      const { data: existingDevMember } = await adminClient
+        .from('developer_team_members')
+        .select('id')
+        .eq('email', ownerEmail)
+        .maybeSingle();
+
+      if (getSuperAdminEmails().has(ownerEmail) || existingDevMember) {
         return res.status(409).json({
-          error: 'Email ini terdaftar sebagai akun Developer / Super Admin. Gunakan email khusus pemilik toko.',
+          error: 'Email ini terdaftar sebagai akun Tim Developer / Super Admin. Gunakan email khusus pemilik toko.',
         });
       }
 
@@ -2448,6 +2875,7 @@ export function createApiApp(): express.Express {
           writeAdminAuditLog(adminClient, {
             actorUserId: callerUser.id,
             actorEmail: callerEmail,
+            actorRole: callerRole,
             action: 'tenant_created_by_super_admin',
             targetType: 'tenant',
             targetId: createdTenantId,
@@ -2488,6 +2916,8 @@ export function createApiApp(): express.Express {
         });
       } catch (provisionErr: unknown) {
         if (createdTenantId) {
+          await adminClient.from('profiles').delete().eq('tenant_id', createdTenantId);
+          await adminClient.from('branches').delete().eq('tenant_id', createdTenantId);
           await adminClient.from('tenants').delete().eq('id', createdTenantId);
         }
         await adminClient.auth.admin.deleteUser(newUserId);
@@ -2496,6 +2926,753 @@ export function createApiApp(): express.Express {
       }
     } catch (err: unknown) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+    }
+  });
+
+  // ============================================================================
+  // AUDIT DATA MEMBER (2-TINGKAT PEMBERSIHAN + ARSIP) — KHUSUS SUPER ADMIN OWNER
+  // ============================================================================
+  app.get('/api/super-admin/member-audit', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const [platformCfg, tenantsRes, profilesRes, branchesRes, ordersRes, settingsRes, invoicesRes] =
+        await Promise.all([
+          getBillingPlatformConfigs(adminClient),
+          adminClient
+            .from('tenants')
+            .select(
+              'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, cancelled_at, data_retention_status, data_retention_note, data_retention_updated_at, data_retention_updated_by, storage_purged_at, storage_purged_by, created_at'
+            )
+            .order('created_at', { ascending: false }),
+          adminClient.from('profiles').select('tenant_id, uuid, name, level, email'),
+          adminClient.from('branches').select('tenant_id'),
+          adminClient.from('orders').select('tenant_id'),
+          adminClient.from('app_settings').select('tenant_id, value').eq('key', 'storeInfo'),
+          adminClient.from('subscription_invoices').select('tenant_id, payment_proof_path'),
+        ]);
+
+      if (tenantsRes.error) {
+        return res.status(500).json({ error: `Gagal memuat audit data member: ${tenantsRes.error.message}` });
+      }
+
+      const graceDays = Math.max(1, Number(platformCfg.enforcement.gracePeriodDays || 1));
+
+      const profilesByTenant = new Map<string, Array<{ uuid: string | null; name: string; level: string; email: string | null }>>();
+      const profileByUuid = new Map<string, { name: string; email: string | null }>();
+      for (const p of profilesRes.data || []) {
+        if (p.uuid) profileByUuid.set(p.uuid, { name: p.name || '', email: p.email || null });
+        if (p.tenant_id) {
+          const arr = profilesByTenant.get(p.tenant_id) || [];
+          arr.push(p);
+          profilesByTenant.set(p.tenant_id, arr);
+        }
+      }
+
+      const branchCountByTenant = new Map<string, number>();
+      for (const b of branchesRes.data || []) {
+        if (b.tenant_id) branchCountByTenant.set(b.tenant_id, (branchCountByTenant.get(b.tenant_id) || 0) + 1);
+      }
+
+      const orderCountByTenant = new Map<string, number>();
+      for (const o of ordersRes.data || []) {
+        if (o.tenant_id) orderCountByTenant.set(o.tenant_id, (orderCountByTenant.get(o.tenant_id) || 0) + 1);
+      }
+
+      const hasLogoByTenant = new Map<string, boolean>();
+      for (const s of settingsRes.data || []) {
+        if (s.tenant_id && s.value && typeof s.value === 'object') {
+          const logoUrl = String((s.value as Record<string, unknown>).logoUrl || '').trim();
+          if (logoUrl) hasLogoByTenant.set(s.tenant_id, true);
+        }
+      }
+
+      const proofCountByTenant = new Map<string, number>();
+      for (const inv of invoicesRes.data || []) {
+        if (inv.tenant_id && typeof inv.payment_proof_path === 'string' && inv.payment_proof_path.trim()) {
+          proofCountByTenant.set(inv.tenant_id, (proofCountByTenant.get(inv.tenant_id) || 0) + 1);
+        }
+      }
+
+      // Hitung ukuran & jumlah file Storage untuk tenant eligible & yang punya referensi storage (dibatasi paralelisasi ringan)
+      const tenantRows = tenantsRes.data || [];
+      const items = await Promise.all(
+        tenantRows.map(async (t) => {
+          const evalResult = evaluateTenantCleanupEligibilityLocal(t, graceDays);
+          const tenantProfiles = profilesByTenant.get(t.id) || [];
+          const ownerFromUid = t.owner_user_id ? profileByUuid.get(t.owner_user_id) : undefined;
+          const ownerFallback = tenantProfiles.find((p) => p.level === 'Admin') || tenantProfiles[0];
+
+          const hasLogoReference = Boolean(hasLogoByTenant.get(t.id));
+          const invoiceProofCount = proofCountByTenant.get(t.id) || 0;
+
+          let storageFileCount = 0;
+          let storageBytes = 0;
+          if (evalResult.eligible || hasLogoReference || invoiceProofCount > 0) {
+            const [logos, proofs] = await Promise.all([
+              listStorageObjectsRecursive(adminClient, 'store-logos', t.id),
+              listStorageObjectsRecursive(adminClient, 'billing-proofs', t.id),
+            ]);
+            storageFileCount = logos.length + proofs.length;
+            storageBytes =
+              logos.reduce((s, o) => s + o.size, 0) + proofs.reduce((s, o) => s + o.size, 0);
+          }
+
+          return {
+            tenantId: t.id,
+            tenantName: t.name,
+            ownerName: ownerFromUid?.name || ownerFallback?.name || null,
+            ownerEmail: ownerFromUid?.email || ownerFallback?.email || null,
+            plan: t.plan,
+            status: t.status,
+            createdAt: t.created_at,
+            trialEndsAt: t.trial_ends_at,
+            currentPeriodEnd: t.current_period_end,
+            gracePeriodEndsAt: t.grace_period_ends_at,
+            expiredAt: evalResult.expiredAt,
+            graceEndsAt: evalResult.graceEndsAt,
+            daysPastGrace: evalResult.daysPastGrace,
+            eligible: evalResult.eligible,
+            eligibilityCode: evalResult.code,
+            eligibilityReason: evalResult.reason,
+            dataRetentionStatus: (t.data_retention_status || 'none') as 'none' | 'keep_archived' | 'storage_purged',
+            dataRetentionNote: t.data_retention_note || null,
+            dataRetentionUpdatedAt: t.data_retention_updated_at || null,
+            dataRetentionUpdatedBy: t.data_retention_updated_by || null,
+            storagePurgedAt: t.storage_purged_at || null,
+            storagePurgedBy: t.storage_purged_by || null,
+            userCount: tenantProfiles.length,
+            branchCount: branchCountByTenant.get(t.id) || 0,
+            orderCount: orderCountByTenant.get(t.id) || 0,
+            storageFileCount,
+            storageBytes,
+            hasLogoReference,
+            invoiceProofCount,
+          };
+        })
+      );
+
+      // Urutkan agar tenant eligible tampil paling atas
+      items.sort((a, b) => {
+        if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+        return b.daysPastGrace - a.daysPastGrace;
+      });
+
+      return res.json({
+        gracePeriodDays: graceDays,
+        summary: {
+          totalTenants: items.length,
+          eligibleCount: items.filter((i) => i.eligible).length,
+          archivedCount: items.filter((i) => i.dataRetentionStatus === 'keep_archived').length,
+          storagePurgedCount: items.filter((i) => i.dataRetentionStatus === 'storage_purged').length,
+          protectedCount: items.filter((i) => !i.eligible).length,
+          eligibleStorageBytes: items.filter((i) => i.eligible).reduce((s, i) => s + i.storageBytes, 0),
+        },
+        items,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memuat audit data member.' });
+    }
+  });
+
+  // Opsi Arsip ("Biarkan Data Tersimpan") atau Reset Status Retensi
+  app.patch('/api/super-admin/member-audit/:tenantId/retention', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
+
+      const tenantId = String(req.params.tenantId || '').trim();
+      if (!UUID_REGEX.test(tenantId)) {
+        return res.status(400).json({ error: 'ID tenant tidak valid.' });
+      }
+
+      const nextStatus = typeof req.body?.status === 'string' ? req.body.status.trim() : '';
+      if (nextStatus !== 'keep_archived' && nextStatus !== 'none') {
+        return res.status(400).json({ error: 'Status retensi hanya boleh keep_archived atau none.' });
+      }
+      const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : '';
+
+      const { data: beforeTenant } = await adminClient
+        .from('tenants')
+        .select('id, name, status, data_retention_status, data_retention_note')
+        .eq('id', tenantId)
+        .maybeSingle();
+
+      if (!beforeTenant) {
+        return res.status(404).json({ error: 'Tenant tidak ditemukan.' });
+      }
+
+      const nowIso = new Date().toISOString();
+      const { error: updErr } = await adminClient
+        .from('tenants')
+        .update({
+          data_retention_status: nextStatus,
+          data_retention_note: note || null,
+          data_retention_updated_at: nowIso,
+          data_retention_updated_by: callerEmail,
+          updated_at: nowIso,
+        })
+        .eq('id', tenantId);
+
+      if (updErr) {
+        return res.status(500).json({ error: `Gagal memperbarui status retensi: ${updErr.message}` });
+      }
+
+      await writeAdminAuditLog(adminClient, {
+        actorUserId: callerUser.id,
+        actorEmail: callerEmail,
+        actorRole: callerRole,
+        action: nextStatus === 'keep_archived' ? 'tenant_retention_keep_archived' : 'tenant_retention_reset',
+        targetType: 'tenant',
+        targetId: tenantId,
+        beforeData: {
+          tenantName: beforeTenant.name,
+          dataRetentionStatus: beforeTenant.data_retention_status,
+          dataRetentionNote: beforeTenant.data_retention_note,
+        },
+        afterData: {
+          tenantName: beforeTenant.name,
+          dataRetentionStatus: nextStatus,
+          dataRetentionNote: note || null,
+        },
+        reason:
+          note ||
+          (nextStatus === 'keep_archived'
+            ? 'Ditandai Biarkan Data Tersimpan (Arsip)'
+            : 'Status retensi dikembalikan ke normal'),
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({
+        ok: true,
+        tenantId,
+        dataRetentionStatus: nextStatus,
+        dataRetentionNote: note || null,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui status retensi.' });
+    }
+  });
+
+  // Tingkat 1: Hapus Aset Storage Saja (record tenant & database bisnis tetap utuh)
+  app.post('/api/super-admin/member-audit/:tenantId/purge-storage', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
+
+      const tenantId = String(req.params.tenantId || '').trim();
+      if (!UUID_REGEX.test(tenantId)) {
+        return res.status(400).json({ error: 'ID tenant tidak valid.' });
+      }
+
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 300) : '';
+      const platformCfg = await getBillingPlatformConfigs(adminClient);
+      const graceDays = Math.max(1, Number(platformCfg.enforcement.gracePeriodDays || 1));
+
+      // Validasi & bersihkan referensi database secara atomik via RPC (enforced di DB!)
+      const { data: rpcResult, error: rpcErr } = await adminClient.rpc('purge_tenant_storage_references', {
+        p_tenant_id: tenantId,
+        p_actor_user_id: callerUser.id,
+        p_actor_email: callerEmail,
+        p_actor_role: callerRole,
+        p_grace_days: graceDays,
+        p_reason: reason || 'Pembersihan aset Storage Tingkat 1 (Audit Data Member)',
+      });
+
+      if (rpcErr) {
+        const msg = rpcErr.message || 'Gagal membersihkan referensi storage tenant.';
+        const statusCode = msg.toLowerCase().includes('tidak memenuhi syarat') ? 409 : 400;
+        return res.status(statusCode).json({ error: msg });
+      }
+
+      const payload = (rpcResult || {}) as {
+        tenant_name?: string;
+        previous_logo_url?: string | null;
+        cleared_proof_paths?: string[];
+        cleared_invoice_rows?: number;
+      };
+
+      const storageResult = await removeTenantStorageAssets(adminClient, tenantId, {
+        logoUrl: payload.previous_logo_url || null,
+        proofPaths: Array.isArray(payload.cleared_proof_paths) ? payload.cleared_proof_paths : [],
+      });
+
+      return res.json({
+        ok: true,
+        tenantId,
+        tenantName: payload.tenant_name || '',
+        clearedInvoiceRows: payload.cleared_invoice_rows || 0,
+        removedLogos: storageResult.removedLogos,
+        removedProofs: storageResult.removedProofs,
+        removedBytes: storageResult.removedBytes,
+        storageWarnings: storageResult.errors,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus aset storage.' });
+    }
+  });
+
+  // Tingkat 2: Hapus Permanen Member Kedaluwarsa (FK-safe RPC + Storage + Orphan Auth Users)
+  app.post('/api/super-admin/member-audit/:tenantId/delete-permanent', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
+
+      const tenantId = String(req.params.tenantId || '').trim();
+      if (!UUID_REGEX.test(tenantId)) {
+        return res.status(400).json({ error: 'ID tenant tidak valid.' });
+      }
+
+      const confirmTenantName =
+        typeof req.body?.confirmTenantName === 'string' ? req.body.confirmTenantName.trim() : '';
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 300) : '';
+
+      const { data: targetTenant } = await adminClient
+        .from('tenants')
+        .select('id, name')
+        .eq('id', tenantId)
+        .maybeSingle();
+
+      if (!targetTenant) {
+        return res.status(404).json({ error: 'Tenant tidak ditemukan.' });
+      }
+
+      if (!confirmTenantName || confirmTenantName !== String(targetTenant.name || '').trim()) {
+        return res.status(400).json({
+          error: 'Konfirmasi nama toko tidak cocok. Ketik nama toko persis seperti tertera untuk menghapus permanen.',
+        });
+      }
+
+      const platformCfg = await getBillingPlatformConfigs(adminClient);
+      const graceDays = Math.max(1, Number(platformCfg.enforcement.gracePeriodDays || 1));
+
+      // Hapus seluruh data DB tenant secara atomik & aman dari FK via RPC
+      const { data: rpcResult, error: rpcErr } = await adminClient.rpc('delete_expired_tenant_permanently', {
+        p_tenant_id: tenantId,
+        p_actor_user_id: callerUser.id,
+        p_actor_email: callerEmail,
+        p_actor_role: callerRole,
+        p_grace_days: graceDays,
+        p_reason: reason || 'Hapus permanen member kedaluwarsa Tingkat 2 (Audit Data Member)',
+      });
+
+      if (rpcErr) {
+        const msg = rpcErr.message || 'Gagal menghapus permanen tenant.';
+        const statusCode = msg.toLowerCase().includes('tidak memenuhi syarat') ? 409 : 400;
+        return res.status(statusCode).json({ error: msg });
+      }
+
+      const payload = (rpcResult || {}) as {
+        tenant_name?: string;
+        deleted_profile_count?: number;
+        deleted_branch_count?: number;
+        deleted_order_count?: number;
+        previous_logo_url?: string | null;
+        cleared_proof_paths?: string[];
+        auth_user_ids_to_delete?: string[];
+      };
+
+      // Hapus aset di Supabase Storage (store-logos & billing-proofs)
+      const storageResult = await removeTenantStorageAssets(adminClient, tenantId, {
+        logoUrl: payload.previous_logo_url || null,
+        proofPaths: Array.isArray(payload.cleared_proof_paths) ? payload.cleared_proof_paths : [],
+      });
+
+      // Hapus akun auth.users yatim yang sudah disaring aman oleh RPC (tidak menyentuh Tim Developer / multi-tenant)
+      const safeUids = Array.isArray(payload.auth_user_ids_to_delete) ? payload.auth_user_ids_to_delete : [];
+      let deletedAuthUsers = 0;
+      const authWarnings: string[] = [];
+      for (const uid of safeUids) {
+        if (typeof uid !== 'string' || !UUID_REGEX.test(uid)) continue;
+        // Double-guard tambahan: jangan pernah hapus caller sendiri
+        if (uid === callerUser.id) continue;
+        const { error: delAuthErr } = await adminClient.auth.admin.deleteUser(uid);
+        if (delAuthErr) {
+          authWarnings.push(`${uid.slice(0, 8)}: ${delAuthErr.message}`);
+        } else {
+          deletedAuthUsers += 1;
+        }
+      }
+
+      return res.json({
+        ok: true,
+        tenantId,
+        tenantName: payload.tenant_name || targetTenant.name,
+        deletedProfiles: payload.deleted_profile_count || 0,
+        deletedBranches: payload.deleted_branch_count || 0,
+        deletedOrders: payload.deleted_order_count || 0,
+        removedLogos: storageResult.removedLogos,
+        removedProofs: storageResult.removedProofs,
+        removedBytes: storageResult.removedBytes,
+        deletedAuthUsers,
+        warnings: [...storageResult.errors, ...authWarnings],
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus permanen tenant.' });
+    }
+  });
+
+  // ============================================================================
+  // TIM DEVELOPER (RBAC SUPER ADMIN & ADMIN SUPPORT) — KHUSUS SUPER ADMIN OWNER
+  // ============================================================================
+  app.get('/api/super-admin/team', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const { data, error } = await adminClient
+        .from('developer_team_members')
+        .select('*')
+        .order('role', { ascending: true })
+        .order('created_at', { ascending: true });
+
+      if (error) {
+        return res.status(500).json({ error: `Gagal memuat Tim Developer: ${error.message}` });
+      }
+
+      const members = (data || []).map((m) => ({
+        id: m.id,
+        userId: m.user_id || null,
+        email: m.email,
+        fullName: m.full_name,
+        role: m.role === 'super_admin' ? 'super_admin' : 'support_admin',
+        canCreateTrial: m.role === 'super_admin' ? true : Boolean(m.can_create_trial),
+        canExtendTrial: m.role === 'super_admin' ? true : Boolean(m.can_extend_trial),
+        isActive: m.is_active !== false,
+        notes: m.notes || null,
+        createdByEmail: m.created_by_email || null,
+        lastLoginAt: m.last_login_at || null,
+        createdAt: m.created_at,
+        updatedAt: m.updated_at,
+      }));
+
+      return res.json({ members });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memuat Tim Developer.' });
+    }
+  });
+
+  app.post('/api/super-admin/team', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
+
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim() : '';
+      const role = req.body?.role === 'super_admin' ? 'super_admin' : 'support_admin';
+      const canCreateTrial = role === 'super_admin' ? true : Boolean(req.body?.canCreateTrial);
+      const canExtendTrial = role === 'super_admin' ? true : Boolean(req.body?.canExtendTrial);
+      const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 300) : '';
+      const initialPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+      if (!EMAIL_REGEX.test(email)) {
+        return res.status(400).json({ error: 'Format email anggota tim tidak valid.' });
+      }
+      if (!fullName || fullName.length < 2 || fullName.length > 80) {
+        return res.status(400).json({ error: 'Nama lengkap wajib diisi (2 - 80 karakter).' });
+      }
+      if (initialPassword && (initialPassword.length < 6 || initialPassword.length > 128)) {
+        return res.status(400).json({ error: 'Password awal minimal 6 karakter (maks 128 karakter).' });
+      }
+
+      const { data: existing } = await adminClient
+        .from('developer_team_members')
+        .select('id')
+        .eq('email', email)
+        .maybeSingle();
+
+      if (existing) {
+        return res.status(409).json({ error: 'Email tersebut sudah terdaftar dalam Tim Developer.' });
+      }
+
+      let linkedUserId: string | null = null;
+      let authAccountCreated = false;
+
+      if (initialPassword) {
+        const { data: createdAuth, error: authErr } = await adminClient.auth.admin.createUser({
+          email,
+          password: initialPassword,
+          email_confirm: true,
+          user_metadata: {
+            full_name: fullName,
+            developer_role: role,
+          },
+        });
+        if (authErr) {
+          const msg = (authErr.message || '').toLowerCase();
+          if (!msg.includes('already') && !msg.includes('registered') && !msg.includes('exists')) {
+            return res.status(500).json({ error: `Gagal membuat akun login Supabase Auth: ${authErr.message}` });
+          }
+        } else if (createdAuth?.user?.id) {
+          linkedUserId = createdAuth.user.id;
+          authAccountCreated = true;
+        }
+      }
+
+      const { data: inserted, error: insErr } = await adminClient
+        .from('developer_team_members')
+        .insert({
+          user_id: linkedUserId,
+          email,
+          full_name: fullName,
+          role,
+          can_create_trial: canCreateTrial,
+          can_extend_trial: canExtendTrial,
+          is_active: true,
+          notes: notes || null,
+          created_by_email: callerEmail,
+        })
+        .select('*')
+        .single();
+
+      if (insErr || !inserted) {
+        if (authAccountCreated && linkedUserId) {
+          await adminClient.auth.admin.deleteUser(linkedUserId);
+        }
+        return res.status(500).json({ error: insErr?.message || 'Gagal menambahkan anggota Tim Developer.' });
+      }
+
+      await writeAdminAuditLog(adminClient, {
+        actorUserId: callerUser.id,
+        actorEmail: callerEmail,
+        actorRole: callerRole,
+        action: 'developer_team_member_added',
+        targetType: 'developer_team_member',
+        targetId: inserted.id,
+        afterData: {
+          email: inserted.email,
+          fullName: inserted.full_name,
+          role: inserted.role,
+          canCreateTrial: inserted.can_create_trial,
+          canExtendTrial: inserted.can_extend_trial,
+          authAccountCreated,
+        },
+        reason: notes || `Menambahkan ${fullName} sebagai ${role}`,
+        ipAddress: req.ip || null,
+      });
+
+      return res.status(201).json({
+        ok: true,
+        authAccountCreated,
+        member: {
+          id: inserted.id,
+          userId: inserted.user_id || null,
+          email: inserted.email,
+          fullName: inserted.full_name,
+          role: inserted.role,
+          canCreateTrial: inserted.role === 'super_admin' ? true : Boolean(inserted.can_create_trial),
+          canExtendTrial: inserted.role === 'super_admin' ? true : Boolean(inserted.can_extend_trial),
+          isActive: inserted.is_active !== false,
+          notes: inserted.notes || null,
+          createdByEmail: inserted.created_by_email || null,
+          lastLoginAt: inserted.last_login_at || null,
+          createdAt: inserted.created_at,
+          updatedAt: inserted.updated_at,
+        },
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menambah anggota tim.' });
+    }
+  });
+
+  app.patch('/api/super-admin/team/:memberId', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
+
+      const memberId = String(req.params.memberId || '').trim();
+      if (!UUID_REGEX.test(memberId)) {
+        return res.status(400).json({ error: 'ID anggota tim tidak valid.' });
+      }
+
+      const { data: beforeRow } = await adminClient
+        .from('developer_team_members')
+        .select('*')
+        .eq('id', memberId)
+        .maybeSingle();
+
+      if (!beforeRow) {
+        return res.status(404).json({ error: 'Anggota Tim Developer tidak ditemukan.' });
+      }
+
+      const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+
+      if (req.body?.fullName !== undefined) {
+        const fn = typeof req.body.fullName === 'string' ? req.body.fullName.trim() : '';
+        if (!fn || fn.length < 2 || fn.length > 80) {
+          return res.status(400).json({ error: 'Nama lengkap wajib 2 - 80 karakter.' });
+        }
+        updates.full_name = fn;
+      }
+
+      const nextRole =
+        req.body?.role !== undefined
+          ? req.body.role === 'super_admin'
+            ? 'super_admin'
+            : 'support_admin'
+          : beforeRow.role;
+
+      if (req.body?.role !== undefined) {
+        updates.role = nextRole;
+      }
+
+      if (nextRole === 'super_admin') {
+        updates.can_create_trial = true;
+        updates.can_extend_trial = true;
+      } else {
+        if (req.body?.canCreateTrial !== undefined) {
+          updates.can_create_trial = Boolean(req.body.canCreateTrial);
+        }
+        if (req.body?.canExtendTrial !== undefined) {
+          updates.can_extend_trial = Boolean(req.body.canExtendTrial);
+        }
+      }
+
+      if (req.body?.isActive !== undefined) {
+        updates.is_active = Boolean(req.body.isActive);
+      }
+
+      if (req.body?.notes !== undefined) {
+        const n = typeof req.body.notes === 'string' ? req.body.notes.trim().slice(0, 300) : '';
+        updates.notes = n || null;
+      }
+
+      // Cegah Super Admin menonaktifkan / menurunkan perannya sendiri secara tidak sengaja
+      if (
+        beforeRow.email === callerEmail &&
+        (updates.is_active === false || updates.role === 'support_admin')
+      ) {
+        return res.status(400).json({
+          error: 'Anda tidak dapat menonaktifkan atau menurunkan peran akun Super Admin yang sedang Anda gunakan.',
+        });
+      }
+
+      const { data: updated, error: updErr } = await adminClient
+        .from('developer_team_members')
+        .update(updates)
+        .eq('id', memberId)
+        .select('*')
+        .single();
+
+      if (updErr || !updated) {
+        return res.status(400).json({ error: updErr?.message || 'Gagal memperbarui anggota Tim Developer.' });
+      }
+
+      await writeAdminAuditLog(adminClient, {
+        actorUserId: callerUser.id,
+        actorEmail: callerEmail,
+        actorRole: callerRole,
+        action: 'developer_team_member_updated',
+        targetType: 'developer_team_member',
+        targetId: memberId,
+        beforeData: {
+          email: beforeRow.email,
+          fullName: beforeRow.full_name,
+          role: beforeRow.role,
+          canCreateTrial: beforeRow.can_create_trial,
+          canExtendTrial: beforeRow.can_extend_trial,
+          isActive: beforeRow.is_active,
+        },
+        afterData: {
+          email: updated.email,
+          fullName: updated.full_name,
+          role: updated.role,
+          canCreateTrial: updated.can_create_trial,
+          canExtendTrial: updated.can_extend_trial,
+          isActive: updated.is_active,
+        },
+        reason: typeof req.body?.reason === 'string' && req.body.reason.trim() ? req.body.reason.trim().slice(0, 300) : null,
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({
+        ok: true,
+        member: {
+          id: updated.id,
+          userId: updated.user_id || null,
+          email: updated.email,
+          fullName: updated.full_name,
+          role: updated.role,
+          canCreateTrial: updated.role === 'super_admin' ? true : Boolean(updated.can_create_trial),
+          canExtendTrial: updated.role === 'super_admin' ? true : Boolean(updated.can_extend_trial),
+          isActive: updated.is_active !== false,
+          notes: updated.notes || null,
+          createdByEmail: updated.created_by_email || null,
+          lastLoginAt: updated.last_login_at || null,
+          createdAt: updated.created_at,
+          updatedAt: updated.updated_at,
+        },
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memperbarui anggota tim.' });
+    }
+  });
+
+  app.delete('/api/super-admin/team/:memberId', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
+
+      const memberId = String(req.params.memberId || '').trim();
+      if (!UUID_REGEX.test(memberId)) {
+        return res.status(400).json({ error: 'ID anggota tim tidak valid.' });
+      }
+
+      const { data: beforeRow } = await adminClient
+        .from('developer_team_members')
+        .select('*')
+        .eq('id', memberId)
+        .maybeSingle();
+
+      if (!beforeRow) {
+        return res.status(404).json({ error: 'Anggota Tim Developer tidak ditemukan.' });
+      }
+
+      if (beforeRow.email === callerEmail) {
+        return res.status(400).json({
+          error: 'Anda tidak dapat menghapus akun Super Admin yang sedang Anda gunakan.',
+        });
+      }
+
+      const { error: delErr } = await adminClient
+        .from('developer_team_members')
+        .delete()
+        .eq('id', memberId);
+
+      if (delErr) {
+        return res.status(400).json({ error: delErr.message || 'Gagal menghapus anggota Tim Developer.' });
+      }
+
+      await writeAdminAuditLog(adminClient, {
+        actorUserId: callerUser.id,
+        actorEmail: callerEmail,
+        actorRole: callerRole,
+        action: 'developer_team_member_removed',
+        targetType: 'developer_team_member',
+        targetId: memberId,
+        beforeData: {
+          email: beforeRow.email,
+          fullName: beforeRow.full_name,
+          role: beforeRow.role,
+          isActive: beforeRow.is_active,
+        },
+        afterData: { removed: true },
+        reason: `Menghapus ${beforeRow.email} dari Tim Developer`,
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({ ok: true, id: memberId });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal menghapus anggota tim.' });
     }
   });
 
