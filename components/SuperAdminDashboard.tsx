@@ -922,7 +922,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 type="button"
                 onClick={() => {
                   const loginUrl =
-                    typeof window !== 'undefined' ? `${window.location.origin}/login` : 'https://app.nalamedia.com/login';
+                    typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
+                      ? `${window.location.origin}/login`
+                      : 'https://app.nalamedia.com/login';
                   const text = [
                     `Halo ${createdCredentialBanner.ownerName}, akun ${createdCredentialBanner.storeName} Anda sudah aktif.`,
                     `Link Login: ${loginUrl}`,
@@ -948,7 +950,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           <div className="bg-slate-950 rounded-lg p-3 text-xs font-mono text-slate-300 space-y-1">
             <p>
               Link Login:{' '}
-              {typeof window !== 'undefined' ? `${window.location.origin}/login` : 'https://app.nalamedia.com/login'}
+              {typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
+                ? `${window.location.origin}/login`
+                : 'https://app.nalamedia.com/login'}
             </p>
             <p>Email: {createdCredentialBanner.email}</p>
             <p>Password: {createdCredentialBanner.password}</p>

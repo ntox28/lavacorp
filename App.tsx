@@ -57,28 +57,28 @@ const normalizePathname = (rawPath: string): string => {
   return trimmed === '' ? '/' : trimmed.toLowerCase();
 };
 
-const EXTERNAL_LANDING_URL = 'https://app.nalamedia.com/login';
+const ADMIN_DOMAIN_URL = 'https://admin.nalamedia.com';
 
-const ExternalPortalRedirect: React.FC = () => {
+const AdminDomainRedirect: React.FC = () => {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if (window.self === window.top) {
-      window.location.replace(EXTERNAL_LANDING_URL);
+      window.location.replace(ADMIN_DOMAIN_URL);
     }
   }, []);
 
   return (
-    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
-      <div className="max-w-md w-full bg-white rounded-xl border border-slate-200 shadow-sm p-6 sm:p-8 text-center space-y-4">
-        <h1 className="text-lg font-bold text-slate-900">Portal Aplikasi Khusus Member</h1>
-        <p className="text-sm text-slate-600">
-          Halaman utama aplikasi ini hanya dapat diakses melalui tautan resmi member. Anda sedang diarahkan ke halaman informasi resmi.
+    <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4">
+      <div className="max-w-md w-full bg-slate-900 rounded-2xl border border-slate-800 shadow-2xl p-6 sm:p-8 text-center space-y-4">
+        <h1 className="text-lg font-bold text-white">Mengalihkan ke Portal Developer</h1>
+        <p className="text-sm text-slate-300">
+          Akses Developer Console tersedia melalui subdomain resmi <span className="font-semibold text-white">admin.nalamedia.com</span>.
         </p>
         <a
-          href={EXTERNAL_LANDING_URL}
+          href={ADMIN_DOMAIN_URL}
           className="inline-flex items-center justify-center w-full py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold transition-colors"
         >
-          Buka nalamedia.com/aplikasi
+          Buka admin.nalamedia.com
         </a>
       </div>
     </div>
@@ -292,9 +292,15 @@ const App: React.FC = () => {
   const [unprovisionedNotice, setUnprovisionedNotice] = useState<string>('');
   const [isExpiryBannerDismissed, setIsExpiryBannerDismissed] = useState<boolean>(false);
 
-  const isDevRoute = currentPathname === '/dev' || currentPathname === '/dev/admin';
-  const isRegisterRoute = currentPathname === '/register';
-  const isLoginRoute = currentPathname === '/login';
+  const isAdminDomain =
+    typeof window !== 'undefined' && window.location.hostname === 'admin.nalamedia.com';
+  const isAppDomain =
+    typeof window !== 'undefined' && window.location.hostname === 'app.nalamedia.com';
+
+  const isDevPath = currentPathname === '/dev' || currentPathname === '/dev/admin';
+  const shouldRedirectToAdminDomain = !isAdminDomain && isAppDomain && isDevPath;
+  const isDevRoute = isAdminDomain || (!isAppDomain && isDevPath);
+  const isRegisterRoute = !isAdminDomain && currentPathname === '/register';
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -302,6 +308,22 @@ const App: React.FC = () => {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (isAdminDomain && currentPathname !== '/') {
+      window.history.replaceState({}, '', '/');
+      setCurrentPathname('/');
+    }
+  }, [isAdminDomain, currentPathname]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!isAdminDomain && !isDevRoute && !shouldRedirectToAdminDomain && !isRegisterRoute && !isLoading && !session && currentPathname === '/') {
+      window.history.replaceState({}, '', '/login');
+      setCurrentPathname('/login');
+    }
+  }, [isAdminDomain, isDevRoute, shouldRedirectToAdminDomain, isRegisterRoute, isLoading, session, currentPathname]);
   const [noteCounter, setNoteCounter] = useState(1);
   const [notePrefix, setNotePrefix] = useState('INV-');
   const [initialCash, setInitialCash] = useState<number>(0);
@@ -821,7 +843,7 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (isDevRoute || isRegisterRoute) {
+    if (isAdminDomain || isDevRoute || shouldRedirectToAdminDomain || isRegisterRoute) {
       setIsLoading(false);
       return;
     }
@@ -966,7 +988,7 @@ const App: React.FC = () => {
         activeUserIdRef.current = null;
         tenantIdRef.current = null;
         clearAllData();
-        if (typeof window !== 'undefined') {
+        if (typeof window !== 'undefined' && !isAdminDomain) {
           const activePath = normalizePathname(window.location.pathname);
           if (activePath !== '/register' && activePath !== '/dev' && activePath !== '/dev/admin') {
             window.history.replaceState({}, '', '/login');
@@ -987,7 +1009,7 @@ const App: React.FC = () => {
       console.log("Cleaning up auth subscription.");
       subscription.unsubscribe();
     };
-  }, [fetchAllData, fetchBranches, clearAllData, isDevRoute, isRegisterRoute]);
+  }, [fetchAllData, fetchBranches, clearAllData, isAdminDomain, isDevRoute, shouldRedirectToAdminDomain, isRegisterRoute]);
 
   // --- Recalculate Derived State ---
   useEffect(() => {
@@ -4711,6 +4733,10 @@ const App: React.FC = () => {
     }
   };
 
+  if (shouldRedirectToAdminDomain) {
+    return <AdminDomainRedirect />;
+  }
+
   if (isDevRoute) {
     return (
       <DeveloperPortal
@@ -4754,10 +4780,7 @@ const App: React.FC = () => {
   }
 
   if (!session) {
-    if (isLoginRoute) {
-      return <Login platformBranding={platformBranding} />;
-    }
-    return <ExternalPortalRedirect />;
+    return <Login platformBranding={platformBranding} />;
   }
 
   if (unprovisionedNotice) {
