@@ -1,12 +1,12 @@
 {
-  "name": "Aplikasi Digital Printing",
-  "short_name": "Aplikasi Digital Printing",
+  "name": "Aplikasi Printing Digital",
+  "short_name": "APD",
   "description": "Aplikasi POS, Produksi & Keuangan Percetakan",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "background_color": "#ffffff",
-  "theme_color": "#db2777",
+  "theme_color": "#0D7099",
   "icons": [
     {
       "src": "/logo-square.svg",

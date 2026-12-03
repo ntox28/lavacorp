@@ -21,8 +21,8 @@ export const THEME_PRESETS: ThemePreset[] = [
 ];
 
 export const DEFAULT_THEME_SETTINGS: ThemeSettings = {
-  primaryHex: '#db2777',
-  presetId: 'magenta',
+  primaryHex: '#0284c7',
+  presetId: 'cyan',
 };
 
 export function normalizeHex(input: string): string {
