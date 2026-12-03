@@ -1,13 +1,23 @@
 import React, { useState } from 'react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 import { type PlatformBranding } from '../types';
-import { EyeIcon, EyeSlashIcon } from './Icons';
+import { EyeIcon, EyeSlashIcon, SparklesIcon } from './Icons';
+import {
+  generateDemoCredentials,
+  activateDemoSession,
+  validateDemoLogin,
+  getDemoSession,
+  clearAllDemoStorage,
+} from '../src/demo/demoSessionManager';
+import { resetDemoDatabase } from '../src/demo/demoSupabaseAdapter';
+import { isSafeImageUrl } from './storeBrandingUtils';
 
 interface LoginProps {
   platformBranding?: PlatformBranding;
+  onEnterDemoMode?: () => void;
 }
 
-const Login: React.FC<LoginProps> = ({ platformBranding }) => {
+const Login: React.FC<LoginProps> = ({ platformBranding, onEnterDemoMode }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -16,22 +26,70 @@ const Login: React.FC<LoginProps> = ({ platformBranding }) => {
 
   const brandName = platformBranding?.platformName?.trim() || 'Aplikasi Digital Printing';
   const brandSlogan = platformBranding?.platformSlogan?.trim() || 'Terpadu';
-  const brandLogoUrl = platformBranding?.platformLogoUrl?.trim() || '/logo-full.svg';
+  const rawCustomLogo = platformBranding?.platformLogoUrl?.trim() || '';
+  const hasCustomLogo = Boolean(rawCustomLogo) && isSafeImageUrl(rawCustomLogo);
+  const brandLogoUrl = hasCustomLogo ? rawCustomLogo : '/logo-full.svg';
+
+  // Fungsi untuk pintasan "Coba Demo Cepat (1 Jam)" langsung di halaman login
+  const handleQuickDemoClick = () => {
+    setError('');
+    // Cek apakah sudah ada demo aktif, jika belum buatkan baru
+    let demo = getDemoSession();
+    if (!demo) {
+      demo = generateDemoCredentials({
+        storeName: 'Cetak Cepat Studio Demo',
+        ownerName: 'Pengguna Demo Cepat',
+      });
+      resetDemoDatabase(demo);
+    }
+    activateDemoSession(demo);
+    if (onEnterDemoMode) {
+      onEnterDemoMode();
+    } else {
+      window.location.href = '/';
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setIsSubmitting(true);
 
-    if (!isSupabaseConfigured || !supabase) {
-      setError('Koneksi layanan belum dikonfigurasi. Hubungi tim pengelola.');
+    const cleanEmail = email.trim();
+
+    // 1. Cek terlebih dahulu apakah kredensial yang dimasukkan cocok dengan demo lokal (tanpa Supabase)
+    const demoValidation = validateDemoLogin(cleanEmail, password);
+    if (demoValidation.ok && demoValidation.session) {
+      activateDemoSession(demoValidation.session);
+      if (onEnterDemoMode) {
+        onEnterDemoMode();
+      } else {
+        window.location.href = '/';
+      }
       return;
     }
 
-    setIsSubmitting(true);
+    // Jika pesan error demo adalah karena sudah kedaluwarsa, tampilkan peringatan tersebut
+    if (demoValidation.expired) {
+      setError(demoValidation.error || 'Masa berlaku akun demo 1 jam telah habis.');
+      setIsSubmitting(false);
+      return;
+    }
+
+    // 2. Pastikan sisa data/kredensial demo lokal dibersihkan sebelum masuk ke akun produksi
+    clearAllDemoStorage();
+    resetDemoDatabase();
+
+    // 3. Lanjutkan ke autentikasi Supabase produksi
+    if (!isSupabaseConfigured || !supabase) {
+      setError('Email atau password salah (atau gunakan tombol Coba Demo Cepat di bawah).');
+      setIsSubmitting(false);
+      return;
+    }
 
     try {
       const { error: signInError } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
+        email: cleanEmail,
         password,
       });
 
@@ -47,25 +105,28 @@ const Login: React.FC<LoginProps> = ({ platformBranding }) => {
 
   return (
     <div className="min-h-screen bg-gray-100 flex flex-col justify-center items-center p-4">
-      <div className="w-full max-w-sm">
+      <div className="w-full max-w-md">
         <div className="flex flex-col items-center mb-6">
           <img
             src={brandLogoUrl}
             alt={brandName}
-            className="h-16 w-auto object-contain"
+            referrerPolicy="no-referrer"
+            className="h-16 max-w-[240px] w-auto object-contain"
           />
-          {platformBranding?.platformLogoUrl?.trim() && (
+          {hasCustomLogo && (
             <p className="text-sm font-bold text-gray-800 mt-2">{brandName}</p>
           )}
         </div>
 
-        <div className="bg-white rounded-xl shadow-lg border border-gray-200 p-6 sm:p-8">
-          <h1 className="text-xl font-bold text-center text-gray-900 mb-1">
-            Masuk Aplikasi
-          </h1>
-          <p className="text-center text-sm text-gray-500 mb-6">
-            {brandName} — {brandSlogan}
-          </p>
+        <div className="bg-white rounded-xl shadow-lg border border-gray-200 p-6 sm:p-8 space-y-6">
+          <div>
+            <h1 className="text-xl font-bold text-center text-gray-900 mb-1">
+              Masuk Aplikasi
+            </h1>
+            <p className="text-center text-sm text-gray-500">
+              {brandName} — {brandSlogan}
+            </p>
+          </div>
 
           <form onSubmit={handleSubmit} className="space-y-4" autoComplete="off">
             <div>
@@ -129,6 +190,22 @@ const Login: React.FC<LoginProps> = ({ platformBranding }) => {
               </button>
             </div>
           </form>
+
+          {/* Kotak Pintasan Uji Cepat Demo 1 Jam */}
+          <div className="pt-4 border-t border-slate-200 space-y-3 text-center">
+            <p className="text-xs text-slate-500">Ingin mencoba langsung tanpa mendaftar akun?</p>
+            <button
+              type="button"
+              onClick={handleQuickDemoClick}
+              className="w-full py-2.5 px-4 rounded-lg bg-pink-50 hover:bg-pink-100 border border-pink-300 text-pink-700 text-sm font-bold transition-colors flex items-center justify-center gap-2 shadow-sm"
+            >
+              <SparklesIcon className="h-4 w-4" />
+              <span>Coba Demo Cepat (1 Jam)</span>
+            </button>
+            <p className="text-[11px] text-amber-700 font-medium leading-relaxed">
+              Akun uji cepat berlaku tepat 1 jam secara lokal di browser dan tidak memengaruhi data utama.
+            </p>
+          </div>
         </div>
       </div>
     </div>

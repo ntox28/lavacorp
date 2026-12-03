@@ -2,12 +2,13 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { type SavedOrder, type ExpenseItem, type ReceivableItem, type ProductData, type CustomerData, type SupplierData, type PaymentMethod, type InventoryItem, type InventoryCategory, type InventoryCondition, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type CategoryData, type FinishingData, type ReportsProps, type OrderItemData, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket } from '../types';
-import { CurrencyDollarIcon, ReceiptTaxIcon, ChartBarIcon, ShoppingCartIcon, UsersIcon, CubeIcon, PencilIcon, TrashIcon, ExclamationTriangleIcon, CreditCardIcon, ArrowDownTrayIcon, PrinterIcon, FilterIcon, ArrowUpTrayIcon, CheckCircleIcon, MagnifyingGlassIcon } from './Icons';
+import { CurrencyDollarIcon, ReceiptTaxIcon, ChartBarIcon, ShoppingCartIcon, UsersIcon, CubeIcon, PencilIcon, TrashIcon, ExclamationTriangleIcon, CreditCardIcon, ArrowDownTrayIcon, PrinterIcon, FilterIcon, ArrowUpTrayIcon, CheckCircleIcon, MagnifyingGlassIcon, LockClosedIcon } from './Icons';
 import { exportToExcel, resolveLockedOrderItemTotals, formatSafeDateId, resolveEffectiveProductCost } from './reportUtils';
 import { calculateGlobalFinancialRecap, computeStoreCashSnapshot, computeMonthlyAccrualPerformance, type StoreCashSnapshot } from './cashFlowUtils';
 import * as XLSX from 'xlsx';
 import Pagination from './Pagination';
 import { resolveStoreBranding } from './storeBrandingUtils';
+import { isTabAllowed, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -919,6 +920,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
     onAddLegacyMonthlyIncome, onUpdateLegacyMonthlyIncome, onDeleteLegacyMonthlyIncome,
     onAddLegacyMonthlyExpense, onUpdateLegacyMonthlyExpense, onDeleteLegacyMonthlyExpense,
     onAddLegacyReceivable, onUpdateLegacyReceivable, onDeleteLegacyReceivable,
+    isDemoMode = false, plan,
     } = props;
 
     const [printPreviewDoc, setPrintPreviewDoc] = useState<{ title: string; html: string; canExportExcel?: boolean } | null>(null);
@@ -1009,7 +1011,12 @@ const Reports: React.FC<ReportsProps> = (props) => {
         return map;
     }, [finishings]);
 
-    const accessibleTabs = useMemo(() => TABS.filter(tab => menuPermissions.includes(`reports/${tab.key}`)), [menuPermissions]);
+    const accessCtx = useMemo(() => ({ isDemoMode, plan }), [isDemoMode, plan]);
+    const roleTabs = useMemo(() => TABS.filter(tab => menuPermissions.includes(`reports/${tab.key}`)), [menuPermissions]);
+    const accessibleTabs = useMemo(
+        () => roleTabs.filter(tab => isTabAllowed(`reports/${tab.key}`, accessCtx)),
+        [roleTabs, accessCtx]
+    );
     const [activeTab, setActiveTab] = useState(accessibleTabs.length > 0 ? accessibleTabs[0].key : '');
     const [currentPage, setCurrentPage] = useState(1);
     const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' }>({ key: 'noNota', order: 'desc' });
@@ -1123,6 +1130,8 @@ const Reports: React.FC<ReportsProps> = (props) => {
     useEffect(() => {
         if (accessibleTabs.length > 0 && !accessibleTabs.some(t => t.key === activeTab)) {
             setActiveTab(accessibleTabs[0].key);
+        } else if (accessibleTabs.length === 0 && activeTab !== '') {
+            setActiveTab('');
         }
     }, [accessibleTabs, activeTab]);
     
@@ -4128,14 +4137,34 @@ const Reports: React.FC<ReportsProps> = (props) => {
         );
     };
 
-    const TabButton: React.FC<{ tabKey: string; label: string }> = ({ tabKey, label }) => (
-        <button
-            onClick={() => setActiveTab(tabKey)}
-            className={`${ activeTab === tabKey ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors`}
-        >
-            {label}
-        </button>
-    );
+    const TabButton: React.FC<{ tabKey: string; label: string }> = ({ tabKey, label }) => {
+        const fullKey = `reports/${tabKey}`;
+        const isLocked = !isTabAllowed(fullKey, accessCtx);
+        const badgeLabel = isLocked ? getLockedBadgeLabel(fullKey, accessCtx) : '';
+        return (
+            <button
+                type="button"
+                disabled={isLocked}
+                title={isLocked ? getLockedTooltip(fullKey, accessCtx) : undefined}
+                onClick={() => !isLocked && setActiveTab(tabKey)}
+                className={`${
+                    isLocked
+                        ? 'border-transparent text-gray-400 opacity-75 cursor-not-allowed'
+                        : activeTab === tabKey
+                            ? 'border-pink-500 text-pink-600'
+                            : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors inline-flex items-center gap-1.5`}
+            >
+                <span>{label}</span>
+                {isLocked && (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded">
+                        <LockClosedIcon className="h-3 w-3" />
+                        <span>{badgeLabel}</span>
+                    </span>
+                )}
+            </button>
+        );
+    };
 
     const legacyIncomeTotal = legacyMonthlyIncomes.reduce((s, i) => s + Number(i.amount || 0), 0);
     const legacyExpenseTotal = legacyMonthlyExpenses.reduce((s, e) => s + Number(e.amount || 0), 0);
@@ -4145,15 +4174,22 @@ const Reports: React.FC<ReportsProps> = (props) => {
     return (
         <div className="bg-white p-6 rounded-xl shadow-md flex flex-col h-full">
             <h2 className="text-xl font-bold mb-4">Laporan</h2>
-            {accessibleTabs.length > 1 && (
+            {roleTabs.length > 1 && (
                 <div className="border-b border-gray-200 mb-6">
                     <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
-                        {accessibleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
+                        {roleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
                     </nav>
                 </div>
             )}
 
             <div className="flex-1 overflow-y-auto min-h-[50vh] pr-2 pb-20">
+                {accessibleTabs.length === 0 && (
+                    <div className="p-8 rounded-xl border border-gray-200 bg-gray-50 text-center text-gray-500 space-y-2">
+                        <LockClosedIcon className="h-8 w-8 mx-auto text-gray-400" />
+                        <p className="font-semibold text-gray-700">Fitur Laporan Tidak Tersedia di Paket Saat Ini</p>
+                        <p className="text-sm">Upgrade paket langganan Anda untuk membuka akses laporan lengkap.</p>
+                    </div>
+                )}
                 {activeTab === 'finalRecap' && renderFinalRecap()}
                 {activeTab === 'profitAndLoss' && renderProfitAndLoss()}
                 {activeTab === 'sales' && renderSales()}

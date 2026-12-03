@@ -27,8 +27,32 @@ import SuspendedDataExportPanel from './components/SuspendedDataExportPanel';
 import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME } from './components/cashFlowUtils';
 import { computeBankInstallmentSchedule } from './components/bankInstallmentUtils';
 import { DEFAULT_FINISHING_SPACE_RULES } from './components/printLayoutUtils';
-import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { supabase as prodSupabase, isSupabaseConfigured } from './supabaseClient';
+import { demoSupabase, resetDemoDatabase } from './src/demo/demoSupabaseAdapter';
+import {
+  DEMO_MENU_PERMISSIONS,
+  activateDemoSession,
+  clearAllDemoStorage,
+  endDemoSession,
+  formatDemoRemainingTime,
+  generateDemoCredentials,
+  getDemoRemainingMs,
+  getDemoSession,
+  isDemoSessionActive,
+} from './src/demo/demoSessionManager';
+import { isMenuAllowed, isTabAllowed } from './src/utils/planAccess';
 import { applyThemeToDocument, DEFAULT_THEME_SETTINGS } from './components/themeUtils';
+
+let demoModeClientFlag = false;
+const supabase: typeof prodSupabase = new Proxy({} as typeof prodSupabase, {
+  get(_target, prop) {
+    const activeClient: any = demoModeClientFlag ? demoSupabase : prodSupabase;
+    if (!activeClient) return undefined;
+    const value = activeClient[prop];
+    return typeof value === 'function' ? value.bind(activeClient) : value;
+  },
+});
+
 import {
   resolveStoreBranding,
   DEFAULT_STORE_FULL_NAME,
@@ -278,6 +302,39 @@ const App: React.FC = () => {
   const isBlockedDevPathOnAppDomain = isAppDomain && isDevPath;
   const isDevRoute = isAdminDomain || (!isAppDomain && isDevPath);
   const isRegisterRoute = !isAdminDomain && currentPathname === '/register';
+  const isDemoRoute = !isAdminDomain && currentPathname === '/demo';
+
+  const [isDemoMode, setIsDemoMode] = useState<boolean>(() => {
+    if (isDevRoute || isRegisterRoute) {
+      demoModeClientFlag = false;
+      return false;
+    }
+    if (isDemoRoute) {
+      let existing = getDemoSession();
+      if (!existing) {
+        existing = generateDemoCredentials({
+          storeName: 'Cetak Cepat Studio Demo',
+          ownerName: 'Pengguna Demo Cepat',
+          activateImmediately: true,
+        });
+        resetDemoDatabase(existing);
+      } else {
+        existing = activateDemoSession(existing);
+      }
+      const active = Boolean(existing && existing.isActive);
+      demoModeClientFlag = active;
+      return active;
+    }
+    const active = isDemoSessionActive();
+    demoModeClientFlag = active;
+    return active;
+  });
+  demoModeClientFlag = isDemoMode;
+
+  const [demoRemainingMs, setDemoRemainingMs] = useState<number>(() =>
+    isDemoMode ? getDemoRemainingMs() : 0
+  );
+  const [isDemoExpiredModalOpen, setIsDemoExpiredModalOpen] = useState<boolean>(false);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -296,17 +353,42 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    if (isDemoRoute && !isDemoMode) {
+      let existing = getDemoSession();
+      if (!existing) {
+        existing = generateDemoCredentials({
+          storeName: 'Cetak Cepat Studio Demo',
+          ownerName: 'Pengguna Demo Cepat',
+          activateImmediately: true,
+        });
+        resetDemoDatabase(existing);
+      } else {
+        existing = activateDemoSession(existing);
+      }
+      if (existing) {
+        demoModeClientFlag = true;
+        setIsDemoExpiredModalOpen(false);
+        setDemoRemainingMs(getDemoRemainingMs(existing));
+        setIsDemoMode(true);
+      }
+      return;
+    }
+    if (isDemoMode && (currentPathname === '/demo' || currentPathname === '/login' || currentPathname === '/register')) {
+      window.history.replaceState({}, '', '/');
+      setCurrentPathname('/');
+      return;
+    }
     if (isBlockedDevPathOnAppDomain && !isLoading) {
       const targetPath = session ? '/' : '/login';
       window.history.replaceState({}, '', targetPath);
       setCurrentPathname(targetPath);
       return;
     }
-    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isLoading && !session && currentPathname === '/') {
+    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isDemoRoute && !isDemoMode && !isLoading && !session && currentPathname === '/') {
       window.history.replaceState({}, '', '/login');
       setCurrentPathname('/login');
     }
-  }, [isAdminDomain, isBlockedDevPathOnAppDomain, isDevRoute, isRegisterRoute, isLoading, session, currentPathname]);
+  }, [isAdminDomain, isBlockedDevPathOnAppDomain, isDevRoute, isRegisterRoute, isDemoRoute, isDemoMode, isLoading, session, currentPathname]);
   const [noteCounter, setNoteCounter] = useState(1);
   const [notePrefix, setNotePrefix] = useState('INV-');
   const [initialCash, setInitialCash] = useState<number>(0);
@@ -334,11 +416,11 @@ const App: React.FC = () => {
   }, [themeSettings]);
 
   useEffect(() => {
-    if (!isSupabaseConfigured || !supabase) return;
+    if (isDemoMode || !isSupabaseConfigured || !prodSupabase) return;
     let cancelled = false;
     void (async () => {
       try {
-        const { data } = await supabase
+        const { data } = await prodSupabase
           .from('platform_settings')
           .select('value')
           .eq('key', 'branding')
@@ -356,7 +438,7 @@ const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [isDemoMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -369,7 +451,7 @@ const App: React.FC = () => {
       setResolvedLogoUrl(rawLogo);
       return;
     }
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isDemoMode && (!isSupabaseConfigured || !prodSupabase)) {
       setResolvedLogoUrl('');
       return;
     }
@@ -391,7 +473,7 @@ const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [storeInfo?.logoUrl]);
+  }, [storeInfo?.logoUrl, isDemoMode]);
 
   const upsertAppSettingRow = useCallback(async (key: string, value: any) => {
     const tenantId = tenantIdRef.current;
@@ -500,12 +582,16 @@ const App: React.FC = () => {
   }, []);
 
   const getAccessToken = useCallback(async (): Promise<string | null> => {
-    if (!supabase) return null;
-    const { data } = await supabase.auth.getSession();
+    if (isDemoMode || !prodSupabase) return null;
+    const { data } = await prodSupabase.auth.getSession();
     return data?.session?.access_token || null;
-  }, []);
+  }, [isDemoMode]);
 
   const fetchBranches = useCallback(async (tokenOverride?: string | null) => {
+    if (isDemoMode) {
+      setBranches([]);
+      return;
+    }
     try {
       const token = tokenOverride || (await getAccessToken());
       if (!token) return;
@@ -520,12 +606,13 @@ const App: React.FC = () => {
     } catch {
       // Abaikan gangguan jaringan sementara saat memuat daftar cabang
     }
-  }, [getAccessToken]);
+  }, [getAccessToken, isDemoMode]);
 
   const refreshTenantInfo = useCallback(async () => {
+    if (isDemoMode) return;
     const activeTenantId = tenantIdRef.current;
-    if (!activeTenantId || !supabase) return;
-    const { data: tenantRow } = await supabase
+    if (!activeTenantId || !prodSupabase) return;
+    const { data: tenantRow } = await prodSupabase
       .from('tenants')
       .select('id, name, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
       .eq('id', activeTenantId)
@@ -548,7 +635,7 @@ const App: React.FC = () => {
         createdAt: tenantRow.created_at,
       });
     }
-  }, []);
+  }, [isDemoMode]);
 
   const fetchAllData = useCallback(async () => {
     console.log("Fetching all data from Supabase...");
@@ -825,33 +912,175 @@ const App: React.FC = () => {
     console.log("All data fetched and processed.");
   }, []);
 
+  const handleEnterDemoMode = useCallback(() => {
+    let demoRec = getDemoSession();
+    if (!demoRec) {
+      demoRec = generateDemoCredentials({
+        storeName: 'Cetak Cepat Studio Demo',
+        ownerName: 'Pengguna Demo Cepat',
+        activateImmediately: true,
+      });
+      resetDemoDatabase(demoRec);
+    } else {
+      demoRec = activateDemoSession(demoRec);
+    }
+    if (!demoRec) return;
+
+    demoModeClientFlag = true;
+    setIsDemoExpiredModalOpen(false);
+    setDemoRemainingMs(getDemoRemainingMs(demoRec));
+    setActiveMenu('dashboard');
+    setIsDemoMode(true);
+    if (typeof window !== 'undefined' && normalizePathname(window.location.pathname) !== '/') {
+      window.history.replaceState({}, '', '/');
+      setCurrentPathname('/');
+    }
+  }, []);
+
+  const handleExitDemoMode = useCallback((options?: { expired?: boolean }) => {
+    endDemoSession();
+    resetDemoDatabase();
+    demoModeClientFlag = false;
+    activeUserIdRef.current = null;
+    tenantIdRef.current = null;
+    clearAllData();
+    setSession(null);
+    setProfile(null);
+    setDemoRemainingMs(0);
+    setIsDemoMode(false);
+    setIsLoading(false);
+    if (options?.expired) {
+      setIsDemoExpiredModalOpen(true);
+    } else {
+      setIsDemoExpiredModalOpen(false);
+      if (typeof window !== 'undefined') {
+        window.history.replaceState({}, '', '/login');
+        setCurrentPathname('/login');
+      }
+    }
+  }, [clearAllData]);
+
+  const handleRestartDemo = useCallback(() => {
+    const fresh = generateDemoCredentials({
+      storeName: 'Cetak Cepat Studio Demo',
+      ownerName: 'Pengguna Demo Cepat',
+      activateImmediately: true,
+    });
+    resetDemoDatabase(fresh);
+    demoModeClientFlag = true;
+    setIsDemoExpiredModalOpen(false);
+    setDemoRemainingMs(getDemoRemainingMs(fresh));
+    setActiveMenu('dashboard');
+    setIsDemoMode(true);
+    if (typeof window !== 'undefined') {
+      window.history.replaceState({}, '', '/');
+      setCurrentPathname('/');
+    }
+  }, []);
+
   useEffect(() => {
     if (isAdminDomain || isDevRoute || isRegisterRoute) {
       setIsLoading(false);
       return;
     }
 
-    if (!isSupabaseConfigured || !supabase) {
+    if (isDemoMode) {
+      demoModeClientFlag = true;
+      let cancelled = false;
+      const initializeDemoSession = async () => {
+        setIsLoading(true);
+        try {
+          const demoRecord = getDemoSession();
+          if (!demoRecord || !demoRecord.isActive) {
+            if (!cancelled) handleExitDemoMode({ expired: true });
+            return;
+          }
+
+          const { data: { session: demoAuthSession } } = await demoSupabase.auth.getSession();
+          if (!demoAuthSession?.user) {
+            if (!cancelled) handleExitDemoMode({ expired: true });
+            return;
+          }
+
+          if (cancelled) return;
+          setUnprovisionedNotice('');
+          setSession(demoAuthSession);
+          setDemoRemainingMs(getDemoRemainingMs(demoRecord));
+
+          activeUserIdRef.current = demoRecord.userId;
+          tenantIdRef.current = demoRecord.tenantId;
+
+          const demoProfile: Profile = {
+            id: demoRecord.userId,
+            name: demoRecord.ownerName,
+            level: 'Admin',
+            position: 'Mode Demo 1 Jam',
+            email: demoRecord.email,
+            tenantId: demoRecord.tenantId,
+            branchId: null,
+          };
+          setProfile(demoProfile);
+          setTenantInfo({
+            id: demoRecord.tenantId,
+            name: demoRecord.storeName,
+            plan: 'demo_quick_1h',
+            status: 'trial',
+            trialEndsAt: new Date(demoRecord.expiresAt).toISOString(),
+            currentPeriodEnd: new Date(demoRecord.expiresAt).toISOString(),
+            maxUsers: 1,
+            maxBranches: 1,
+            autoRenew: false,
+          });
+          setBranches([]);
+
+          await fetchAllData();
+          if (!cancelled) {
+            setMenuPermissions(DEMO_MENU_PERMISSIONS);
+            setActiveMenu(prev => (isMenuAllowed(prev, { isDemoMode: true }) ? prev : 'dashboard'));
+          }
+        } catch (err) {
+          console.error('Error initializing local demo session:', err);
+          if (!cancelled) handleExitDemoMode();
+        } finally {
+          if (!cancelled) setIsLoading(false);
+        }
+      };
+
+      void initializeDemoSession();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    demoModeClientFlag = false;
+
+    if (!isSupabaseConfigured || !prodSupabase) {
       setIsLoading(false);
       return;
     }
 
     const initializeSession = async () => {
       try {
-        const { data: { session }, error: sessionError } = await supabase.auth.getSession();
+        const { data: { session }, error: sessionError } = await prodSupabase.auth.getSession();
         
         if (sessionError) {
           console.error("Error getting session, possibly invalid token. Signing out.", sessionError);
-          await supabase.auth.signOut();
+          await prodSupabase.auth.signOut();
           clearAllData();
           return;
+        }
+
+        if (session?.user) {
+          // Pastikan tidak ada sisa data demo lokal saat sesi produksi aktif
+          clearAllDemoStorage();
+          resetDemoDatabase();
         }
 
         setSession(session);
         
         if (session?.user) {
           setUnprovisionedNotice('');
-          let { data: userProfile, error: profileError } = await supabase
+          let { data: userProfile, error: profileError } = await prodSupabase
             .from('profiles')
             .select('id, uuid, tenant_id, branch_id, name, level, position, email')
             .eq('uuid', session.user.id)
@@ -873,12 +1102,12 @@ const App: React.FC = () => {
             }
 
             if (!isDeveloperOnly && session.user.user_metadata?.store_name) {
-              const { error: bootstrapError } = await supabase.rpc('bootstrap_saas_workspace', {
+              const { error: bootstrapError } = await prodSupabase.rpc('bootstrap_saas_workspace', {
                 p_store_name: String(session.user.user_metadata?.store_name || userProfile?.name || DEFAULT_STORE_FULL_NAME),
                 p_owner_name: String(session.user.user_metadata?.full_name || userProfile?.name || session.user.email || 'Owner'),
               });
               if (!bootstrapError) {
-                const retryRes = await supabase
+                const retryRes = await prodSupabase
                   .from('profiles')
                   .select('id, uuid, tenant_id, branch_id, name, level, position, email')
                   .eq('uuid', session.user.id)
@@ -915,7 +1144,7 @@ const App: React.FC = () => {
             setProfile(mappedProfile);
 
             if (userProfile.tenant_id) {
-              const { data: tenantRow } = await supabase
+              const { data: tenantRow } = await prodSupabase
                 .from('tenants')
                 .select('id, name, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
                 .eq('id', userProfile.tenant_id)
@@ -964,7 +1193,7 @@ const App: React.FC = () => {
 
     initializeSession();
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = prodSupabase.auth.onAuthStateChange((_event, session) => {
       console.log("Auth state changed, event:", _event);
       setSession(session);
       if (_event === 'SIGNED_OUT') {
@@ -976,12 +1205,14 @@ const App: React.FC = () => {
           const isAllowedLocalDevPath =
             !isAppDomain &&
             (activePath === '/dev' || activePath === '/dev/admin' || activePath.startsWith('/dev/'));
-          if (activePath !== '/register' && !isAllowedLocalDevPath) {
+          if (activePath !== '/register' && activePath !== '/demo' && !isAllowedLocalDevPath) {
             window.history.replaceState({}, '', '/login');
             setCurrentPathname('/login');
           }
         }
       } else if (_event === 'SIGNED_IN') {
+        clearAllDemoStorage();
+        resetDemoDatabase();
         if (session?.user?.id && activeUserIdRef.current === session.user.id) {
           return;
         }
@@ -995,7 +1226,25 @@ const App: React.FC = () => {
       console.log("Cleaning up auth subscription.");
       subscription.unsubscribe();
     };
-  }, [fetchAllData, fetchBranches, clearAllData, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute]);
+  }, [fetchAllData, fetchBranches, clearAllData, handleExitDemoMode, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute, isDemoMode]);
+
+  // Countdown timer tepat 1 jam untuk mode Uji Cepat Demo
+  useEffect(() => {
+    if (!isDemoMode) return;
+
+    const checkRemaining = () => {
+      const current = getDemoSession();
+      const remaining = getDemoRemainingMs(current);
+      setDemoRemainingMs(remaining);
+      if (!current || remaining <= 0) {
+        handleExitDemoMode({ expired: true });
+      }
+    };
+
+    checkRemaining();
+    const intervalId = window.setInterval(checkRemaining, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [isDemoMode, handleExitDemoMode]);
 
   // --- Recalculate Derived State ---
   useEffect(() => {
@@ -1268,12 +1517,37 @@ const App: React.FC = () => {
                     setNotePrefix(newRecord.prefix || 'INV-');
                 }
                 break;
+
+            case 'tenants':
+                if (!isDemoMode && eventType === 'UPDATE' && newRecord.id && newRecord.id === profile.tenantId) {
+                    setTenantInfo(prev => ({
+                        ...(prev || { id: newRecord.id, name: newRecord.name || '', plan: 'trial', status: 'trial' }),
+                        id: newRecord.id,
+                        name: newRecord.name ?? prev?.name ?? '',
+                        plan: newRecord.plan ?? prev?.plan ?? 'trial',
+                        status: newRecord.status ?? prev?.status ?? 'trial',
+                        trialEndsAt: newRecord.trial_ends_at !== undefined ? newRecord.trial_ends_at : prev?.trialEndsAt,
+                        currentPeriodEnd: newRecord.current_period_end !== undefined ? newRecord.current_period_end : prev?.currentPeriodEnd,
+                        pastDueSince: newRecord.past_due_since !== undefined ? newRecord.past_due_since : prev?.pastDueSince,
+                        gracePeriodEndsAt: newRecord.grace_period_ends_at !== undefined ? newRecord.grace_period_ends_at : prev?.gracePeriodEndsAt,
+                        maxUsers: newRecord.max_users !== undefined ? newRecord.max_users : prev?.maxUsers,
+                        maxBranches: newRecord.max_branches !== undefined ? newRecord.max_branches : prev?.maxBranches,
+                        autoRenew: newRecord.auto_renew !== undefined ? newRecord.auto_renew : prev?.autoRenew,
+                        cancelledAt: newRecord.cancelled_at !== undefined ? newRecord.cancelled_at : prev?.cancelledAt,
+                        cancelAtPeriodEnd: newRecord.cancel_at_period_end !== undefined ? newRecord.cancel_at_period_end : prev?.cancelAtPeriodEnd,
+                        createdAt: newRecord.created_at !== undefined ? newRecord.created_at : prev?.createdAt,
+                    }));
+                }
+                break;
         }
     };
 
+    const activeRealtimeClient: any = isDemoMode ? demoSupabase : prodSupabase;
+    if (!activeRealtimeClient) return;
+
     console.log("Setting up optimized real-time subscription...");
 
-    const channel = supabase
+    const channel = activeRealtimeClient
         .channel(`tenant-changes-${profile.tenantId || 'default'}`)
         .on(
             'postgres_changes',
@@ -1284,9 +1558,29 @@ const App: React.FC = () => {
 
     return () => {
         console.log("Removing real-time subscription.");
-        supabase.removeChannel(channel);
+        activeRealtimeClient.removeChannel(channel);
     };
-  }, [profile]);
+  }, [profile, isDemoMode]);
+
+  useEffect(() => {
+    if (isDemoMode || isDevRoute || !profile?.tenantId) return;
+    let lastSyncAt = 0;
+    const syncOnFocus = () => {
+      const now = Date.now();
+      if (now - lastSyncAt < 3000) return;
+      lastSyncAt = now;
+      void refreshTenantInfo();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') syncOnFocus();
+    };
+    window.addEventListener('focus', syncOnFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', syncOnFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isDemoMode, isDevRoute, profile?.tenantId, refreshTenantInfo]);
 
 
   // --- Notification Generation ---
@@ -1420,8 +1714,11 @@ const App: React.FC = () => {
     position?: string;
     branchId?: string;
   }): Promise<{ ok: boolean; error?: string }> => {
+    if (isDemoMode) {
+      return { ok: false, error: 'Manajemen akun tim hanya aktif di akun Trial Resmi / berbayar.' };
+    }
     try {
-      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      const { data: { session: currentSession } } = await prodSupabase.auth.getSession();
       const accessToken = currentSession?.access_token;
       if (!accessToken) {
         return { ok: false, error: 'Sesi login Anda tidak ditemukan. Silakan masuk ulang.' };
@@ -1460,11 +1757,14 @@ const App: React.FC = () => {
     } catch {
       return { ok: false, error: 'Koneksi ke server pembuatan akun tim gagal.' };
     }
-  }, [fetchBranches]);
+  }, [fetchBranches, isDemoMode]);
 
   const handleResetTeamPassword = useCallback(async (userId: string, newPassword: string): Promise<{ ok: boolean; error?: string }> => {
+    if (isDemoMode) {
+      return { ok: false, error: 'Reset password tim hanya aktif di akun Trial Resmi / berbayar.' };
+    }
     try {
-      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      const { data: { session: currentSession } } = await prodSupabase.auth.getSession();
       const accessToken = currentSession?.access_token;
       if (!accessToken) {
         return { ok: false, error: 'Sesi login Anda tidak ditemukan. Silakan masuk ulang.' };
@@ -1493,11 +1793,14 @@ const App: React.FC = () => {
     } catch {
       return { ok: false, error: 'Koneksi ke server gagal.' };
     }
-  }, []);
+  }, [isDemoMode]);
 
   const handleDeleteTeamMember = useCallback(async (userId: string): Promise<{ ok: boolean; error?: string }> => {
+    if (isDemoMode) {
+      return { ok: false, error: 'Hapus anggota tim hanya aktif di akun Trial Resmi / berbayar.' };
+    }
     try {
-      const { data: { session: currentSession } } = await supabase.auth.getSession();
+      const { data: { session: currentSession } } = await prodSupabase.auth.getSession();
       const accessToken = currentSession?.access_token;
       if (!accessToken) {
         return { ok: false, error: 'Sesi login Anda tidak ditemukan. Silakan masuk ulang.' };
@@ -1529,7 +1832,7 @@ const App: React.FC = () => {
     } catch {
       return { ok: false, error: 'Koneksi ke server gagal.' };
     }
-  }, [fetchBranches]);
+  }, [fetchBranches, isDemoMode]);
 
   const handleUpdateUser = useCallback(async (updatedUser: Profile) => {
     const { error } = await supabase
@@ -1622,7 +1925,7 @@ const App: React.FC = () => {
       const { blob, ext, contentType, dataUriFallback } = await prepareLogoBlob(file);
       const currentTenantId = tenantIdRef.current;
 
-      if (currentTenantId && isSupabaseConfigured && supabase) {
+      if (currentTenantId && (isDemoMode || (isSupabaseConfigured && prodSupabase))) {
         const storagePath = `${currentTenantId}/logo-${Date.now()}.${ext}`;
         const { error: uploadErr } = await supabase.storage
           .from('store-logos')
@@ -1657,7 +1960,7 @@ const App: React.FC = () => {
       const msg = err instanceof Error ? err.message : 'Gagal memproses file logo.';
       return { ok: false, error: msg };
     }
-  }, []);
+  }, [isDemoMode]);
 
   const handleUpdateThemeSettings = useCallback(async (newTheme: ThemeSettings) => {
     setThemeSettings(newTheme);
@@ -4655,6 +4958,9 @@ const App: React.FC = () => {
   
   const handleToggleSidebar = () => setSidebarOpen(prev => !prev);
   const handleMenuClick = (menu: MenuKey) => {
+    if (!isMenuAllowed(menu, { isDemoMode, plan: tenantInfo?.plan })) {
+      return;
+    }
     setShowSuspendedExport(false);
     if (menu !== 'settings') {
       setSettingsInitialTab(undefined);
@@ -4662,8 +4968,12 @@ const App: React.FC = () => {
     setActiveMenu(menu);
   };
   const handleLogout = async () => {
+    if (isDemoMode) {
+      handleExitDemoMode();
+      return;
+    }
     // @FIX: Corrected method call for compatibility.
-    await supabase.auth.signOut();
+    await prodSupabase.auth.signOut();
   };
 
   const displayStoreInfo: StoreInfo = React.useMemo(() => {
@@ -4691,12 +5001,29 @@ const App: React.FC = () => {
     }
   }, []);
 
+  useEffect(() => {
+    if (!profile) return;
+    const accessCtx = { isDemoMode, plan: tenantInfo?.plan };
+    const userPerms = menuPermissions[profile.level] || [];
+    const allowed = isMenuAllowed(activeMenu, accessCtx) && (isDemoMode || userPerms.includes(activeMenu));
+    if (!allowed) {
+      const firstAccessible = MENU_ITEMS.find(
+        item => isMenuAllowed(item.key, accessCtx) && (isDemoMode || userPerms.includes(item.key))
+      );
+      setActiveMenu(firstAccessible ? firstAccessible.key : 'dashboard');
+    }
+  }, [activeMenu, isDemoMode, tenantInfo?.plan, profile, menuPermissions]);
+
   const renderContent = () => {
     const userPermissions = profile ? menuPermissions[profile.level] : [];
-    const canAccessCurrentMenu = userPermissions.includes(activeMenu);
+    const accessCtx = { isDemoMode, plan: tenantInfo?.plan };
+    const canAccessCurrentMenu =
+      isMenuAllowed(activeMenu, accessCtx) && (isDemoMode || userPermissions.includes(activeMenu));
     if (!canAccessCurrentMenu) {
-        const firstAccessible = MENU_ITEMS.find(item => userPermissions.includes(item.key));
-        if (firstAccessible) setActiveMenu(firstAccessible.key);
+        const firstAccessible = MENU_ITEMS.find(
+          item => isMenuAllowed(item.key, accessCtx) && (isDemoMode || userPermissions.includes(item.key))
+        );
+        if (firstAccessible && firstAccessible.key !== activeMenu) setActiveMenu(firstAccessible.key);
         return <div>Mengalihkan...</div>;
     }
     switch (activeMenu) {
@@ -4705,7 +5032,7 @@ const App: React.FC = () => {
       case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} />;
       case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} />;
-      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} menuPermissions={userPermissions} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
+      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} plan={tenantInfo?.plan} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
       case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} />;
       case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} />;
@@ -4713,8 +5040,8 @@ const App: React.FC = () => {
       case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} />;
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} />;
-      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
-      case 'settings': return <Settings users={users} branches={branches} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={fetchAllData} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
+      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
+      case 'settings': return <Settings users={users} branches={branches} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={fetchAllData} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
       default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
     }
   };
@@ -4734,13 +5061,66 @@ const App: React.FC = () => {
         <DeveloperPortal
           platformBranding={platformBranding}
           onPlatformBrandingUpdated={handlePlatformBrandingUpdated}
+          currentTenantId={isDemoMode ? null : tenantInfo?.id}
+          onCurrentTenantUpdated={(updated) => {
+            if (!isDemoMode && updated?.id && updated.id === tenantIdRef.current) {
+              setTenantInfo(updated);
+            }
+          }}
         />
       </Suspense>
     );
   }
 
   if (isRegisterRoute) {
-    return <RegisterPage platformBranding={platformBranding} />;
+    return <RegisterPage platformBranding={platformBranding} onEnterDemoMode={handleEnterDemoMode} />;
+  }
+
+  if (isDemoExpiredModalOpen) {
+    return (
+      <div className="min-h-screen bg-slate-900/80 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="demo-expired-title"
+          className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 sm:p-8 text-center space-y-5 border border-slate-200"
+        >
+          <div className="w-14 h-14 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mx-auto">
+            <ExclamationTriangleIcon className="h-7 w-7" />
+          </div>
+          <div className="space-y-2">
+            <h1 id="demo-expired-title" className="text-xl font-extrabold text-slate-900">
+              Waktu Demo 1 Jam Telah Habis
+            </h1>
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Sesi <strong>Uji Cepat Demo 1 Jam</strong> Anda telah berakhir. Seluruh data simulasi dan kredensial lokal di browser telah dihapus secara otomatis.
+            </p>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-3 pt-1">
+            <button
+              type="button"
+              onClick={handleRestartDemo}
+              className="flex-1 py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-bold shadow-sm transition-colors"
+            >
+              Mulai Ulang Demo
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsDemoExpiredModalOpen(false);
+                if (typeof window !== 'undefined') {
+                  window.history.replaceState({}, '', '/login');
+                  setCurrentPathname('/login');
+                }
+              }}
+              className="flex-1 py-2.5 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold transition-colors"
+            >
+              Ke Halaman Login
+            </button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   if (isLoading) {
@@ -4754,7 +5134,7 @@ const App: React.FC = () => {
     );
   }
 
-  if (!isSupabaseConfigured) {
+  if (!isDemoMode && !isSupabaseConfigured) {
     return (
       <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
         <div className="bg-white rounded-xl shadow-lg max-w-lg w-full p-6 sm:p-8 space-y-4 text-center">
@@ -4773,7 +5153,7 @@ const App: React.FC = () => {
   }
 
   if (!session) {
-    return <Login platformBranding={platformBranding} />;
+    return <Login platformBranding={platformBranding} onEnterDemoMode={handleEnterDemoMode} />;
   }
 
   if (unprovisionedNotice) {
@@ -4824,7 +5204,7 @@ const App: React.FC = () => {
   const activeMenuItem = [...MENU_ITEMS, { key: 'settings', label: 'Pengaturan' }].find(item => item.key === activeMenu) || { label: 'Dashboard' };
 
   const subscriptionWarning = (() => {
-    if (profile?.level !== 'Admin' || !tenantInfo || isExpiryBannerDismissed) return null;
+    if (isDemoMode || profile?.level !== 'Admin' || !tenantInfo || isExpiryBannerDismissed) return null;
     const statusKey = (tenantInfo.status || '').toLowerCase();
     const targetEnd = statusKey === 'trial'
       ? (tenantInfo.trialEndsAt || tenantInfo.currentPeriodEnd)
@@ -4867,8 +5247,33 @@ const App: React.FC = () => {
         menuPermissions={menuPermissions}
         storeInfo={displayStoreInfo}
         resolvedLogoUrl={resolvedLogoUrl}
+        isDemoMode={isDemoMode}
+        plan={tenantInfo?.plan}
       />
       <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+        {isDemoMode && (
+          <div className="no-print bg-amber-500 text-slate-950 px-3 sm:px-5 py-2 flex flex-wrap items-center justify-between gap-2 shadow-sm z-30">
+            <div className="flex items-center gap-2 min-w-0">
+              <ExclamationTriangleIcon className="h-4 w-4 flex-shrink-0 text-slate-900" />
+              <span className="text-xs sm:text-sm font-extrabold tracking-tight">
+                AKUN DEMO UJI CEPAT HANYA BERLAKU 1 JAM
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5 flex-shrink-0">
+              <span className="inline-flex items-center gap-1.5 bg-slate-950 text-amber-300 font-mono text-xs sm:text-sm font-bold px-2.5 py-1 rounded-md tabular-nums">
+                <span>Sisa Waktu:</span>
+                <span>{formatDemoRemainingTime(demoRemainingMs)}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => handleExitDemoMode()}
+                className="px-3 py-1 rounded-md bg-white/95 hover:bg-white text-slate-900 text-xs font-bold shadow-sm transition-colors"
+              >
+                Keluar Demo
+              </button>
+            </div>
+          </div>
+        )}
         <Header 
           title={activeMenuItem.label}
           onToggleSidebar={handleToggleSidebar}
@@ -4885,7 +5290,13 @@ const App: React.FC = () => {
           products={products}
           expenses={expenses}
           employees={employees}
-          menuPermissions={profile ? menuPermissions[profile.level] : []}
+          menuPermissions={
+            profile
+              ? (menuPermissions[profile.level] || []).filter(perm =>
+                  isMenuAllowed(perm.split('/')[0], { isDemoMode, plan: tenantInfo?.plan })
+                )
+              : []
+          }
           notifications={notifications}
           onDismissNotification={handleDismissNotification}
           storeInfo={displayStoreInfo}
@@ -4895,17 +5306,23 @@ const App: React.FC = () => {
           <div className={`px-3 sm:px-4 py-2 text-xs font-medium flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 ${subscriptionWarning.tone}`}>
             <span className="min-w-0 flex-1">{subscriptionWarning.text}</span>
             <div className="flex items-center gap-3 flex-shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowSuspendedExport(false);
-                  setSettingsInitialTab('subscription');
-                  setActiveMenu('settings');
-                }}
-                className="underline font-bold hover:opacity-80 min-h-[32px] inline-flex items-center"
-              >
-                Lihat Paket
-              </button>
+              {isTabAllowed('settings/subscription', {
+                isDemoMode,
+                plan: tenantInfo?.plan,
+                isSuspended: (tenantInfo?.status || '').toLowerCase() === 'suspended',
+              }) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSuspendedExport(false);
+                    setSettingsInitialTab('subscription');
+                    setActiveMenu('settings');
+                  }}
+                  className="underline font-bold hover:opacity-80 min-h-[32px] inline-flex items-center"
+                >
+                  Lihat Paket
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setIsExpiryBannerDismissed(true)}
@@ -4992,6 +5409,8 @@ const App: React.FC = () => {
         menuPermissions={menuPermissions}
         storeInfo={displayStoreInfo}
         resolvedLogoUrl={resolvedLogoUrl}
+        isDemoMode={isDemoMode}
+        plan={tenantInfo?.plan}
       />
     </div>
   );

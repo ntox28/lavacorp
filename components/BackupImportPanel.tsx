@@ -26,6 +26,7 @@ interface BackupImportPanelProps {
   storeName: string;
   getAccessToken: () => Promise<string | null>;
   onImportCompleted: () => Promise<void> | void;
+  isDemoMode?: boolean;
 }
 
 const LAYER_LABELS: Record<number, string> = {
@@ -77,6 +78,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
   storeName,
   getAccessToken,
   onImportCompleted,
+  isDemoMode = false,
 }) => {
   const [statusData, setStatusData] = useState<TenantImportStatusResponse | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
@@ -123,6 +125,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
   const isResetConfirmMatch = resetConfirmInput.trim() === activeStoreTitle && activeStoreTitle.length > 0;
 
   const loadTenantStatus = async () => {
+    if (isDemoMode) return;
     setStatusLoading(true);
     setStatusError('');
     try {
@@ -148,8 +151,9 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
   };
 
   useEffect(() => {
+    if (isDemoMode) return;
     void loadTenantStatus();
-  }, []);
+  }, [isDemoMode]);
 
   useEffect(() => {
     if (!isImporting || !execution?.startedAtMs) return;
@@ -327,6 +331,18 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
     if (execution?.logs.length) list.push(...execution.logs);
     return list;
   }, [parsed, execution]);
+
+  if (isDemoMode) {
+    return (
+      <div className="bg-amber-50 border border-amber-200 rounded-xl p-6 text-center space-y-2">
+        <ExclamationTriangleIcon className="h-8 w-8 text-amber-500 mx-auto" />
+        <h3 className="text-base font-bold text-amber-900">Backup &amp; Restore Server Hanya Aktif di Akun Trial Resmi / Berbayar</h3>
+        <p className="text-sm text-amber-800 max-w-lg mx-auto">
+          Pada mode Uji Cepat Demo 1 Jam, seluruh data berjalan lokal di browser dan akan terhapus otomatis saat waktu 1 jam berakhir.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

@@ -28,6 +28,7 @@ interface TenantBillingPanelProps {
   getAccessToken: () => Promise<string | null>;
   onRefreshTenant: () => Promise<void>;
   onOpenSuspendedExport?: () => void;
+  isDemoMode?: boolean;
 }
 
 type PaymentChannel = 'bank_transfer' | 'qris';
@@ -128,6 +129,7 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
   getAccessToken,
   onRefreshTenant,
   onOpenSuspendedExport,
+  isDemoMode = false,
 }) => {
   const [isLoading, setIsLoading] = useState(true);
   const [overviewTenant, setOverviewTenant] = useState<TenantInfo | null>(tenantInfo);
@@ -178,6 +180,10 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
   const developerWaDisplay = useMemo(() => formatWaDisplay(developerWaNumber), [developerWaNumber]);
 
   const loadBilling = useCallback(async () => {
+    if (isDemoMode) {
+      setIsLoading(false);
+      return;
+    }
     setIsLoading(true);
     try {
       const token = await getAccessToken();
@@ -213,11 +219,15 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [getAccessToken]);
+  }, [getAccessToken, isDemoMode]);
 
   useEffect(() => {
+    if (isDemoMode) {
+      setIsLoading(false);
+      return;
+    }
     void loadBilling();
-  }, [loadBilling]);
+  }, [loadBilling, isDemoMode]);
 
   const effectiveTenant = overviewTenant || tenantInfo;
   const planKey = (effectiveTenant?.plan || 'trial').toLowerCase();
@@ -637,6 +647,18 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
       ? 'qris'
       : 'bank_transfer'
     : 'bank_transfer';
+
+  if (isDemoMode) {
+    return (
+      <div className="bg-amber-50 border border-amber-200 rounded-xl p-6 text-center space-y-2">
+        <ExclamationTriangleIcon className="h-8 w-8 text-amber-500 mx-auto" />
+        <h3 className="text-base font-bold text-amber-900">Paket &amp; Langganan Hanya Aktif di Akun Trial Resmi / Berbayar</h3>
+        <p className="text-sm text-amber-800 max-w-lg mx-auto">
+          Pada mode Uji Cepat Demo 1 Jam, fitur langganan dan verifikasi pembayaran dinonaktifkan karena seluruh aktivitas berjalan lokal di browser dan tidak memengaruhi data utama.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-8">

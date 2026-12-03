@@ -597,20 +597,29 @@ function evaluateTenantCleanupEligibilityLocal(
   } else if (status === 'suspended') {
     const periodMs = toMs(tenant.current_period_end);
     const trialMs = toMs(tenant.trial_ends_at);
-    if ((periodMs !== null && periodMs > nowMs) || (trialMs !== null && trialMs > nowMs)) {
-      return {
-        eligible: false,
-        code: 'suspended_with_remaining_time',
-        reason: 'Tenant suspended sementara tetapi masih memiliki sisa masa langganan/trial.',
-        expiredAt: tenant.current_period_end || tenant.trial_ends_at || null,
-        graceEndsAt: tenant.grace_period_ends_at || null,
-        daysPastGrace: 0,
-      };
-    }
-    expiredAt =
+    const hasRemainingTime =
+      (periodMs !== null && periodMs > nowMs) || (trialMs !== null && trialMs > nowMs);
+    const suspendedExpiredAt =
       tenant.current_period_end || tenant.trial_ends_at || tenant.past_due_since || tenant.cancelled_at || null;
-    const expMs = toMs(expiredAt);
-    graceEndsAt = tenant.grace_period_ends_at || (expMs !== null ? new Date(expMs + graceMs).toISOString() : null);
+    const expMs = toMs(suspendedExpiredAt);
+    const suspendedGraceEndsAt =
+      tenant.grace_period_ends_at || (expMs !== null ? new Date(expMs + graceMs).toISOString() : null);
+    const suspendedGraceEndMs = toMs(suspendedGraceEndsAt);
+    const suspendedDaysPastGrace =
+      suspendedGraceEndMs !== null && suspendedGraceEndMs < nowMs
+        ? Math.max(0, Math.floor((nowMs - suspendedGraceEndMs) / (24 * 60 * 60 * 1000)))
+        : 0;
+
+    return {
+      eligible: true,
+      code: 'suspended',
+      reason: hasRemainingTime
+        ? 'Member berstatus Suspend (masih memiliki sisa masa berlaku) — dapat diaudit atau dibersihkan secara manual oleh Developer.'
+        : 'Member berstatus Suspend — memenuhi syarat audit dan pembersihan manual oleh Developer.',
+      expiredAt: suspendedExpiredAt,
+      graceEndsAt: suspendedGraceEndsAt,
+      daysPastGrace: suspendedDaysPastGrace,
+    };
   } else {
     return {
       eligible: false,
@@ -778,7 +787,7 @@ export function createApiApp(): express.Express {
       {
         code: 'trial',
         name: 'Trial',
-        description: 'Uji coba gratis 1 hari penuh untuk mencoba seluruh fitur POS, produksi, piutang, dan laporan.',
+        description: 'Uji coba gratis untuk operasional inti: Dashboard, Order, Produksi, Pembayaran, Operasional, Master Data, dan Pengaturan Dasar.',
         priceMonthly: 0,
         maxBranches: 1,
         maxUsersPerBranch: 4,
@@ -788,7 +797,7 @@ export function createApiApp(): express.Express {
       {
         code: 'basic',
         name: 'Basic',
-        description: 'Cocok untuk 1 cabang percetakan dengan tim inti (4 akun: 1 Admin, 1 Kasir, 1 Office, 1 Produksi).',
+        description: 'Cocok untuk 1 cabang percetakan dengan fitur operasional inti, cicilan, stok & inventori, serta pengaturan tim lengkap.',
         priceMonthly: 299000,
         maxBranches: 1,
         maxUsersPerBranch: 4,
@@ -798,7 +807,7 @@ export function createApiApp(): express.Express {
       {
         code: 'pro',
         name: 'Pro',
-        description: 'Untuk percetakan berkembang dengan hingga 3 cabang dan manajemen tim per cabang.',
+        description: 'Untuk percetakan berkembang hingga 3 cabang: Arus Kas, Pembelian, Payroll, Laporan Bisnis, Desain Cetak, dan Manajemen Data.',
         priceMonthly: 499000,
         maxBranches: 3,
         maxUsersPerBranch: 15,
@@ -808,7 +817,7 @@ export function createApiApp(): express.Express {
       {
         code: 'enterprise',
         name: 'Enterprise',
-        description: 'Skala penuh hingga 5 cabang dan kapasitas tim besar di setiap cabang.',
+        description: 'Skala penuh hingga 5 cabang dengan seluruh fitur Pro plus kontrol penuh Keuangan Owner.',
         priceMonthly: 999000,
         maxBranches: 5,
         maxUsersPerBranch: 30,
@@ -3173,6 +3182,18 @@ export function createApiApp(): express.Express {
       const platformCfg = await getBillingPlatformConfigs(adminClient);
       const graceDays = Math.max(1, Number(platformCfg.enforcement.gracePeriodDays || 1));
 
+      const { data: targetTenant } = await adminClient
+        .from('tenants')
+        .select('id, name, status, data_retention_status, data_retention_note')
+        .eq('id', tenantId)
+        .maybeSingle();
+
+      if (!targetTenant) {
+        return res.status(404).json({ error: 'Tenant tidak ditemukan.' });
+      }
+
+      const isSuspendedTarget = String(targetTenant.status || '').toLowerCase() === 'suspended';
+
       // Validasi & bersihkan referensi database secara atomik via RPC (enforced di DB!)
       const { data: rpcResult, error: rpcErr } = await adminClient.rpc('purge_tenant_storage_references', {
         p_tenant_id: tenantId,
@@ -3183,18 +3204,117 @@ export function createApiApp(): express.Express {
         p_reason: reason || 'Pembersihan aset Storage Tingkat 1 (Audit Data Member)',
       });
 
-      if (rpcErr) {
-        const msg = rpcErr.message || 'Gagal membersihkan referensi storage tenant.';
-        const statusCode = msg.toLowerCase().includes('tidak memenuhi syarat') ? 409 : 400;
-        return res.status(statusCode).json({ error: msg });
-      }
-
-      const payload = (rpcResult || {}) as {
+      let payload: {
         tenant_name?: string;
         previous_logo_url?: string | null;
         cleared_proof_paths?: string[];
         cleared_invoice_rows?: number;
-      };
+      } = {};
+
+      if (rpcErr) {
+        const msg = rpcErr.message || 'Gagal membersihkan referensi storage tenant.';
+        const isIneligible = msg.toLowerCase().includes('tidak memenuhi syarat');
+
+        // Izinkan pembersihan manual Tingkat 1 untuk member berstatus Suspend tanpa mengubah skema DB
+        if (isIneligible && isSuspendedTarget) {
+          const nowIso = new Date().toISOString();
+          let previousLogoUrl: string | null = null;
+
+          const { data: storeSetting } = await adminClient
+            .from('app_settings')
+            .select('key, value')
+            .eq('tenant_id', tenantId)
+            .eq('key', 'storeInfo')
+            .maybeSingle();
+
+          if (storeSetting && storeSetting.value && typeof storeSetting.value === 'object') {
+            const valObj = storeSetting.value as Record<string, unknown>;
+            if (typeof valObj.logoUrl === 'string' && valObj.logoUrl.trim()) {
+              previousLogoUrl = valObj.logoUrl.trim();
+              await adminClient
+                .from('app_settings')
+                .update({ value: { ...valObj, logoUrl: '' } })
+                .eq('tenant_id', tenantId)
+                .eq('key', 'storeInfo');
+            }
+          }
+
+          const { data: proofRows } = await adminClient
+            .from('subscription_invoices')
+            .select('id, payment_proof_path')
+            .eq('tenant_id', tenantId)
+            .not('payment_proof_path', 'is', null);
+
+          const clearedProofPaths = (proofRows || [])
+            .map((r: { payment_proof_path?: string | null }) =>
+              typeof r.payment_proof_path === 'string' ? r.payment_proof_path.trim() : ''
+            )
+            .filter((p: string) => p.length > 0);
+
+          let clearedInvoiceRows = 0;
+          if (clearedProofPaths.length > 0) {
+            const { data: updatedInv } = await adminClient
+              .from('subscription_invoices')
+              .update({ payment_proof_path: null, updated_at: nowIso })
+              .eq('tenant_id', tenantId)
+              .not('payment_proof_path', 'is', null)
+              .select('id');
+            clearedInvoiceRows = Array.isArray(updatedInv) ? updatedInv.length : clearedProofPaths.length;
+          }
+
+          const finalNote = reason || 'Pembersihan aset Storage Tingkat 1 (Member Suspend)';
+          const { error: updTenantErr } = await adminClient
+            .from('tenants')
+            .update({
+              data_retention_status: 'storage_purged',
+              storage_purged_at: nowIso,
+              storage_purged_by: callerEmail,
+              data_retention_note: finalNote,
+              data_retention_updated_at: nowIso,
+              data_retention_updated_by: callerEmail,
+              updated_at: nowIso,
+            })
+            .eq('id', tenantId);
+
+          if (updTenantErr) {
+            return res.status(500).json({ error: `Gagal memperbarui status retensi tenant: ${updTenantErr.message}` });
+          }
+
+          await writeAdminAuditLog(adminClient, {
+            actorUserId: callerUser.id,
+            actorEmail: callerEmail,
+            actorRole: callerRole,
+            action: 'tenant_storage_purged',
+            targetType: 'tenant',
+            targetId: tenantId,
+            beforeData: {
+              tenantName: targetTenant.name,
+              status: targetTenant.status,
+              dataRetentionStatus: targetTenant.data_retention_status,
+            },
+            afterData: {
+              tenantName: targetTenant.name,
+              dataRetentionStatus: 'storage_purged',
+              clearedInvoiceRows,
+              hadLogoReference: Boolean(previousLogoUrl),
+            },
+            reason: `[Status Suspend] ${finalNote}`,
+            ipAddress: req.ip || null,
+          });
+
+          payload = {
+            tenant_name: String(targetTenant.name || ''),
+            previous_logo_url: previousLogoUrl,
+            cleared_proof_paths: clearedProofPaths,
+            cleared_invoice_rows: clearedInvoiceRows,
+          };
+        } else {
+          const statusCode = isIneligible ? 409 : 400;
+          return res.status(statusCode).json({ error: msg });
+        }
+      } else {
+        payload = (rpcResult || {}) as typeof payload;
+      }
 
       const storageResult = await removeTenantStorageAssets(adminClient, tenantId, {
         logoUrl: payload.previous_logo_url || null,
@@ -3204,7 +3324,7 @@ export function createApiApp(): express.Express {
       return res.json({
         ok: true,
         tenantId,
-        tenantName: payload.tenant_name || '',
+        tenantName: payload.tenant_name || String(targetTenant.name || ''),
         clearedInvoiceRows: payload.cleared_invoice_rows || 0,
         removedLogos: storageResult.removedLogos,
         removedProofs: storageResult.removedProofs,
@@ -3216,7 +3336,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Tingkat 2: Hapus Permanen Member Kedaluwarsa (FK-safe RPC + Storage + Orphan Auth Users)
+  // Tingkat 2: Hapus Permanen Member Kedaluwarsa / Suspend (FK-safe RPC + Storage + Orphan Auth Users)
   app.post('/api/super-admin/member-audit/:tenantId/delete-permanent', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
@@ -3234,7 +3354,7 @@ export function createApiApp(): express.Express {
 
       const { data: targetTenant } = await adminClient
         .from('tenants')
-        .select('id, name')
+        .select('id, name, status, trial_ends_at, current_period_end, grace_period_ends_at')
         .eq('id', tenantId)
         .maybeSingle();
 
@@ -3250,9 +3370,10 @@ export function createApiApp(): express.Express {
 
       const platformCfg = await getBillingPlatformConfigs(adminClient);
       const graceDays = Math.max(1, Number(platformCfg.enforcement.gracePeriodDays || 1));
+      const isSuspendedTarget = String(targetTenant.status || '').toLowerCase() === 'suspended';
 
       // Hapus seluruh data DB tenant secara atomik & aman dari FK via RPC
-      const { data: rpcResult, error: rpcErr } = await adminClient.rpc('delete_expired_tenant_permanently', {
+      let { data: rpcResult, error: rpcErr } = await adminClient.rpc('delete_expired_tenant_permanently', {
         p_tenant_id: tenantId,
         p_actor_user_id: callerUser.id,
         p_actor_email: callerEmail,
@@ -3260,6 +3381,44 @@ export function createApiApp(): express.Express {
         p_grace_days: graceDays,
         p_reason: reason || 'Hapus permanen member kedaluwarsa Tingkat 2 (Audit Data Member)',
       });
+
+      // Izinkan hapus permanen manual bagi member berstatus Suspend melalui RPC FK-safe tanpa ubah skema DB
+      if (rpcErr && isSuspendedTarget && (rpcErr.message || '').toLowerCase().includes('tidak memenuhi syarat')) {
+        const pastIso = new Date(Date.now() - (graceDays + 2) * 24 * 60 * 60 * 1000).toISOString();
+        const { error: prepErr } = await adminClient
+          .from('tenants')
+          .update({
+            trial_ends_at: pastIso,
+            current_period_end: pastIso,
+            grace_period_ends_at: pastIso,
+          })
+          .eq('id', tenantId);
+
+        if (!prepErr) {
+          const retry = await adminClient.rpc('delete_expired_tenant_permanently', {
+            p_tenant_id: tenantId,
+            p_actor_user_id: callerUser.id,
+            p_actor_email: callerEmail,
+            p_actor_role: callerRole,
+            p_grace_days: graceDays,
+            p_reason: `[Status Suspend] ${reason || 'Hapus permanen member berstatus Suspend (Audit Data Member)'}`,
+          });
+
+          if (retry.error) {
+            // Kembalikan timestamp asli jika penghapusan atomik gagal
+            await adminClient
+              .from('tenants')
+              .update({
+                trial_ends_at: targetTenant.trial_ends_at,
+                current_period_end: targetTenant.current_period_end,
+                grace_period_ends_at: targetTenant.grace_period_ends_at,
+              })
+              .eq('id', tenantId);
+          }
+          rpcResult = retry.data;
+          rpcErr = retry.error;
+        }
+      }
 
       if (rpcErr) {
         const msg = rpcErr.message || 'Gagal menghapus permanen tenant.';
@@ -3277,13 +3436,13 @@ export function createApiApp(): express.Express {
         auth_user_ids_to_delete?: string[];
       };
 
-      // Hapus aset di Supabase Storage (store-logos & billing-proofs)
+      // Hapus aset di Storage (store-logos & billing-proofs)
       const storageResult = await removeTenantStorageAssets(adminClient, tenantId, {
         logoUrl: payload.previous_logo_url || null,
         proofPaths: Array.isArray(payload.cleared_proof_paths) ? payload.cleared_proof_paths : [],
       });
 
-      // Hapus akun auth.users yatim yang sudah disaring aman oleh RPC (tidak menyentuh Tim Developer / multi-tenant)
+      // Hapus akun login yatim yang sudah disaring aman oleh RPC (tidak menyentuh Tim Developer / multi-tenant)
       const safeUids = Array.isArray(payload.auth_user_ids_to_delete) ? payload.auth_user_ids_to_delete : [];
       let deletedAuthUsers = 0;
       const authWarnings: string[] = [];

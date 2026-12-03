@@ -4,6 +4,7 @@ import {
   type DeveloperPermissions,
   type DeveloperRole,
   type PlatformBranding,
+  type TenantInfo,
 } from '../types';
 import SuperAdminDashboard from './SuperAdminDashboard';
 import { EyeIcon, EyeSlashIcon, ShieldCheckIcon, ExclamationTriangleIcon } from './Icons';
@@ -11,11 +12,15 @@ import { EyeIcon, EyeSlashIcon, ShieldCheckIcon, ExclamationTriangleIcon } from 
 interface DeveloperPortalProps {
   platformBranding: PlatformBranding;
   onPlatformBrandingUpdated: (branding: PlatformBranding) => void;
+  currentTenantId?: string | null;
+  onCurrentTenantUpdated?: (tenant: TenantInfo) => void;
 }
 
 const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   platformBranding,
   onPlatformBrandingUpdated,
+  currentTenantId,
+  onCurrentTenantUpdated,
 }) => {
   const [isChecking, setIsChecking] = useState(true);
   const [sessionEmail, setSessionEmail] = useState<string | null>(null);
@@ -312,8 +317,10 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   return (
     <SuperAdminDashboard
       getAccessToken={getAccessToken}
+      currentTenantId={currentTenantId}
       platformBranding={platformBranding}
       onPlatformBrandingUpdated={onPlatformBrandingUpdated}
+      onCurrentTenantUpdated={onCurrentTenantUpdated}
       developerRole={developerRole}
       developerFullName={developerFullName}
       developerPermissions={developerPermissions}

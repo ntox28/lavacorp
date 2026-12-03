@@ -1046,6 +1046,8 @@ export interface ReportsProps {
   onAddLegacyReceivable: (data: Omit<LegacyReceivable, 'id'>) => void;
   onUpdateLegacyReceivable: (data: LegacyReceivable) => void;
   onDeleteLegacyReceivable: (id: number) => void;
+  isDemoMode?: boolean;
+  plan?: string | null;
 }
 
 // --- Print Layout Template Generator Types ---

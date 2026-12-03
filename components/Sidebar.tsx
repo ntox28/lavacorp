@@ -2,6 +2,12 @@ import React from 'react';
 import { MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
 import { type MenuKey, type Profile, type MenuPermissions, type StoreInfo } from '../types';
 import { resolveStoreBranding } from './storeBrandingUtils';
+import { LockClosedIcon } from './Icons';
+import {
+  getLockedBadgeLabel,
+  getLockedTooltip,
+  isMenuAllowed,
+} from '../src/utils/planAccess';
 
 interface SidebarProps {
   activeMenu: MenuKey;
@@ -12,6 +18,8 @@ interface SidebarProps {
   menuPermissions: MenuPermissions;
   storeInfo?: StoreInfo | null;
   resolvedLogoUrl?: string;
+  isDemoMode?: boolean;
+  plan?: string | null;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -31,6 +39,8 @@ const Sidebar: React.FC<SidebarProps> = ({
   menuPermissions,
   storeInfo,
   resolvedLogoUrl,
+  isDemoMode = false,
+  plan,
 }) => {
   const baseTransition = 'transition-all duration-300 ease-in-out';
 
@@ -38,10 +48,14 @@ const Sidebar: React.FC<SidebarProps> = ({
     return null; // Don't render sidebar if no user
   }
 
+  const accessCtx = { isDemoMode, plan };
   const currentUserLevel = currentUser.level;
   const accessibleMenuKeys = menuPermissions[currentUserLevel] || [];
-  const accessibleMenuItems = MENU_ITEMS.filter(item => accessibleMenuKeys.includes(item.key));
-  const canSeeSettings = accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
+  // Pada mode demo, tampilkan seluruh menu; pada akun reguler tampilkan menu sesuai role dan kunci menu di luar paket
+  const accessibleMenuItems = isDemoMode
+    ? MENU_ITEMS
+    : MENU_ITEMS.filter(item => accessibleMenuKeys.includes(item.key));
+  const canSeeSettings = isDemoMode ? true : accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
 
   const resolvedBranding = resolveStoreBranding(storeInfo);
   const brandTitle = resolvedBranding.displayShortTitle;
@@ -51,29 +65,58 @@ const Sidebar: React.FC<SidebarProps> = ({
   const userInitials = getInitials(currentUser.name || 'User', 'US');
 
   // Reusable Link Component
-  const SidebarLink: React.FC<{ item: typeof MENU_ITEMS[0] }> = ({ item }) => (
-    <a
-      href="#"
-      onClick={(e) => {
-        e.preventDefault();
-        onMenuClick(item.key);
-      }}
-      className={`flex items-center py-2.5 px-4 rounded-lg group ${baseTransition} ${
-        activeMenu === item.key
-          ? 'bg-pink-600 text-white shadow-md'
-          : 'hover:bg-pink-50 hover:text-pink-600'
-      } ${!isOpen && 'justify-center'}`}
-    >
-      <div className="w-6 h-6">{item.icon}</div>
-      <span
-        className={`ml-4 font-medium ${baseTransition} ${
-          !isOpen && 'opacity-0 hidden'
-        }`}
+  const SidebarLink: React.FC<{ item: typeof MENU_ITEMS[0] }> = ({ item }) => {
+    const isLocked = !isMenuAllowed(item.key, accessCtx);
+    const badgeLabel = isLocked ? getLockedBadgeLabel(item.key, accessCtx) : '';
+    const lockTooltip = isLocked ? getLockedTooltip(item.key, accessCtx) : undefined;
+
+    if (isLocked) {
+      return (
+        <div
+          aria-disabled="true"
+          title={lockTooltip}
+          className={`flex items-center py-2.5 px-4 rounded-lg text-gray-400 bg-gray-50/70 opacity-75 cursor-not-allowed select-none ${baseTransition} ${
+            !isOpen && 'justify-center'
+          }`}
+        >
+          <div className="w-6 h-6 flex-shrink-0 opacity-70">{item.icon}</div>
+          {isOpen && (
+            <div className="ml-4 flex-1 min-w-0 flex items-center justify-between gap-2">
+              <span className="font-medium truncate text-sm">{item.label}</span>
+              <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-gray-500 bg-gray-200/80 px-1.5 py-0.5 rounded flex-shrink-0 whitespace-nowrap">
+                <LockClosedIcon className="h-3 w-3" />
+                <span>{badgeLabel}</span>
+              </span>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <a
+        href="#"
+        onClick={(e) => {
+          e.preventDefault();
+          onMenuClick(item.key);
+        }}
+        className={`flex items-center py-2.5 px-4 rounded-lg group ${baseTransition} ${
+          activeMenu === item.key
+            ? 'bg-pink-600 text-white shadow-md'
+            : 'hover:bg-pink-50 hover:text-pink-600'
+        } ${!isOpen && 'justify-center'}`}
       >
-        {item.label}
-      </span>
-    </a>
-  );
+        <div className="w-6 h-6">{item.icon}</div>
+        <span
+          className={`ml-4 font-medium ${baseTransition} ${
+            !isOpen && 'opacity-0 hidden'
+          }`}
+        >
+          {item.label}
+        </span>
+      </a>
+    );
+  };
 
   return (
     <aside

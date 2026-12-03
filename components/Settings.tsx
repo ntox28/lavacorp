@@ -11,11 +11,12 @@ import {
     type PlatformBranding,
     type BranchItem,
 } from '../types';
-import { PencilIcon, TrashIcon, PlusCircleIcon, EyeIcon, EyeSlashIcon, SwatchIcon, PhotoIcon, KeyIcon, ShieldCheckIcon, SparklesIcon, UsersIcon } from './Icons';
+import { PencilIcon, TrashIcon, PlusCircleIcon, EyeIcon, EyeSlashIcon, SwatchIcon, PhotoIcon, KeyIcon, ShieldCheckIcon, SparklesIcon, UsersIcon, LockClosedIcon } from './Icons';
 import BranchesManager from './BranchesManager';
 import TenantBillingPanel from './TenantBillingPanel';
 import BackupImportPanel from './BackupImportPanel';
 import { ALL_MENU_ITEMS } from '../constants';
+import { isTabAllowed, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 import {
     THEME_PRESETS,
     DEFAULT_THEME_SETTINGS,
@@ -800,6 +801,7 @@ interface SettingsProps {
     onUploadStoreLogo: (file: File) => Promise<{ ok: boolean; logoUrl?: string; previewUrl?: string; error?: string }>;
     onUpdateThemeSettings: (newTheme: ThemeSettings) => Promise<void> | void;
     onUpdatePaymentMethods: (newMethods: PaymentMethod[]) => void;
+    isDemoMode?: boolean;
 }
 
 const TABS_ADMIN = [
@@ -845,18 +847,34 @@ const Settings: React.FC<SettingsProps> = ({
     onUploadStoreLogo,
     onUpdateThemeSettings,
     onUpdatePaymentMethods,
+    isDemoMode = false,
 }) => {
     const isSuspended = (tenantInfo?.status || '').toLowerCase() === 'suspended';
-    const accessibleTabs =
-        currentUserLevel !== 'Admin'
-            ? TABS_USER
-            : isSuspended
-            ? TABS_ADMIN.filter((t) => t.key === 'subscription')
-            : TABS_ADMIN;
+    const accessCtx = useMemo(
+        () => ({ isDemoMode, plan: tenantInfo?.plan, isSuspended }),
+        [isDemoMode, tenantInfo?.plan, isSuspended]
+    );
+    const rawTabs = useMemo(
+        () =>
+            currentUserLevel !== 'Admin'
+                ? TABS_USER
+                : isSuspended
+                ? TABS_ADMIN.filter((t) => t.key === 'subscription')
+                : TABS_ADMIN,
+        [currentUserLevel, isSuspended]
+    );
+    const accessibleTabs = useMemo(
+        () => rawTabs.filter((t) => isTabAllowed(`settings/${t.key}`, accessCtx)),
+        [rawTabs, accessCtx]
+    );
+    const visibleTabs = useMemo(
+        () => (isDemoMode ? TABS_ADMIN : rawTabs),
+        [isDemoMode, rawTabs]
+    );
     const [activeTab, setActiveTab] = useState(
         initialTab && accessibleTabs.some((t) => t.key === initialTab)
             ? initialTab
-            : accessibleTabs[0].key
+            : accessibleTabs[0]?.key || ''
     );
     const [modalState, setModalState] = useState<{ isOpen: boolean; user?: Profile | null }>({ isOpen: false });
     const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -919,6 +937,7 @@ const Settings: React.FC<SettingsProps> = ({
     }, [themeSettings]);
 
     useEffect(() => {
+        if (isDemoMode || !isTabAllowed('settings/userManagement', accessCtx)) return;
         if (currentUserLevel === 'Admin' && activeTab === 'userManagement') {
             fetch('/api/health')
                 .then(res => res.json())
@@ -928,7 +947,7 @@ const Settings: React.FC<SettingsProps> = ({
                 })
                 .catch(() => setTeamAdminReady(null));
         }
-    }, [currentUserLevel, activeTab]);
+    }, [currentUserLevel, activeTab, isDemoMode, accessCtx]);
 
     const handleStoreInfoChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
         const { name, value } = e.target;
@@ -1055,20 +1074,42 @@ const Settings: React.FC<SettingsProps> = ({
     }, [initialTab, accessibleTabs]);
 
     useEffect(() => {
-        if (!accessibleTabs.some(t => t.key === activeTab)) {
+        if (accessibleTabs.length > 0 && !accessibleTabs.some(t => t.key === activeTab)) {
             setActiveTab(accessibleTabs[0].key);
+        } else if (accessibleTabs.length === 0 && activeTab !== '') {
+            setActiveTab('');
         }
     }, [accessibleTabs, activeTab]);
 
-    const TabButton: React.FC<{ label: string; tabKey: string }> = ({ label, tabKey }) => (
-        <button
-            onClick={() => setActiveTab(tabKey)}
-            className={`${activeTab === tabKey ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'} whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors`}
-            aria-current={activeTab === tabKey ? 'page' : undefined}
-        >
-            {label}
-        </button>
-    );
+    const TabButton: React.FC<{ label: string; tabKey: string }> = ({ label, tabKey }) => {
+        const fullKey = `settings/${tabKey}`;
+        const isLocked = !isTabAllowed(fullKey, accessCtx);
+        const badgeLabel = isLocked ? getLockedBadgeLabel(fullKey, accessCtx) : '';
+        return (
+            <button
+                type="button"
+                disabled={isLocked}
+                title={isLocked ? getLockedTooltip(fullKey, accessCtx) : undefined}
+                onClick={() => !isLocked && setActiveTab(tabKey)}
+                className={`${
+                    isLocked
+                        ? 'border-transparent text-gray-400 opacity-75 cursor-not-allowed'
+                        : activeTab === tabKey
+                            ? 'border-pink-500 text-pink-600'
+                            : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors inline-flex items-center gap-1.5`}
+                aria-current={!isLocked && activeTab === tabKey ? 'page' : undefined}
+            >
+                <span>{label}</span>
+                {isLocked && (
+                    <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded">
+                        <LockClosedIcon className="h-3 w-3" />
+                        <span>{badgeLabel}</span>
+                    </span>
+                )}
+            </button>
+        );
+    };
 
     const handleSaveUser = (data: Profile) => {
         onUpdateUser(data);
@@ -1138,12 +1179,19 @@ const Settings: React.FC<SettingsProps> = ({
 
                 <div className="border-b border-gray-200 mt-4 overflow-x-auto">
                     <nav className="-mb-px flex space-x-6" aria-label="Tabs">
-                        {accessibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
+                        {visibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
                     </nav>
                 </div>
 
                 <div className="mt-6">
-                    {activeTab === 'storeInfo' && (
+                    {accessibleTabs.length === 0 && (
+                        <div className="p-8 rounded-xl border border-gray-200 bg-gray-50 text-center text-gray-500 space-y-2">
+                            <LockClosedIcon className="h-8 w-8 mx-auto text-gray-400" />
+                            <p className="font-semibold text-gray-700">Tab Pengaturan Terkunci di Paket Saat Ini</p>
+                            <p className="text-sm">Hubungi Admin atau upgrade paket langganan untuk mengakses pengaturan ini.</p>
+                        </div>
+                    )}
+                    {activeTab === 'storeInfo' && isTabAllowed('settings/storeInfo', accessCtx) && (
                         <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                             {/* Left Column: Identitas & Logo Toko */}
                             <div className="space-y-4">
@@ -1516,11 +1564,11 @@ const Settings: React.FC<SettingsProps> = ({
                         </div>
                     )}
 
-                    {activeTab === 'paymentMethods' && (
+                    {activeTab === 'paymentMethods' && isTabAllowed('settings/paymentMethods', accessCtx) && (
                         <PaymentMethodsManager methods={paymentMethods} onSave={onUpdatePaymentMethods} />
                     )}
 
-                    {activeTab === 'userManagement' && (
+                    {activeTab === 'userManagement' && isTabAllowed('settings/userManagement', accessCtx) && (
                         <div>
                             {currentUserLevel === 'Admin' ? (
                                 <>
@@ -1666,16 +1714,17 @@ const Settings: React.FC<SettingsProps> = ({
                         </div>
                     )}
 
-                    {activeTab === 'branches' && currentUserLevel === 'Admin' && (
+                    {activeTab === 'branches' && currentUserLevel === 'Admin' && isTabAllowed('settings/branches', accessCtx) && (
                         <BranchesManager
                             branches={branches}
                             tenantInfo={tenantInfo}
                             getAccessToken={getAccessToken}
                             onBranchesChanged={onBranchesChanged}
+                            isDemoMode={isDemoMode}
                         />
                     )}
 
-                    {activeTab === 'subscription' && currentUserLevel === 'Admin' && (
+                    {activeTab === 'subscription' && currentUserLevel === 'Admin' && isTabAllowed('settings/subscription', accessCtx) && (
                         <TenantBillingPanel
                             tenantInfo={tenantInfo}
                             platformBranding={platformBranding}
@@ -1686,17 +1735,18 @@ const Settings: React.FC<SettingsProps> = ({
                             getAccessToken={getAccessToken}
                             onRefreshTenant={onRefreshTenant}
                             onOpenSuspendedExport={onOpenSuspendedExport}
+                            isDemoMode={isDemoMode}
                         />
                     )}
 
-                    {activeTab === 'notifications' && (
+                    {activeTab === 'notifications' && isTabAllowed('settings/notifications', accessCtx) && (
                         <NotificationSettingsManager
                             settings={notificationSettings}
                             onSave={onUpdateNotificationSettings}
                         />
                     )}
 
-                    {activeTab === 'backupImport' && currentUserLevel === 'Admin' && (
+                    {activeTab === 'backupImport' && currentUserLevel === 'Admin' && isTabAllowed('settings/backupImport', accessCtx) && (
                         <BackupImportPanel
                             tenantInfo={tenantInfo}
                             storeName={localStoreInfo.name}
@@ -1704,6 +1754,7 @@ const Settings: React.FC<SettingsProps> = ({
                             onImportCompleted={async () => {
                                 if (onImportCompleted) await onImportCompleted();
                             }}
+                            isDemoMode={isDemoMode}
                         />
                     )}
                 </div>

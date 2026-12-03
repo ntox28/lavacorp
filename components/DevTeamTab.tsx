@@ -547,7 +547,7 @@ const DevTeamTab: React.FC<DevTeamTabProps> = ({
                   maxLength={128}
                   value={addForm.password}
                   onChange={(e) => setAddForm((p) => ({ ...p, password: e.target.value }))}
-                  placeholder="Isi min 6 karakter jika email belum punya akun Supabase Auth"
+                  placeholder="Isi min 6 karakter jika email belum memiliki akun login"
                   className="w-full px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg"
                 />
                 <p className="text-[11px] text-gray-500 mt-1">

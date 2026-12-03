@@ -55,20 +55,24 @@ const STATUS_TEXT: Record<string, { label: string; tone: string }> = {
   suspended: { label: 'Ditangguhkan', tone: 'text-red-700' },
 };
 
+const isSuspendedStatus = (status?: string | null): boolean =>
+  String(status || '').trim().toLowerCase() === 'suspended';
+
+const isItemAuditable = (item: MemberAuditItem): boolean =>
+  Boolean(item.eligible || isSuspendedStatus(item.status));
+
+const hasFutureExpiry = (iso?: string | null): boolean => {
+  if (!iso) return false;
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) && ms > Date.now();
+};
+
 const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
   getAccessToken,
   onAuditChanged,
 }) => {
   const [items, setItems] = useState<MemberAuditItem[]>([]);
   const [gracePeriodDays, setGracePeriodDays] = useState(1);
-  const [summary, setSummary] = useState<MemberAuditSummary>({
-    totalTenants: 0,
-    eligibleCount: 0,
-    archivedCount: 0,
-    storagePurgedCount: 0,
-    protectedCount: 0,
-    eligibleStorageBytes: 0,
-  });
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -76,18 +80,22 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
   const [successMsg, setSuccessMsg] = useState('');
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'eligible' | 'archived' | 'storage_purged' | 'protected'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'eligible' | 'suspended' | 'archived' | 'storage_purged' | 'protected'>('all');
 
   // Modals
+  const [auditPanelTarget, setAuditPanelTarget] = useState<MemberAuditItem | null>(null);
+
   const [archiveTarget, setArchiveTarget] = useState<{ item: MemberAuditItem; nextStatus: 'keep_archived' | 'none' } | null>(null);
   const [archiveNote, setArchiveNote] = useState('');
 
   const [purgeTarget, setPurgeTarget] = useState<MemberAuditItem | null>(null);
   const [purgeReason, setPurgeReason] = useState('');
+  const [purgeAcknowledged, setPurgeAcknowledged] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<MemberAuditItem | null>(null);
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
   const [deleteReason, setDeleteReason] = useState('');
+  const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
 
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -108,11 +116,30 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
           throw new Error(json?.error || `Gagal memuat audit data member (HTTP ${res.status}).`);
         }
 
-        setItems(Array.isArray(json.items) ? json.items : []);
+        const rawItems: MemberAuditItem[] = Array.isArray(json.items) ? json.items : [];
+        const normalized = rawItems.map((item) => {
+          const suspended = isSuspendedStatus(item.status);
+          if (!suspended || item.eligible) return item;
+          const remaining = hasFutureExpiry(item.expiredAt || item.currentPeriodEnd || item.trialEndsAt);
+          return {
+            ...item,
+            eligible: true,
+            eligibilityCode: 'suspended',
+            eligibilityReason: remaining
+              ? 'Member berstatus Suspend (masih memiliki sisa masa berlaku) — dapat diaudit atau dibersihkan secara manual oleh Developer.'
+              : 'Member berstatus Suspend — memenuhi syarat audit dan pembersihan manual oleh Developer.',
+          };
+        });
+
+        normalized.sort((a, b) => {
+          const aAudit = isItemAuditable(a);
+          const bAudit = isItemAuditable(b);
+          if (aAudit !== bAudit) return aAudit ? -1 : 1;
+          return b.daysPastGrace - a.daysPastGrace;
+        });
+
+        setItems(normalized);
         setGracePeriodDays(Number(json.gracePeriodDays || 1));
-        if (json.summary) {
-          setSummary(json.summary);
-        }
       } catch (err: unknown) {
         setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat audit data member.');
       } finally {
@@ -127,13 +154,32 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
     void loadAuditData(false);
   }, [loadAuditData]);
 
+  const summary: MemberAuditSummary = useMemo(() => {
+    const auditableItems = items.filter((item) => isItemAuditable(item));
+    return {
+      totalTenants: items.length,
+      eligibleCount: auditableItems.length,
+      archivedCount: items.filter((item) => item.dataRetentionStatus === 'keep_archived').length,
+      storagePurgedCount: items.filter((item) => item.dataRetentionStatus === 'storage_purged').length,
+      protectedCount: items.length - auditableItems.length,
+      eligibleStorageBytes: auditableItems.reduce((sum, item) => sum + (item.storageBytes || 0), 0),
+    };
+  }, [items]);
+
+  const suspendedCount = useMemo(
+    () => items.filter((item) => isSuspendedStatus(item.status)).length,
+    [items]
+  );
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
-      if (filterMode === 'eligible' && !item.eligible) return false;
+      const auditable = isItemAuditable(item);
+      if (filterMode === 'eligible' && !auditable) return false;
+      if (filterMode === 'suspended' && !isSuspendedStatus(item.status)) return false;
       if (filterMode === 'archived' && item.dataRetentionStatus !== 'keep_archived') return false;
       if (filterMode === 'storage_purged' && item.dataRetentionStatus !== 'storage_purged') return false;
-      if (filterMode === 'protected' && item.eligible) return false;
+      if (filterMode === 'protected' && auditable) return false;
       if (!q) return true;
       return (
         item.tenantName.toLowerCase().includes(q) ||
@@ -143,6 +189,30 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
       );
     });
   }, [items, filterMode, searchQuery]);
+
+  const openPurgeModal = (item: MemberAuditItem) => {
+    setAuditPanelTarget(null);
+    setPurgeTarget(item);
+    setPurgeReason('');
+    setPurgeAcknowledged(false);
+  };
+
+  const openDeleteModal = (item: MemberAuditItem) => {
+    setAuditPanelTarget(null);
+    setDeleteTarget(item);
+    setDeleteConfirmName('');
+    setDeleteReason('');
+    setDeleteAcknowledged(false);
+  };
+
+  const openArchiveModal = (item: MemberAuditItem) => {
+    setAuditPanelTarget(null);
+    setArchiveTarget({
+      item,
+      nextStatus: item.dataRetentionStatus === 'keep_archived' ? 'none' : 'keep_archived',
+    });
+    setArchiveNote(item.dataRetentionNote || '');
+  };
 
   const handleConfirmArchive = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -219,6 +289,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
       );
       setPurgeTarget(null);
       setPurgeReason('');
+      setPurgeAcknowledged(false);
       await loadAuditData(true);
       onAuditChanged?.();
     } catch (err: unknown) {
@@ -238,6 +309,10 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
       setErrorMsg('Nama toko yang diketik belum persis sama.');
       return;
     }
+    if (!deleteAcknowledged) {
+      setErrorMsg('Centang konfirmasi pemahaman risiko terlebih dahulu.');
+      return;
+    }
 
     setIsSubmitting(true);
     try {
@@ -252,7 +327,11 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
         },
         body: JSON.stringify({
           confirmTenantName: deleteConfirmName.trim(),
-          reason: deleteReason.trim() || 'Hapus permanen member kedaluwarsa melewati masa tenggang',
+          reason:
+            deleteReason.trim() ||
+            (isSuspendedStatus(deleteTarget.status)
+              ? 'Hapus permanen member berstatus Suspend melalui Audit Data Member'
+              : 'Hapus permanen member kedaluwarsa melewati masa tenggang'),
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -264,11 +343,12 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
       setSuccessMsg(
         `Tingkat 2 selesai: "${deleteTarget.tenantName}" dihapus permanen (${json.deletedProfiles || 0} akun, ${
           json.deletedOrders || 0
-        } order, ${totalFiles} file Storage, ${json.deletedAuthUsers || 0} login Auth yatim) dan tercatat di Audit Log.`
+        } order, ${totalFiles} file Storage, ${json.deletedAuthUsers || 0} akun login terkait) dan tercatat di Audit Log.`
       );
       setDeleteTarget(null);
       setDeleteConfirmName('');
       setDeleteReason('');
+      setDeleteAcknowledged(false);
       await loadAuditData(true);
       onAuditChanged?.();
     } catch (err: unknown) {
@@ -319,7 +399,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
             <p className="text-xl font-bold text-gray-900 tabular-nums leading-tight mt-0.5">
               {summary.storagePurgedCount}
             </p>
-            <p className="text-[11px] text-gray-500 truncate">Record DB utuh</p>
+            <p className="text-[11px] text-gray-500 truncate">Data transaksi utuh</p>
           </div>
         </div>
 
@@ -373,6 +453,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
             >
               <option value="all">Semua Toko ({items.length})</option>
               <option value="eligible">Layak Dibersihkan ({summary.eligibleCount})</option>
+              <option value="suspended">Status Suspend ({suspendedCount})</option>
               <option value="archived">Arsip Tersimpan ({summary.archivedCount})</option>
               <option value="storage_purged">Storage Sudah Dibersihkan ({summary.storagePurgedCount})</option>
               <option value="protected">Dilindungi / Aktif ({summary.protectedCount})</option>
@@ -401,7 +482,9 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
             {/* Mobile & Tablet Card View (< lg) */}
             <div className="divide-y divide-gray-200 lg:hidden">
               {filteredItems.map((item) => {
-                const st = STATUS_TEXT[item.status] || { label: item.status, tone: 'text-gray-700' };
+                const suspended = isSuspendedStatus(item.status);
+                const auditable = isItemAuditable(item);
+                const st = STATUS_TEXT[String(item.status || '').toLowerCase()] || { label: item.status, tone: 'text-gray-700' };
                 const ret = RETENTION_META[item.dataRetentionStatus] || RETENTION_META.none;
                 return (
                   <div key={item.tenantId} className="p-4 space-y-3">
@@ -413,7 +496,13 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                           {item.ownerEmail ? ` · ${item.ownerEmail}` : ''}
                         </p>
                       </div>
-                      <span className={`text-xs font-bold shrink-0 ${st.tone}`}>
+                      <span
+                        className={`text-xs font-bold shrink-0 ${
+                          suspended
+                            ? 'px-2 py-0.5 rounded bg-red-50 border border-red-200 text-red-700'
+                            : st.tone
+                        }`}
+                      >
                         {item.plan.toUpperCase()} · {st.label}
                       </span>
                     </div>
@@ -423,7 +512,9 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                         <p className="text-gray-500">Berakhir / Grace</p>
                         <p className="font-semibold text-gray-900 mt-0.5">{formatDateId(item.expiredAt)}</p>
                         <p className="text-[11px] text-gray-500">
-                          {item.eligible
+                          {suspended
+                            ? 'Ditangguhkan · Siap Diaudit'
+                            : auditable
                             ? `Lewat grace +${item.daysPastGrace} hari`
                             : `Grace s/d ${formatDateId(item.graceEndsAt)}`}
                         </p>
@@ -440,52 +531,35 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                     </div>
 
                     <div className="text-xs space-y-1">
-                      <p className={item.eligible ? 'text-amber-700 font-semibold' : 'text-emerald-700 font-medium'}>
-                        {item.eligibilityReason}
-                      </p>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {suspended ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[11px] font-bold">
+                            Ditangguhkan · Siap Diaudit
+                          </span>
+                        ) : auditable ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
+                            Layak · Lewat grace +{item.daysPastGrace} hari
+                          </span>
+                        ) : (
+                          <span className="text-emerald-700 font-semibold">Dilindungi</span>
+                        )}
+                      </div>
+                      <p className="text-gray-600">{item.eligibilityReason}</p>
                       <p className={ret.tone}>
                         Retensi: {ret.label}
                         {item.dataRetentionNote ? ` — "${item.dataRetentionNote}"` : ''}
                       </p>
                     </div>
 
-                    {item.eligible ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                    {auditable ? (
+                      <div className="flex flex-col sm:flex-row gap-2 pt-1">
                         <button
                           type="button"
-                          onClick={() => {
-                            setArchiveTarget({
-                              item,
-                              nextStatus: item.dataRetentionStatus === 'keep_archived' ? 'none' : 'keep_archived',
-                            });
-                            setArchiveNote(item.dataRetentionNote || '');
-                          }}
-                          className="min-h-[42px] px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100"
+                          onClick={() => setAuditPanelTarget(item)}
+                          className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2"
                         >
-                          {item.dataRetentionStatus === 'keep_archived'
-                            ? 'Batal Arsip'
-                            : 'Biarkan Data Tersimpan'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPurgeTarget(item);
-                            setPurgeReason('');
-                          }}
-                          className="min-h-[42px] px-3 py-2 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 text-xs font-semibold hover:bg-amber-100"
-                        >
-                          Tingkat 1: Hapus Storage
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDeleteTarget(item);
-                            setDeleteConfirmName('');
-                            setDeleteReason('');
-                          }}
-                          className="min-h-[42px] px-3 py-2 rounded-lg border border-red-300 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100"
-                        >
-                          Tingkat 2: Hapus Permanen
+                          <ShieldCheckIcon className="h-4 w-4" />
+                          Audit Data (Tingkat 1 &amp; 2)
                         </button>
                       </div>
                     ) : (
@@ -512,7 +586,9 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                 </thead>
                 <tbody className="divide-y divide-gray-100 bg-white">
                   {filteredItems.map((item) => {
-                    const st = STATUS_TEXT[item.status] || { label: item.status, tone: 'text-gray-700' };
+                    const suspended = isSuspendedStatus(item.status);
+                    const auditable = isItemAuditable(item);
+                    const st = STATUS_TEXT[String(item.status || '').toLowerCase()] || { label: item.status, tone: 'text-gray-700' };
                     const ret = RETENTION_META[item.dataRetentionStatus] || RETENTION_META.none;
                     return (
                       <tr key={item.tenantId} className="hover:bg-gray-50">
@@ -522,17 +598,31 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                             {item.ownerName || 'Owner'}
                             {item.ownerEmail ? ` · ${item.ownerEmail}` : ''}
                           </p>
-                          <p className={`mt-1 font-semibold ${st.tone}`}>
-                            {item.plan.toUpperCase()} · {st.label}
-                          </p>
+                          <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                            <span className={`font-semibold ${st.tone}`}>{item.plan.toUpperCase()}</span>
+                            <span className="text-gray-300">·</span>
+                            {suspended ? (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[11px] font-bold text-red-700">
+                                {st.label}
+                              </span>
+                            ) : (
+                              <span className={`font-semibold ${st.tone}`}>{st.label}</span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-4 py-3 align-top max-w-xs">
-                          <p className={item.eligible ? 'font-bold text-amber-700' : 'font-semibold text-emerald-700'}>
-                            {item.eligible
-                              ? `Layak · Lewat grace +${item.daysPastGrace} hari`
-                              : 'Dilindungi'}
-                          </p>
-                          <p className="text-gray-600 mt-0.5">{item.eligibilityReason}</p>
+                          {suspended ? (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-[11px] font-bold text-amber-800">
+                              Ditangguhkan · Siap Diaudit
+                            </span>
+                          ) : auditable ? (
+                            <p className="font-bold text-amber-700">
+                              Layak · Lewat grace +{item.daysPastGrace} hari
+                            </p>
+                          ) : (
+                            <p className="font-semibold text-emerald-700">Dilindungi</p>
+                          )}
+                          <p className="text-gray-600 mt-1">{item.eligibilityReason}</p>
                           <p className="text-[11px] text-gray-400 mt-1 tabular-nums">
                             Berakhir: {formatDateId(item.expiredAt)} · Grace s/d: {formatDateId(item.graceEndsAt)}
                           </p>
@@ -564,47 +654,19 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                           )}
                         </td>
                         <td className="px-4 py-3 align-top text-right">
-                          {item.eligible ? (
+                          {auditable ? (
                             <div className="inline-flex flex-col items-end gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setArchiveTarget({
-                                    item,
-                                    nextStatus: item.dataRetentionStatus === 'keep_archived' ? 'none' : 'keep_archived',
-                                  });
-                                  setArchiveNote(item.dataRetentionNote || '');
-                                }}
-                                className="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 font-semibold hover:bg-indigo-100 whitespace-nowrap"
+                                onClick={() => setAuditPanelTarget(item)}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 transition-colors whitespace-nowrap"
                               >
-                                {item.dataRetentionStatus === 'keep_archived'
-                                  ? 'Batal Arsip'
-                                  : 'Biarkan Data Tersimpan'}
+                                <ShieldCheckIcon className="h-4 w-4" />
+                                Audit Data
                               </button>
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setPurgeTarget(item);
-                                    setPurgeReason('');
-                                  }}
-                                  className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-800 font-semibold hover:bg-amber-100 whitespace-nowrap"
-                                >
-                                  Hapus Storage Saja
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setDeleteTarget(item);
-                                    setDeleteConfirmName('');
-                                    setDeleteReason('');
-                                  }}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-red-300 bg-red-50 text-red-700 font-semibold hover:bg-red-100 whitespace-nowrap"
-                                >
-                                  <TrashIcon className="h-3.5 w-3.5" />
-                                  Hapus Permanen
-                                </button>
-                              </div>
+                              <span className="text-[11px] text-gray-500">
+                                Arsip · Tingkat 1 · Tingkat 2
+                              </span>
                             </div>
                           ) : (
                             <span className="text-gray-400 font-medium">Terkunci (Aktif / Grace)</span>
@@ -619,6 +681,136 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
           </>
         )}
       </div>
+
+      {/* Panel Pilihan Audit Data Member (Membuka Arsip, Tingkat 1, atau Tingkat 2) */}
+      {auditPanelTarget && (
+        <div
+          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4"
+          onClick={() => setAuditPanelTarget(null)}
+        >
+          <div
+            className="bg-white rounded-xl border border-gray-200 max-w-lg w-full p-5 sm:p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base sm:text-lg font-bold text-gray-900">
+                  Audit Data Member
+                </h3>
+                <p className="text-xs text-gray-600 mt-0.5">
+                  <strong>{auditPanelTarget.tenantName}</strong>
+                  {auditPanelTarget.ownerEmail ? ` · ${auditPanelTarget.ownerEmail}` : ''}
+                </p>
+              </div>
+              {isSuspendedStatus(auditPanelTarget.status) ? (
+                <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 border border-amber-300 text-[11px] font-bold text-amber-800 shrink-0">
+                  Ditangguhkan · Siap Diaudit
+                </span>
+              ) : (
+                <span className="inline-flex items-center px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-800 shrink-0">
+                  Lewat Grace +{auditPanelTarget.daysPastGrace}h
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs bg-slate-50 border border-slate-200 rounded-lg p-3 tabular-nums">
+              <div>
+                <p className="text-gray-500">Cabang</p>
+                <p className="font-bold text-gray-900 mt-0.5">{auditPanelTarget.branchCount}</p>
+              </div>
+              <div>
+                <p className="text-gray-500">Akun</p>
+                <p className="font-bold text-gray-900 mt-0.5">{auditPanelTarget.userCount}</p>
+              </div>
+              <div>
+                <p className="text-gray-500">Order</p>
+                <p className="font-bold text-gray-900 mt-0.5">{auditPanelTarget.orderCount}</p>
+              </div>
+              <div>
+                <p className="text-gray-500">Storage</p>
+                <p className="font-bold text-gray-900 mt-0.5">
+                  {auditPanelTarget.storageFileCount} file ({formatBytes(auditPanelTarget.storageBytes)})
+                </p>
+              </div>
+            </div>
+
+            {isSuspendedStatus(auditPanelTarget.status) && (
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900 space-y-1">
+                <p className="font-semibold">Status Ditangguhkan (Audit Manual)</p>
+                <p>
+                  Menangguhkan member tidak pernah menghapus data secara otomatis. Pilih tingkat tindakan secara manual di bawah ini sesuai kebutuhan.
+                  {hasFutureExpiry(auditPanelTarget.expiredAt)
+                    ? ` Masa berlaku toko tercatat hingga ${formatDateId(auditPanelTarget.expiredAt)}.`
+                    : ''}
+                </p>
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={() => openArchiveModal(auditPanelTarget)}
+                className="w-full text-left p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/60 hover:bg-indigo-50 transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-sm font-bold text-indigo-900">
+                    {auditPanelTarget.dataRetentionStatus === 'keep_archived'
+                      ? 'Batal Penanda Arsip'
+                      : 'Arsipkan — Biarkan Data Tersimpan'}
+                  </p>
+                  <span className="text-[11px] font-semibold text-indigo-700">Aman</span>
+                </div>
+                <p className="text-xs text-indigo-800/80 mt-0.5">
+                  Tandai toko sebagai arsip yang sengaja dipertahankan tanpa menghapus file atau transaksi apa pun.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openPurgeModal(auditPanelTarget)}
+                className="w-full text-left p-3.5 rounded-xl border border-amber-300 bg-amber-50/70 hover:bg-amber-50 transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-sm font-bold text-amber-900">
+                    Tingkat 1 — Hapus Aset Storage Saja
+                  </p>
+                  <span className="text-[11px] font-semibold text-amber-800">Hemat Storage</span>
+                </div>
+                <p className="text-xs text-amber-900/80 mt-0.5">
+                  Menghapus permanen {auditPanelTarget.storageFileCount} file ({formatBytes(auditPanelTarget.storageBytes)}) logo &amp; bukti bayar. Data toko, akun, dan transaksi tetap utuh.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openDeleteModal(auditPanelTarget)}
+                className="w-full text-left p-3.5 rounded-xl border border-red-300 bg-red-50/70 hover:bg-red-50 transition-colors"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-sm font-bold text-red-800 inline-flex items-center gap-1.5">
+                    <TrashIcon className="h-4 w-4" />
+                    Tingkat 2 — Hapus Permanen Member
+                  </p>
+                  <span className="text-[11px] font-bold text-red-700">Permanen</span>
+                </div>
+                <p className="text-xs text-red-800/80 mt-0.5">
+                  Menghapus menyeluruh seluruh data toko, {auditPanelTarget.userCount} akun, {auditPanelTarget.orderCount} order, dan {auditPanelTarget.storageFileCount} file Storage. Tidak dapat dipulihkan.
+                </p>
+              </button>
+            </div>
+
+            <div className="flex justify-end pt-2 border-t border-gray-200">
+              <button
+                type="button"
+                onClick={() => setAuditPanelTarget(null)}
+                className="min-h-[42px] px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal Arsip: Biarkan Data Tersimpan */}
       {archiveTarget && (
@@ -691,21 +883,53 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
               </div>
               <div>
                 <h3 className="text-base sm:text-lg font-bold text-gray-900">
-                  Tingkat 1 — Hapus Aset Storage Saja
+                  Konfirmasi Tingkat 1 — Hapus Aset Storage Saja
                 </h3>
-                <p className="text-xs text-gray-600 mt-1">
-                  Toko: <strong>{purgeTarget.tenantName}</strong> ({purgeTarget.storageFileCount} file ·{' '}
-                  {formatBytes(purgeTarget.storageBytes)})
+                <p className="text-xs text-gray-600 mt-0.5">
+                  Toko: <strong>{purgeTarget.tenantName}</strong>
+                  {purgeTarget.ownerEmail ? ` · ${purgeTarget.ownerEmail}` : ''}
                 </p>
               </div>
             </div>
 
+            {/* Ringkasan File & Data Terdampak */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs bg-slate-50 border border-slate-200 rounded-lg p-3 tabular-nums">
+              <div>
+                <p className="text-gray-500">File Storage</p>
+                <p className="font-bold text-amber-800 mt-0.5">{purgeTarget.storageFileCount} file</p>
+              </div>
+              <div>
+                <p className="text-gray-500">Total Ukuran</p>
+                <p className="font-bold text-amber-800 mt-0.5">{formatBytes(purgeTarget.storageBytes)}</p>
+              </div>
+              <div>
+                <p className="text-gray-500">Logo Toko</p>
+                <p className="font-bold text-gray-900 mt-0.5">{purgeTarget.hasLogoReference ? 'Ada' : 'Tidak ada'}</p>
+              </div>
+              <div>
+                <p className="text-gray-500">Bukti Bayar</p>
+                <p className="font-bold text-gray-900 mt-0.5">{purgeTarget.invoiceProofCount} file</p>
+              </div>
+            </div>
+
+            {isSuspendedStatus(purgeTarget.status) && (
+              <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-800 space-y-1">
+                <p className="font-bold">Konfirmasi Member Berstatus Ditangguhkan (Suspend)</p>
+                <p>
+                  Pembersihan ini dijalankan secara manual oleh Developer (tombol Suspend tidak pernah menghapus data secara otomatis).
+                  {hasFutureExpiry(purgeTarget.expiredAt)
+                    ? ` Perhatikan bahwa masa berlaku toko masih tercatat hingga ${formatDateId(purgeTarget.expiredAt)}.`
+                    : ''}
+                </p>
+              </div>
+            )}
+
             <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5 text-xs text-amber-900 space-y-1.5">
-              <p className="font-semibold">Apa yang akan dibersihkan:</p>
-              <p>• File logo toko di bucket Storage dan bukti pembayaran di bucket tagihan dihapus permanen.</p>
-              <p>• URL logo pada pengaturan toko dan path bukti bayar di tagihan dibersihkan agar tidak menjadi tautan rusak.</p>
+              <p className="font-semibold">Dampak &amp; Peringatan Risiko:</p>
+              <p>• File logo toko dan bukti pembayaran di penyimpanan file dihapus permanen dan tidak dapat dikembalikan.</p>
+              <p>• Tautan logo pada pengaturan toko dan bukti bayar pada tagihan dibersihkan agar tidak menjadi tautan rusak.</p>
               <p className="font-semibold pt-1 text-emerald-800">
-                Yang tetap aman: Record toko, akun pengguna, pelanggan, order, dan riwayat transaksi tetap utuh.
+                Tetap aman ({purgeTarget.branchCount} cabang · {purgeTarget.userCount} akun · {purgeTarget.orderCount} order): Data toko, akun pengguna, pelanggan, order, dan riwayat transaksi tetap utuh.
               </p>
             </div>
 
@@ -717,26 +941,53 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                   maxLength={300}
                   value={purgeReason}
                   onChange={(e) => setPurgeReason(e.target.value)}
-                  placeholder="Contoh: Hemat kuota Storage untuk member nonaktif > masa tenggang"
+                  placeholder="Contoh: Hemat kuota Storage untuk member ditangguhkan / nonaktif"
                   className="w-full px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg"
                 />
               </div>
-              <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+
+              <label className="flex items-start gap-2.5 p-3 rounded-lg bg-gray-50 border border-gray-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={purgeAcknowledged}
+                  onChange={(e) => setPurgeAcknowledged(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-gray-300 text-amber-600 focus:ring-amber-500"
+                />
+                <span className="text-xs text-gray-700 leading-relaxed">
+                  Saya memahami bahwa file logo dan bukti pembayaran milik <strong>{purgeTarget.tenantName}</strong> akan dihapus permanen, sementara data transaksi tetap dipertahankan.
+                </span>
+              </label>
+
+              <div className="flex flex-col-reverse sm:flex-row sm:justify-between gap-2 pt-2 border-t border-gray-200">
                 <button
                   type="button"
                   disabled={isSubmitting}
-                  onClick={() => setPurgeTarget(null)}
+                  onClick={() => {
+                    const current = purgeTarget;
+                    setPurgeTarget(null);
+                    setAuditPanelTarget(current);
+                  }}
                   className="min-h-[42px] px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
                 >
-                  Batal
+                  Kembali
                 </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="min-h-[42px] px-4 py-2 rounded-lg bg-amber-600 text-white text-sm font-semibold hover:bg-amber-700 disabled:opacity-50"
-                >
-                  {isSubmitting ? 'Membersihkan Storage...' : 'Hapus Aset Storage Saja'}
-                </button>
+                <div className="flex flex-col-reverse sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => setPurgeTarget(null)}
+                    className="min-h-[42px] px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSubmitting || !purgeAcknowledged}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-amber-600 text-white text-sm font-semibold hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    {isSubmitting ? 'Membersihkan Storage...' : 'Konfirmasi Hapus Storage'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
@@ -759,29 +1010,61 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
               </div>
               <div>
                 <h3 className="text-base sm:text-lg font-bold text-red-800">
-                  Tingkat 2 — Hapus Permanen Member
+                  Konfirmasi Tingkat 2 — Hapus Permanen Member
                 </h3>
-                <p className="text-xs text-gray-600 mt-1">
-                  Tindakan ini tidak dapat dibatalkan dan akan membersihkan seluruh jejak toko secara atomik.
+                <p className="text-xs text-gray-600 mt-0.5">
+                  Tindakan ini tidak dapat dibatalkan dan akan membersihkan seluruh jejak toko secara permanen.
                 </p>
               </div>
             </div>
 
+            {/* Ringkasan Data & File Terdampak */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs bg-red-50/60 border border-red-200 rounded-lg p-3 tabular-nums">
+              <div>
+                <p className="text-red-700/80">Cabang</p>
+                <p className="font-bold text-red-900 mt-0.5">{deleteTarget.branchCount} cabang</p>
+              </div>
+              <div>
+                <p className="text-red-700/80">Akun Pengguna</p>
+                <p className="font-bold text-red-900 mt-0.5">{deleteTarget.userCount} akun</p>
+              </div>
+              <div>
+                <p className="text-red-700/80">Order</p>
+                <p className="font-bold text-red-900 mt-0.5">{deleteTarget.orderCount} order</p>
+              </div>
+              <div>
+                <p className="text-red-700/80">File Storage</p>
+                <p className="font-bold text-red-900 mt-0.5">
+                  {deleteTarget.storageFileCount} ({formatBytes(deleteTarget.storageBytes)})
+                </p>
+              </div>
+            </div>
+
+            {isSuspendedStatus(deleteTarget.status) && (
+              <div className="bg-amber-50 border border-amber-300 rounded-lg p-3 text-xs text-amber-900 space-y-1">
+                <p className="font-bold">Perhatian Khusus — Member Berstatus Ditangguhkan (Suspend)</p>
+                <p>
+                  Penghapusan permanen ini dijalankan secara manual dari panel Audit Data Member. Pastikan tidak ada sengketa atau rencana pengaktifan kembali sebelum melanjutkan.
+                  {hasFutureExpiry(deleteTarget.expiredAt)
+                    ? ` Toko ini masih memiliki sisa masa berlaku hingga ${formatDateId(deleteTarget.expiredAt)}.`
+                    : ''}
+                </p>
+              </div>
+            )}
+
             <div className="bg-red-50 border border-red-200 rounded-lg p-3.5 text-xs text-red-900 space-y-1.5">
+              <p className="font-semibold">Peringatan Risiko Permanen:</p>
               <p>
-                Toko <strong>{deleteTarget.tenantName}</strong> ({deleteTarget.userCount} akun, {deleteTarget.branchCount} cabang,{' '}
-                {deleteTarget.orderCount} order, {deleteTarget.storageFileCount} file Storage) akan dihapus permanen.
+                • Seluruh data milik <strong>{deleteTarget.tenantName}</strong> (profil, cabang, pelanggan, order, piutang, tagihan, file Storage, dan akun login terkait) akan dihapus permanen.
               </p>
-              <p>
-                • Profil, cabang, order, piutang, tagihan, file Storage, dan akun login yatim milik toko ini akan dibersihkan aman tanpa hambatan relasi database.
-              </p>
+              <p>• Data yang sudah dihapus tidak dapat dipulihkan kembali.</p>
               <p>• Akun Tim Developer tidak akan pernah ikut terhapus. Catatan penghapusan tersimpan permanen di Audit Log.</p>
             </div>
 
             <form onSubmit={handleConfirmPermanentDelete} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-gray-700 mb-1">
-                  Ketik <strong className="text-red-700 select-all">{deleteTarget.tenantName}</strong> untuk konfirmasi:
+                  Pengaman 1 — Ketik <strong className="text-red-700 select-all">{deleteTarget.tenantName}</strong> untuk konfirmasi:
                 </label>
                 <input
                   type="text"
@@ -800,27 +1083,57 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                   maxLength={300}
                   value={deleteReason}
                   onChange={(e) => setDeleteReason(e.target.value)}
-                  placeholder="Contoh: Trial kedaluwarsa tidak dilanjutkan"
+                  placeholder="Contoh: Akun ditangguhkan / tidak dilanjutkan"
                   className="w-full px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg"
                 />
               </div>
 
-              <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2 border-t border-gray-200">
+              <label className="flex items-start gap-2.5 p-3 rounded-lg bg-red-50/50 border border-red-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={deleteAcknowledged}
+                  onChange={(e) => setDeleteAcknowledged(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-red-300 text-red-600 focus:ring-red-500"
+                />
+                <span className="text-xs text-red-900 leading-relaxed">
+                  <strong>Pengaman 2:</strong> Saya memahami sepenuhnya bahwa seluruh data dan file milik <strong>{deleteTarget.tenantName}</strong> akan dihapus permanen dan tidak bisa dikembalikan.
+                </span>
+              </label>
+
+              <div className="flex flex-col-reverse sm:flex-row sm:justify-between gap-2 pt-2 border-t border-gray-200">
                 <button
                   type="button"
                   disabled={isSubmitting}
-                  onClick={() => setDeleteTarget(null)}
+                  onClick={() => {
+                    const current = deleteTarget;
+                    setDeleteTarget(null);
+                    setAuditPanelTarget(current);
+                  }}
                   className="min-h-[42px] px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
                 >
-                  Batal
+                  Kembali
                 </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting || deleteConfirmName.trim() !== deleteTarget.tenantName.trim()}
-                  className="min-h-[42px] px-4 py-2 rounded-lg bg-red-600 text-white text-sm font-semibold hover:bg-red-700 disabled:opacity-50"
-                >
-                  {isSubmitting ? 'Menghapus Permanen...' : 'Saya Mengerti, Hapus Permanen'}
-                </button>
+                <div className="flex flex-col-reverse sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    disabled={isSubmitting}
+                    onClick={() => setDeleteTarget(null)}
+                    className="min-h-[42px] px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={
+                      isSubmitting ||
+                      !deleteAcknowledged ||
+                      deleteConfirmName.trim() !== deleteTarget.tenantName.trim()
+                    }
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-red-600 text-white text-sm font-semibold hover:bg-red-700 disabled:opacity-50"
+                  >
+                    {isSubmitting ? 'Menghapus Permanen...' : 'Saya Mengerti, Hapus Permanen'}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

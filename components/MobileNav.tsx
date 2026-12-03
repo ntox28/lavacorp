@@ -5,12 +5,18 @@ import {
   CreditCardIcon,
   CurrencyDollarIcon,
   HomeIcon,
+  LockClosedIcon,
   MagnifyingGlassIcon,
   ShoppingCartIcon,
   Squares2X2Icon,
   WrenchScrewdriverIcon,
 } from './Icons';
 import { resolveStoreBranding } from './storeBrandingUtils';
+import {
+  getLockedBadgeLabel,
+  getLockedTooltip,
+  isMenuAllowed,
+} from '../src/utils/planAccess';
 
 interface MobileNavProps {
   activeMenu: MenuKey;
@@ -20,6 +26,8 @@ interface MobileNavProps {
   menuPermissions: MenuPermissions;
   storeInfo?: StoreInfo | null;
   resolvedLogoUrl?: string;
+  isDemoMode?: boolean;
+  plan?: string | null;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -61,9 +69,13 @@ const MobileNav: React.FC<MobileNavProps> = ({
   menuPermissions,
   storeInfo,
   resolvedLogoUrl,
+  isDemoMode = false,
+  plan,
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [menuSearch, setMenuSearch] = useState('');
+
+  const accessCtx = useMemo(() => ({ isDemoMode, plan }), [isDemoMode, plan]);
 
   useEffect(() => {
     if (!isDrawerOpen) return;
@@ -83,11 +95,11 @@ const MobileNav: React.FC<MobileNavProps> = ({
   );
 
   const accessibleMenuItems = useMemo(
-    () => MENU_ITEMS.filter((item) => accessibleMenuKeys.includes(item.key)),
-    [accessibleMenuKeys]
+    () => (isDemoMode ? MENU_ITEMS : MENU_ITEMS.filter((item) => accessibleMenuKeys.includes(item.key))),
+    [accessibleMenuKeys, isDemoMode]
   );
 
-  const canSeeSettings = accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
+  const canSeeSettings = isDemoMode ? true : accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
 
   const allDrawerItems = useMemo<MenuItem[]>(
     () => (canSeeSettings ? [...accessibleMenuItems, SETTINGS_MENU_ITEM] : accessibleMenuItems),
@@ -96,24 +108,26 @@ const MobileNav: React.FC<MobileNavProps> = ({
 
   const primaryBottomItems = useMemo(() => {
     const items: Array<{ key: MenuKey; label: string; icon: React.ReactNode }> = [];
+    const canUse = (key: MenuKey) =>
+      isMenuAllowed(key, accessCtx) && (isDemoMode || accessibleMenuKeys.includes(key));
 
-    if (accessibleMenuKeys.includes('dashboard')) {
+    if (canUse('dashboard')) {
       items.push({ key: 'dashboard', label: 'Dashboard', icon: <HomeIcon className="h-6 w-6" /> });
     }
-    if (accessibleMenuKeys.includes('sales')) {
+    if (canUse('sales')) {
       items.push({ key: 'sales', label: 'Order', icon: <ShoppingCartIcon className="h-6 w-6" /> });
     }
-    if (accessibleMenuKeys.includes('production')) {
+    if (canUse('production')) {
       items.push({ key: 'production', label: 'Produksi', icon: <WrenchScrewdriverIcon className="h-6 w-6" /> });
     }
-    if (accessibleMenuKeys.includes('cashFlow')) {
+    if (canUse('cashFlow')) {
       items.push({ key: 'cashFlow', label: 'Kas / Bayar', icon: <CurrencyDollarIcon className="h-6 w-6" /> });
-    } else if (accessibleMenuKeys.includes('receivables')) {
+    } else if (canUse('receivables')) {
       items.push({ key: 'receivables', label: 'Bayar', icon: <CreditCardIcon className="h-6 w-6" /> });
     }
 
     return items.slice(0, 4);
-  }, [accessibleMenuKeys]);
+  }, [accessibleMenuKeys, accessCtx, isDemoMode]);
 
   const primaryBottomKeySet = useMemo(
     () => new Set<MenuKey>(primaryBottomItems.map((item) => item.key)),
@@ -123,14 +137,15 @@ const MobileNav: React.FC<MobileNavProps> = ({
   const quickShortcuts = useMemo(() => {
     const list: MenuItem[] = [];
     for (const key of SHORTCUT_KEYS_ORDER) {
-      if (!accessibleMenuKeys.includes(key)) continue;
+      if (!isMenuAllowed(key, accessCtx)) continue;
+      if (!isDemoMode && !accessibleMenuKeys.includes(key)) continue;
       if (primaryBottomKeySet.has(key)) continue;
       const found = MENU_ITEMS.find((m) => m.key === key);
       if (found) list.push(found);
       if (list.length >= 6) break;
     }
     return list;
-  }, [accessibleMenuKeys, primaryBottomKeySet]);
+  }, [accessibleMenuKeys, accessCtx, isDemoMode, primaryBottomKeySet]);
 
   const normalizedQuery = menuSearch.trim().toLowerCase();
 
@@ -154,6 +169,7 @@ const MobileNav: React.FC<MobileNavProps> = ({
   const isMenuButtonActive = isDrawerOpen || !primaryBottomKeySet.has(activeMenu);
 
   const handleSelectMenu = (key: MenuKey) => {
+    if (!isMenuAllowed(key, accessCtx)) return;
     onMenuClick(key);
     setIsDrawerOpen(false);
     setMenuSearch('');
@@ -285,31 +301,50 @@ const MobileNav: React.FC<MobileNavProps> = ({
                 {filteredDrawerItems.length > 0 ? (
                   <div className="space-y-1.5">
                     {filteredDrawerItems.map((item) => {
-                      const isActive = activeMenu === item.key;
+                      const isLocked = !isMenuAllowed(item.key, accessCtx);
+                      const badgeLabel = isLocked ? getLockedBadgeLabel(item.key, accessCtx) : '';
+                      const lockTooltip = isLocked ? getLockedTooltip(item.key, accessCtx) : undefined;
+                      const isActive = !isLocked && activeMenu === item.key;
                       return (
                         <button
                           key={item.key}
                           type="button"
-                          onClick={() => handleSelectMenu(item.key)}
+                          disabled={isLocked}
+                          title={lockTooltip}
+                          onClick={() => !isLocked && handleSelectMenu(item.key)}
                           className={`w-full min-h-[48px] px-3.5 py-2.5 rounded-xl flex items-center gap-3.5 text-left transition-colors ${
-                            isActive
-                              ? 'bg-pink-600 text-white shadow-sm'
-                              : 'text-gray-800 hover:bg-gray-100 active:bg-pink-50'
+                            isLocked
+                              ? 'text-gray-400 bg-gray-50/80 opacity-75 cursor-not-allowed'
+                              : isActive
+                                ? 'bg-pink-600 text-white shadow-sm'
+                                : 'text-gray-800 hover:bg-gray-100 active:bg-pink-50'
                           }`}
                         >
-                          <span className={`h-6 w-6 flex-shrink-0 ${isActive ? 'text-white' : 'text-gray-500'}`}>
+                          <span className={`h-6 w-6 flex-shrink-0 ${isLocked ? 'text-gray-400' : isActive ? 'text-white' : 'text-gray-500'}`}>
                             {item.icon}
                           </span>
                           <div className="min-w-0 flex-1">
                             <p className="text-sm font-semibold leading-snug truncate">
                               {item.label}
                             </p>
-                            {normalizedQuery && item.tabs && item.tabs.length > 0 && (
-                              <p className={`text-xs truncate mt-0.5 ${isActive ? 'text-pink-100' : 'text-gray-500'}`}>
-                                {item.tabs.map((t) => t.label).join(' · ')}
+                            {isLocked ? (
+                              <p className="text-[11px] text-gray-400 truncate mt-0.5">
+                                {lockTooltip}
                               </p>
+                            ) : (
+                              normalizedQuery && item.tabs && item.tabs.length > 0 && (
+                                <p className={`text-xs truncate mt-0.5 ${isActive ? 'text-pink-100' : 'text-gray-500'}`}>
+                                  {item.tabs.map((t) => t.label).join(' · ')}
+                                </p>
+                              )
                             )}
                           </div>
+                          {isLocked && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-gray-500 bg-gray-200 px-1.5 py-0.5 rounded flex-shrink-0 whitespace-nowrap">
+                              <LockClosedIcon className="h-3 w-3" />
+                              <span>{badgeLabel}</span>
+                            </span>
+                          )}
                         </button>
                       );
                     })}

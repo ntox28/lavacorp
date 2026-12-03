@@ -32,6 +32,7 @@ import { isSafeImageUrl } from './storeBrandingUtils';
 import DevMemberAuditTab from './DevMemberAuditTab';
 import DevTeamTab from './DevTeamTab';
 import DevPortalNav, { type DeveloperPortalTab } from './DevPortalNav';
+import { normalizePlanCode, type SubscriptionPlanCode } from '../src/utils/planAccess';
 
 interface SuperAdminDashboardProps {
   getAccessToken: () => Promise<string | null>;
@@ -67,6 +68,56 @@ const PLAN_LABELS: Record<string, { label: string; tone: string }> = {
   basic: { label: 'Basic', tone: 'text-gray-800' },
   pro: { label: 'Pro', tone: 'text-purple-700' },
   enterprise: { label: 'Enterprise', tone: 'text-indigo-700' },
+};
+
+const TEST_PLAN_OPTIONS: Array<{
+  code: SubscriptionPlanCode;
+  label: string;
+  defaultStatus: 'trial' | 'active';
+  defaultDurationDays: string;
+  activeClass: string;
+  accessSummary: string;
+}> = [
+  {
+    code: 'trial',
+    label: 'Trial',
+    defaultStatus: 'trial',
+    defaultDurationDays: '1',
+    activeClass: 'bg-sky-600 text-white border-sky-600',
+    accessSummary:
+      'Aktif: Dashboard, Order, Produksi, Pembayaran, Pengeluaran (Operasional), Master Data, Pengaturan (Info Toko & Metode Bayar). Lainnya terkunci (Basic / Pro).',
+  },
+  {
+    code: 'basic',
+    label: 'Basic',
+    defaultStatus: 'active',
+    defaultDurationDays: '30',
+    activeClass: 'bg-gray-800 text-white border-gray-800',
+    accessSummary:
+      'Aktif: Semua fitur Trial + Pengeluaran Cicilan, Inventori, dan semua tab Pengaturan. Lainnya terkunci (Pro).',
+  },
+  {
+    code: 'pro',
+    label: 'Pro',
+    defaultStatus: 'active',
+    defaultDurationDays: '30',
+    activeClass: 'bg-purple-600 text-white border-purple-600',
+    accessSummary:
+      'Aktif: Semua menu & sub-tab KECUALI Keuangan Owner dan Manajemen Data yang terkunci (Enterprise).',
+  },
+  {
+    code: 'enterprise',
+    label: 'Enterprise',
+    defaultStatus: 'active',
+    defaultDurationDays: '30',
+    activeClass: 'bg-indigo-600 text-white border-indigo-600',
+    accessSummary: 'Aktif: 100% seluruh menu & sub-tab terbuka penuh tanpa pembatasan paket.',
+  },
+];
+
+const getTestPlanMeta = (planCode?: string | null) => {
+  const normalized = normalizePlanCode(planCode);
+  return TEST_PLAN_OPTIONS.find((item) => item.code === normalized) || TEST_PLAN_OPTIONS[0];
 };
 
 const STATUS_LABELS: Record<string, { label: string; tone: string }> = {
@@ -643,6 +694,63 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     );
   };
 
+  const handleQuickSwitchPlan = async (tenant: SuperAdminTenantItem, targetPlan: SubscriptionPlanCode) => {
+    const currentPlan = (tenant.plan || '').toLowerCase();
+    if (currentPlan === targetPlan) return;
+    const isSuspended = (tenant.status || '').toLowerCase() === 'suspended';
+    const nextStatus = isSuspended ? 'suspended' : targetPlan === 'trial' ? 'trial' : 'active';
+    const payload: {
+      plan: SubscriptionPlanCode;
+      status: string;
+      trialEndsAt?: string;
+      currentPeriodEnd?: string;
+      reason: string;
+    } = {
+      plan: targetPlan,
+      status: nextStatus,
+      reason: `Pengujian lintas paket (${currentPlan || 'trial'} -> ${targetPlan}) oleh Developer`,
+    };
+    if (targetPlan === 'trial' && !tenant.trialEndsAt) {
+      payload.trialEndsAt = addDaysToDateString(null, 7);
+    }
+    if (targetPlan !== 'trial' && !tenant.currentPeriodEnd) {
+      payload.currentPeriodEnd = addDaysToDateString(null, 30);
+    }
+    await patchTenant(
+      tenant.id,
+      payload,
+      `Paket "${tenant.name}" diubah ke ${targetPlan.toUpperCase()} (status: ${nextStatus}).`
+    );
+  };
+
+  const handleApplyTestPreset = (targetPlan: SubscriptionPlanCode) => {
+    const allowedPlan = permissions.isOwnerSuperAdmin ? targetPlan : 'trial';
+    const meta = getTestPlanMeta(allowedPlan);
+    setCreateTenantForm((prev) => ({
+      ...prev,
+      plan: allowedPlan,
+      status: meta.defaultStatus,
+      durationDays: meta.defaultDurationDays,
+    }));
+  };
+
+  const handleAutofillTestAccount = () => {
+    const targetPlan = permissions.isOwnerSuperAdmin ? normalizePlanCode(createTenantForm.plan) : 'trial';
+    const meta = getTestPlanMeta(targetPlan);
+    const suffix = Math.floor(100 + Math.random() * 900);
+    const randomPass = `Uji${meta.label}${suffix}!`;
+    setCreateTenantForm({
+      storeName: `Toko Uji ${meta.label} #${suffix}`,
+      ownerName: `Tester ${meta.label} ${suffix}`,
+      ownerEmail: `uji.${targetPlan}.${suffix}@test.nalamedia.local`,
+      ownerPassword: randomPass,
+      plan: targetPlan,
+      status: meta.defaultStatus,
+      durationDays: meta.defaultDurationDays,
+      reason: `Akun uji paket ${meta.label.toUpperCase()} dibuat oleh Developer`,
+    });
+  };
+
   // --- Invoice Approval / Rejection ---
   const handleApproveInvoice = async (invoice: SubscriptionInvoiceItem) => {
     if (
@@ -850,7 +958,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     if (!file) return;
     setErrorMsg('');
     try {
-      const encoded = await compressImageFile(file, 256);
+      const encoded = await compressImageFile(file, 512);
       setBrandingForm((prev) => ({ ...prev, platformLogoUrl: encoded }));
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal memproses logo platform.');
@@ -1197,6 +1305,32 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                         </div>
                       </div>
 
+                      {permissions.canManageTenants && (
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] font-semibold text-gray-500">Ganti Paket Uji Cepat:</p>
+                          <div className="grid grid-cols-4 gap-1.5">
+                            {TEST_PLAN_OPTIONS.map((opt) => {
+                              const isActivePlan = (tenant.plan || '').toLowerCase() === opt.code;
+                              return (
+                                <button
+                                  key={opt.code}
+                                  type="button"
+                                  disabled={isBusy || isActivePlan}
+                                  onClick={() => void handleQuickSwitchPlan(tenant, opt.code)}
+                                  className={`min-h-[34px] px-2 py-1 text-[11px] font-semibold rounded-md border transition-colors ${
+                                    isActivePlan
+                                      ? opt.activeClass
+                                      : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                                  } disabled:cursor-default disabled:opacity-80`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
                       {(permissions.canExtendTrial || permissions.canManageTenants) && (
                         <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 pt-1">
                           {permissions.canExtendTrial && (
@@ -1296,6 +1430,29 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           <td className="px-4 py-3 align-top text-xs">
                             <p className={`font-bold ${planMeta.tone}`}>{planMeta.label}</p>
                             <p className={`font-semibold mt-0.5 ${statusMeta.tone}`}>{statusMeta.label}</p>
+                            {permissions.canManageTenants && (
+                              <div className="flex flex-wrap gap-1 mt-2" role="group" aria-label={`Ganti paket cepat ${tenant.name}`}>
+                                {TEST_PLAN_OPTIONS.map((opt) => {
+                                  const isActivePlan = (tenant.plan || '').toLowerCase() === opt.code;
+                                  return (
+                                    <button
+                                      key={opt.code}
+                                      type="button"
+                                      disabled={isBusy || isActivePlan}
+                                      onClick={() => void handleQuickSwitchPlan(tenant, opt.code)}
+                                      title={isActivePlan ? `Paket aktif: ${opt.label}` : `Ubah paket ke ${opt.label}`}
+                                      className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border transition-colors ${
+                                        isActivePlan
+                                          ? opt.activeClass
+                                          : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-100'
+                                      } disabled:cursor-default`}
+                                    >
+                                      {opt.label}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </td>
                           <td className="px-4 py-3 align-top text-xs text-gray-700 tabular-nums">
                             <p className="font-semibold">
@@ -2360,6 +2517,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   </button>
                 )}
               </div>
+              <p className="text-[11px] text-gray-500 mt-1.5 leading-relaxed">
+                Disarankan format PNG, SVG, atau WebP transparan dengan rasio horizontal (mis. 400&times;120 px) atau persegi (512&times;512 px), ukuran file maks 200 KB agar tampil tajam di Halaman Login &amp; Registrasi.
+              </p>
             </div>
 
             <div className="pt-2 flex justify-end">
@@ -2377,11 +2537,14 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
             <div>
               <p className="text-xs font-bold uppercase tracking-wider text-gray-400">Pratinjau Halaman Login</p>
               <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-6 text-center space-y-3">
-                <img
-                  src={previewLogoUrl}
-                  alt={brandingForm.platformName || 'Platform Logo'}
-                  className="h-14 w-auto mx-auto object-contain"
-                />
+                <div className="h-16 flex items-center justify-center">
+                  <img
+                    src={previewLogoUrl}
+                    alt={brandingForm.platformName || 'Platform Logo'}
+                    referrerPolicy="no-referrer"
+                    className="max-h-16 max-w-full w-auto mx-auto object-contain"
+                  />
+                </div>
                 <h4 className="text-xl font-extrabold text-gray-900">{brandingForm.platformName || 'PrintSaaS'}</h4>
                 <p className="text-xs text-gray-600">
                   {brandingForm.platformSlogan || 'Sistem POS & Produksi Percetakan'}
@@ -2473,12 +2636,66 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 />
               </div>
 
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-gray-700">Pilih Cepat Paket Uji</label>
+                <div className="grid grid-cols-4 gap-2">
+                  {TEST_PLAN_OPTIONS.map((opt) => {
+                    const isSelected = editForm.plan === opt.code;
+                    return (
+                      <button
+                        key={opt.code}
+                        type="button"
+                        onClick={() =>
+                          setEditForm((p) => ({
+                            ...p,
+                            plan: opt.code,
+                            status:
+                              p.status === 'suspended'
+                                ? 'suspended'
+                                : opt.code === 'trial'
+                                  ? 'trial'
+                                  : p.status === 'trial'
+                                    ? 'active'
+                                    : p.status,
+                          }))
+                        }
+                        className={`min-h-[36px] px-2 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                          isSelected
+                            ? opt.activeClass
+                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-gray-600 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 leading-relaxed">
+                  <strong className="text-gray-800">Cakupan Menu {getTestPlanMeta(editForm.plan).label}:</strong>{' '}
+                  {getTestPlanMeta(editForm.plan).accessSummary}
+                </p>
+              </div>
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">Paket</label>
                   <select
                     value={editForm.plan}
-                    onChange={(e) => setEditForm((p) => ({ ...p, plan: e.target.value }))}
+                    onChange={(e) => {
+                      const nextPlan = e.target.value;
+                      setEditForm((p) => ({
+                        ...p,
+                        plan: nextPlan,
+                        status:
+                          p.status === 'suspended'
+                            ? 'suspended'
+                            : nextPlan === 'trial'
+                              ? 'trial'
+                              : p.status === 'trial'
+                                ? 'active'
+                                : p.status,
+                      }));
+                    }}
                     className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
                   >
                     <option value="trial">Trial</option>
@@ -2670,6 +2887,47 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
                   />
                 </div>
+              </div>
+
+              <div className="space-y-2.5 bg-gray-50 border border-gray-200 rounded-xl p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-gray-800">Preset Paket Uji Lintas Tier</span>
+                  <button
+                    type="button"
+                    onClick={handleAutofillTestAccount}
+                    className="px-2.5 py-1 rounded-md bg-white border border-pink-300 text-pink-700 hover:bg-pink-50 text-[11px] font-semibold"
+                  >
+                    Isi Cepat Data Akun Uji
+                  </button>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {TEST_PLAN_OPTIONS.map((opt) => {
+                    const effectivePlan = permissions.isOwnerSuperAdmin ? createTenantForm.plan : 'trial';
+                    const isSelected = effectivePlan === opt.code;
+                    const isDisabled = !permissions.isOwnerSuperAdmin && opt.code !== 'trial';
+                    return (
+                      <button
+                        key={opt.code}
+                        type="button"
+                        disabled={isDisabled}
+                        onClick={() => handleApplyTestPreset(opt.code)}
+                        className={`min-h-[34px] px-2 py-1 text-xs font-semibold rounded-lg border transition-colors ${
+                          isSelected
+                            ? opt.activeClass
+                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                        } disabled:opacity-40 disabled:cursor-not-allowed`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[11px] text-gray-600 leading-relaxed">
+                  <strong className="text-gray-800">
+                    Akses Menu {getTestPlanMeta(permissions.isOwnerSuperAdmin ? createTenantForm.plan : 'trial').label}:
+                  </strong>{' '}
+                  {getTestPlanMeta(permissions.isOwnerSuperAdmin ? createTenantForm.plan : 'trial').accessSummary}
+                </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

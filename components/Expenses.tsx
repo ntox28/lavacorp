@@ -29,7 +29,9 @@ import {
   ExclamationTriangleIcon,
   CalendarDaysIcon,
   CheckCircleIcon,
+  LockClosedIcon,
 } from './Icons';
+import { isTabAllowed, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 import Pagination from './Pagination';
 import {
   computeSupplierBillPaymentLedger,
@@ -204,6 +206,8 @@ interface ExpensesProps {
   onUpdatePrivateExpense: (item: PrivateExpenseItem) => Promise<void>;
   onToggleReimbursePrivateExpense: (id: string) => Promise<void>;
   onDeletePrivateExpense: (id: string) => Promise<void>;
+  isDemoMode?: boolean;
+  plan?: string | null;
 }
 
 const Expenses: React.FC<ExpensesProps> = ({
@@ -238,6 +242,8 @@ const Expenses: React.FC<ExpensesProps> = ({
   onUpdatePrivateExpense,
   onToggleReimbursePrivateExpense,
   onDeletePrivateExpense,
+  isDemoMode = false,
+  plan,
 }) => {
   const today = getLocalToday();
   const todayWib = getTodayWibYmd();
@@ -267,13 +273,25 @@ const Expenses: React.FC<ExpensesProps> = ({
     }
   };
 
-  const accessibleTabs = useMemo(() => {
+  const accessCtx = useMemo(() => ({ isDemoMode, plan }), [isDemoMode, plan]);
+
+  const roleTabs = useMemo(() => {
+    if (isDemoMode) {
+      return TABS;
+    }
     const hasExplicitSubPerm = menuPermissions.some(p => p.startsWith('expenses/'));
     if (!hasExplicitSubPerm && menuPermissions.includes('expenses')) {
       return TABS.filter(t => t.key === 'operational');
     }
     return TABS.filter(tab => menuPermissions.includes(`expenses/${tab.key}`));
-  }, [menuPermissions]);
+  }, [menuPermissions, isDemoMode]);
+
+  const accessibleTabs = useMemo(
+    () => roleTabs.filter(tab => isTabAllowed(`expenses/${tab.key}`, accessCtx)),
+    [roleTabs, accessCtx]
+  );
+
+  const visibleTabs = roleTabs;
 
   const [activeTab, setActiveTab] = useState(accessibleTabs.length > 0 ? accessibleTabs[0].key : 'operational');
 
@@ -2989,26 +3007,42 @@ const Expenses: React.FC<ExpensesProps> = ({
           <div className="bg-white px-6 pt-4 rounded-xl shadow-md">
             <div className="border-b border-gray-200">
               <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
-                {accessibleTabs.map(tab => (
-                  <button
-                    key={tab.key}
-                    onClick={() => setActiveTab(tab.key)}
-                    className={`${
-                      activeTab === tab.key
-                        ? 'border-pink-600 text-pink-600'
-                        : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
-                    } whitespace-nowrap py-3 px-1 border-b-2 font-semibold text-sm transition-colors`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+                {visibleTabs.map(tab => {
+                  const tabKey = `expenses/${tab.key}`;
+                  const isLocked = !isTabAllowed(tabKey, accessCtx);
+                  const badgeLabel = isLocked ? getLockedBadgeLabel(tabKey, accessCtx) : '';
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      disabled={isLocked}
+                      title={isLocked ? getLockedTooltip(tabKey, accessCtx) : undefined}
+                      onClick={() => !isLocked && setActiveTab(tab.key)}
+                      className={`${
+                        isLocked
+                          ? 'border-transparent text-gray-400 opacity-75 cursor-not-allowed'
+                          : activeTab === tab.key
+                            ? 'border-pink-600 text-pink-600'
+                            : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                      } whitespace-nowrap py-3 px-1 border-b-2 font-semibold text-sm transition-colors inline-flex items-center gap-1.5`}
+                    >
+                      <span>{tab.label}</span>
+                      {isLocked && (
+                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold bg-gray-100 text-gray-500 px-1.5 py-0.5 rounded">
+                          <LockClosedIcon className="h-3 w-3" />
+                          <span>{badgeLabel}</span>
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </nav>
             </div>
           </div>
 
-          {activeTab === 'operational' && renderOperationalTab()}
-          {activeTab === 'installments' && renderInstallmentsTab()}
-          {activeTab === 'private' && renderPrivateTab()}
+          {activeTab === 'operational' && isTabAllowed('expenses/operational', accessCtx) && renderOperationalTab()}
+          {activeTab === 'installments' && isTabAllowed('expenses/installments', accessCtx) && renderInstallmentsTab()}
+          {activeTab === 'private' && isTabAllowed('expenses/private', accessCtx) && renderPrivateTab()}
         </>
       ) : (
         <div className="bg-white p-8 rounded-xl shadow-md text-center text-gray-500">

@@ -7,6 +7,7 @@ interface BranchesManagerProps {
   tenantInfo: TenantInfo | null;
   getAccessToken: () => Promise<string | null>;
   onBranchesChanged: () => Promise<void> | void;
+  isDemoMode?: boolean;
 }
 
 const BranchesManager: React.FC<BranchesManagerProps> = ({
@@ -14,6 +15,7 @@ const BranchesManager: React.FC<BranchesManagerProps> = ({
   tenantInfo,
   getAccessToken,
   onBranchesChanged,
+  isDemoMode = false,
 }) => {
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [editingBranch, setEditingBranch] = useState<BranchItem | null>(null);
@@ -23,6 +25,18 @@ const BranchesManager: React.FC<BranchesManagerProps> = ({
   const [phone, setPhone] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  if (isDemoMode) {
+    return (
+      <div className="bg-amber-50 border border-amber-200 rounded-xl p-6 text-center space-y-2">
+        <ExclamationTriangleIcon className="h-8 w-8 text-amber-500 mx-auto" />
+        <h3 className="text-base font-bold text-amber-900">Manajemen Cabang Hanya Aktif di Trial Resmi / Berbayar</h3>
+        <p className="text-sm text-amber-800 max-w-lg mx-auto">
+          Pada mode Uji Cepat Demo 1 Jam, fitur manajemen multi-cabang dinonaktifkan karena seluruh aktivitas berjalan lokal di browser dan tidak memengaruhi data utama.
+        </p>
+      </div>
+    );
+  }
 
   const planCode = (tenantInfo?.plan || 'trial').toLowerCase();
   const maxBranches = tenantInfo?.maxBranches && tenantInfo.maxBranches > 0 ? tenantInfo.maxBranches : 1;
@@ -52,6 +66,7 @@ const BranchesManager: React.FC<BranchesManagerProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isDemoMode) return;
     setFeedback(null);
     setIsSaving(true);
     try {

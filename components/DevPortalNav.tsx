@@ -8,12 +8,10 @@ import {
   CreditCardIcon,
   EyeIcon,
   KeyIcon,
-  ShieldCheckIcon,
   SparklesIcon,
   Squares2X2Icon,
   UsersIcon,
 } from './Icons';
-import { isSafeImageUrl } from './storeBrandingUtils';
 
 export type DeveloperPortalTab =
   | 'tenants'
@@ -192,8 +190,6 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
   const isDrawerMenuActive = isMobileDrawerOpen || !mobilePrimaryKeySet.has(activeTab);
 
   const platformName = platformBranding.platformName || 'Nala Media';
-  const hasValidLogo =
-    Boolean(platformBranding.platformLogoUrl) && isSafeImageUrl(platformBranding.platformLogoUrl || '');
   const displayName = callerFullName || (callerRole === 'super_admin' ? 'Super Admin' : 'Admin Support');
   const userInitials = getInitials(displayName || callerEmail, 'DV');
   const isOwnerRole = callerRole === 'super_admin';
@@ -252,18 +248,13 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
       >
         {/* Brand Header */}
         <div className="h-16 px-4 flex items-center gap-3 border-b border-gray-100 shrink-0">
-          {hasValidLogo ? (
+          <div className="h-10 w-10 p-1.5 rounded-xl bg-slate-50 border border-gray-200 flex items-center justify-center shrink-0">
             <img
-              src={platformBranding.platformLogoUrl}
+              src="/logo-square.svg"
               alt={platformName}
-              referrerPolicy="no-referrer"
-              className="h-9 w-9 rounded-lg object-contain bg-gray-50 border border-gray-100 shrink-0"
+              className="h-full w-full object-contain"
             />
-          ) : (
-            <div className="h-9 w-9 rounded-lg bg-pink-600 text-white flex items-center justify-center shrink-0 shadow-sm">
-              <ShieldCheckIcon className="h-5 w-5" />
-            </div>
-          )}
+          </div>
           <div className="min-w-0 flex-1">
             <p className="text-sm font-extrabold text-gray-900 truncate tracking-tight leading-tight">
               {platformName}
@@ -331,8 +322,12 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
         <header className="md:hidden sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-gray-200">
           <div className="h-14 px-3.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-lg bg-pink-600 text-white flex items-center justify-center shrink-0">
-                <ShieldCheckIcon className="h-4 w-4" />
+              <div className="h-9 w-9 p-1 rounded-lg bg-slate-50 border border-gray-200 flex items-center justify-center shrink-0">
+                <img
+                  src="/logo-square.svg"
+                  alt={platformName}
+                  className="h-full w-full object-contain"
+                />
               </div>
               <h1 className="text-base font-bold text-gray-900 truncate leading-tight">
                 {activeTitle}
@@ -400,8 +395,12 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
 
             <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-gray-100 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-pink-600 text-white flex items-center justify-center shrink-0">
-                  <ShieldCheckIcon className="h-5 w-5" />
+                <div className="h-10 w-10 p-1.5 rounded-xl bg-slate-50 border border-gray-200 flex items-center justify-center shrink-0">
+                  <img
+                    src="/logo-square.svg"
+                    alt={platformName}
+                    className="h-full w-full object-contain"
+                  />
                 </div>
                 <div className="min-w-0">
                   <p className="text-sm font-bold text-gray-900 truncate">{platformName}</p>
