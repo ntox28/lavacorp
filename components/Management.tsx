@@ -1,6 +1,6 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { type SavedOrder, type OrderItemData, type ProductData, type ProductCostMeta, type ProductCostGroup, type FinishingData, type CustomerData, type CategoryData, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type SupplierData, type ExpenseItem, type EmployeeData, type SalaryData } from '../types';
+import { type SavedOrder, type OrderItemData, type ProductData, type ProductCostMeta, type ProductCostGroup, type FinishingData, type CustomerData, type CategoryData, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type SupplierData, type ExpenseItem, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord } from '../types';
 import { PencilIcon, TrashIcon, PlusCircleIcon, MagnifyingGlassIcon } from './Icons';
 import Pagination from './Pagination';
 import {
@@ -8,6 +8,8 @@ import {
     calculateMasterOrderTotal,
     calculateOrderTotalFromItems,
     stampOrderItemsWithSnapshots,
+    hasOrderItemSnapshot,
+    resolveLockedOrderItemTotals,
 } from './reportUtils';
 
 const ITEMS_PER_PAGE = 20;
@@ -446,8 +448,33 @@ const EditOrderModal: React.FC<{
         setHasPricingChanges(true);
     };
 
+    const freezeLegacySiblingItems = (items: OrderItemData[], excludeId?: number): OrderItemData[] => {
+        if (hasPricingChanges) return items;
+        const locked = resolveLockedOrderItemTotals(
+            items,
+            order.totalPrice,
+            order.customer,
+            productsMap,
+            categoriesMap,
+            customersMap,
+            finishingsMap
+        );
+        const nowIso = new Date().toISOString();
+        return items.map((item, idx) => {
+            if (excludeId !== undefined && item.id === excludeId) return item;
+            if (hasOrderItemSnapshot(item)) return item;
+            return {
+                ...item,
+                lineTotalSnapshot: locked.itemTotals[idx] ?? 0,
+                priceLockedAt: nowIso,
+            };
+        });
+    };
+
     const handleItemChange = (id: number, field: keyof Omit<OrderItemData, 'id'>, value: string | number) => {
-        let newItems = orderItems.map(item => {
+        const isPricingField = field === 'productId' || field === 'finishing' || field === 'length' || field === 'width' || field === 'qty';
+        const baseItems = isPricingField ? freezeLegacySiblingItems(orderItems, id) : orderItems;
+        let newItems = baseItems.map(item => {
             if (item.id !== id) return item;
             const updated: OrderItemData = { ...item, [field]: value };
             if (field === 'productId' || field === 'finishing') {
@@ -465,7 +492,7 @@ const EditOrderModal: React.FC<{
             }
             return updated;
         });
-        if (field === 'productId' || field === 'finishing' || field === 'length' || field === 'width' || field === 'qty') {
+        if (isPricingField) {
             setHasPricingChanges(true);
         }
         if (field === 'productId') {
@@ -480,8 +507,9 @@ const EditOrderModal: React.FC<{
     };
 
     const addItem = () => {
+        const baseItems = freezeLegacySiblingItems(orderItems);
         setHasPricingChanges(true);
-        setOrderItems([...orderItems, { 
+        setOrderItems([...baseItems, { 
             id: Date.now(), 
             productId: products.length > 0 ? products[0].id : null, 
             finishing: 'Tanpa Finishing', 
@@ -494,8 +522,9 @@ const EditOrderModal: React.FC<{
 
     const removeItem = (id: number) => {
         if (orderItems.length > 1) {
+            const baseItems = freezeLegacySiblingItems(orderItems, id);
             setHasPricingChanges(true);
-            setOrderItems(orderItems.filter(item => item.id !== id));
+            setOrderItems(baseItems.filter(item => item.id !== id));
         }
     };
 
@@ -779,6 +808,8 @@ interface ManagementProps {
   expenses: ExpenseItem[];
   employees: EmployeeData[];
   salaries: SalaryData[];
+  attendance?: AttendanceData[];
+  payrollRecords?: PayrollRecord[];
   menuPermissions: string[];
   onUpdateOrder: (updatedOrder: SavedOrder) => void;
   onDeleteOrder: (orderId: string) => void;
@@ -796,6 +827,7 @@ interface ManagementProps {
   onDeleteExpense: (id: number) => void;
   onUpdateEmployee: (data: EmployeeData) => void;
   onDeleteEmployee: (id: number) => void;
+  onDeleteEmployeesBatch?: (ids: number[], options?: { cleanupRelatedPayroll?: boolean }) => Promise<{ ok: boolean; error?: string }>;
   onAddSalary: (data: Omit<SalaryData, 'id'>) => void;
   onUpdateSalary: (data: SalaryData) => void;
   onDeleteSalary: (id: number) => void;
@@ -819,12 +851,12 @@ const TABS = [
 
 const Management: React.FC<ManagementProps> = ({ 
     allOrders, products, productCostMetadata = {}, productCostGroups = [], finishings, customers, categories, 
-    inventory, inventoryMetadata = {}, suppliers, expenses, employees, salaries,
+    inventory, inventoryMetadata = {}, suppliers, expenses, employees, salaries, attendance = [], payrollRecords = [],
     menuPermissions, onUpdateOrder, onDeleteOrder, onUpdateProduct, onDeleteProduct,
     onUpdateCategory, onDeleteCategory,
     onUpdateFinishing, onDeleteFinishing, onUpdateCustomer,
     onDeleteCustomer, onUpdateSupplier, onDeleteSupplier,
-    onUpdateExpense, onDeleteExpense, onUpdateEmployee, onDeleteEmployee,
+    onUpdateExpense, onDeleteExpense, onUpdateEmployee, onDeleteEmployee, onDeleteEmployeesBatch,
     onAddSalary, onUpdateSalary, onDeleteSalary,
     onAddInventoryItem, onUpdateInventoryItem, onDeleteInventoryItem
 }) => {
@@ -845,6 +877,11 @@ const Management: React.FC<ManagementProps> = ({
     const [salaryModalState, setSalaryModalState] = useState<{ isOpen: boolean, data?: SalaryData | null }>({ isOpen: false });
     const [editingInventory, setEditingInventory] = useState<InventoryItem | null>(null);
     const [isAddingInventory, setIsAddingInventory] = useState(false);
+    const [selectedEmployeeIds, setSelectedEmployeeIds] = useState<number[]>([]);
+    const [employeeDeleteConfirm, setEmployeeDeleteConfirm] = useState<EmployeeData[] | null>(null);
+    const [cleanupRelatedPayroll, setCleanupRelatedPayroll] = useState(true);
+    const [isDeletingEmployees, setIsDeletingEmployees] = useState(false);
+    const [employeeDeleteNotice, setEmployeeDeleteNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
     
     useEffect(() => {
         if (accessibleTabs.length > 0 && !accessibleTabs.some(t => t.key === activeTab)) {
@@ -856,6 +893,7 @@ const Management: React.FC<ManagementProps> = ({
         setSearchQuery('');
         setCurrentPage(1);
         setSortConfig(null);
+        setSelectedEmployeeIds([]);
     }, [activeTab]);
     
     useEffect(() => {
@@ -887,6 +925,14 @@ const Management: React.FC<ManagementProps> = ({
         alert(`Produk ${updatedProduct.name} berhasil diperbarui.`);
     };
      const handleDeleteItem = (type: string, id: number | string, name: string) => {
+        if (activeTab === 'karyawan') {
+            const target = employees.find(e => e.id === Number(id));
+            if (target) {
+                setCleanupRelatedPayroll(true);
+                setEmployeeDeleteConfirm([target]);
+            }
+            return;
+        }
         if (window.confirm(`Apakah Anda yakin ingin menghapus ${type} "${name}"?`)) {
             switch(activeTab) {
                 case 'produk': onDeleteProduct(id as number); break;
@@ -896,9 +942,37 @@ const Management: React.FC<ManagementProps> = ({
                 case 'pelanggan': onDeleteCustomer(id as number); break;
                 case 'supplier': onDeleteSupplier(id as number); break;
                 case 'pengeluaran': onDeleteExpense(id as number); break;
-                case 'karyawan': onDeleteEmployee(id as number); break;
                 case 'gaji': onDeleteSalary(id as number); break;
             }
+        }
+    };
+
+    const handleConfirmDeleteEmployees = async () => {
+        if (!employeeDeleteConfirm || employeeDeleteConfirm.length === 0) return;
+        const ids = employeeDeleteConfirm.map(e => e.id);
+        setIsDeletingEmployees(true);
+        setEmployeeDeleteNotice(null);
+        try {
+            if (onDeleteEmployeesBatch) {
+                const res = await onDeleteEmployeesBatch(ids, { cleanupRelatedPayroll });
+                if (!res.ok) {
+                    setEmployeeDeleteNotice({ type: 'error', message: res.error || 'Gagal menghapus data karyawan.' });
+                } else {
+                    const idSet = new Set(ids);
+                    setSelectedEmployeeIds(prev => prev.filter(id => !idSet.has(id)));
+                    setEmployeeDeleteNotice({
+                        type: 'success',
+                        message: `${ids.length} karyawan berhasil dihapus${cleanupRelatedPayroll ? ' beserta data gaji/absensi/ringkasan gaji terkait' : ''}.`,
+                    });
+                }
+            } else {
+                ids.forEach(id => onDeleteEmployee(id));
+                const idSet = new Set(ids);
+                setSelectedEmployeeIds(prev => prev.filter(id => !idSet.has(id)));
+            }
+        } finally {
+            setIsDeletingEmployees(false);
+            setEmployeeDeleteConfirm(null);
         }
     };
     const handleSaveInventory = (data: InventoryItem | Omit<InventoryItem, 'id'>, meta: Partial<InventoryItemMeta>) => {
@@ -1062,8 +1136,88 @@ const Management: React.FC<ManagementProps> = ({
                 return <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><SortableHeader label="Nama" sortKey="name" /><SortableHeader label="Narahubung" sortKey="contactPerson" /><SortableHeader label="Telepon" sortKey="phone" /><NonSortableHeader label="Aksi" /></tr></thead><tbody className="divide-y divide-gray-200">{(paginatedData as SupplierData[]).map(s => (<tr key={s.id}><td className="py-4 px-4 text-sm font-medium">{s.name}</td><td className="py-4 px-4 text-sm">{s.contactPerson}</td><td className="py-4 px-4 text-sm">{s.phone}</td><ActionButtons onEdit={() => setEditingSupplier(s)} onDelete={() => handleDeleteItem('supplier', s.id, s.name)} /></tr>))}</tbody></table>;
             case 'pengeluaran':
                 return <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><SortableHeader label="Nama" sortKey="name" /><SortableHeader label="Kategori" sortKey="category" /><SortableHeader label="Jumlah" sortKey="amount" /><NonSortableHeader label="Aksi" /></tr></thead><tbody className="divide-y divide-gray-200">{(paginatedData as ExpenseItem[]).map(e => (<tr key={e.id}><td className="py-4 px-4 text-sm font-medium">{e.name}</td><td className="py-4 px-4 text-sm">{e.category}</td><td className="py-4 px-4 text-sm">{new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(e.amount)}</td><ActionButtons onEdit={() => setEditingExpense(e)} onDelete={() => handleDeleteItem('pengeluaran', e.id, e.name)} /></tr>))}</tbody></table>;
-            case 'karyawan':
-                return <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><SortableHeader label="Nama" sortKey="name" /><SortableHeader label="Kontak" sortKey="contact" /><SortableHeader label="Devisi" sortKey="division" /><NonSortableHeader label="Aksi" /></tr></thead><tbody className="divide-y divide-gray-200">{(paginatedData as EmployeeData[]).map(e => (<tr key={e.id}><td className="py-4 px-4 text-sm font-medium">{e.name}</td><td className="py-4 px-4 text-sm">{e.contact}</td><td className="py-4 px-4 text-sm">{e.division}</td><ActionButtons onEdit={() => setEditingEmployee(e)} onDelete={() => handleDeleteItem('karyawan', e.id, e.name)} /></tr>))}</tbody></table>;
+            case 'karyawan': {
+                const pageEmployees = paginatedData as EmployeeData[];
+                const pageEmpIds = pageEmployees.map(e => e.id);
+                const allPageSelected = pageEmpIds.length > 0 && pageEmpIds.every(id => selectedEmployeeIds.includes(id));
+                const selectedEmployees = employees.filter(e => selectedEmployeeIds.includes(e.id));
+                return (
+                    <div className="space-y-3">
+                        {employeeDeleteNotice && (
+                            <div className={`px-4 py-3 rounded-lg border text-sm flex items-center justify-between gap-3 ${employeeDeleteNotice.type === 'success' ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-800'}`}>
+                                <span>{employeeDeleteNotice.message}</span>
+                                <button type="button" onClick={() => setEmployeeDeleteNotice(null)} className="text-xs font-semibold underline">Tutup</button>
+                            </div>
+                        )}
+                        {selectedEmployees.length > 0 && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 bg-red-50 border border-red-200 px-4 py-2.5 rounded-lg">
+                                <span className="text-sm font-medium text-red-800">{selectedEmployees.length} karyawan dipilih</span>
+                                <div className="flex items-center gap-2">
+                                    <button type="button" onClick={() => setSelectedEmployeeIds([])} className="text-xs text-gray-600 hover:text-gray-800 px-2.5 py-1.5 rounded border bg-white">Batal Pilih</button>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setCleanupRelatedPayroll(true);
+                                            setEmployeeDeleteConfirm(selectedEmployees);
+                                        }}
+                                        className="inline-flex items-center gap-1.5 bg-red-600 text-white hover:bg-red-700 px-3 py-1.5 rounded-lg text-xs font-semibold"
+                                    >
+                                        <TrashIcon className="h-4 w-4" />
+                                        <span>Hapus Terpilih ({selectedEmployees.length})</span>
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+                        <table className="min-w-full bg-white">
+                            <thead className="bg-gray-50">
+                                <tr>
+                                    <th className="py-3 px-4 w-10">
+                                        <input
+                                            type="checkbox"
+                                            checked={allPageSelected}
+                                            onChange={() => {
+                                                if (allPageSelected) {
+                                                    setSelectedEmployeeIds(prev => prev.filter(id => !pageEmpIds.includes(id)));
+                                                } else {
+                                                    setSelectedEmployeeIds(prev => Array.from(new Set([...prev, ...pageEmpIds])));
+                                                }
+                                            }}
+                                            aria-label="Pilih semua karyawan di halaman ini"
+                                            className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500"
+                                        />
+                                    </th>
+                                    <SortableHeader label="Nama" sortKey="name" />
+                                    <SortableHeader label="Kontak" sortKey="contact" />
+                                    <SortableHeader label="Devisi" sortKey="division" />
+                                    <NonSortableHeader label="Aksi" />
+                                </tr>
+                            </thead>
+                            <tbody className="divide-y divide-gray-200">
+                                {pageEmployees.map(e => {
+                                    const isChecked = selectedEmployeeIds.includes(e.id);
+                                    return (
+                                        <tr key={e.id} className={isChecked ? 'bg-pink-50/40' : ''}>
+                                            <td className="py-4 px-4">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={isChecked}
+                                                    onChange={() => setSelectedEmployeeIds(prev => (prev.includes(e.id) ? prev.filter(id => id !== e.id) : [...prev, e.id]))}
+                                                    aria-label={`Pilih karyawan ${e.name}`}
+                                                    className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500"
+                                                />
+                                            </td>
+                                            <td className="py-4 px-4 text-sm font-medium">{e.name}</td>
+                                            <td className="py-4 px-4 text-sm">{e.contact}</td>
+                                            <td className="py-4 px-4 text-sm">{e.division}</td>
+                                            <ActionButtons onEdit={() => setEditingEmployee(e)} onDelete={() => handleDeleteItem('karyawan', e.id, e.name)} />
+                                        </tr>
+                                    );
+                                })}
+                            </tbody>
+                        </table>
+                    </div>
+                );
+            }
             case 'gaji':
                 return <> <div className="flex justify-end mb-4"><button onClick={() => setSalaryModalState({ isOpen: true })} className="flex items-center bg-pink-600 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-pink-700"><PlusCircleIcon className="mr-2 h-4 w-4" />Tambah Gaji</button></div> <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><SortableHeader label="Karyawan" sortKey="employeeName" /><SortableHeader label="Regular/Jam" sortKey="regularRate" /><SortableHeader label="Lembur/Jam" sortKey="overtimeRate" /><NonSortableHeader label="Aksi" /></tr></thead><tbody className="divide-y divide-gray-200">{(paginatedData as SalaryData[]).map(s => { const emp = employees.find(e => e.id === s.employeeId); return (<tr key={s.id}><td className="py-4 px-4 text-sm font-medium">{emp?.name || 'N/A'}</td><td className="py-4 px-4 text-sm">{new Intl.NumberFormat('id-ID').format(s.regularRate)}</td><td className="py-4 px-4 text-sm">{new Intl.NumberFormat('id-ID').format(s.overtimeRate)}</td><ActionButtons onEdit={() => setSalaryModalState({ isOpen: true, data: s })} onDelete={() => handleDeleteItem('gaji', s.id, emp?.name || `ID ${s.id}`)} /></tr>);})}</tbody></table></>;
             default: return <div className="text-center py-16 text-gray-500"><p>Pilih tab untuk melihat data.</p></div>;
@@ -1141,6 +1295,74 @@ const Management: React.FC<ManagementProps> = ({
             {editingExpense && <EditExpenseModal expense={editingExpense} onSave={handleSaveExpense} onClose={() => setEditingExpense(null)} />}
             {editingEmployee && <EditEmployeeModal employee={editingEmployee} onSave={handleSaveEmployee} onClose={() => setEditingEmployee(null)} />}
             {salaryModalState.isOpen && <SalaryModal salary={salaryModalState.data} employees={employees} onSave={handleSaveSalary} onClose={() => setSalaryModalState({ isOpen: false })} />}
+            {employeeDeleteConfirm && employeeDeleteConfirm.length > 0 && (() => {
+                const targetIds = new Set(employeeDeleteConfirm.map(e => e.id));
+                const linkedSalaries = salaries.filter(s => targetIds.has(s.employeeId));
+                const linkedSalaryIds = new Set(linkedSalaries.map(s => s.id));
+                const linkedAttendanceCount = attendance.filter(a => linkedSalaryIds.has(a.salaryId)).length;
+                const linkedPayrollCount = payrollRecords.filter(r => targetIds.has(r.employeeId)).length;
+                const hasRelated = linkedSalaries.length > 0 || linkedAttendanceCount > 0 || linkedPayrollCount > 0;
+                return (
+                    <ReusableModal
+                        title={employeeDeleteConfirm.length > 1 ? `Hapus ${employeeDeleteConfirm.length} Karyawan` : 'Konfirmasi Hapus Karyawan'}
+                        onClose={() => { if (!isDeletingEmployees) setEmployeeDeleteConfirm(null); }}
+                        maxWidth="max-w-lg"
+                    >
+                        <div className="space-y-4">
+                            <p className="text-sm text-gray-700">
+                                Anda akan menghapus <strong>{employeeDeleteConfirm.length} data karyawan</strong>:{' '}
+                                <span className="font-medium text-gray-900">
+                                    {employeeDeleteConfirm.slice(0, 5).map(e => e.name).join(', ')}
+                                    {employeeDeleteConfirm.length > 5 ? ` (+${employeeDeleteConfirm.length - 5} lainnya)` : ''}
+                                </span>.
+                            </p>
+                            <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1.5">
+                                <p className="font-semibold">Informasi Dampak Absensi & Gaji:</p>
+                                {hasRelated ? (
+                                    <p>
+                                        Ditemukan data terkait di modul Absensi & Gaji: <strong>{linkedSalaries.length} tarif gaji</strong>,{' '}
+                                        <strong>{linkedAttendanceCount} absensi</strong>, dan <strong>{linkedPayrollCount} ringkasan gaji</strong>.
+                                    </p>
+                                ) : (
+                                    <p>Tidak ada data tarif gaji, absensi, atau ringkasan gaji terkait yang ditemukan.</p>
+                                )}
+                                <p>Catatan Pengeluaran Operasional dan Laba Rugi tidak terpengaruh karena total gaji di pengeluaran diinput secara manual.</p>
+                            </div>
+                            {hasRelated && (
+                                <label className="flex items-start gap-2.5 text-sm text-gray-700 cursor-pointer p-2.5 rounded-lg border border-gray-200 bg-gray-50">
+                                    <input
+                                        type="checkbox"
+                                        checked={cleanupRelatedPayroll}
+                                        onChange={(e) => setCleanupRelatedPayroll(e.target.checked)}
+                                        className="mt-0.5 h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500"
+                                    />
+                                    <span>
+                                        Bersihkan juga <strong>tarif gaji, absensi, dan ringkasan gaji</strong> milik karyawan ini agar tidak menjadi data yatim (N/A).
+                                    </span>
+                                </label>
+                            )}
+                            <div className="flex justify-end gap-2 pt-3 border-t">
+                                <button
+                                    type="button"
+                                    disabled={isDeletingEmployees}
+                                    onClick={() => setEmployeeDeleteConfirm(null)}
+                                    className="px-4 py-2 rounded-lg border text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+                                >
+                                    Batal
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={isDeletingEmployees}
+                                    onClick={handleConfirmDeleteEmployees}
+                                    className="px-5 py-2 rounded-lg bg-red-600 text-white text-sm font-bold hover:bg-red-700 disabled:opacity-50"
+                                >
+                                    {isDeletingEmployees ? 'Menghapus...' : 'Ya, Hapus Karyawan'}
+                                </button>
+                            </div>
+                        </div>
+                    </ReusableModal>
+                );
+            })()}
         </div>
     );
 };

@@ -21,6 +21,7 @@ const Login: React.FC<LoginProps> = ({ platformBranding, onEnterDemoMode }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [showForgotInfo, setShowForgotInfo] = useState(false);
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -149,9 +150,18 @@ const Login: React.FC<LoginProps> = ({ platformBranding, onEnterDemoMode }) => {
             </div>
 
             <div>
-              <label htmlFor="password" className="block text-sm font-medium text-gray-700">
-                Password
-              </label>
+              <div className="flex items-center justify-between">
+                <label htmlFor="password" className="block text-sm font-medium text-gray-700">
+                  Password
+                </label>
+                <button
+                  type="button"
+                  onClick={() => setShowForgotInfo((prev) => !prev)}
+                  className="text-xs font-medium text-pink-600 hover:text-pink-700"
+                >
+                  Lupa Password?
+                </button>
+              </div>
               <div className="relative mt-1">
                 <input
                   id="password"
@@ -172,6 +182,11 @@ const Login: React.FC<LoginProps> = ({ platformBranding, onEnterDemoMode }) => {
                   {showPassword ? <EyeSlashIcon className="h-5 w-5" /> : <EyeIcon className="h-5 w-5" />}
                 </button>
               </div>
+              {showForgotInfo && (
+                <div className="mt-2.5 rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 leading-relaxed">
+                  Silahkan hubungi CS Aplikasi Printing Digital untuk mendapatkan password kembali.
+                </div>
+              )}
             </div>
 
             {error && (

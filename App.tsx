@@ -76,7 +76,7 @@ const createDefaultCashDrawerState = (openingCash = 0): CashDrawerState => ({
     settledCashTransferOutOnStartDate: 0,
 });
 import { MENU_ITEMS, ALL_PERMISSIONS_LIST } from './constants';
-import { ShoppingCartIcon, ExclamationTriangleIcon, CreditCardIcon } from './components/Icons';
+import { ShoppingCartIcon, ExclamationTriangleIcon, CreditCardIcon, KeyIcon, EyeIcon, EyeSlashIcon } from './components/Icons';
 
 const normalizePathname = (rawPath: string): string => {
   const trimmed = (rawPath || '/').replace(/\/+$/, '');
@@ -289,6 +289,12 @@ const App: React.FC = () => {
   );
   const [unprovisionedNotice, setUnprovisionedNotice] = useState<string>('');
   const [isExpiryBannerDismissed, setIsExpiryBannerDismissed] = useState<boolean>(false);
+  const [forcedNewPassword, setForcedNewPassword] = useState('');
+  const [forcedConfirmPassword, setForcedConfirmPassword] = useState('');
+  const [showForcedNewPassword, setShowForcedNewPassword] = useState(false);
+  const [showForcedConfirmPassword, setShowForcedConfirmPassword] = useState(false);
+  const [forcedPasswordError, setForcedPasswordError] = useState('');
+  const [isSubmittingForcedPassword, setIsSubmittingForcedPassword] = useState(false);
 
   const currentHostname =
     typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
@@ -2525,10 +2531,8 @@ const App: React.FC = () => {
     
     const discount = newDiscount !== undefined ? newDiscount : (receivable.discount || 0);
     
-    let newPaymentStatus: PaymentStatus = receivable.paymentStatus;
-    if (totalPaid + discount >= finalTotalAmount) {
-        newPaymentStatus = 'Lunas';
-    }
+    const newPaymentStatus: PaymentStatus =
+        totalPaid + discount >= finalTotalAmount ? 'Lunas' : 'Belum Lunas';
     
     const updatePayload: any = {
         amount: finalTotalAmount,
@@ -4845,7 +4849,51 @@ const App: React.FC = () => {
     }
   }, [expenseMetadata, deleteExpenseMetadataRow]);
   const handleUpdateEmployee = (e: EmployeeData) => genericUpdateHandler('employees', e);
-  const handleDeleteEmployee = (id: number) => genericDeleteHandler('employees', id);
+  const handleDeleteEmployeesBatch = useCallback(async (
+    ids: number[],
+    options?: { cleanupRelatedPayroll?: boolean }
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const uniqueIds = Array.from(new Set(ids.filter((id) => Number.isFinite(id))));
+    if (uniqueIds.length === 0) return { ok: true };
+
+    if (options?.cleanupRelatedPayroll) {
+      const idSet = new Set(uniqueIds);
+      const relatedSalaryIds = salaries.filter(s => idSet.has(s.employeeId)).map(s => s.id);
+      const relatedPayrollAttendanceIds = payrollRecords
+        .filter(r => idSet.has(r.employeeId))
+        .flatMap(r => (Array.isArray(r.processedAttendance) ? r.processedAttendance.map(a => a.id) : []));
+      const relatedAttendanceIds = Array.from(new Set([
+        ...attendance.filter(a => relatedSalaryIds.includes(a.salaryId)).map(a => a.id),
+        ...relatedPayrollAttendanceIds,
+      ]));
+
+      if (relatedAttendanceIds.length > 0) {
+        const { error: attErr } = await supabase.from('attendance').delete().in('id', relatedAttendanceIds);
+        if (attErr) return { ok: false, error: `Gagal menghapus absensi terkait: ${attErr.message}` };
+      }
+
+      const { error: payrollErr } = await supabase.from('payroll_records').delete().in('employeeId', uniqueIds);
+      if (payrollErr) return { ok: false, error: `Gagal menghapus ringkasan gaji terkait: ${payrollErr.message}` };
+
+      if (relatedSalaryIds.length > 0) {
+        const { error: salErr } = await supabase.from('salaries').delete().in('id', relatedSalaryIds);
+        if (salErr) return { ok: false, error: `Gagal menghapus tarif gaji terkait: ${salErr.message}` };
+      }
+    }
+
+    const { error: empErr } = await supabase.from('employees').delete().in('id', uniqueIds);
+    if (empErr) {
+      return { ok: false, error: `Gagal menghapus data karyawan: ${empErr.message}` };
+    }
+    return { ok: true };
+  }, [salaries, attendance, payrollRecords]);
+
+  const handleDeleteEmployee = useCallback(async (id: number) => {
+    const res = await handleDeleteEmployeesBatch([id], { cleanupRelatedPayroll: false });
+    if (!res.ok && res.error) {
+      alert(res.error);
+    }
+  }, [handleDeleteEmployeesBatch]);
   const handleAddSalary = (s: Omit<SalaryData, 'id'>) => genericAddHandler('salaries', s);
   const handleUpdateSalary = (s: SalaryData) => genericUpdateHandler('salaries', s);
   const handleDeleteSalary = (id: number) => genericDeleteHandler('salaries', id);
@@ -4868,29 +4916,35 @@ const App: React.FC = () => {
   
   const handleUpdatePayroll = (p: PayrollRecord) => genericUpdateHandler('payroll_records', p);
   const handleRevertPayroll = (id: number) => genericDeleteHandler('payroll_records', id);
-  const handleDeletePayrollPermanently = useCallback(async (record: PayrollRecord) => {
-    if (!window.confirm("Anda yakin ingin menghapus riwayat Gaji Ini? Tindakan ini akan menghapus data absensi terkait secara permanen dan tidak dapat dibatalkan.")) {
-        return;
-    }
+  const handleBulkDeletePayrollPermanently = useCallback(async (records: PayrollRecord[]): Promise<{ ok: boolean; error?: string }> => {
+    if (!records || records.length === 0) return { ok: true };
 
-    const attendanceIds = record.processedAttendance.map(a => a.id);
+    const attendanceIds = Array.from(new Set(
+      records.flatMap(r => (Array.isArray(r.processedAttendance) ? r.processedAttendance.map(a => a.id) : []))
+    ));
+    const payrollIds = Array.from(new Set(records.map(r => r.id)));
 
     if (attendanceIds.length > 0) {
-        const { error: attError } = await supabase.from('attendance').delete().in('id', attendanceIds);
-        if (attError) {
-            alert(`Gagal menghapus data absensi terkait: ${attError.message}`);
-            return;
-        }
+      const { error: attError } = await supabase.from('attendance').delete().in('id', attendanceIds);
+      if (attError) {
+        return { ok: false, error: `Gagal menghapus data absensi terkait: ${attError.message}` };
+      }
     }
 
-    const { error: payrollError } = await supabase.from('payroll_records').delete().eq('id', record.id);
+    const { error: payrollError } = await supabase.from('payroll_records').delete().in('id', payrollIds);
     if (payrollError) {
-        alert(`Gagal menghapus riwayat gaji: ${payrollError.message}`);
-        return;
+      return { ok: false, error: `Gagal menghapus riwayat gaji: ${payrollError.message}` };
     }
-    
-    alert("Riwayat gaji dan data absensi terkait berhasil dihapus permanen.");
+
+    return { ok: true };
   }, []);
+
+  const handleDeletePayrollPermanently = useCallback(async (record: PayrollRecord) => {
+    const res = await handleBulkDeletePayrollPermanently([record]);
+    if (!res.ok && res.error) {
+      alert(res.error);
+    }
+  }, [handleBulkDeletePayrollPermanently]);
 
   const handleAddLegacyMonthlyIncome = (i: Omit<LegacyMonthlyIncome, 'id'>) => genericAddHandler('legacy_data', i);
   const handleUpdateLegacyMonthlyIncome = (i: LegacyMonthlyIncome) => genericUpdateHandler('legacy_data', i);
@@ -5037,9 +5091,9 @@ const App: React.FC = () => {
       case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
-      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} />;
-      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} />;
-      case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} />;
+      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} />;
+      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
+      case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} />;
       case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
       case 'settings': return <Settings users={users} branches={branches} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={fetchAllData} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
       default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
@@ -5196,6 +5250,179 @@ const App: React.FC = () => {
           >
             Keluar Akun
           </button>
+        </div>
+      </div>
+    );
+  }
+
+  const mustChangeOwnerPassword =
+    !isDemoMode &&
+    Boolean(session) &&
+    profile?.level === 'Admin' &&
+    Boolean(session?.user?.user_metadata?.must_change_password);
+
+  if (mustChangeOwnerPassword) {
+    const handleSubmitForcedPasswordChange = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setForcedPasswordError('');
+      if (forcedNewPassword.length < 6) {
+        setForcedPasswordError('Password baru minimal 6 karakter.');
+        return;
+      }
+      if (forcedNewPassword !== forcedConfirmPassword) {
+        setForcedPasswordError('Konfirmasi password baru tidak cocok.');
+        return;
+      }
+      setIsSubmittingForcedPassword(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        const res = await fetch('/api/account/change-password-once', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            newPassword: forcedNewPassword,
+            confirmPassword: forcedConfirmPassword,
+          }),
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal memperbarui password (HTTP ${res.status}).`);
+        }
+
+        // Refresh sesi agar flag must_change_password di JWT/user_metadata langsung bersih
+        if (prodSupabase) {
+          const refreshed = await prodSupabase.auth.refreshSession();
+          if (refreshed.data?.session) {
+            setSession(refreshed.data.session);
+          } else {
+            setSession((prev: any) =>
+              prev
+                ? {
+                    ...prev,
+                    user: {
+                      ...prev.user,
+                      user_metadata: {
+                        ...(prev.user?.user_metadata || {}),
+                        must_change_password: false,
+                      },
+                    },
+                  }
+                : prev
+            );
+          }
+        }
+        setForcedNewPassword('');
+        setForcedConfirmPassword('');
+      } catch (err: unknown) {
+        setForcedPasswordError(err instanceof Error ? err.message : 'Gagal memperbarui password.');
+      } finally {
+        setIsSubmittingForcedPassword(false);
+      }
+    };
+
+    return (
+      <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="forced-password-title"
+          className="bg-white rounded-2xl shadow-xl border border-gray-200 max-w-md w-full p-6 sm:p-8 space-y-5"
+        >
+          <div className="text-center space-y-2">
+            <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+              <KeyIcon className="h-6 w-6" />
+            </div>
+            <h1 id="forced-password-title" className="text-xl font-bold text-gray-900">
+              Wajib Ganti Password Baru
+            </h1>
+            <p className="text-xs sm:text-sm text-gray-600 leading-relaxed">
+              Anda masuk menggunakan <strong>password sementara acak</strong> dari Tim Developer. Demi keamanan akun Admin/Owner <strong>{displayStoreInfo.name}</strong>, silakan buat password baru Anda sendiri sekarang.
+            </p>
+          </div>
+
+          <form onSubmit={handleSubmitForcedPasswordChange} className="space-y-4">
+            <div>
+              <label htmlFor="forced-new-password" className="block text-sm font-medium text-gray-700 mb-1">
+                Password Baru
+              </label>
+              <div className="relative">
+                <input
+                  id="forced-new-password"
+                  type={showForcedNewPassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  placeholder="Minimal 6 karakter"
+                  value={forcedNewPassword}
+                  onChange={(e) => setForcedNewPassword(e.target.value)}
+                  className="w-full px-3 py-2 pr-10 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-pink-500 focus:border-pink-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowForcedNewPassword((prev) => !prev)}
+                  className="absolute right-2.5 top-2.5 text-gray-400 hover:text-gray-600"
+                  aria-label={showForcedNewPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                >
+                  {showForcedNewPassword ? <EyeSlashIcon className="h-5 w-5" /> : <EyeIcon className="h-5 w-5" />}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="forced-confirm-password" className="block text-sm font-medium text-gray-700 mb-1">
+                Konfirmasi Password Baru
+              </label>
+              <div className="relative">
+                <input
+                  id="forced-confirm-password"
+                  type={showForcedConfirmPassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  autoComplete="new-password"
+                  placeholder="Ulangi password baru"
+                  value={forcedConfirmPassword}
+                  onChange={(e) => setForcedConfirmPassword(e.target.value)}
+                  className="w-full px-3 py-2 pr-10 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-pink-500 focus:border-pink-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowForcedConfirmPassword((prev) => !prev)}
+                  className="absolute right-2.5 top-2.5 text-gray-400 hover:text-gray-600"
+                  aria-label={showForcedConfirmPassword ? 'Sembunyikan konfirmasi password' : 'Tampilkan konfirmasi password'}
+                >
+                  {showForcedConfirmPassword ? <EyeSlashIcon className="h-5 w-5" /> : <EyeIcon className="h-5 w-5" />}
+                </button>
+              </div>
+            </div>
+
+            {forcedPasswordError && (
+              <div className="text-xs sm:text-sm bg-red-50 border border-red-200 text-red-700 rounded-lg p-3">
+                {forcedPasswordError}
+              </div>
+            )}
+
+            <div className="space-y-2 pt-1">
+              <button
+                type="submit"
+                disabled={isSubmittingForcedPassword}
+                className="w-full py-2.5 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50 transition-colors"
+              >
+                {isSubmittingForcedPassword ? 'Menyimpan Password...' : 'Simpan Password Baru & Masuk'}
+              </button>
+              <button
+                type="button"
+                disabled={isSubmittingForcedPassword}
+                onClick={handleLogout}
+                className="w-full py-2 px-4 rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 text-xs font-semibold"
+              >
+                Keluar Akun
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     );

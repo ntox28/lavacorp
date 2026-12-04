@@ -184,7 +184,7 @@ const BonusDeductionModal: React.FC<{ type: 'Bonus' | 'Potongan'; onClose: () =>
 };
 
 const SummaryEditModal: React.FC<{
-    employee: EmployeeData;
+    employee?: EmployeeData | null;
     period: { start: string; end: string };
     initialData: Omit<PayrollRecord, 'id' | 'employeeId' | 'startDate' | 'endDate' | 'totalSalary'>;
     onSave: (bonuses: Bonus[], deductions: Deduction[]) => void;
@@ -233,7 +233,7 @@ const SummaryEditModal: React.FC<{
             {modal && <BonusDeductionModal type={modal.type === 'bonus' ? 'Bonus' : 'Potongan'} onClose={() => setModal(null)} onSave={handleSaveBonusDeduction} initialData={modal.data} />}
             <div className="space-y-4">
                 <div className="text-center">
-                    <h4 className="font-bold text-lg">{employee.name}</h4>
+                    <h4 className="font-bold text-lg">{employee?.name || 'Karyawan Dihapus (N/A)'}</h4>
                     <p className="text-sm text-gray-500">Periode: {period.start} s/d {period.end}</p>
                 </div>
                 <div className="space-y-2">
@@ -313,9 +313,10 @@ interface PayrollProps {
     onUpdatePayroll: (updatedRecord: PayrollRecord) => void;
     onRevertPayroll: (payrollRecordId: number) => void;
     onDeletePayrollPermanently: (record: PayrollRecord) => void;
+    onBulkDeletePayrollPermanently?: (records: PayrollRecord[]) => Promise<{ ok: boolean; error?: string }>;
 }
 
-const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payrollRecords, menuPermissions, storeInfo, onAddAttendance, onUpdateAttendance, onDeleteAttendance, onBulkDeleteAttendance, onProcessPayroll, onUpdatePayroll, onRevertPayroll, onDeletePayrollPermanently }) => {
+const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payrollRecords, menuPermissions, storeInfo, onAddAttendance, onUpdateAttendance, onDeleteAttendance, onBulkDeleteAttendance, onProcessPayroll, onUpdatePayroll, onRevertPayroll, onDeletePayrollPermanently, onBulkDeletePayrollPermanently }) => {
     const accessibleTabs = useMemo(() => TABS.filter(tab => menuPermissions.includes(`payroll/${tab.key}`)), [menuPermissions]);
     const [activeTab, setActiveTab] = useState<string>(accessibleTabs.length > 0 ? accessibleTabs[0].key : '');
 
@@ -330,6 +331,10 @@ const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payr
     const [filterEndDate, setFilterEndDate] = useState('');
     const [summaryModal, setSummaryModal] = useState<{ isOpen: boolean; data: any | null; isEditing: boolean }>({ isOpen: false, data: null, isEditing: false });
     const [currentPage, setCurrentPage] = useState(1);
+    const [selectedPayrollIds, setSelectedPayrollIds] = useState<number[]>([]);
+    const [deleteConfirmRecords, setDeleteConfirmRecords] = useState<PayrollRecord[] | null>(null);
+    const [isDeletingPayroll, setIsDeletingPayroll] = useState(false);
+    const [payrollNotice, setPayrollNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
     useEffect(() => {
         if (accessibleTabs.length > 0 && !accessibleTabs.some(t => t.key === activeTab)) {
@@ -355,7 +360,9 @@ const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payr
 
     const availableAttendance = useMemo(() => {
         const processedAttendanceIds = new Set(
-            payrollRecords.flatMap(record => record.processedAttendance.map(att => att.id))
+            payrollRecords.flatMap(record =>
+                Array.isArray(record.processedAttendance) ? record.processedAttendance.map(att => att.id) : []
+            )
         );
         return attendance.filter(att => !processedAttendanceIds.has(att.id));
     }, [attendance, payrollRecords]);
@@ -479,9 +486,10 @@ const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payr
 
     const handlePrintPayslip = (record: PayrollRecord) => {
         const employee = employees.find(e => e.id === record.employeeId);
-        if (!employee) return;
+        const employeeName = employee?.name || 'Karyawan Dihapus (N/A)';
+        const attendanceList = Array.isArray(record.processedAttendance) ? record.processedAttendance : [];
         let totalWorkMinutes = 0;
-        record.processedAttendance.forEach(att => {
+        attendanceList.forEach(att => {
             const clockInMinutes = timeToMinutes(att.clockIn);
             let clockOutMinutes = timeToMinutes(att.clockOut);
             if (clockOutMinutes < clockInMinutes) { clockOutMinutes += 24 * 60; }
@@ -489,22 +497,22 @@ const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payr
         });
         const workDurationText = `(${formatDuration(totalWorkMinutes)})`;
         let totalOvertimeMinutes = 0;
-        record.processedAttendance.forEach(att => {
+        attendanceList.forEach(att => {
             if (att.isOvertime) { totalOvertimeMinutes += (att.overtimeHours || 0) * 60 + (att.overtimeMinutes || 0); }
         });
         const overtimeDurationText = `(${formatDuration(totalOvertimeMinutes)})`;
-        const totalBonus = record.bonuses.reduce((sum, b) => sum + b.amount, 0);
-        const totalDeduction = record.deductions.reduce((sum, d) => sum + d.amount, 0);
+        const totalBonus = (record.bonuses || []).reduce((sum, b) => sum + b.amount, 0);
+        const totalDeduction = (record.deductions || []).reduce((sum, d) => sum + d.amount, 0);
         const totalPendapatan = record.baseSalary + record.overtimePay + totalBonus;
-        const renderBonusRows = () => record.bonuses.map(b => `<tr><td>${b.notes}</td><td class="currency">${formatCurrency(b.amount)}</td></tr>`).join('');
-        const renderDeductionRows = () => record.deductions.map(d => `<tr><td>${d.notes}</td><td class="currency">(${formatCurrency(d.amount)})</td></tr>`).join('');
+        const renderBonusRows = () => (record.bonuses || []).map(b => `<tr><td>${escapeHtml(b.notes)}</td><td class="currency">${formatCurrency(b.amount)}</td></tr>`).join('');
+        const renderDeductionRows = () => (record.deductions || []).map(d => `<tr><td>${escapeHtml(d.notes)}</td><td class="currency">(${formatCurrency(d.amount)})</td></tr>`).join('');
         const brand = resolveStoreBranding(storeInfo);
         const storeName = escapeHtml(brand.displayName);
         const storeSubLines = [
             brand.address ? escapeHtml(brand.address) : '',
             brand.phone ? `Telp/WA: ${escapeHtml(brand.phone)}` : '',
         ].filter(Boolean).join('<br/>');
-        const content = `<html><head><title>Slip Gaji - ${escapeHtml(employee.name)}</title><style>body{font-family:sans-serif;font-size:10pt;color:#333}.container{width:100%;max-width:800px;margin:auto}.header{display:flex;justify-content:space-between;align-items:flex-start;padding-bottom:10px;border-bottom:2px solid #000}.header-left h1{font-size:18pt;font-weight:bold;margin:0;line-height:1}.header-left p{font-size:9pt;margin:4px 0 0 0;line-height:1.3}.header-right{text-align:right}.header-right h2{font-size:16pt;font-weight:bold;margin:0}.header-right p{font-size:10pt;margin:2px 0 0 0}.content{margin-top:10px}table{width:100%;border-collapse:collapse;margin-bottom:20px}th,td{padding:6px;text-align:left}th{background-color:#f2f2f2;border-bottom:1px solid #ccc}.details-table td{border-bottom:1px solid #eee}.currency{text-align:right}.summary-section{margin-top:10px;padding-top:10px;border-top:1px solid #ccc}.summary-item{display:flex;justify-content:space-between;padding:4px 0}.total{font-weight:bold;font-size:12pt}.duration-text{font-size:8pt;color:#555;display:block}</style></head><body><div class="container"><div class="header"><div class="header-left"><h1>${storeName}</h1>${storeSubLines ? `<p>${storeSubLines}</p>` : ''}</div><div class="header-right"><h2>SLIP GAJI</h2><p><strong>${escapeHtml(employee.name)}</strong></p><p>Periode: ${new Date(record.startDate).toLocaleDateString('id-ID')} - ${new Date(record.endDate).toLocaleDateString('id-ID')}</p></div></div><div class="content"><div style="display:flex;justify-content:space-between;gap:30px"><div style="flex:1"><h3>Pendapatan</h3><table class="details-table"><tbody><tr><td>Gaji Pokok <span class="duration-text">${workDurationText}</span></td><td class="currency">${formatCurrency(record.baseSalary)}</td></tr><tr><td>Lembur <span class="duration-text">${overtimeDurationText}</span></td><td class="currency">${formatCurrency(record.overtimePay)}</td></tr>${renderBonusRows()}<tr style="font-weight:bold;background-color:#f9f9f9"><td>Total Pendapatan</td><td class="currency">${formatCurrency(totalPendapatan)}</td></tr></tbody></table></div><div style="flex:1"><h3>Potongan</h3><table class="details-table"><tbody>${renderDeductionRows()}<tr style="font-weight:bold;background-color:#f9f9f9"><td>Total Potongan</td><td class="currency">(${formatCurrency(totalDeduction)})</td></tr></tbody></table></div></div><div class="summary-section"><div class="summary-item total" style="background-color:#f0f0f0;padding:10px;border-radius:5px"><span>GAJI BERSIH (Take Home Pay)</span><span>${formatCurrency(record.totalSalary)}</span></div></div></div></div></body></html>`;
+        const content = `<html><head><title>Slip Gaji - ${escapeHtml(employeeName)}</title><style>body{font-family:sans-serif;font-size:10pt;color:#333}.container{width:100%;max-width:800px;margin:auto}.header{display:flex;justify-content:space-between;align-items:flex-start;padding-bottom:10px;border-bottom:2px solid #000}.header-left h1{font-size:18pt;font-weight:bold;margin:0;line-height:1}.header-left p{font-size:9pt;margin:4px 0 0 0;line-height:1.3}.header-right{text-align:right}.header-right h2{font-size:16pt;font-weight:bold;margin:0}.header-right p{font-size:10pt;margin:2px 0 0 0}.content{margin-top:10px}table{width:100%;border-collapse:collapse;margin-bottom:20px}th,td{padding:6px;text-align:left}th{background-color:#f2f2f2;border-bottom:1px solid #ccc}.details-table td{border-bottom:1px solid #eee}.currency{text-align:right}.summary-section{margin-top:10px;padding-top:10px;border-top:1px solid #ccc}.summary-item{display:flex;justify-content:space-between;padding:4px 0}.total{font-weight:bold;font-size:12pt}.duration-text{font-size:8pt;color:#555;display:block}</style></head><body><div class="container"><div class="header"><div class="header-left"><h1>${storeName}</h1>${storeSubLines ? `<p>${storeSubLines}</p>` : ''}</div><div class="header-right"><h2>SLIP GAJI</h2><p><strong>${escapeHtml(employeeName)}</strong></p><p>Periode: ${new Date(record.startDate).toLocaleDateString('id-ID')} - ${new Date(record.endDate).toLocaleDateString('id-ID')}</p></div></div><div class="content"><div style="display:flex;justify-content:space-between;gap:30px"><div style="flex:1"><h3>Pendapatan</h3><table class="details-table"><tbody><tr><td>Gaji Pokok <span class="duration-text">${workDurationText}</span></td><td class="currency">${formatCurrency(record.baseSalary)}</td></tr><tr><td>Lembur <span class="duration-text">${overtimeDurationText}</span></td><td class="currency">${formatCurrency(record.overtimePay)}</td></tr>${renderBonusRows()}<tr style="font-weight:bold;background-color:#f9f9f9"><td>Total Pendapatan</td><td class="currency">${formatCurrency(totalPendapatan)}</td></tr></tbody></table></div><div style="flex:1"><h3>Potongan</h3><table class="details-table"><tbody>${renderDeductionRows()}<tr style="font-weight:bold;background-color:#f9f9f9"><td>Total Potongan</td><td class="currency">(${formatCurrency(totalDeduction)})</td></tr></tbody></table></div></div><div class="summary-section"><div class="summary-item total" style="background-color:#f0f0f0;padding:10px;border-radius:5px"><span>GAJI BERSIH (Take Home Pay)</span><span>${formatCurrency(record.totalSalary)}</span></div></div></div></div></body></html>`;
         const printWindow = window.open('', '_blank');
         if (printWindow) { printWindow.document.write(content); printWindow.document.close(); printWindow.focus(); setTimeout(() => { printWindow.print(); printWindow.close(); }, 250); }
     };
@@ -593,11 +601,88 @@ const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payr
         );
     };
 
-    const renderSummaryTab = () => (
+    const togglePayrollSelection = (id: number) => {
+        setSelectedPayrollIds(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
+    };
+
+    const pagePayrollIds = paginatedPayrollRecords.map(r => r.id);
+    const allPagePayrollSelected = pagePayrollIds.length > 0 && pagePayrollIds.every(id => selectedPayrollIds.includes(id));
+
+    const toggleAllPagePayrolls = () => {
+        if (allPagePayrollSelected) {
+            setSelectedPayrollIds(prev => prev.filter(id => !pagePayrollIds.includes(id)));
+        } else {
+            setSelectedPayrollIds(prev => Array.from(new Set([...prev, ...pagePayrollIds])));
+        }
+    };
+
+    const handleConfirmDeletePayroll = async () => {
+        if (!deleteConfirmRecords || deleteConfirmRecords.length === 0) return;
+        setIsDeletingPayroll(true);
+        setPayrollNotice(null);
+        try {
+            if (onBulkDeletePayrollPermanently) {
+                const res = await onBulkDeletePayrollPermanently(deleteConfirmRecords);
+                if (!res.ok) {
+                    setPayrollNotice({ type: 'error', message: res.error || 'Gagal menghapus ringkasan gaji.' });
+                } else {
+                    const deletedIds = new Set(deleteConfirmRecords.map(r => r.id));
+                    setSelectedPayrollIds(prev => prev.filter(id => !deletedIds.has(id)));
+                    setPayrollNotice({
+                        type: 'success',
+                        message: `${deleteConfirmRecords.length} riwayat gaji dan absensi terkait berhasil dihapus permanen.`,
+                    });
+                }
+            } else {
+                for (const rec of deleteConfirmRecords) {
+                    onDeletePayrollPermanently(rec);
+                }
+                const deletedIds = new Set(deleteConfirmRecords.map(r => r.id));
+                setSelectedPayrollIds(prev => prev.filter(id => !deletedIds.has(id)));
+            }
+        } finally {
+            setIsDeletingPayroll(false);
+            setDeleteConfirmRecords(null);
+        }
+    };
+
+    const renderSummaryTab = () => {
+        const selectedRecords = payrollRecords.filter(r => selectedPayrollIds.includes(r.id));
+        const confirmAttendanceCount = (deleteConfirmRecords || []).reduce(
+            (sum, r) => sum + (Array.isArray(r.processedAttendance) ? r.processedAttendance.length : 0),
+            0
+        );
+        return (
         <div>
-            <div className="flex justify-between items-center mb-4"><h3 className="text-lg font-semibold text-gray-700">Ringkasan Gaji Karyawan</h3><button onClick={() => setIsFilterVisible(!isFilterVisible)} className="flex items-center space-x-2 text-gray-600 bg-gray-100 hover:bg-gray-200 px-4 py-2 rounded-lg text-sm font-semibold"><FilterIcon className="h-4 w-4" /><span>{isFilterVisible ? 'Sembunyikan' : 'Tampilkan'} Filter</span></button></div>
+            <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
+                <h3 className="text-lg font-semibold text-gray-700">Ringkasan Gaji Karyawan</h3>
+                <div className="flex items-center gap-2">
+                    {selectedRecords.length > 0 && (
+                        <button
+                            type="button"
+                            onClick={() => setDeleteConfirmRecords(selectedRecords)}
+                            className="flex items-center space-x-1.5 bg-red-600 text-white hover:bg-red-700 px-3.5 py-2 rounded-lg text-sm font-semibold"
+                        >
+                            <TrashIcon className="h-4 w-4" />
+                            <span>Hapus Permanen ({selectedRecords.length})</span>
+                        </button>
+                    )}
+                    <button onClick={() => setIsFilterVisible(!isFilterVisible)} className="flex items-center space-x-2 text-gray-600 bg-gray-100 hover:bg-gray-200 px-4 py-2 rounded-lg text-sm font-semibold">
+                        <FilterIcon className="h-4 w-4" />
+                        <span>{isFilterVisible ? 'Sembunyikan' : 'Tampilkan'} Filter</span>
+                    </button>
+                </div>
+            </div>
+
+            {payrollNotice && (
+                <div className={`mb-4 px-4 py-3 rounded-lg border text-sm flex items-center justify-between gap-3 ${payrollNotice.type === 'success' ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-800'}`}>
+                    <span>{payrollNotice.message}</span>
+                    <button type="button" onClick={() => setPayrollNotice(null)} className="text-xs font-semibold underline">Tutup</button>
+                </div>
+            )}
+
             {isFilterVisible && (<div className="bg-gray-50 p-4 rounded-lg mb-6 border"><div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end"><select value={filterEmployeeId} onChange={e => setFilterEmployeeId(e.target.value)} className="p-2 border rounded-md bg-white text-sm"><option value="">Pilih Karyawan</option>{employees.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select><input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500" /><input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500" /><div className="flex space-x-2 md:col-span-1"><button onClick={handleAmbilAbsen} className="bg-cyan-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-cyan-700 w-full">Ambil Absen</button><button onClick={handleResetFilters} className="bg-gray-200 text-gray-700 px-4 py-2 rounded-lg text-sm font-semibold hover:bg-gray-300 w-full">Reset</button></div></div></div>)}
-            <div className="overflow-x-auto"><table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Karyawan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Devisi</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Periode</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Total Gaji</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedPayrollRecords.map(record => { const emp = employees.find(e => e.id === record.employeeId); return (<tr key={record.id}><td className="py-4 px-4 font-medium">{emp?.name || 'N/A'}</td><td className="py-4 px-4">{emp?.division || 'N/A'}</td><td className="py-4 px-4 text-sm">{`${new Date(record.startDate).toLocaleDateString('id-ID')} - ${new Date(record.endDate).toLocaleDateString('id-ID')}`}</td><td className="py-4 px-4 font-semibold">{formatCurrency(record.totalSalary)}</td><td className="py-4 px-4 space-x-2"><button onClick={() => handleEditPayroll(record)} className="p-1.5 text-gray-500 hover:text-blue-600" title="Edit Bonus/Potongan"><PencilIcon className="h-4 w-4"/></button><button onClick={() => handlePrintPayslip(record)} className="p-1.5 text-gray-500 hover:text-gray-800" title="Cetak Slip Gaji"><PrinterIcon className="h-4 w-4"/></button><button onClick={() => handleRevertClick(record.id)} className="p-1.5 text-gray-500 hover:text-green-600" title="Kembalikan ke Absen"><ArrowUturnLeftIcon className="h-4 w-4" /></button><button onClick={() => onDeletePayrollPermanently(record)} className="p-1.5 text-gray-500 hover:text-red-600" title="Hapus Permanen"><TrashIcon className="h-4 w-4"/></button></td></tr>);})}</tbody></table>{filteredPayrollRecords.length === 0 && (<div className="text-center py-16 text-gray-500"><p>Belum ada data gaji yang diproses.</p></div>)}</div>
+            <div className="overflow-x-auto"><table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 w-10"><input type="checkbox" checked={allPagePayrollSelected} onChange={toggleAllPagePayrolls} aria-label="Pilih semua ringkasan gaji di halaman ini" className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500" /></th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Karyawan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Devisi</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Periode</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Total Gaji</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedPayrollRecords.map(record => { const emp = employees.find(e => e.id === record.employeeId); const isChecked = selectedPayrollIds.includes(record.id); return (<tr key={record.id} className={isChecked ? 'bg-pink-50/40' : ''}><td className="py-4 px-4"><input type="checkbox" checked={isChecked} onChange={() => togglePayrollSelection(record.id)} aria-label={`Pilih riwayat gaji ${emp?.name || 'N/A'}`} className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500" /></td><td className="py-4 px-4 font-medium">{emp?.name || 'Karyawan Dihapus (N/A)'}</td><td className="py-4 px-4">{emp?.division || 'N/A'}</td><td className="py-4 px-4 text-sm">{`${new Date(record.startDate).toLocaleDateString('id-ID')} - ${new Date(record.endDate).toLocaleDateString('id-ID')}`}</td><td className="py-4 px-4 font-semibold">{formatCurrency(record.totalSalary)}</td><td className="py-4 px-4 space-x-2"><button onClick={() => handleEditPayroll(record)} className="p-1.5 text-gray-500 hover:text-blue-600" title="Edit Bonus/Potongan"><PencilIcon className="h-4 w-4"/></button><button onClick={() => handlePrintPayslip(record)} className="p-1.5 text-gray-500 hover:text-gray-800" title="Cetak Slip Gaji"><PrinterIcon className="h-4 w-4"/></button><button onClick={() => handleRevertClick(record.id)} className="p-1.5 text-gray-500 hover:text-green-600" title="Kembalikan ke Absen"><ArrowUturnLeftIcon className="h-4 w-4" /></button><button onClick={() => setDeleteConfirmRecords([record])} className="p-1.5 text-gray-500 hover:text-red-600" title="Hapus Permanen"><TrashIcon className="h-4 w-4"/></button></td></tr>);})}</tbody></table>{filteredPayrollRecords.length === 0 && (<div className="text-center py-16 text-gray-500"><p>Belum ada data gaji yang diproses.</p></div>)}</div>
              <Pagination
                 totalItems={filteredPayrollRecords.length}
                 itemsPerPage={ITEMS_PER_PAGE}
@@ -606,15 +691,54 @@ const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payr
             />
             {summaryModal.isOpen && summaryModal.data && (
                 <SummaryEditModal
-                    employee={employees.find(e => e.id === summaryModal.data.employeeId)!}
+                    employee={employees.find(e => e.id === summaryModal.data.employeeId)}
                     period={{ start: summaryModal.data.startDate, end: summaryModal.data.endDate }}
                     initialData={summaryModal.data}
                     onSave={handleSavePayroll}
                     onClose={() => setSummaryModal({ isOpen: false, data: null, isEditing: false })}
                 />
             )}
+            {deleteConfirmRecords && deleteConfirmRecords.length > 0 && (
+                <ReusableModal
+                    title={deleteConfirmRecords.length > 1 ? `Hapus Permanen ${deleteConfirmRecords.length} Ringkasan Gaji` : 'Hapus Permanen Ringkasan Gaji'}
+                    onClose={() => { if (!isDeletingPayroll) setDeleteConfirmRecords(null); }}
+                    maxWidth="max-w-lg"
+                >
+                    <div className="space-y-4">
+                        <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-900 space-y-1.5">
+                            <p className="font-semibold">Perhatian sebelum menghapus permanen:</p>
+                            <p>
+                                Tindakan ini akan menghapus <strong>{deleteConfirmRecords.length} catatan ringkasan gaji</strong> beserta{' '}
+                                <strong>{confirmAttendanceCount} baris absensi terkait</strong> secara permanen dan tidak dapat dikembalikan ke daftar absen.
+                            </p>
+                            <p className="text-xs text-amber-800">
+                                Catatan Pengeluaran Operasional, Arus Kas, dan Laba Rugi tidak terpengaruh karena pencatatan gaji di pengeluaran dilakukan secara terpisah.
+                            </p>
+                        </div>
+                        <div className="flex justify-end gap-2 pt-2 border-t">
+                            <button
+                                type="button"
+                                disabled={isDeletingPayroll}
+                                onClick={() => setDeleteConfirmRecords(null)}
+                                className="px-4 py-2 rounded-lg border text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+                            >
+                                Batal
+                            </button>
+                            <button
+                                type="button"
+                                disabled={isDeletingPayroll}
+                                onClick={handleConfirmDeletePayroll}
+                                className="px-5 py-2 rounded-lg bg-red-600 text-white text-sm font-bold hover:bg-red-700 disabled:opacity-50"
+                            >
+                                {isDeletingPayroll ? 'Menghapus...' : 'Ya, Hapus Permanen'}
+                            </button>
+                        </div>
+                    </div>
+                </ReusableModal>
+            )}
         </div>
-    );
+        );
+    };
     
     return (
         <div className="bg-white p-6 rounded-xl shadow-md">

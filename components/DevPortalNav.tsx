@@ -16,6 +16,7 @@ import {
 export type DeveloperPortalTab =
   | 'tenants'
   | 'billing'
+  | 'password_requests'
   | 'member_audit'
   | 'team'
   | 'plans'
@@ -44,6 +45,7 @@ interface DevPortalNavProps {
   platformBranding: PlatformBranding;
   tenantsCount: number;
   waitingVerificationCount: number;
+  pendingPasswordRequestsCount?: number;
   shadowLogsCount: number;
   auditLogsCount: number;
   isRefreshing: boolean;
@@ -64,6 +66,7 @@ const getInitials = (text: string, fallback = 'DV'): string => {
 export const DEV_TAB_TITLES: Record<DeveloperPortalTab, string> = {
   tenants: 'Daftar Toko',
   billing: 'Verifikasi Bayar',
+  password_requests: 'Permintaan Password',
   member_audit: 'Audit Data Member',
   team: 'Tim Developer',
   plans: 'Paket & Rekening SaaS',
@@ -82,6 +85,7 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
   platformBranding,
   tenantsCount,
   waitingVerificationCount,
+  pendingPasswordRequestsCount = 0,
   shadowLogsCount,
   auditLogsCount,
   isRefreshing,
@@ -120,6 +124,16 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
       badgeCount: waitingVerificationCount,
       badgeHighlight: waitingVerificationCount > 0,
       visible: true,
+    },
+    {
+      key: 'password_requests',
+      label: 'Permintaan Password',
+      shortLabel: 'Password',
+      group: 'tenant',
+      icon: <KeyIcon className="h-5 w-5" />,
+      badgeCount: pendingPasswordRequestsCount,
+      badgeHighlight: pendingPasswordRequestsCount > 0,
+      visible: permissions.isOwnerSuperAdmin,
     },
     {
       key: 'member_audit',

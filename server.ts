@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1029,13 +1030,16 @@ export function createApiApp(): express.Express {
     try {
       const ctx = await authenticateTenantAdmin(req, res);
       if (!ctx) return;
-      const { adminClient, callerProfile } = ctx;
+      const { adminClient, callerUser, callerProfile } = ctx;
 
       const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
       const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
 
       if (!UUID_REGEX.test(targetUserId)) {
         return res.status(400).json({ error: 'ID pengguna tidak valid.' });
+      }
+      if (targetUserId === callerUser.id) {
+        return res.status(400).json({ error: 'Anda tidak dapat mereset password akun sendiri melalui menu Reset Password Tim.' });
       }
       if (newPassword.length < 6 || newPassword.length > 128) {
         return res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
@@ -1064,6 +1068,296 @@ export function createApiApp(): express.Express {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Terjadi kesalahan server.';
       return res.status(500).json({ error: msg });
+    }
+  });
+
+  const generateTemporaryPassword = (length = 12): string => {
+    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+    const lower = 'abcdefghijkmnopqrstuvwxyz';
+    const digits = '23456789';
+    const symbols = '!@#$%';
+    const all = upper + lower + digits + symbols;
+    const pick = (charset: string): string => {
+      const bytes = crypto.randomBytes(1);
+      return charset[bytes[0] % charset.length];
+    };
+    const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+    while (chars.length < length) {
+      chars.push(pick(all));
+    }
+    // Fisher-Yates shuffle using cryptographic randomness
+    for (let i = chars.length - 1; i > 0; i -= 1) {
+      const j = crypto.randomBytes(1)[0] % (i + 1);
+      const tmp = chars[i];
+      chars[i] = chars[j];
+      chars[j] = tmp;
+    }
+    return chars.join('');
+  };
+
+  const isMissingPasswordRequestTableError = (err: { code?: string; message?: string } | null | undefined): boolean => {
+    if (!err) return false;
+    const msg = (err.message || '').toLowerCase();
+    return err.code === '42P01' || (msg.includes('password_change_requests') && (msg.includes('does not exist') || msg.includes('could not find')));
+  };
+
+  // Admin/Owner cek status izin ganti password 1 kali (request disetujui / wajib ganti dari reset acak)
+  app.get('/api/account/password-change-status', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerProfile } = ctx;
+
+      const mustChangePassword = Boolean(callerUser.user_metadata?.must_change_password);
+      const nowIso = new Date().toISOString();
+
+      // Auto-expire approved requests past expires_at
+      const { error: expireErr } = await adminClient
+        .from('password_change_requests')
+        .update({ status: 'expired', updated_at: nowIso })
+        .eq('tenant_id', callerProfile.tenant_id)
+        .eq('user_id', callerUser.id)
+        .eq('status', 'approved')
+        .lt('expires_at', nowIso);
+
+      if (isMissingPasswordRequestTableError(expireErr)) {
+        return res.json({
+          mustChangePassword,
+          canChangeNow: mustChangePassword,
+          activeRequest: null,
+          latestRequest: null,
+          migrationMissing: true,
+        });
+      }
+
+      const { data: rows, error: listErr } = await adminClient
+        .from('password_change_requests')
+        .select('*')
+        .eq('tenant_id', callerProfile.tenant_id)
+        .eq('user_id', callerUser.id)
+        .order('created_at', { ascending: false })
+        .limit(5);
+
+      if (listErr) {
+        if (isMissingPasswordRequestTableError(listErr)) {
+          return res.json({
+            mustChangePassword,
+            canChangeNow: mustChangePassword,
+            activeRequest: null,
+            latestRequest: null,
+            migrationMissing: true,
+          });
+        }
+        return res.status(500).json({ error: listErr.message });
+      }
+
+      const list = rows || [];
+      const activeApproved = list.find(
+        (r: any) => r.status === 'approved' && (!r.expires_at || new Date(r.expires_at).getTime() > Date.now())
+      ) || null;
+      const activePending = list.find((r: any) => r.status === 'pending') || null;
+      const latestRequest = list[0] || null;
+
+      return res.json({
+        mustChangePassword,
+        canChangeNow: mustChangePassword || Boolean(activeApproved),
+        activeRequest: activeApproved || activePending,
+        latestRequest,
+        migrationMissing: false,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+    }
+  });
+
+  // Admin/Owner mengajukan permintaan ganti password 1 kali ke Tim Developer
+  app.post('/api/account/password-change-request', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerProfile, tenant } = ctx;
+
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 300) : '';
+      const nowIso = new Date().toISOString();
+
+      await adminClient
+        .from('password_change_requests')
+        .update({ status: 'expired', updated_at: nowIso })
+        .eq('tenant_id', callerProfile.tenant_id)
+        .eq('user_id', callerUser.id)
+        .eq('status', 'approved')
+        .lt('expires_at', nowIso);
+
+      const { data: existing, error: existErr } = await adminClient
+        .from('password_change_requests')
+        .select('id, status, expires_at')
+        .eq('tenant_id', callerProfile.tenant_id)
+        .eq('user_id', callerUser.id)
+        .in('status', ['pending', 'approved'])
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (existErr) {
+        if (isMissingPasswordRequestTableError(existErr)) {
+          return res.status(503).json({
+            error: 'Tabel password_change_requests belum tersedia. Jalankan migrasi supabase_stage3_07_password_requests.sql di Supabase terlebih dahulu.',
+          });
+        }
+        return res.status(500).json({ error: existErr.message });
+      }
+
+      if (existing) {
+        const msg = existing.status === 'approved'
+          ? 'Permintaan ganti password Anda sudah disetujui dan siap digunakan (1 kali).'
+          : 'Permintaan ganti password Anda masih menunggu persetujuan Tim Developer.';
+        return res.status(409).json({ error: msg });
+      }
+
+      const { data: inserted, error: insErr } = await adminClient
+        .from('password_change_requests')
+        .insert({
+          tenant_id: callerProfile.tenant_id,
+          user_id: callerUser.id,
+          user_name: callerProfile.name || callerUser.email || 'Admin Owner',
+          user_email: callerUser.email || '',
+          tenant_name: tenant.name || 'Workspace Toko',
+          reason: reason || 'Permintaan ganti password akun Admin/Owner toko.',
+          status: 'pending',
+          created_at: nowIso,
+          updated_at: nowIso,
+        })
+        .select('*')
+        .single();
+
+      if (insErr || !inserted) {
+        return res.status(500).json({ error: insErr?.message || 'Gagal mengirim permintaan ganti password.' });
+      }
+
+      return res.status(201).json({ ok: true, request: inserted });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+    }
+  });
+
+  // Admin/Owner mengganti password sendiri 1 kali (setelah reset acak developer ATAU request disetujui)
+  app.post('/api/account/change-password-once', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerProfile, tenant } = ctx;
+
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+
+      if (newPassword.length < 6 || newPassword.length > 128) {
+        return res.status(400).json({ error: 'Password baru minimal 6 karakter (maksimal 128 karakter).' });
+      }
+      if (newPassword !== confirmPassword) {
+        return res.status(400).json({ error: 'Konfirmasi password tidak cocok dengan password baru.' });
+      }
+
+      const nowIso = new Date().toISOString();
+      const mustChangePassword = Boolean(callerUser.user_metadata?.must_change_password);
+      let claimedRequestId: string | null = null;
+
+      if (!mustChangePassword) {
+        const { data: approvedRow, error: findErr } = await adminClient
+          .from('password_change_requests')
+          .select('id, expires_at')
+          .eq('tenant_id', callerProfile.tenant_id)
+          .eq('user_id', callerUser.id)
+          .eq('status', 'approved')
+          .gt('expires_at', nowIso)
+          .order('approved_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (findErr) {
+          if (isMissingPasswordRequestTableError(findErr)) {
+            return res.status(503).json({
+              error: 'Tabel password_change_requests belum tersedia. Jalankan migrasi supabase_stage3_07_password_requests.sql.',
+            });
+          }
+          return res.status(500).json({ error: findErr.message });
+        }
+
+        if (!approvedRow) {
+          return res.status(403).json({
+            error: 'Izin ganti password belum disetujui Tim Developer, sudah digunakan, atau telah kedaluwarsa.',
+          });
+        }
+
+        // Klaim atomik 1x pakai agar tidak bisa dipakai dua kali bersamaan
+        const { data: claimed, error: claimErr } = await adminClient
+          .from('password_change_requests')
+          .update({ status: 'used', used_at: nowIso, updated_at: nowIso })
+          .eq('id', approvedRow.id)
+          .eq('status', 'approved')
+          .gt('expires_at', nowIso)
+          .select('id')
+          .maybeSingle();
+
+        if (claimErr || !claimed) {
+          return res.status(409).json({
+            error: 'Izin ganti password sudah terpakai atau kedaluwarsa. Ajukan permintaan baru jika diperlukan.',
+          });
+        }
+        claimedRequestId = claimed.id;
+      }
+
+      const existingMeta =
+        callerUser.user_metadata && typeof callerUser.user_metadata === 'object'
+          ? { ...callerUser.user_metadata }
+          : {};
+
+      const { error: updAuthErr } = await adminClient.auth.admin.updateUserById(callerUser.id, {
+        password: newPassword,
+        user_metadata: {
+          ...existingMeta,
+          must_change_password: false,
+          password_changed_at: nowIso,
+        },
+      });
+
+      if (updAuthErr) {
+        if (claimedRequestId) {
+          await adminClient
+            .from('password_change_requests')
+            .update({ status: 'approved', used_at: null, updated_at: new Date().toISOString() })
+            .eq('id', claimedRequestId);
+        }
+        return res.status(400).json({ error: updAuthErr.message });
+      }
+
+      // Jika sedang wajib ganti password acak & kebetulan ada request approved, tandai juga used
+      if (mustChangePassword) {
+        await adminClient
+          .from('password_change_requests')
+          .update({ status: 'used', used_at: nowIso, updated_at: nowIso })
+          .eq('tenant_id', callerProfile.tenant_id)
+          .eq('user_id', callerUser.id)
+          .eq('status', 'approved');
+      }
+
+      await writeAdminAuditLog(adminClient, {
+        actorUserId: callerUser.id,
+        actorEmail: callerUser.email || '',
+        actorRole: 'tenant_admin',
+        action: mustChangePassword ? 'owner_temp_password_replaced' : 'owner_approved_password_changed',
+        targetType: 'tenant',
+        targetId: callerProfile.tenant_id,
+        afterData: {
+          tenantName: tenant.name,
+          userId: callerUser.id,
+          requestId: claimedRequestId,
+        },
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({ ok: true });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
     }
   });
 
@@ -2618,6 +2912,253 @@ export function createApiApp(): express.Express {
       ]);
 
       return res.json({ ok: true, trialEndsAt: nextTrialEnd });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+    }
+  });
+
+  // Super Admin: Reset password Admin/Owner toko ke password acak sementara (wajib ganti 1x saat login)
+  app.post('/api/super-admin/tenants/:tenantId/reset-owner-password', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
+
+      const tenantId = String(req.params.tenantId || '').trim();
+      if (!UUID_REGEX.test(tenantId)) {
+        return res.status(400).json({ error: 'ID tenant tidak valid.' });
+      }
+
+      const { data: tenantRow, error: tErr } = await adminClient
+        .from('tenants')
+        .select('id, name, owner_user_id')
+        .eq('id', tenantId)
+        .maybeSingle();
+
+      if (tErr || !tenantRow) {
+        return res.status(404).json({ error: 'Tenant tidak ditemukan.' });
+      }
+
+      let ownerUserId: string | null = tenantRow.owner_user_id || null;
+      let ownerName = 'Admin Owner';
+      let ownerEmail = '';
+
+      if (ownerUserId) {
+        const { data: ownerProf } = await adminClient
+          .from('profiles')
+          .select('uuid, name, email, level')
+          .eq('tenant_id', tenantId)
+          .eq('uuid', ownerUserId)
+          .maybeSingle();
+        if (ownerProf) {
+          ownerName = ownerProf.name || ownerName;
+          ownerEmail = ownerProf.email || '';
+        }
+      } else {
+        const { data: fallbackAdmin } = await adminClient
+          .from('profiles')
+          .select('uuid, name, email, level')
+          .eq('tenant_id', tenantId)
+          .eq('level', 'Admin')
+          .not('uuid', 'is', null)
+          .order('id', { ascending: true })
+          .limit(1)
+          .maybeSingle();
+        if (fallbackAdmin?.uuid) {
+          ownerUserId = fallbackAdmin.uuid;
+          ownerName = fallbackAdmin.name || ownerName;
+          ownerEmail = fallbackAdmin.email || '';
+        }
+      }
+
+      if (!ownerUserId || !UUID_REGEX.test(ownerUserId)) {
+        return res.status(404).json({ error: 'Akun login Admin/Owner untuk toko ini tidak ditemukan.' });
+      }
+
+      const { data: targetAuthData, error: getAuthErr } = await adminClient.auth.admin.getUserById(ownerUserId);
+      if (getAuthErr || !targetAuthData?.user) {
+        return res.status(404).json({ error: `Akun Auth owner tidak ditemukan: ${getAuthErr?.message || 'not found'}` });
+      }
+
+      ownerEmail = ownerEmail || targetAuthData.user.email || '';
+      const existingMeta =
+        targetAuthData.user.user_metadata && typeof targetAuthData.user.user_metadata === 'object'
+          ? { ...targetAuthData.user.user_metadata }
+          : {};
+
+      const temporaryPassword = generateTemporaryPassword(12);
+      const nowIso = new Date().toISOString();
+
+      const { error: updateErr } = await adminClient.auth.admin.updateUserById(ownerUserId, {
+        password: temporaryPassword,
+        user_metadata: {
+          ...existingMeta,
+          must_change_password: true,
+          temp_password_issued_at: nowIso,
+          temp_password_issued_by: callerEmail,
+        },
+      });
+
+      if (updateErr) {
+        return res.status(500).json({ error: `Gagal mereset password owner: ${updateErr.message}` });
+      }
+
+      const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim().slice(0, 300)
+        : 'Reset password acak sementara oleh Super Admin (wajib ganti saat login).';
+
+      await writeAdminAuditLog(adminClient, {
+        actorUserId: callerUser.id,
+        actorEmail: callerEmail,
+        actorRole: callerRole,
+        action: 'owner_temp_password_reset',
+        targetType: 'tenant',
+        targetId: tenantId,
+        afterData: {
+          tenantName: tenantRow.name,
+          ownerUserId,
+          ownerEmail,
+          mustChangePassword: true,
+        },
+        reason,
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({
+        ok: true,
+        tenantId,
+        tenantName: tenantRow.name,
+        ownerName,
+        ownerEmail,
+        temporaryPassword,
+        mustChangePassword: true,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+    }
+  });
+
+  // Super Admin: Daftar permintaan ganti password 1x dari Admin/Owner toko
+  app.get('/api/super-admin/password-requests', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const nowIso = new Date().toISOString();
+      const { error: expireErr } = await adminClient
+        .from('password_change_requests')
+        .update({ status: 'expired', updated_at: nowIso })
+        .eq('status', 'approved')
+        .lt('expires_at', nowIso);
+
+      if (isMissingPasswordRequestTableError(expireErr)) {
+        return res.json({ requests: [], migrationMissing: true });
+      }
+
+      const { data: rows, error: listErr } = await adminClient
+        .from('password_change_requests')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(100);
+
+      if (listErr) {
+        if (isMissingPasswordRequestTableError(listErr)) {
+          return res.json({ requests: [], migrationMissing: true });
+        }
+        return res.status(500).json({ error: listErr.message });
+      }
+
+      return res.json({ requests: rows || [], migrationMissing: false });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+    }
+  });
+
+  // Super Admin: Setujui (berlaku 24 jam, 1x pakai) atau Tolak permintaan ganti password Admin/Owner
+  app.patch('/api/super-admin/password-requests/:requestId', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient, callerUser, callerEmail, callerRole } = ctx;
+
+      const requestId = String(req.params.requestId || '').trim();
+      if (!UUID_REGEX.test(requestId)) {
+        return res.status(400).json({ error: 'ID permintaan tidak valid.' });
+      }
+
+      const decision = req.body?.decision === 'approve' ? 'approve' : req.body?.decision === 'reject' ? 'reject' : null;
+      if (!decision) {
+        return res.status(400).json({ error: 'Keputusan harus "approve" atau "reject".' });
+      }
+
+      const reviewNotes = typeof req.body?.reviewNotes === 'string' ? req.body.reviewNotes.trim().slice(0, 300) : '';
+      const validHoursRaw = Number(req.body?.validHours || 24);
+      const validHours = Number.isFinite(validHoursRaw) ? Math.min(72, Math.max(1, Math.trunc(validHoursRaw))) : 24;
+
+      const { data: reqRow, error: getErr } = await adminClient
+        .from('password_change_requests')
+        .select('*')
+        .eq('id', requestId)
+        .maybeSingle();
+
+      if (getErr) {
+        if (isMissingPasswordRequestTableError(getErr)) {
+          return res.status(503).json({
+            error: 'Tabel password_change_requests belum tersedia. Jalankan migrasi supabase_stage3_07_password_requests.sql.',
+          });
+        }
+        return res.status(500).json({ error: getErr.message });
+      }
+
+      if (!reqRow) {
+        return res.status(404).json({ error: 'Permintaan ganti password tidak ditemukan.' });
+      }
+      if (reqRow.status !== 'pending') {
+        return res.status(409).json({ error: `Permintaan ini sudah berstatus "${reqRow.status}".` });
+      }
+
+      const nowIso = new Date().toISOString();
+      const expiresAt = decision === 'approve' ? new Date(Date.now() + validHours * 60 * 60 * 1000).toISOString() : null;
+
+      const { data: updated, error: updErr } = await adminClient
+        .from('password_change_requests')
+        .update({
+          status: decision === 'approve' ? 'approved' : 'rejected',
+          reviewed_by_user_id: callerUser.id,
+          reviewed_by_email: callerEmail,
+          review_notes: reviewNotes || (decision === 'approve' ? `Disetujui untuk 1x ganti password (berlaku ${validHours} jam).` : 'Ditolak oleh Super Admin.'),
+          approved_at: decision === 'approve' ? nowIso : null,
+          expires_at: expiresAt,
+          updated_at: nowIso,
+        })
+        .eq('id', requestId)
+        .eq('status', 'pending')
+        .select('*')
+        .single();
+
+      if (updErr || !updated) {
+        return res.status(500).json({ error: updErr?.message || 'Gagal memperbarui status permintaan.' });
+      }
+
+      await writeAdminAuditLog(adminClient, {
+        actorUserId: callerUser.id,
+        actorEmail: callerEmail,
+        actorRole: callerRole,
+        action: decision === 'approve' ? 'owner_password_request_approved' : 'owner_password_request_rejected',
+        targetType: 'tenant',
+        targetId: reqRow.tenant_id,
+        afterData: {
+          requestId,
+          ownerEmail: reqRow.user_email,
+          status: updated.status,
+          expiresAt,
+        },
+        reason: updated.review_notes || undefined,
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({ ok: true, request: updated });
     } catch (err: unknown) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
     }

@@ -112,12 +112,6 @@ const PaymentModal: React.FC<{
   onConfirmPayment: (orderId: string, paymentDetails: Payment, discountAmount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => void;
 }> = ({ order, fullOrder, products, finishings, customers, categories, paymentMethods, onClose, onConfirmPayment }) => {
   const [paymentAmount, setPaymentAmount] = useState<string>('');
-  
-  // Discount States
-  const [discountRp, setDiscountRp] = useState<string>('');
-  const [discountPercent, setDiscountPercent] = useState<string>('');
-  const [isDiscountLocked, setIsDiscountLocked] = useState(false);
-
   const [paymentDate, setPaymentDate] = useState(getLocalDateString());
   const [paymentMethodId, setPaymentMethodId] = useState(paymentMethods[0]?.id || '');
   const [editedItems, setEditedItems] = useState<OrderItemData[] | null>(fullOrder?.orderItems || null);
@@ -161,67 +155,21 @@ const PaymentModal: React.FC<{
     return calculateOrderTotalFromItems(editedItems, order.customer, productsMap, categoriesMap, customersMap, finishingsMap);
   }, [editedItems, hasModifiedItems, order.amount, order.customer, productsMap, categoriesMap, customersMap, finishingsMap]);
 
-  // Initialize discount when opening modal / switching order
-  useEffect(() => {
-    if (order.discount && order.discount > 0) {
-        setDiscountRp(order.discount.toString());
-        if (order.amount > 0) {
-             const pct = (order.discount / order.amount) * 100;
-             setDiscountPercent(pct.toFixed(2));
-        }
-        setIsDiscountLocked(true); 
-    } else {
-        setDiscountRp('');
-        setDiscountPercent('');
-        setIsDiscountLocked(false);
-    }
-  }, [order]);
+  const existingDiscount = Math.max(0, Number(order.discount || 0));
 
   const { totalPaid, totalSetelahDiskon, sisaTagihan } = useMemo(() => {
     const currentTotalPaid = order.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
-    const currentDiscount = parseFloat(discountRp) || 0;
-    const currentTotalSetelahDiskon = Math.max(0, currentTotalAmount - currentDiscount);
+    const currentTotalSetelahDiskon = Math.max(0, currentTotalAmount - existingDiscount);
     const currentSisaTagihan = Math.max(0, currentTotalSetelahDiskon - currentTotalPaid);
     return {
       totalPaid: currentTotalPaid,
       totalSetelahDiskon: currentTotalSetelahDiskon,
       sisaTagihan: currentSisaTagihan,
     };
-  }, [order, discountRp, currentTotalAmount]);
+  }, [order, existingDiscount, currentTotalAmount]);
 
   const numPaymentAmount = parseFloat(paymentAmount) || 0;
   const kembalian = numPaymentAmount > sisaTagihan ? numPaymentAmount - sisaTagihan : 0;
-
-  // --- Handlers for Discount Logic ---
-  const handleDiscountPercentChange = (val: string) => {
-      setDiscountPercent(val);
-      const pct = parseFloat(val);
-      if (!isNaN(pct) && currentTotalAmount > 0) {
-          const rp = (pct / 100) * currentTotalAmount;
-          setDiscountRp(Math.floor(rp).toString());
-      } else {
-          setDiscountRp('');
-      }
-  };
-
-  const handleDiscountRpChange = (val: string) => {
-      setDiscountRp(val);
-      const rp = parseFloat(val);
-      if (!isNaN(rp) && currentTotalAmount > 0) {
-          const pct = (rp / currentTotalAmount) * 100;
-          setDiscountPercent(pct.toFixed(2));
-      } else {
-          setDiscountPercent('');
-      }
-  };
-
-  const handleLockDiscount = () => {
-      setIsDiscountLocked(true);
-  };
-
-  const handleUnlockDiscount = () => {
-      setIsDiscountLocked(false);
-  };
 
   const handlePriceOverride = (itemId: number) => {
       const idx = editedItems?.findIndex(i => i.id === itemId) ?? -1;
@@ -277,7 +225,7 @@ const PaymentModal: React.FC<{
 
   const handleProcessPayment = () => {
       const amountToPay = numPaymentAmount;
-      const finalDiscount = parseFloat(discountRp) || 0;
+      const finalDiscount = existingDiscount;
       
       if (sisaTagihan <= 0 && amountToPay > 0) {
         alert("Tagihan ini sudah lunas. Tidak dapat menambahkan pembayaran baru.");
@@ -416,59 +364,18 @@ const PaymentModal: React.FC<{
                         <span className="font-semibold">{formatCurrency(currentTotalAmount)}</span>
                     </div>
                     
-                    {/* Discount Section */}
-                    <div className="grid grid-cols-12 gap-2 items-center">
-                        <label className="col-span-3 text-sm text-gray-600">Diskon</label>
-                        <div className="col-span-3 relative">
-                            <input 
-                                type="number"
-                                value={discountPercent}
-                                onChange={e => handleDiscountPercentChange(e.target.value)}
-                                disabled={isDiscountLocked}
-                                className="w-full p-2 border rounded-md text-right text-sm disabled:bg-gray-200"
-                                placeholder="%"
-                            />
-                            <span className="absolute right-6 top-2 text-xs text-gray-400">%</span>
-                        </div>
-                        <div className="col-span-4 relative">
-                            <input 
-                                type="number"
-                                value={discountRp}
-                                onChange={e => handleDiscountRpChange(e.target.value)}
-                                disabled={isDiscountLocked}
-                                className="w-full p-2 border rounded-md text-right text-sm font-medium text-green-700 disabled:bg-gray-200"
-                                placeholder="Rp"
-                            />
-                            <span className="absolute left-2 top-2 text-xs text-gray-400">Rp</span>
-                        </div>
-                        <div className="col-span-2">
-                            {isDiscountLocked ? (
-                                <button 
-                                    type="button" 
-                                    onClick={handleUnlockDiscount}
-                                    className="w-full bg-yellow-100 text-yellow-700 p-2 rounded-md text-xs font-semibold hover:bg-yellow-200 flex items-center justify-center"
-                                    title="Edit Diskon"
-                                >
-                                    <PencilIcon className="h-4 w-4" />
-                                </button>
-                            ) : (
-                                <button 
-                                    type="button" 
-                                    onClick={handleLockDiscount}
-                                    className="w-full bg-blue-100 text-blue-700 p-2 rounded-md text-xs font-semibold hover:bg-blue-200 flex items-center justify-center"
-                                    title="Simpan/Kunci Diskon"
-                                >
-                                    <CheckIcon className="h-4 w-4 mr-1" />
-                                    Simpan
-                                </button>
-                            )}
-                        </div>
-                    </div>
-
-                    <div className="flex justify-between text-md font-semibold border-t border-gray-300 pt-2">
-                        <span className="text-gray-800">Total Setelah Diskon</span>
-                        <span>{formatCurrency(totalSetelahDiskon)}</span>
-                    </div>
+                    {existingDiscount > 0 && (
+                        <>
+                            <div className="flex justify-between text-sm text-gray-600">
+                                <span>Diskon Lama (Riwayat)</span>
+                                <span className="font-medium text-green-700">-{formatCurrency(existingDiscount)}</span>
+                            </div>
+                            <div className="flex justify-between text-md font-semibold border-t border-gray-300 pt-2">
+                                <span className="text-gray-800">Total Tagihan Bersih</span>
+                                <span>{formatCurrency(totalSetelahDiskon)}</span>
+                            </div>
+                        </>
+                    )}
                     <div className="flex justify-between text-md">
                         <span className="text-gray-600">Sudah Dibayar</span>
                         <span>{formatCurrency(totalPaid)}</span>

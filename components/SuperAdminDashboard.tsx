@@ -27,6 +27,7 @@ import {
   TrashIcon,
   BriefcaseIcon,
   ChartBarIcon,
+  KeyIcon,
 } from './Icons';
 import { isSafeImageUrl } from './storeBrandingUtils';
 import DevMemberAuditTab from './DevMemberAuditTab';
@@ -48,6 +49,23 @@ interface SuperAdminDashboardProps {
 }
 
 type SuperAdminTab = DeveloperPortalTab;
+
+interface PasswordChangeRequestItem {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  user_name: string;
+  user_email: string;
+  tenant_name: string;
+  reason?: string | null;
+  status: 'pending' | 'approved' | 'rejected' | 'used' | 'expired';
+  reviewed_by_email?: string | null;
+  review_notes?: string | null;
+  approved_at?: string | null;
+  expires_at?: string | null;
+  used_at?: string | null;
+  created_at: string;
+}
 
 const DEFAULT_SUPPORT_PERMISSIONS: DeveloperPermissions = {
   isOwnerSuperAdmin: false,
@@ -324,6 +342,22 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   } | null>(null);
   const [copiedCreds, setCopiedCreds] = useState(false);
 
+  // Admin/Owner Password Reset (Random Temp Password) & 1x Change Approval Requests
+  const [passwordRequests, setPasswordRequests] = useState<PasswordChangeRequestItem[]>([]);
+  const [passwordRequestsMigrationMissing, setPasswordRequestsMigrationMissing] = useState(false);
+  const [busyPasswordReqId, setBusyPasswordReqId] = useState<string | null>(null);
+  const [resetOwnerConfirmTenant, setResetOwnerConfirmTenant] = useState<SuperAdminTenantItem | null>(null);
+  const [isResettingOwnerPassword, setIsResettingOwnerPassword] = useState(false);
+  const [resetOwnerResultBanner, setResetOwnerResultBanner] = useState<{
+    tenantName: string;
+    ownerName: string;
+    ownerEmail: string;
+    temporaryPassword: string;
+  } | null>(null);
+  const [copiedResetOwnerPw, setCopiedResetOwnerPw] = useState(false);
+  const [rejectPasswordReqModal, setRejectPasswordReqModal] = useState<PasswordChangeRequestItem | null>(null);
+  const [rejectPasswordReqNotes, setRejectPasswordReqNotes] = useState('');
+
   // Platform Branding Form
   const [brandingForm, setBrandingForm] = useState<PlatformBranding>({
     platformName: platformBranding.platformName || 'PrintSaaS',
@@ -356,13 +390,16 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
         }
 
-        const [overviewRes, billingRes] = await Promise.all([
+        const [overviewRes, billingRes, pwReqRes] = await Promise.all([
           fetch('/api/super-admin/overview', {
             headers: { Authorization: `Bearer ${token}` },
           }),
           fetch('/api/super-admin/billing', {
             headers: { Authorization: `Bearer ${token}` },
           }),
+          fetch('/api/super-admin/password-requests', {
+            headers: { Authorization: `Bearer ${token}` },
+          }).catch(() => null),
         ]);
 
         const overviewJson = await overviewRes.json().catch(() => ({}));
@@ -408,6 +445,14 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           if (Array.isArray(billingJson.shadowLogs)) setShadowLogs(billingJson.shadowLogs);
           if (Array.isArray(billingJson.auditLogs)) setAuditLogs(billingJson.auditLogs);
         }
+
+        if (pwReqRes && pwReqRes.ok) {
+          const pwReqJson = await pwReqRes.json().catch(() => ({}));
+          if (Array.isArray(pwReqJson.requests)) {
+            setPasswordRequests(pwReqJson.requests);
+          }
+          setPasswordRequestsMigrationMissing(Boolean(pwReqJson.migrationMissing));
+        }
       } catch (err: unknown) {
         setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat data Super Admin.');
       } finally {
@@ -432,7 +477,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   useEffect(() => {
     if (
       !permissions.isOwnerSuperAdmin &&
-      ['member_audit', 'team', 'plans', 'shadow', 'branding'].includes(activeTab)
+      ['password_requests', 'member_audit', 'team', 'plans', 'shadow', 'branding'].includes(activeTab)
     ) {
       setActiveTab('tenants');
     }
@@ -461,6 +506,11 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const waitingVerificationCount = useMemo(
     () => invoices.filter((inv) => inv.status === 'waiting_verification').length,
     [invoices]
+  );
+
+  const pendingPasswordRequestsCount = useMemo(
+    () => passwordRequests.filter((req) => req.status === 'pending').length,
+    [passwordRequests]
   );
 
   const patchTenant = async (
@@ -1013,6 +1063,128 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
+  const handleConfirmResetOwnerPassword = async () => {
+    if (!resetOwnerConfirmTenant) return;
+    setErrorMsg('');
+    setSuccessMsg('');
+    setIsResettingOwnerPassword(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch(
+        `/api/super-admin/tenants/${encodeURIComponent(resetOwnerConfirmTenant.id)}/reset-owner-password`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal mereset password owner (HTTP ${res.status}).`);
+      }
+
+      setResetOwnerResultBanner({
+        tenantName: json.tenantName || resetOwnerConfirmTenant.name,
+        ownerName: json.ownerName || resetOwnerConfirmTenant.ownerName || 'Admin/Owner',
+        ownerEmail: json.ownerEmail || resetOwnerConfirmTenant.ownerEmail || '-',
+        temporaryPassword: json.temporaryPassword,
+      });
+      setCopiedResetOwnerPw(false);
+      setResetOwnerConfirmTenant(null);
+      setSuccessMsg(
+        `Password sementara acak berhasil dibuat untuk Owner ${json.tenantName || resetOwnerConfirmTenant.name}. Owner wajib mengganti password saat login pertama.`
+      );
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal mereset password owner.');
+    } finally {
+      setIsResettingOwnerPassword(false);
+    }
+  };
+
+  const handleApprovePasswordRequest = async (reqItem: PasswordChangeRequestItem) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setBusyPasswordReqId(reqItem.id);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch(
+        `/api/super-admin/password-requests/${encodeURIComponent(reqItem.id)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            decision: 'approve',
+            validHours: 24,
+            reviewNotes: 'Disetujui (izin ganti password 1x berlaku 24 jam)',
+          }),
+        }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal menyetujui permintaan (HTTP ${res.status}).`);
+      }
+      setSuccessMsg(
+        `Permintaan ganti password untuk ${reqItem.user_name} (${reqItem.tenant_name}) disetujui. Berlaku 1 kali dalam 24 jam.`
+      );
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyetujui permintaan password.');
+    } finally {
+      setBusyPasswordReqId(null);
+    }
+  };
+
+  const handleConfirmRejectPasswordRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectPasswordReqModal) return;
+    setErrorMsg('');
+    setSuccessMsg('');
+    setBusyPasswordReqId(rejectPasswordReqModal.id);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch(
+        `/api/super-admin/password-requests/${encodeURIComponent(rejectPasswordReqModal.id)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            decision: 'reject',
+            reviewNotes: rejectPasswordReqNotes.trim() || 'Ditolak oleh Tim Developer',
+          }),
+        }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal menolak permintaan (HTTP ${res.status}).`);
+      }
+      setSuccessMsg(
+        `Permintaan ganti password dari ${rejectPasswordReqModal.user_name} (${rejectPasswordReqModal.tenant_name}) telah ditolak.`
+      );
+      setRejectPasswordReqModal(null);
+      setRejectPasswordReqNotes('');
+      await loadAllSuperAdminData(true);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menolak permintaan password.');
+    } finally {
+      setBusyPasswordReqId(null);
+    }
+  };
+
   const previewLogoUrl =
     brandingForm.platformLogoUrl && isSafeImageUrl(brandingForm.platformLogoUrl)
       ? brandingForm.platformLogoUrl
@@ -1031,6 +1203,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       platformBranding={platformBranding}
       tenantsCount={tenants.length}
       waitingVerificationCount={waitingVerificationCount}
+      pendingPasswordRequestsCount={pendingPasswordRequestsCount}
       shadowLogsCount={shadowLogs.length}
       auditLogsCount={auditLogs.length}
       isRefreshing={isRefreshing}
@@ -1109,6 +1282,62 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               <p>Email: {createdCredentialBanner.email}</p>
               <p>Password: {createdCredentialBanner.password}</p>
             </div>
+          </div>
+        )}
+
+        {resetOwnerResultBanner && (
+          <div className="bg-amber-950 text-amber-50 rounded-xl p-4 sm:p-5 border border-amber-700 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-amber-300">
+                  Password Sementara Acak (Ditampilkan 1 Kali)
+                </p>
+                <p className="text-sm font-semibold mt-0.5">
+                  {resetOwnerResultBanner.tenantName} — Owner: {resetOwnerResultBanner.ownerName}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const loginUrl =
+                      typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
+                        ? `${window.location.origin}/login`
+                        : 'https://app.nalamedia.com/login';
+                    const text = [
+                      `Halo ${resetOwnerResultBanner.ownerName}, password akun Admin/Owner ${resetOwnerResultBanner.tenantName} telah direset oleh Tim Developer.`,
+                      `Link Login: ${loginUrl}`,
+                      `Email: ${resetOwnerResultBanner.ownerEmail}`,
+                      `Password Sementara: ${resetOwnerResultBanner.temporaryPassword}`,
+                      `Demi keamanan, saat berhasil login Anda akan langsung diminta membuat password baru sendiri.`,
+                    ].join('\n');
+                    void navigator.clipboard?.writeText(text).then(() => setCopiedResetOwnerPw(true));
+                  }}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
+                >
+                  {copiedResetOwnerPw ? 'Tersalin!' : 'Salin Pesan ke Owner'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setResetOwnerResultBanner(null)}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-amber-900 hover:bg-amber-800 text-xs text-amber-100"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+            <div className="bg-black/40 rounded-lg p-3 text-xs font-mono text-amber-100 space-y-1 break-all">
+              <p>Email Owner: {resetOwnerResultBanner.ownerEmail}</p>
+              <p>
+                Password Sementara:{' '}
+                <span className="text-base font-bold text-amber-300 select-all">
+                  {resetOwnerResultBanner.temporaryPassword}
+                </span>
+              </p>
+            </div>
+            <p className="text-[11px] text-amber-200">
+              Password ini tidak disimpan di database dalam bentuk teks biasa. Salin sekarang sebelum menutup kotak ini; Owner wajib menggantinya saat pertama kali masuk.
+            </p>
           </div>
         )}
 
@@ -1374,6 +1603,17 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                                 <PencilIcon className="h-3.5 w-3.5" />
                                 Edit
                               </button>
+                              {permissions.isOwnerSuperAdmin && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setResetOwnerConfirmTenant(tenant)}
+                                  className="inline-flex items-center justify-center gap-1 min-h-[40px] px-3 py-2 text-xs font-semibold rounded-lg bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 disabled:opacity-50"
+                                >
+                                  <KeyIcon className="h-3.5 w-3.5" />
+                                  Reset PW
+                                </button>
+                              )}
                             </>
                           )}
                         </div>
@@ -1510,6 +1750,18 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                                     <PencilIcon className="h-3.5 w-3.5" />
                                     Edit
                                   </button>
+                                  {permissions.isOwnerSuperAdmin && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => setResetOwnerConfirmTenant(tenant)}
+                                      title="Buat password sementara acak untuk akun Admin/Owner toko ini"
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap"
+                                    >
+                                      <KeyIcon className="h-3.5 w-3.5" />
+                                      Reset PW
+                                    </button>
+                                  )}
                                 </>
                               )}
                               {!permissions.canExtendTrial && !permissions.canManageTenants && (
@@ -2559,6 +2811,212 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
             <p className="text-[11px] text-gray-500 mt-4">
               Catatan: Branding tiap toko tetap diatur oleh Owner di Pengaturan &rarr; Toko &amp; Tema Warna.
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* Tab Permintaan Ganti Password Owner (1x Approval) */}
+      {activeTab === 'password_requests' && permissions.isOwnerSuperAdmin && (
+        <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
+          <div className="p-4 sm:p-5 border-b border-gray-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-base font-bold text-gray-900">Permintaan Ganti Password Admin/Owner</h3>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Setujui permintaan agar Admin/Owner toko mendapat izin 1 kali ganti password (otomatis terkunci kembali setelah digunakan atau setelah 24 jam).
+              </p>
+            </div>
+            <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 tabular-nums">
+              {pendingPasswordRequestsCount} Menunggu Persetujuan
+            </span>
+          </div>
+
+          {passwordRequestsMigrationMissing ? (
+            <div className="p-5">
+              <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 text-sm text-amber-900 space-y-1">
+                <p className="font-bold">Tabel Permintaan Password Belum Dibuat</p>
+                <p className="text-xs leading-relaxed">
+                  Jalankan file migrasi <code className="bg-amber-100 px-1.5 py-0.5 rounded font-mono">supabase_stage3_07_password_requests.sql</code> di Supabase SQL Editor untuk mengaktifkan antrean persetujuan ganti password Admin/Owner.
+                </p>
+              </div>
+            </div>
+          ) : passwordRequests.length === 0 ? (
+            <div className="p-8 text-center text-sm text-gray-500">
+              Belum ada permintaan ganti password dari Admin/Owner toko.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-gray-200 text-sm">
+                <thead className="bg-gray-50 text-xs font-semibold text-gray-600 uppercase">
+                  <tr>
+                    <th className="px-4 py-3 text-left">Toko &amp; Owner</th>
+                    <th className="px-4 py-3 text-left">Alasan / Catatan</th>
+                    <th className="px-4 py-3 text-left">Status</th>
+                    <th className="px-4 py-3 text-left">Waktu</th>
+                    <th className="px-4 py-3 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100 bg-white">
+                  {passwordRequests.map((reqItem) => {
+                    const isBusyReq = busyPasswordReqId === reqItem.id;
+                    const statusBadgeMap: Record<
+                      PasswordChangeRequestItem['status'],
+                      { label: string; cls: string }
+                    > = {
+                      pending: { label: 'Menunggu', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+                      approved: { label: 'Disetujui (Aktif)', cls: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+                      used: { label: 'Sudah Digunakan', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+                      rejected: { label: 'Ditolak', cls: 'bg-red-50 text-red-700 border-red-200' },
+                      expired: { label: 'Kedaluwarsa', cls: 'bg-gray-100 text-gray-600 border-gray-200' },
+                    };
+                    const badge = statusBadgeMap[reqItem.status] || statusBadgeMap.pending;
+
+                    return (
+                      <tr key={reqItem.id} className="hover:bg-gray-50">
+                        <td className="px-4 py-3 align-top">
+                          <p className="font-semibold text-gray-900">{reqItem.tenant_name}</p>
+                          <p className="text-xs text-gray-600 mt-0.5">
+                            {reqItem.user_name} · {reqItem.user_email}
+                          </p>
+                        </td>
+                        <td className="px-4 py-3 align-top text-xs text-gray-700 max-w-xs">
+                          <p className="break-words">{reqItem.reason || <span className="text-gray-400 italic">Tanpa alasan tambahan</span>}</p>
+                          {reqItem.review_notes && (
+                            <p className="text-[11px] text-gray-500 mt-1">
+                              Catatan Dev: {reqItem.review_notes}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 align-top">
+                          <span className={`inline-block px-2 py-0.5 text-xs font-semibold rounded border ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          {reqItem.status === 'approved' && reqItem.expires_at && (
+                            <p className="text-[11px] text-emerald-700 mt-1">
+                              Berlaku s/d {formatDateId(reqItem.expires_at)}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 align-top text-xs text-gray-600 tabular-nums whitespace-nowrap">
+                          <p>Diajukan: {formatDateId(reqItem.created_at)}</p>
+                          {reqItem.used_at && <p className="text-blue-700 mt-0.5">Dipakai: {formatDateId(reqItem.used_at)}</p>}
+                        </td>
+                        <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                          {reqItem.status === 'pending' ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isBusyReq}
+                                onClick={() => void handleApprovePasswordRequest(reqItem)}
+                                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                              >
+                                {isBusyReq ? 'Memproses...' : 'Setujui (1x / 24 Jam)'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusyReq}
+                                onClick={() => {
+                                  setRejectPasswordReqModal(reqItem);
+                                  setRejectPasswordReqNotes('');
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold disabled:opacity-50"
+                              >
+                                Tolak
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-gray-400">
+                              {reqItem.reviewed_by_email ? `Oleh ${reqItem.reviewed_by_email}` : 'Selesai'}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Modal Konfirmasi Reset Password Owner (Acak Sementara) */}
+      {resetOwnerConfirmTenant && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-gray-200 max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <KeyIcon className="h-5 w-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-gray-900">Reset Password Admin/Owner?</h3>
+                <p className="text-xs text-gray-600 mt-1 leading-relaxed">
+                  Sistem akan membuat <strong>password acak sementara (12 karakter)</strong> untuk akun Owner{' '}
+                  <strong>{resetOwnerConfirmTenant.name}</strong> ({resetOwnerConfirmTenant.ownerEmail || 'Owner'}).
+                </p>
+              </div>
+            </div>
+            <div className="rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 space-y-1">
+              <p>• Password lama Owner akan langsung tidak berlaku.</p>
+              <p>• Password acak hanya ditampilkan <strong>1 kali</strong> setelah dikonfirmasi.</p>
+              <p>• Saat Owner masuk dengan password sementara ini, sistem akan <strong>mewajibkan ganti password baru sendiri</strong>.</p>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isResettingOwnerPassword}
+                onClick={() => setResetOwnerConfirmTenant(null)}
+                className="px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isResettingOwnerPassword}
+                onClick={() => void handleConfirmResetOwnerPassword()}
+                className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {isResettingOwnerPassword ? 'Membuat Password...' : 'Ya, Generate Password Acak'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Tolak Permintaan Ganti Password Owner */}
+      {rejectPasswordReqModal && (
+        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl border border-gray-200 max-w-md w-full p-6 space-y-4">
+            <h3 className="text-base font-bold text-gray-900">Tolak Permintaan Ganti Password</h3>
+            <p className="text-xs text-gray-600">
+              Pemohon: <strong>{rejectPasswordReqModal.user_name}</strong> ({rejectPasswordReqModal.tenant_name}). Berikan alasan penolakan singkat agar terlihat jelas di panel Owner.
+            </p>
+            <form onSubmit={handleConfirmRejectPasswordRequest} className="space-y-4">
+              <textarea
+                rows={3}
+                maxLength={300}
+                value={rejectPasswordReqNotes}
+                onChange={(e) => setRejectPasswordReqNotes(e.target.value)}
+                placeholder="Contoh: Mohon konfirmasi identitas owner melalui WhatsApp resmi terlebih dahulu"
+                className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={busyPasswordReqId === rejectPasswordReqModal.id}
+                  onClick={() => setRejectPasswordReqModal(null)}
+                  className="px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={busyPasswordReqId === rejectPasswordReqModal.id}
+                  className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-sm font-semibold disabled:opacity-50"
+                >
+                  {busyPasswordReqId === rejectPasswordReqModal.id ? 'Menolak...' : 'Tolak Permintaan'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

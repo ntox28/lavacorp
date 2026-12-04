@@ -335,6 +335,7 @@ const ResetPasswordModal: React.FC<{
     onClose: () => void;
 }> = ({ user, onSave, onClose }) => {
     const [newPassword, setNewPassword] = useState('');
+    const [confirmPassword, setConfirmPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
     const [isSaving, setIsSaving] = useState(false);
     const [error, setError] = useState('');
@@ -344,6 +345,10 @@ const ResetPasswordModal: React.FC<{
         setError('');
         if (newPassword.length < 6) {
             setError('Password baru minimal 6 karakter.');
+            return;
+        }
+        if (newPassword !== confirmPassword) {
+            setError('Konfirmasi password tidak cocok dengan password baru.');
             return;
         }
         setIsSaving(true);
@@ -387,6 +392,18 @@ const ResetPasswordModal: React.FC<{
                                 {showPassword ? <EyeSlashIcon className="h-5 w-5" /> : <EyeIcon className="h-5 w-5" />}
                             </button>
                         </div>
+                    </div>
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700">Konfirmasi Password Baru</label>
+                        <input
+                            type={showPassword ? 'text' : 'password'}
+                            value={confirmPassword}
+                            onChange={(e) => setConfirmPassword(e.target.value)}
+                            placeholder="Ketik ulang password baru"
+                            className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+                            minLength={6}
+                            required
+                        />
                     </div>
                     {error && (
                         <div className="text-xs text-red-700 bg-red-50 border border-red-200 p-2.5 rounded-md">
@@ -817,6 +834,334 @@ const TABS_ADMIN = [
 const TABS_USER = [
     { key: 'userManagement', label: 'Profil Saya' },
 ];
+
+const OwnerPasswordChangeCard: React.FC<{
+    getAccessToken: () => Promise<string | null>;
+    currentUser: Profile | null;
+    isDemoMode: boolean;
+    supportContact?: string;
+}> = ({ getAccessToken, currentUser, isDemoMode, supportContact }) => {
+    const [isLoadingStatus, setIsLoadingStatus] = useState(false);
+    const [statusData, setStatusData] = useState<{
+        mustChangePassword: boolean;
+        canChangeNow: boolean;
+        activeRequest: {
+            id: string;
+            status: string;
+            reason?: string | null;
+            created_at?: string;
+            expires_at?: string | null;
+            review_notes?: string | null;
+        } | null;
+        latestRequest: {
+            id: string;
+            status: string;
+            reason?: string | null;
+            created_at?: string;
+            expires_at?: string | null;
+            used_at?: string | null;
+            review_notes?: string | null;
+        } | null;
+        migrationMissing?: boolean;
+    } | null>(null);
+    const [reason, setReason] = useState('');
+    const [isSubmittingRequest, setIsSubmittingRequest] = useState(false);
+    const [newPassword, setNewPassword] = useState('');
+    const [confirmPassword, setConfirmPassword] = useState('');
+    const [showNewPassword, setShowNewPassword] = useState(false);
+    const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+    const [isSubmittingChange, setIsSubmittingChange] = useState(false);
+    const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+    const loadStatus = React.useCallback(async () => {
+        if (isDemoMode) return;
+        setIsLoadingStatus(true);
+        try {
+            const token = await getAccessToken();
+            if (!token) return;
+            const res = await fetch('/api/account/password-change-status', {
+                headers: { Authorization: `Bearer ${token}` },
+            });
+            const json = await res.json().catch(() => ({}));
+            if (res.ok) {
+                setStatusData({
+                    mustChangePassword: Boolean(json.mustChangePassword),
+                    canChangeNow: Boolean(json.canChangeNow),
+                    activeRequest: json.activeRequest || null,
+                    latestRequest: json.latestRequest || null,
+                    migrationMissing: Boolean(json.migrationMissing),
+                });
+            }
+        } catch {
+            // Biarkan silent agar tidak mengganggu tampilan tabel tim
+        } finally {
+            setIsLoadingStatus(false);
+        }
+    }, [getAccessToken, isDemoMode]);
+
+    useEffect(() => {
+        void loadStatus();
+    }, [loadStatus]);
+
+    const handleRequestPasswordChange = async (e: React.FormEvent) => {
+        e.preventDefault();
+        setFeedback(null);
+        setIsSubmittingRequest(true);
+        try {
+            const token = await getAccessToken();
+            if (!token) throw new Error('Sesi login tidak ditemukan.');
+            const res = await fetch('/api/account/password-change-request', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ reason: reason.trim() }),
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(json?.error || `Gagal mengirim permintaan (HTTP ${res.status}).`);
+            }
+            setReason('');
+            setFeedback({
+                type: 'success',
+                text: 'Permintaan ganti password terkirim ke Tim Developer. Setelah disetujui, form ganti password 1x akan terbuka di sini.',
+            });
+            await loadStatus();
+        } catch (err: unknown) {
+            setFeedback({
+                type: 'error',
+                text: err instanceof Error ? err.message : 'Gagal mengirim permintaan ganti password.',
+            });
+        } finally {
+            setIsSubmittingRequest(false);
+        }
+    };
+
+    const handleExecuteChangeOnce = async (e: React.FormEvent) => {
+        e.preventDefault();
+        setFeedback(null);
+        if (newPassword.length < 6) {
+            setFeedback({ type: 'error', text: 'Password baru minimal 6 karakter.' });
+            return;
+        }
+        if (newPassword !== confirmPassword) {
+            setFeedback({ type: 'error', text: 'Konfirmasi password baru tidak cocok.' });
+            return;
+        }
+        setIsSubmittingChange(true);
+        try {
+            const token = await getAccessToken();
+            if (!token) throw new Error('Sesi login tidak ditemukan.');
+            const res = await fetch('/api/account/change-password-once', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ newPassword, confirmPassword }),
+            });
+            const json = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(json?.error || `Gagal mengubah password (HTTP ${res.status}).`);
+            }
+            setNewPassword('');
+            setConfirmPassword('');
+            setFeedback({
+                type: 'success',
+                text: 'Password akun Admin/Owner berhasil diperbarui! Izin ganti password 1x telah otomatis dikunci kembali.',
+            });
+            await loadStatus();
+        } catch (err: unknown) {
+            setFeedback({
+                type: 'error',
+                text: err instanceof Error ? err.message : 'Gagal mengubah password.',
+            });
+        } finally {
+            setIsSubmittingChange(false);
+        }
+    };
+
+    const formatShortDate = (iso?: string | null) => {
+        if (!iso) return '-';
+        try {
+            return new Date(iso).toLocaleString('id-ID', {
+                day: '2-digit',
+                month: 'short',
+                year: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+            });
+        } catch {
+            return iso;
+        }
+    };
+
+    return (
+        <div className="mt-6 rounded-xl border border-gray-200 bg-gray-50/70 p-4 sm:p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                    <div className="w-9 h-9 rounded-lg bg-pink-100 text-pink-700 flex items-center justify-center shrink-0 mt-0.5">
+                        <KeyIcon className="h-5 w-5" />
+                    </div>
+                    <div>
+                        <h3 className="text-sm sm:text-base font-bold text-gray-900">
+                            Keamanan Akun Admin/Owner (Ganti Password 1x)
+                        </h3>
+                        <p className="text-xs text-gray-600 mt-0.5 leading-relaxed">
+                            Penggantian password akun Admin/Owner ({currentUser?.email || currentUser?.name}) memerlukan persetujuan Tim Developer untuk keamanan toko. Setelah disetujui, Anda dapat mengganti password 1 kali (berlaku 24 jam).
+                        </p>
+                    </div>
+                </div>
+                {!isDemoMode && (
+                    <button
+                        type="button"
+                        disabled={isLoadingStatus}
+                        onClick={() => void loadStatus()}
+                        className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white hover:bg-gray-50 text-xs font-semibold text-gray-700 disabled:opacity-50"
+                    >
+                        {isLoadingStatus ? 'Memeriksa...' : 'Cek Status'}
+                    </button>
+                )}
+            </div>
+
+            {feedback && (
+                <div
+                    className={`p-3 rounded-lg border text-xs sm:text-sm ${
+                        feedback.type === 'success'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-red-50 border-red-200 text-red-700'
+                    }`}
+                >
+                    {feedback.text}
+                </div>
+            )}
+
+            {isDemoMode ? (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                    Fitur pengajuan ganti password ke Tim Developer dinonaktifkan pada mode Demo 1 Jam.
+                </p>
+            ) : statusData?.migrationMissing ? (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                    Layanan permintaan ganti password sedang dalam persiapan oleh Tim Developer. Hubungi dukungan jika butuh bantuan segera.
+                </p>
+            ) : statusData?.canChangeNow ? (
+                <form onSubmit={handleExecuteChangeOnce} className="bg-white rounded-lg border border-emerald-200 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-emerald-800">
+                            Izin Ganti Password 1x Aktif
+                        </p>
+                        {statusData.activeRequest?.expires_at && (
+                            <span className="text-[11px] text-emerald-700 font-medium">
+                                Berlaku s/d {formatShortDate(statusData.activeRequest.expires_at)}
+                            </span>
+                        )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label className="block text-xs font-semibold text-gray-700 mb-1">Password Baru *</label>
+                            <div className="relative">
+                                <input
+                                    type={showNewPassword ? 'text' : 'password'}
+                                    required
+                                    minLength={6}
+                                    value={newPassword}
+                                    onChange={(e) => setNewPassword(e.target.value)}
+                                    placeholder="Minimal 6 karakter"
+                                    className="w-full px-3 py-2 pr-9 border border-gray-300 rounded-lg text-sm"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => setShowNewPassword((p) => !p)}
+                                    className="absolute right-2.5 top-2.5 text-gray-400 hover:text-gray-600"
+                                >
+                                    {showNewPassword ? <EyeSlashIcon className="h-4 w-4" /> : <EyeIcon className="h-4 w-4" />}
+                                </button>
+                            </div>
+                        </div>
+                        <div>
+                            <label className="block text-xs font-semibold text-gray-700 mb-1">Konfirmasi Password Baru *</label>
+                            <div className="relative">
+                                <input
+                                    type={showConfirmPassword ? 'text' : 'password'}
+                                    required
+                                    minLength={6}
+                                    value={confirmPassword}
+                                    onChange={(e) => setConfirmPassword(e.target.value)}
+                                    placeholder="Ulangi password baru"
+                                    className="w-full px-3 py-2 pr-9 border border-gray-300 rounded-lg text-sm"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => setShowConfirmPassword((p) => !p)}
+                                    className="absolute right-2.5 top-2.5 text-gray-400 hover:text-gray-600"
+                                >
+                                    {showConfirmPassword ? <EyeSlashIcon className="h-4 w-4" /> : <EyeIcon className="h-4 w-4" />}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                    <div className="flex justify-end">
+                        <button
+                            type="submit"
+                            disabled={isSubmittingChange}
+                            className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold disabled:opacity-50"
+                        >
+                            {isSubmittingChange ? 'Menyimpan...' : 'Simpan Password Baru (1x Pakai)'}
+                        </button>
+                    </div>
+                </form>
+            ) : statusData?.activeRequest?.status === 'pending' ? (
+                <div className="rounded-lg bg-amber-50 border border-amber-200 p-3.5 text-xs text-amber-900 space-y-1">
+                    <p className="font-bold">Menunggu Persetujuan Tim Developer</p>
+                    <p>
+                        Diajukan pada {formatShortDate(statusData.activeRequest.created_at)}
+                        {statusData.activeRequest.reason ? ` — Alasan: "${statusData.activeRequest.reason}"` : ''}.
+                    </p>
+                    <p className="text-[11px] text-amber-800">
+                        {supportContact
+                            ? `Butuh percepatan? Hubungi Tim Developer di ${supportContact}, lalu klik "Cek Status" setelah disetujui.`
+                            : 'Setelah Tim Developer menyetujui, klik "Cek Status" untuk memunculkan form ganti password 1x.'}
+                    </p>
+                </div>
+            ) : (
+                <div className="space-y-3">
+                    {statusData?.latestRequest?.status === 'rejected' && (
+                        <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs text-red-800">
+                            Permintaan terakhir ditolak
+                            {statusData.latestRequest.review_notes
+                                ? `: "${statusData.latestRequest.review_notes}"`
+                                : '.'}{' '}
+                            Anda dapat mengajukan permintaan baru di bawah.
+                        </div>
+                    )}
+                    {statusData?.latestRequest?.status === 'expired' && (
+                        <div className="rounded-lg bg-gray-100 border border-gray-200 p-3 text-xs text-gray-700">
+                            Izin ganti password sebelumnya telah kedaluwarsa karena melewati batas 24 jam. Silakan ajukan ulang jika masih diperlukan.
+                        </div>
+                    )}
+                    <form onSubmit={handleRequestPasswordChange} className="flex flex-col sm:flex-row gap-2.5">
+                        <input
+                            type="text"
+                            maxLength={250}
+                            value={reason}
+                            onChange={(e) => setReason(e.target.value)}
+                            placeholder="Alasan ganti password (opsional, mis. ganti password berkala)"
+                            className="flex-1 px-3 py-2 border border-gray-300 rounded-lg text-sm bg-white"
+                        />
+                        <button
+                            type="submit"
+                            disabled={isSubmittingRequest}
+                            className="px-4 py-2 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs sm:text-sm font-semibold whitespace-nowrap disabled:opacity-50"
+                        >
+                            {isSubmittingRequest ? 'Mengirim...' : 'Ajukan Ganti Password ke Developer'}
+                        </button>
+                    </form>
+                </div>
+            )}
+        </div>
+    );
+};
 
 const Settings: React.FC<SettingsProps> = ({
     users,
@@ -1655,8 +2000,9 @@ const Settings: React.FC<SettingsProps> = ({
                                                                 </button>
                                                                 <button
                                                                     onClick={() => setResetPasswordUser(user)}
-                                                                    className="p-1.5 text-gray-500 hover:text-amber-600"
-                                                                    title="Reset Password"
+                                                                    disabled={isSelf}
+                                                                    className="p-1.5 text-gray-500 hover:text-amber-600 disabled:opacity-30 disabled:cursor-not-allowed"
+                                                                    title={isSelf ? 'Gunakan panel Keamanan Akun Admin/Owner di bawah untuk mengajukan ganti password sendiri' : 'Reset Password'}
                                                                 >
                                                                     <KeyIcon className="h-4 w-4" />
                                                                 </button>
@@ -1675,6 +2021,12 @@ const Settings: React.FC<SettingsProps> = ({
                                             </tbody>
                                         </table>
                                     </div>
+                                    <OwnerPasswordChangeCard
+                                        getAccessToken={getAccessToken}
+                                        currentUser={currentUser}
+                                        isDemoMode={isDemoMode}
+                                        supportContact={platformBranding?.supportContact}
+                                    />
                                     <MenuAccessManager permissions={menuPermissions} onSave={onUpdateMenuPermissions} />
                                 </>
                             ) : (

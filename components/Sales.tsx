@@ -9,6 +9,8 @@ import {
   calculateOrderTotalFromItems,
   resolveEffectiveProductCost,
   stampOrderItemsWithSnapshots,
+  hasOrderItemSnapshot,
+  resolveLockedOrderItemTotals,
 } from './reportUtils';
 import { escapeHtml } from './storeBrandingUtils';
 
@@ -567,8 +569,33 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
     setHasPricingChanges(true);
   };
 
+  const freezeLegacySiblingItems = (items: OrderItemData[], excludeId?: number): OrderItemData[] => {
+    if (!editingOriginalOrder || hasPricingChanges) return items;
+    const locked = resolveLockedOrderItemTotals(
+      items,
+      editingOriginalOrder.totalPrice,
+      editingOriginalOrder.customer,
+      productsMap,
+      categoriesMap,
+      customersMap,
+      finishingsMap
+    );
+    const nowIso = new Date().toISOString();
+    return items.map((item, idx) => {
+      if (excludeId !== undefined && item.id === excludeId) return item;
+      if (hasOrderItemSnapshot(item)) return item;
+      return {
+        ...item,
+        lineTotalSnapshot: locked.itemTotals[idx] ?? 0,
+        priceLockedAt: nowIso,
+      };
+    });
+  };
+
   const handleItemChange = (id: number, field: keyof Omit<OrderItemData, 'id'>, value: string | number) => {
-    let newItems = orderItems.map(item => {
+    const isPricingField = field === 'productId' || field === 'finishing' || field === 'length' || field === 'width' || field === 'qty';
+    const baseItems = isPricingField ? freezeLegacySiblingItems(orderItems, id) : orderItems;
+    let newItems = baseItems.map(item => {
       if (item.id !== id) return item;
       const updated: OrderItemData = { ...item, [field]: value };
       if (field === 'productId' || field === 'finishing') {
@@ -591,7 +618,7 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
       setTouchedCostItemIds(prev => (prev.includes(id) ? prev : [...prev, id]));
     }
 
-    if (editingOriginalOrder && (field === 'productId' || field === 'finishing' || field === 'length' || field === 'width' || field === 'qty')) {
+    if (editingOriginalOrder && isPricingField) {
       setHasPricingChanges(true);
     }
 
@@ -633,9 +660,10 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
 
   const addItem = () => {
     const newId = Date.now();
+    const baseItems = freezeLegacySiblingItems(orderItems);
     if (editingOriginalOrder) setHasPricingChanges(true);
     setTouchedCostItemIds(prev => [...prev, newId]);
-    setOrderItems([...orderItems, { 
+    setOrderItems([...baseItems, { 
       id: newId, 
       productId: null, 
       finishing: 'Tanpa Finishing', 
@@ -647,8 +675,9 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
   };
   const removeItem = (id: number) => {
     if (orderItems.length > 1) {
+      const baseItems = freezeLegacySiblingItems(orderItems, id);
       if (editingOriginalOrder) setHasPricingChanges(true);
-      setOrderItems(orderItems.filter(item => item.id !== id));
+      setOrderItems(baseItems.filter(item => item.id !== id));
     }
   };
   
@@ -723,12 +752,13 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
       .join('\n');
 
     const shouldLockOriginalTotal = Boolean(editingOrderId && editingOriginalOrder && !hasPricingChanges);
-    const stampedPriceItems = (mode === 'order' && !shouldLockOriginalTotal)
+    const shouldStampSnapshots = (mode === 'order' || mode === 'legacy') && !shouldLockOriginalTotal;
+    const stampedPriceItems = shouldStampSnapshots
       ? stampOrderItemsWithSnapshots(orderItems, customer, productsMap, categoriesMap, customersMap, finishingsMap)
       : orderItems;
     const costSnapshotTime = new Date().toISOString();
     const touchedSet = new Set(touchedCostItemIds);
-    const finalOrderItems = (mode === 'order' && productCostMetadata)
+    const finalOrderItems = ((mode === 'order' || mode === 'legacy') && productCostMetadata)
       ? stampedPriceItems.map(item => {
           const isNewOrder = !editingOrderId;
           const isTouchedItem = touchedSet.has(item.id);
@@ -752,7 +782,7 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
       : stampedPriceItems;
     const finalTotalPrice = shouldLockOriginalTotal && editingOriginalOrder
       ? editingOriginalOrder.totalPrice
-      : (mode === 'order'
+      : (mode === 'order' || mode === 'legacy'
           ? calculateOrderTotalFromItems(finalOrderItems, customer, productsMap, categoriesMap, customersMap, finishingsMap)
           : totalPrice);
 
