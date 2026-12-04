@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   type AdminAuditLogItem,
   type BillingAccountsConfig,
@@ -33,7 +33,15 @@ import { isSafeImageUrl } from './storeBrandingUtils';
 import DevMemberAuditTab from './DevMemberAuditTab';
 import DevTeamTab from './DevTeamTab';
 import DevPortalNav, { type DeveloperPortalTab } from './DevPortalNav';
+import Pagination from './Pagination';
 import { normalizePlanCode, type SubscriptionPlanCode } from '../src/utils/planAccess';
+
+const TENANTS_PAGE_SIZE = 10;
+const AUDIT_LOGS_PAGE_SIZE = 10;
+const INVOICES_PAGE_SIZE = 10;
+const TRANSACTIONS_PAGE_SIZE = 10;
+const SHADOW_LOGS_PAGE_SIZE = 10;
+const PASSWORD_REQUESTS_PAGE_SIZE = 10;
 
 interface SuperAdminDashboardProps {
   getAccessToken: () => Promise<string | null>;
@@ -287,9 +295,26 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     activeProvider: 'manual_transfer',
   });
   const [invoices, setInvoices] = useState<SubscriptionInvoiceItem[]>([]);
+  const [invoicesPage, setInvoicesPage] = useState<number>(1);
+  const [invoicesTotal, setInvoicesTotal] = useState<number>(0);
+  const [invoicesAllCount, setInvoicesAllCount] = useState<number>(0);
+  const [waitingVerificationCount, setWaitingVerificationCount] = useState<number>(0);
+  const [isLoadingInvoices, setIsLoadingInvoices] = useState<boolean>(false);
+
   const [transactions, setTransactions] = useState<PaymentTransactionItem[]>([]);
+  const [transactionsPage, setTransactionsPage] = useState<number>(1);
+  const [transactionsTotal, setTransactionsTotal] = useState<number>(0);
+  const [isLoadingTransactions, setIsLoadingTransactions] = useState<boolean>(false);
+
   const [shadowLogs, setShadowLogs] = useState<SubscriptionShadowLogItem[]>([]);
+  const [shadowLogsPage, setShadowLogsPage] = useState<number>(1);
+  const [shadowLogsTotal, setShadowLogsTotal] = useState<number>(0);
+  const [isLoadingShadowLogs, setIsLoadingShadowLogs] = useState<boolean>(false);
+
   const [auditLogs, setAuditLogs] = useState<AdminAuditLogItem[]>([]);
+  const [auditLogsPage, setAuditLogsPage] = useState<number>(1);
+  const [auditLogsTotal, setAuditLogsTotal] = useState<number>(0);
+  const [isLoadingAuditLogs, setIsLoadingAuditLogs] = useState<boolean>(false);
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
   const [busyInvoiceId, setBusyInvoiceId] = useState<string | null>(null);
   const [rejectModalInvoice, setRejectModalInvoice] = useState<SubscriptionInvoiceItem | null>(null);
@@ -300,10 +325,54 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [isRunningShadow, setIsRunningShadow] = useState(false);
   const [copiedAccountId, setCopiedAccountId] = useState<string | null>(null);
 
-  // Tenant Filters
+  // Tenant Filters & Server-Side Pagination (default 10 toko terakhir)
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [planFilter, setPlanFilter] = useState<string>('all');
+  const [tenantsPage, setTenantsPage] = useState<number>(1);
+  const [tenantsTotal, setTenantsTotal] = useState<number>(0);
+  const [isLoadingTenants, setIsLoadingTenants] = useState<boolean>(false);
+
+  // Admin/Owner Password Requests Pagination State
+  const [passwordRequestsPage, setPasswordRequestsPage] = useState<number>(1);
+  const [passwordRequestsTotal, setPasswordRequestsTotal] = useState<number>(0);
+  const [pendingPasswordRequestsCount, setPendingPasswordRequestsCount] = useState<number>(0);
+  const [isLoadingPasswordRequests, setIsLoadingPasswordRequests] = useState<boolean>(false);
+
+  const hasMountedTenantsEffectRef = useRef(false);
+  const tenantsReqSeqRef = useRef(0);
+  const auditReqSeqRef = useRef(0);
+  const invoicesReqSeqRef = useRef(0);
+  const transactionsReqSeqRef = useRef(0);
+  const shadowReqSeqRef = useRef(0);
+  const passwordReqSeqRef = useRef(0);
+  const latestQueryRef = useRef({
+    activeTab: 'tenants' as SuperAdminTab,
+    tenantsPage: 1,
+    debouncedSearchQuery: '',
+    statusFilter: 'all',
+    planFilter: 'all',
+    auditLogsPage: 1,
+    invoicesPage: 1,
+    invoiceStatusFilter: 'all',
+    transactionsPage: 1,
+    shadowLogsPage: 1,
+    passwordRequestsPage: 1,
+  });
+  latestQueryRef.current = {
+    activeTab,
+    tenantsPage,
+    debouncedSearchQuery,
+    statusFilter,
+    planFilter,
+    auditLogsPage,
+    invoicesPage,
+    invoiceStatusFilter,
+    transactionsPage,
+    shadowLogsPage,
+    passwordRequestsPage,
+  };
 
   // Edit Tenant Modal
   const [editingTenant, setEditingTenant] = useState<SuperAdminTenantItem | null>(null);
@@ -376,6 +445,293 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     });
   }, [platformBranding]);
 
+  const buildOverviewUrl = useCallback(
+    (page: number, search: string, status: string, plan: string) => {
+      const params = new URLSearchParams({
+        page: String(page),
+        limit: String(TENANTS_PAGE_SIZE),
+      });
+      if (search.trim()) params.set('search', search.trim());
+      if (status && status !== 'all') params.set('status', status);
+      if (plan && plan !== 'all') params.set('plan', plan);
+      return `/api/super-admin/overview?${params.toString()}`;
+    },
+    []
+  );
+
+  const applyOverviewPayload = useCallback((overviewJson: Record<string, any>) => {
+    setCallerEmail(overviewJson.callerEmail || '');
+    if (overviewJson.callerRole === 'super_admin' || overviewJson.callerRole === 'support_admin') {
+      setCallerRole(overviewJson.callerRole);
+    }
+    if (typeof overviewJson.callerFullName === 'string') {
+      setCallerFullName(overviewJson.callerFullName);
+    }
+    if (overviewJson.permissions && typeof overviewJson.permissions === 'object') {
+      setPermissions(overviewJson.permissions as DeveloperPermissions);
+    }
+    if (overviewJson.stats) setStats(overviewJson.stats);
+    if (Array.isArray(overviewJson.tenants)) setTenants(overviewJson.tenants);
+    if (overviewJson.tenantsPagination && typeof overviewJson.tenantsPagination.total === 'number') {
+      setTenantsTotal(overviewJson.tenantsPagination.total);
+      const maxPage = Math.max(1, Number(overviewJson.tenantsPagination.totalPages || 1));
+      if (latestQueryRef.current.tenantsPage > maxPage) {
+        setTenantsPage(maxPage);
+      }
+    } else if (Array.isArray(overviewJson.tenants)) {
+      setTenantsTotal(overviewJson.tenants.length);
+    }
+    if (typeof overviewJson.auditLogsTotal === 'number') {
+      setAuditLogsTotal(overviewJson.auditLogsTotal);
+    }
+    if (overviewJson.platformBranding) {
+      setBrandingForm({
+        platformName: overviewJson.platformBranding.platformName || 'PrintSaaS',
+        platformSlogan: overviewJson.platformBranding.platformSlogan || '',
+        platformLogoUrl: overviewJson.platformBranding.platformLogoUrl || '',
+        supportContact: overviewJson.platformBranding.supportContact || '',
+      });
+    }
+  }, []);
+
+  const loadTenantsPageData = useCallback(
+    async (page: number, search: string, status: string, plan: string) => {
+      const seq = ++tenantsReqSeqRef.current;
+      setIsLoadingTenants(true);
+      setErrorMsg('');
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        }
+
+        const res = await fetch(buildOverviewUrl(page, search, status, plan), {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal memuat daftar toko (HTTP ${res.status}).`);
+        }
+        if (seq !== tenantsReqSeqRef.current) return;
+        applyOverviewPayload(json);
+      } catch (err: unknown) {
+        if (seq === tenantsReqSeqRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat daftar toko.');
+        }
+      } finally {
+        if (seq === tenantsReqSeqRef.current) {
+          setIsLoadingTenants(false);
+        }
+      }
+    },
+    [getAccessToken, buildOverviewUrl, applyOverviewPayload]
+  );
+
+  const loadAuditLogsPageData = useCallback(
+    async (page: number) => {
+      const seq = ++auditReqSeqRef.current;
+      setIsLoadingAuditLogs(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        }
+        const params = new URLSearchParams({
+          page: String(page),
+          limit: String(AUDIT_LOGS_PAGE_SIZE),
+        });
+        const res = await fetch(`/api/super-admin/audit-logs?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal memuat audit log (HTTP ${res.status}).`);
+        }
+        if (seq !== auditReqSeqRef.current) return;
+        if (Array.isArray(json.items)) {
+          setAuditLogs(json.items);
+        }
+        if (json.pagination && typeof json.pagination.total === 'number') {
+          setAuditLogsTotal(json.pagination.total);
+        }
+      } catch (err: unknown) {
+        if (seq === auditReqSeqRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat audit log.');
+        }
+      } finally {
+        if (seq === auditReqSeqRef.current) {
+          setIsLoadingAuditLogs(false);
+        }
+      }
+    },
+    [getAccessToken]
+  );
+
+  const loadInvoicesPageData = useCallback(
+    async (page: number, status: string) => {
+      const seq = ++invoicesReqSeqRef.current;
+      setIsLoadingInvoices(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        }
+        const params = new URLSearchParams({
+          page: String(page),
+          limit: String(INVOICES_PAGE_SIZE),
+        });
+        if (status && status !== 'all') params.set('status', status);
+        const res = await fetch(`/api/super-admin/invoices?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal memuat daftar tagihan (HTTP ${res.status}).`);
+        }
+        if (seq !== invoicesReqSeqRef.current) return;
+        if (Array.isArray(json.items)) setInvoices(json.items);
+        if (json.pagination && typeof json.pagination.total === 'number') {
+          setInvoicesTotal(json.pagination.total);
+        }
+        if (json.counts && typeof json.counts === 'object') {
+          if (typeof json.counts.all === 'number') setInvoicesAllCount(json.counts.all);
+          if (typeof json.counts.waitingVerification === 'number') {
+            setWaitingVerificationCount(json.counts.waitingVerification);
+          }
+        }
+      } catch (err: unknown) {
+        if (seq === invoicesReqSeqRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat daftar tagihan.');
+        }
+      } finally {
+        if (seq === invoicesReqSeqRef.current) {
+          setIsLoadingInvoices(false);
+        }
+      }
+    },
+    [getAccessToken]
+  );
+
+  const loadTransactionsPageData = useCallback(
+    async (page: number) => {
+      const seq = ++transactionsReqSeqRef.current;
+      setIsLoadingTransactions(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        }
+        const params = new URLSearchParams({
+          page: String(page),
+          limit: String(TRANSACTIONS_PAGE_SIZE),
+        });
+        const res = await fetch(`/api/super-admin/transactions?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal memuat log transaksi (HTTP ${res.status}).`);
+        }
+        if (seq !== transactionsReqSeqRef.current) return;
+        if (Array.isArray(json.items)) setTransactions(json.items);
+        if (json.pagination && typeof json.pagination.total === 'number') {
+          setTransactionsTotal(json.pagination.total);
+        }
+      } catch (err: unknown) {
+        if (seq === transactionsReqSeqRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat log transaksi.');
+        }
+      } finally {
+        if (seq === transactionsReqSeqRef.current) {
+          setIsLoadingTransactions(false);
+        }
+      }
+    },
+    [getAccessToken]
+  );
+
+  const loadShadowLogsPageData = useCallback(
+    async (page: number) => {
+      const seq = ++shadowReqSeqRef.current;
+      setIsLoadingShadowLogs(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        }
+        const params = new URLSearchParams({
+          page: String(page),
+          limit: String(SHADOW_LOGS_PAGE_SIZE),
+        });
+        const res = await fetch(`/api/super-admin/shadow-logs?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal memuat shadow log (HTTP ${res.status}).`);
+        }
+        if (seq !== shadowReqSeqRef.current) return;
+        if (Array.isArray(json.items)) setShadowLogs(json.items);
+        if (json.pagination && typeof json.pagination.total === 'number') {
+          setShadowLogsTotal(json.pagination.total);
+        }
+      } catch (err: unknown) {
+        if (seq === shadowReqSeqRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat shadow log.');
+        }
+      } finally {
+        if (seq === shadowReqSeqRef.current) {
+          setIsLoadingShadowLogs(false);
+        }
+      }
+    },
+    [getAccessToken]
+  );
+
+  const loadPasswordRequestsPageData = useCallback(
+    async (page: number) => {
+      const seq = ++passwordReqSeqRef.current;
+      setIsLoadingPasswordRequests(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        }
+        const params = new URLSearchParams({
+          page: String(page),
+          limit: String(PASSWORD_REQUESTS_PAGE_SIZE),
+        });
+        const res = await fetch(`/api/super-admin/password-requests?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal memuat permintaan password (HTTP ${res.status}).`);
+        }
+        if (seq !== passwordReqSeqRef.current) return;
+        if (Array.isArray(json.requests)) {
+          setPasswordRequests(json.requests);
+        }
+        setPasswordRequestsMigrationMissing(Boolean(json.migrationMissing));
+        if (typeof json.pendingCount === 'number') {
+          setPendingPasswordRequestsCount(json.pendingCount);
+        }
+        if (json.pagination && typeof json.pagination.total === 'number') {
+          setPasswordRequestsTotal(json.pagination.total);
+        }
+      } catch (err: unknown) {
+        if (seq === passwordReqSeqRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat permintaan password.');
+        }
+      } finally {
+        if (seq === passwordReqSeqRef.current) {
+          setIsLoadingPasswordRequests(false);
+        }
+      }
+    },
+    [getAccessToken]
+  );
+
   const loadAllSuperAdminData = useCallback(
     async (silent = false) => {
       if (silent) {
@@ -390,16 +746,16 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
         }
 
-        const [overviewRes, billingRes, pwReqRes] = await Promise.all([
-          fetch('/api/super-admin/overview', {
+        const q = latestQueryRef.current;
+        const overviewUrl = buildOverviewUrl(q.tenantsPage, q.debouncedSearchQuery, q.statusFilter, q.planFilter);
+
+        const [overviewRes, billingRes] = await Promise.all([
+          fetch(overviewUrl, {
             headers: { Authorization: `Bearer ${token}` },
           }),
           fetch('/api/super-admin/billing', {
             headers: { Authorization: `Bearer ${token}` },
           }),
-          fetch('/api/super-admin/password-requests', {
-            headers: { Authorization: `Bearer ${token}` },
-          }).catch(() => null),
         ]);
 
         const overviewJson = await overviewRes.json().catch(() => ({}));
@@ -407,26 +763,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           throw new Error(overviewJson?.error || `Gagal memuat panel Super Admin (HTTP ${overviewRes.status}).`);
         }
 
-        setCallerEmail(overviewJson.callerEmail || '');
-        if (overviewJson.callerRole === 'super_admin' || overviewJson.callerRole === 'support_admin') {
-          setCallerRole(overviewJson.callerRole);
-        }
-        if (typeof overviewJson.callerFullName === 'string') {
-          setCallerFullName(overviewJson.callerFullName);
-        }
-        if (overviewJson.permissions && typeof overviewJson.permissions === 'object') {
-          setPermissions(overviewJson.permissions as DeveloperPermissions);
-        }
-        if (overviewJson.stats) setStats(overviewJson.stats);
-        if (Array.isArray(overviewJson.tenants)) setTenants(overviewJson.tenants);
-        if (overviewJson.platformBranding) {
-          setBrandingForm({
-            platformName: overviewJson.platformBranding.platformName || 'PrintSaaS',
-            platformSlogan: overviewJson.platformBranding.platformSlogan || '',
-            platformLogoUrl: overviewJson.platformBranding.platformLogoUrl || '',
-            supportContact: overviewJson.platformBranding.supportContact || '',
-          });
-        }
+        applyOverviewPayload(overviewJson);
 
         const billingJson = await billingRes.json().catch(() => ({}));
         if (billingRes.ok) {
@@ -440,18 +777,33 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           }
           if (billingJson.billingAccounts) setBillingAccounts(billingJson.billingAccounts);
           if (billingJson.enforcement) setEnforcement(billingJson.enforcement);
-          if (Array.isArray(billingJson.invoices)) setInvoices(billingJson.invoices);
-          if (Array.isArray(billingJson.transactions)) setTransactions(billingJson.transactions);
-          if (Array.isArray(billingJson.shadowLogs)) setShadowLogs(billingJson.shadowLogs);
-          if (Array.isArray(billingJson.auditLogs)) setAuditLogs(billingJson.auditLogs);
+          if (billingJson.counts && typeof billingJson.counts === 'object') {
+            const c = billingJson.counts;
+            if (typeof c.invoicesTotal === 'number') setInvoicesAllCount(c.invoicesTotal);
+            if (typeof c.waitingVerification === 'number') setWaitingVerificationCount(c.waitingVerification);
+            if (typeof c.transactionsTotal === 'number') setTransactionsTotal(c.transactionsTotal);
+            if (typeof c.shadowLogsTotal === 'number') setShadowLogsTotal(c.shadowLogsTotal);
+            if (typeof c.auditLogsTotal === 'number') setAuditLogsTotal(c.auditLogsTotal);
+            if (typeof c.pendingPasswordRequests === 'number') {
+              setPendingPasswordRequestsCount(c.pendingPasswordRequests);
+            }
+          } else if (typeof billingJson.auditLogsTotal === 'number') {
+            setAuditLogsTotal(billingJson.auditLogsTotal);
+          }
         }
 
-        if (pwReqRes && pwReqRes.ok) {
-          const pwReqJson = await pwReqRes.json().catch(() => ({}));
-          if (Array.isArray(pwReqJson.requests)) {
-            setPasswordRequests(pwReqJson.requests);
-          }
-          setPasswordRequestsMigrationMissing(Boolean(pwReqJson.migrationMissing));
+        // Refresh tab aktif yang menggunakan lazy-loading server-side pagination
+        if (q.activeTab === 'billing') {
+          await Promise.all([
+            loadInvoicesPageData(q.invoicesPage, q.invoiceStatusFilter),
+            loadTransactionsPageData(q.transactionsPage),
+          ]);
+        } else if (q.activeTab === 'shadow') {
+          await loadShadowLogsPageData(q.shadowLogsPage);
+        } else if (q.activeTab === 'audit') {
+          await loadAuditLogsPageData(q.auditLogsPage);
+        } else if (q.activeTab === 'password_requests') {
+          await loadPasswordRequestsPageData(q.passwordRequestsPage);
         }
       } catch (err: unknown) {
         setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat data Super Admin.');
@@ -460,12 +812,73 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         setIsRefreshing(false);
       }
     },
-    [getAccessToken]
+    [
+      getAccessToken,
+      buildOverviewUrl,
+      applyOverviewPayload,
+      loadInvoicesPageData,
+      loadTransactionsPageData,
+      loadShadowLogsPageData,
+      loadAuditLogsPageData,
+      loadPasswordRequestsPageData,
+    ]
   );
 
   useEffect(() => {
     void loadAllSuperAdminData(false);
   }, [loadAllSuperAdminData]);
+
+  // Debounce pencarian Daftar Toko dan reset halaman ke 1 dalam 1 render batch
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery((prev) => {
+        if (prev !== searchQuery) {
+          setTenantsPage(1);
+        }
+        return searchQuery;
+      });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Muat ulang Daftar Toko per halaman / filter (server-side)
+  useEffect(() => {
+    if (!hasMountedTenantsEffectRef.current) {
+      hasMountedTenantsEffectRef.current = true;
+      return;
+    }
+    void loadTenantsPageData(tenantsPage, debouncedSearchQuery, statusFilter, planFilter);
+  }, [tenantsPage, debouncedSearchQuery, statusFilter, planFilter, loadTenantsPageData]);
+
+  // Lazy load Tagihan & Invoice hanya saat tab Verifikasi Bayar aktif atau halaman/filter berubah
+  useEffect(() => {
+    if (activeTab !== 'billing') return;
+    void loadInvoicesPageData(invoicesPage, invoiceStatusFilter);
+  }, [activeTab, invoicesPage, invoiceStatusFilter, loadInvoicesPageData]);
+
+  // Lazy load Log Transaksi Pembayaran saat tab Verifikasi Bayar aktif atau halaman berubah
+  useEffect(() => {
+    if (activeTab !== 'billing') return;
+    void loadTransactionsPageData(transactionsPage);
+  }, [activeTab, transactionsPage, loadTransactionsPageData]);
+
+  // Lazy load Shadow Mode Logs hanya saat tab Shadow Mode aktif atau halaman berubah
+  useEffect(() => {
+    if (activeTab !== 'shadow' || !permissions.canRunShadowMode) return;
+    void loadShadowLogsPageData(shadowLogsPage);
+  }, [activeTab, shadowLogsPage, permissions.canRunShadowMode, loadShadowLogsPageData]);
+
+  // Lazy load Audit Log hanya saat tab Audit Log dibuka atau halaman berubah
+  useEffect(() => {
+    if (activeTab !== 'audit') return;
+    void loadAuditLogsPageData(auditLogsPage);
+  }, [activeTab, auditLogsPage, loadAuditLogsPageData]);
+
+  // Lazy load Permintaan Ganti Password hanya saat tab aktif atau halaman berubah
+  useEffect(() => {
+    if (activeTab !== 'password_requests' || !permissions.isOwnerSuperAdmin) return;
+    void loadPasswordRequestsPageData(passwordRequestsPage);
+  }, [activeTab, passwordRequestsPage, permissions.isOwnerSuperAdmin, loadPasswordRequestsPageData]);
 
   useEffect(() => {
     if (propRole) setCallerRole(propRole);
@@ -482,36 +895,6 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       setActiveTab('tenants');
     }
   }, [permissions.isOwnerSuperAdmin, activeTab]);
-
-  const filteredTenants = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return tenants.filter((t) => {
-      if (statusFilter !== 'all' && (t.status || '').toLowerCase() !== statusFilter) return false;
-      if (planFilter !== 'all' && (t.plan || '').toLowerCase() !== planFilter) return false;
-      if (!q) return true;
-      return (
-        (t.name || '').toLowerCase().includes(q) ||
-        (t.ownerEmail || '').toLowerCase().includes(q) ||
-        (t.ownerName || '').toLowerCase().includes(q) ||
-        (t.id || '').toLowerCase().includes(q)
-      );
-    });
-  }, [tenants, searchQuery, statusFilter, planFilter]);
-
-  const filteredInvoices = useMemo(() => {
-    if (invoiceStatusFilter === 'all') return invoices;
-    return invoices.filter((inv) => inv.status === invoiceStatusFilter);
-  }, [invoices, invoiceStatusFilter]);
-
-  const waitingVerificationCount = useMemo(
-    () => invoices.filter((inv) => inv.status === 'waiting_verification').length,
-    [invoices]
-  );
-
-  const pendingPasswordRequestsCount = useMemo(
-    () => passwordRequests.filter((req) => req.status === 'pending').length,
-    [passwordRequests]
-  );
 
   const patchTenant = async (
     tenantId: string,
@@ -1201,11 +1584,11 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       callerFullName={callerFullName}
       callerEmail={effectiveEmail}
       platformBranding={platformBranding}
-      tenantsCount={tenants.length}
+      tenantsCount={stats.totalTenants}
       waitingVerificationCount={waitingVerificationCount}
       pendingPasswordRequestsCount={pendingPasswordRequestsCount}
-      shadowLogsCount={shadowLogs.length}
-      auditLogsCount={auditLogs.length}
+      shadowLogsCount={shadowLogsTotal}
+      auditLogsCount={auditLogsTotal}
       isRefreshing={isRefreshing}
       isLoading={isLoading}
       onRefresh={() => void loadAllSuperAdminData(true)}
@@ -1427,7 +1810,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               <div className="grid grid-cols-2 sm:flex gap-2">
                 <select
                   value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
+                  onChange={(e) => {
+                    setStatusFilter(e.target.value);
+                    setTenantsPage(1);
+                  }}
                   className="px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg bg-white"
                   aria-label="Filter status tenant"
                 >
@@ -1439,7 +1825,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 </select>
                 <select
                   value={planFilter}
-                  onChange={(e) => setPlanFilter(e.target.value)}
+                  onChange={(e) => {
+                    setPlanFilter(e.target.value);
+                    setTenantsPage(1);
+                  }}
                   className="px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg bg-white"
                   aria-label="Filter paket tenant"
                 >
@@ -1474,17 +1863,17 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
             </div>
           </div>
 
-          {isLoading ? (
+          {isLoading || (isLoadingTenants && tenants.length === 0) ? (
             <div className="p-10 text-center text-sm text-gray-500">Memuat daftar toko SaaS...</div>
-          ) : filteredTenants.length === 0 ? (
+          ) : tenants.length === 0 ? (
             <div className="p-10 text-center text-sm text-gray-500">
               Tidak ada toko yang cocok dengan filter pencarian.
             </div>
           ) : (
-            <>
+            <div className={isLoadingTenants ? 'opacity-60 transition-opacity' : ''}>
               {/* Mobile & Tablet Card View (< lg) */}
               <div className="divide-y divide-gray-200 lg:hidden">
-                {filteredTenants.map((tenant) => {
+                {tenants.map((tenant) => {
                   const planMeta = PLAN_LABELS[(tenant.plan || '').toLowerCase()] || {
                     label: tenant.plan || 'Trial',
                     tone: 'text-gray-700',
@@ -1636,7 +2025,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 bg-white">
-                    {filteredTenants.map((tenant) => {
+                    {tenants.map((tenant) => {
                       const planMeta = PLAN_LABELS[(tenant.plan || '').toLowerCase()] || {
                         label: tenant.plan || 'Trial',
                         tone: 'text-gray-700',
@@ -1775,7 +2164,26 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   </tbody>
                 </table>
               </div>
-            </>
+
+              <div className="px-4 py-3 border-t border-gray-200 bg-gray-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <p className="text-xs text-gray-600 tabular-nums">
+                  Menampilkan{' '}
+                  <span className="font-semibold text-gray-900">
+                    {(tenantsPage - 1) * TENANTS_PAGE_SIZE + 1}–
+                    {Math.min((tenantsPage - 1) * TENANTS_PAGE_SIZE + tenants.length, tenantsTotal)}
+                  </span>{' '}
+                  dari <span className="font-semibold text-gray-900">{tenantsTotal}</span> toko (default 10 terbaru per halaman)
+                </p>
+                <div className="[&>nav]:mt-0">
+                  <Pagination
+                    totalItems={tenantsTotal}
+                    itemsPerPage={TENANTS_PAGE_SIZE}
+                    currentPage={tenantsPage}
+                    onPageChange={setTenantsPage}
+                  />
+                </div>
+              </div>
+            </div>
           )}
             </div>
           </div>
@@ -1885,11 +2293,14 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               </div>
               <select
                 value={invoiceStatusFilter}
-                onChange={(e) => setInvoiceStatusFilter(e.target.value)}
+                onChange={(e) => {
+                  setInvoiceStatusFilter(e.target.value);
+                  setInvoicesPage(1);
+                }}
                 className="px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white"
                 aria-label="Filter status invoice"
               >
-                <option value="all">Semua Tagihan ({invoices.length})</option>
+                <option value="all">Semua Tagihan ({invoicesAllCount})</option>
                 <option value="waiting_verification">Menunggu Verifikasi ({waitingVerificationCount})</option>
                 <option value="pending">Pending</option>
                 <option value="paid">Lunas</option>
@@ -1897,15 +2308,17 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               </select>
             </div>
 
-            {filteredInvoices.length === 0 ? (
+            {isLoadingInvoices && invoices.length === 0 ? (
+              <div className="p-10 text-center text-sm text-gray-500">Memuat daftar tagihan langganan...</div>
+            ) : invoices.length === 0 ? (
               <div className="p-10 text-center text-sm text-gray-500">
                 Belum ada tagihan langganan yang cocok dengan filter ini.
               </div>
             ) : (
-              <>
+              <div className={isLoadingInvoices ? 'opacity-60 transition-opacity' : ''}>
                 {/* Mobile Card View for Invoices (< lg) */}
                 <div className="divide-y divide-gray-200 lg:hidden">
-                  {filteredInvoices.map((inv) => {
+                  {invoices.map((inv) => {
                     const st = INVOICE_STATUS_LABELS[inv.status] || { label: inv.status, tone: 'text-gray-700' };
                     const canVerify = ['pending', 'waiting_verification'].includes(inv.status);
                     const isRowBusy = busyInvoiceId === inv.id;
@@ -2006,7 +2419,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 bg-white">
-                      {filteredInvoices.map((inv) => {
+                      {invoices.map((inv) => {
                         const st = INVOICE_STATUS_LABELS[inv.status] || { label: inv.status, tone: 'text-gray-700' };
                         const canVerify = ['pending', 'waiting_verification'].includes(inv.status);
                         const isRowBusy = busyInvoiceId === inv.id;
@@ -2104,21 +2517,42 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     </tbody>
                   </table>
                 </div>
-              </>
+
+                <div className="px-4 py-3 border-t border-gray-200 bg-gray-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <p className="text-xs text-gray-600 tabular-nums">
+                    Menampilkan{' '}
+                    <span className="font-semibold text-gray-900">
+                      {(invoicesPage - 1) * INVOICES_PAGE_SIZE + 1}–
+                      {Math.min((invoicesPage - 1) * INVOICES_PAGE_SIZE + invoices.length, invoicesTotal)}
+                    </span>{' '}
+                    dari <span className="font-semibold text-gray-900">{invoicesTotal}</span> tagihan (default 10 terbaru per halaman)
+                  </p>
+                  <div className="[&>nav]:mt-0">
+                    <Pagination
+                      totalItems={invoicesTotal}
+                      itemsPerPage={INVOICES_PAGE_SIZE}
+                      currentPage={invoicesPage}
+                      onPageChange={setInvoicesPage}
+                    />
+                  </div>
+                </div>
+              </div>
             )}
           </div>
 
           <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
             <div className="p-4 border-b border-gray-200 flex items-center justify-between">
-              <h4 className="font-bold text-gray-900 text-sm">Log Transaksi Pembayaran ({transactions.length})</h4>
+              <h4 className="font-bold text-gray-900 text-sm">Log Transaksi Pembayaran ({transactionsTotal})</h4>
             </div>
-            {transactions.length === 0 ? (
+            {isLoadingTransactions && transactions.length === 0 ? (
+              <div className="p-8 text-center text-sm text-gray-500">Memuat log transaksi pembayaran...</div>
+            ) : transactions.length === 0 ? (
               <div className="p-8 text-center text-sm text-gray-500">Belum ada transaksi pembayaran tercatat.</div>
             ) : (
-              <>
+              <div className={isLoadingTransactions ? 'opacity-60 transition-opacity' : ''}>
                 {/* Mobile Card View (< md) */}
                 <div className="divide-y divide-gray-200 md:hidden">
-                  {transactions.slice(0, 50).map((tx) => {
+                  {transactions.map((tx) => {
                     const methodLabel =
                       tx.paymentType === 'qris'
                         ? 'Pembayaran QRIS'
@@ -2154,7 +2588,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
-                      {transactions.slice(0, 50).map((tx) => {
+                      {transactions.map((tx) => {
                         const methodLabel =
                           tx.paymentType === 'qris'
                             ? 'Pembayaran QRIS'
@@ -2174,7 +2608,26 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     </tbody>
                   </table>
                 </div>
-              </>
+
+                <div className="px-4 py-3 border-t border-gray-200 bg-gray-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                  <p className="text-xs text-gray-600 tabular-nums">
+                    Menampilkan{' '}
+                    <span className="font-semibold text-gray-900">
+                      {(transactionsPage - 1) * TRANSACTIONS_PAGE_SIZE + 1}–
+                      {Math.min((transactionsPage - 1) * TRANSACTIONS_PAGE_SIZE + transactions.length, transactionsTotal)}
+                    </span>{' '}
+                    dari <span className="font-semibold text-gray-900">{transactionsTotal}</span> transaksi (default 10 terbaru per halaman)
+                  </p>
+                  <div className="[&>nav]:mt-0">
+                    <Pagination
+                      totalItems={transactionsTotal}
+                      itemsPerPage={TRANSACTIONS_PAGE_SIZE}
+                      currentPage={transactionsPage}
+                      onPageChange={setTransactionsPage}
+                    />
+                  </div>
+                </div>
+              </div>
             )}
           </div>
         </div>
@@ -2541,12 +2994,14 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               {isRunningShadow ? 'Mengevaluasi...' : 'Jalankan Evaluasi Shadow'}
             </button>
           </div>
-          {shadowLogs.length === 0 ? (
+          {isLoadingShadowLogs && shadowLogs.length === 0 ? (
+            <div className="p-10 text-center text-sm text-gray-500">Memuat catatan evaluasi shadow...</div>
+          ) : shadowLogs.length === 0 ? (
             <div className="p-10 text-center text-sm text-gray-500">
               Belum ada catatan kandidat evaluasi shadow. Klik &ldquo;Jalankan Evaluasi Shadow&rdquo; untuk memeriksa tenant yang melewati masa trial atau grace period.
             </div>
           ) : (
-            <>
+            <div className={isLoadingShadowLogs ? 'opacity-60 transition-opacity' : ''}>
               <div className="divide-y divide-gray-200 md:hidden">
                 {shadowLogs.map((log) => (
                   <div key={log.id} className="p-4 space-y-1.5 text-xs">
@@ -2585,7 +3040,26 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   </tbody>
                 </table>
               </div>
-            </>
+
+              <div className="px-4 py-3 border-t border-gray-200 bg-gray-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <p className="text-xs text-gray-600 tabular-nums">
+                  Menampilkan{' '}
+                  <span className="font-semibold text-gray-900">
+                    {(shadowLogsPage - 1) * SHADOW_LOGS_PAGE_SIZE + 1}–
+                    {Math.min((shadowLogsPage - 1) * SHADOW_LOGS_PAGE_SIZE + shadowLogs.length, shadowLogsTotal)}
+                  </span>{' '}
+                  dari <span className="font-semibold text-gray-900">{shadowLogsTotal}</span> evaluasi (default 10 terbaru per halaman)
+                </p>
+                <div className="[&>nav]:mt-0">
+                  <Pagination
+                    totalItems={shadowLogsTotal}
+                    itemsPerPage={SHADOW_LOGS_PAGE_SIZE}
+                    currentPage={shadowLogsPage}
+                    onPageChange={setShadowLogsPage}
+                  />
+                </div>
+              </div>
+            </div>
           )}
         </div>
       )}
@@ -2593,16 +3067,23 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       {/* Tab 5: Audit Log */}
       {activeTab === 'audit' && (
         <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
-          <div className="p-4 sm:p-5 border-b border-gray-200">
-            <h3 className="text-base sm:text-lg font-bold text-gray-900">Audit Log Tindakan Administratif</h3>
-            <p className="text-xs text-gray-500 mt-0.5">
-              Seluruh perubahan paket, approval/penolakan pembayaran, edit tenant, pembersihan Audit Data Member, dan pengelolaan Tim Developer tercatat permanen beserta akun pelakunya.
-            </p>
+          <div className="p-4 sm:p-5 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base sm:text-lg font-bold text-gray-900">Audit Log Tindakan Administratif</h3>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Seluruh perubahan paket, approval/penolakan pembayaran, edit tenant, pembersihan Audit Data Member, dan pengelolaan Tim Developer tercatat permanen beserta akun pelakunya.
+              </p>
+            </div>
+            <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-gray-100 text-gray-700 border border-gray-200 tabular-nums">
+              Total {auditLogsTotal} catatan
+            </span>
           </div>
-          {auditLogs.length === 0 ? (
+          {isLoadingAuditLogs && auditLogs.length === 0 ? (
+            <div className="p-10 text-center text-sm text-gray-500">Memuat catatan audit log...</div>
+          ) : auditLogs.length === 0 ? (
             <div className="p-10 text-center text-sm text-gray-500">Belum ada catatan audit log.</div>
           ) : (
-            <>
+            <div className={isLoadingAuditLogs ? 'opacity-60 transition-opacity' : ''}>
               {/* Mobile Card View for Audit Log (< md) */}
               <div className="divide-y divide-gray-200 md:hidden">
                 {auditLogs.map((a) => {
@@ -2683,7 +3164,26 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   </tbody>
                 </table>
               </div>
-            </>
+
+              <div className="px-4 py-3 border-t border-gray-200 bg-gray-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <p className="text-xs text-gray-600 tabular-nums">
+                  Menampilkan{' '}
+                  <span className="font-semibold text-gray-900">
+                    {(auditLogsPage - 1) * AUDIT_LOGS_PAGE_SIZE + 1}–
+                    {Math.min((auditLogsPage - 1) * AUDIT_LOGS_PAGE_SIZE + auditLogs.length, auditLogsTotal)}
+                  </span>{' '}
+                  dari <span className="font-semibold text-gray-900">{auditLogsTotal}</span> log (default 10 terbaru per halaman)
+                </p>
+                <div className="[&>nav]:mt-0">
+                  <Pagination
+                    totalItems={auditLogsTotal}
+                    itemsPerPage={AUDIT_LOGS_PAGE_SIZE}
+                    currentPage={auditLogsPage}
+                    onPageChange={setAuditLogsPage}
+                  />
+                </div>
+              </div>
+            </div>
           )}
         </div>
       )}
@@ -2839,13 +3339,18 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 </p>
               </div>
             </div>
+          ) : isLoadingPasswordRequests && passwordRequests.length === 0 ? (
+            <div className="p-8 text-center text-sm text-gray-500">
+              Memuat permintaan ganti password...
+            </div>
           ) : passwordRequests.length === 0 ? (
             <div className="p-8 text-center text-sm text-gray-500">
               Belum ada permintaan ganti password dari Admin/Owner toko.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="min-w-full divide-y divide-gray-200 text-sm">
+            <div className={isLoadingPasswordRequests ? 'opacity-60 transition-opacity' : ''}>
+              <div className="overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200 text-sm">
                 <thead className="bg-gray-50 text-xs font-semibold text-gray-600 uppercase">
                   <tr>
                     <th className="px-4 py-3 text-left">Toko &amp; Owner</th>
@@ -2934,6 +3439,29 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   })}
                 </tbody>
               </table>
+              </div>
+
+              <div className="px-4 py-3 border-t border-gray-200 bg-gray-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                <p className="text-xs text-gray-600 tabular-nums">
+                  Menampilkan{' '}
+                  <span className="font-semibold text-gray-900">
+                    {(passwordRequestsPage - 1) * PASSWORD_REQUESTS_PAGE_SIZE + 1}–
+                    {Math.min(
+                      (passwordRequestsPage - 1) * PASSWORD_REQUESTS_PAGE_SIZE + passwordRequests.length,
+                      passwordRequestsTotal
+                    )}
+                  </span>{' '}
+                  dari <span className="font-semibold text-gray-900">{passwordRequestsTotal}</span> permintaan (default 10 terbaru per halaman)
+                </p>
+                <div className="[&>nav]:mt-0">
+                  <Pagination
+                    totalItems={passwordRequestsTotal}
+                    itemsPerPage={PASSWORD_REQUESTS_PAGE_SIZE}
+                    currentPage={passwordRequestsPage}
+                    onPageChange={setPasswordRequestsPage}
+                  />
+                </div>
+              </div>
             </div>
           )}
         </div>

@@ -2108,29 +2108,116 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Ringkasan tenant, statistik SaaS, dan branding platform untuk Tim Developer
+  const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  const parseSuperAdminPagination = (
+    query: Request['query'],
+    defaultLimit = 10,
+    maxLimit = 100
+  ): { page: number; limit: number; from: number; to: number } => {
+    const rawPage = Number(query.page);
+    const rawLimit = Number(query.limit);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit >= 1
+        ? Math.min(maxLimit, Math.floor(rawLimit))
+        : defaultLimit;
+    const from = (page - 1) * limit;
+    const to = from + limit - 1;
+    return { page, limit, from, to };
+  };
+
+  const sanitizePostgrestSearch = (raw: unknown): string =>
+    String(raw || '')
+      .trim()
+      .replace(/[,()%*'\\"]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  // Ringkasan tenant (server-side pagination default 10 terbaru), statistik SaaS, dan branding platform untuk Tim Developer
   app.get('/api/super-admin/overview', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
       if (!ctx) return;
       const { adminClient, callerEmail, callerRole, callerFullName, permissions } = ctx;
 
-      const [tenantsRes, profilesRes, branchesRes, ordersRes, brandingRes] = await Promise.all([
-        adminClient
-          .from('tenants')
-          .select(
-            'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, data_retention_status, data_retention_note, storage_purged_at, storage_purged_by, created_at'
-          )
-          .order('created_at', { ascending: false }),
-        adminClient
+      const { page, limit, from, to } = parseSuperAdminPagination(req.query, 10, 100);
+      const rawSearch = String(req.query.search || '').trim();
+      const safeSearch = sanitizePostgrestSearch(rawSearch);
+      const statusParam = String(req.query.status || 'all').trim().toLowerCase();
+      const planParam = String(req.query.plan || 'all').trim().toLowerCase();
+
+      const allowedStatuses = new Set(['active', 'trial', 'past_due', 'suspended']);
+      const allowedPlans = new Set(['trial', 'basic', 'pro', 'enterprise']);
+
+      let matchedTenantIdsFromProfiles: string[] = [];
+      let matchedOwnerUuidsFromProfiles: string[] = [];
+      if (safeSearch) {
+        const { data: matchedProfiles } = await adminClient
           .from('profiles')
-          .select('tenant_id, uuid, name, level, email, created_at'),
-        adminClient
-          .from('branches')
-          .select('tenant_id, is_active'),
-        adminClient
-          .from('orders')
-          .select('tenant_id'),
+          .select('tenant_id, uuid')
+          .or(`name.ilike.%${safeSearch}%,email.ilike.%${safeSearch}%`)
+          .limit(200);
+        if (Array.isArray(matchedProfiles)) {
+          const tenantIdSet = new Set<string>();
+          const uuidSet = new Set<string>();
+          for (const p of matchedProfiles) {
+            if (p.tenant_id && UUID_PATTERN.test(String(p.tenant_id))) tenantIdSet.add(String(p.tenant_id));
+            if (p.uuid && UUID_PATTERN.test(String(p.uuid))) uuidSet.add(String(p.uuid));
+          }
+          matchedTenantIdsFromProfiles = Array.from(tenantIdSet);
+          matchedOwnerUuidsFromProfiles = Array.from(uuidSet);
+        }
+      }
+
+      let tenantsQuery = adminClient
+        .from('tenants')
+        .select(
+          'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, data_retention_status, data_retention_note, storage_purged_at, storage_purged_by, created_at',
+          { count: 'exact' }
+        );
+
+      if (allowedStatuses.has(statusParam)) {
+        tenantsQuery = tenantsQuery.eq('status', statusParam);
+      }
+      if (allowedPlans.has(planParam)) {
+        tenantsQuery = tenantsQuery.eq('plan', planParam);
+      }
+      if (safeSearch) {
+        const orClauses: string[] = [`name.ilike.%${safeSearch}%`];
+        if (UUID_PATTERN.test(rawSearch)) {
+          orClauses.push(`id.eq.${rawSearch}`);
+        }
+        if (matchedTenantIdsFromProfiles.length > 0) {
+          orClauses.push(`id.in.(${matchedTenantIdsFromProfiles.join(',')})`);
+        }
+        if (matchedOwnerUuidsFromProfiles.length > 0) {
+          orClauses.push(`owner_user_id.in.(${matchedOwnerUuidsFromProfiles.join(',')})`);
+        }
+        tenantsQuery = tenantsQuery.or(orClauses.join(','));
+      }
+
+      const [
+        tenantsRes,
+        totalTenantsRes,
+        activeTenantsRes,
+        trialTenantsRes,
+        pastDueTenantsRes,
+        suspendedTenantsRes,
+        totalUsersRes,
+        totalOrdersRes,
+        auditLogsCountRes,
+        brandingRes,
+      ] = await Promise.all([
+        tenantsQuery.order('created_at', { ascending: false }).range(from, to),
+        adminClient.from('tenants').select('id', { count: 'exact', head: true }),
+        adminClient.from('tenants').select('id', { count: 'exact', head: true }).eq('status', 'active'),
+        adminClient.from('tenants').select('id', { count: 'exact', head: true }).eq('status', 'trial'),
+        adminClient.from('tenants').select('id', { count: 'exact', head: true }).eq('status', 'past_due'),
+        adminClient.from('tenants').select('id', { count: 'exact', head: true }).eq('status', 'suspended'),
+        adminClient.from('profiles').select('id', { count: 'exact', head: true }),
+        adminClient.from('orders').select('id', { count: 'exact', head: true }),
+        adminClient.from('admin_audit_logs').select('id', { count: 'exact', head: true }),
         adminClient
           .from('platform_settings')
           .select('value, updated_at')
@@ -2141,45 +2228,87 @@ export function createApiApp(): express.Express {
       if (tenantsRes.error) {
         return res.status(500).json({ error: `Gagal memuat daftar tenant: ${tenantsRes.error.message}` });
       }
-      if (profilesRes.error) {
-        return res.status(500).json({ error: `Gagal memuat data profil pengguna: ${profilesRes.error.message}` });
-      }
 
-      const profilesByTenant = new Map<string, Array<{ tenant_id: string; uuid: string | null; name: string; level: string; email: string | null }>>();
+      const tenantRows = tenantsRes.data || [];
+      const pageTenantIds = tenantRows.map((t) => t.id).filter(Boolean);
+
+      const profilesByTenant = new Map<
+        string,
+        Array<{ tenant_id: string; uuid: string | null; name: string; level: string; email: string | null }>
+      >();
       const profileByUuid = new Map<string, { name: string; email: string | null }>();
-
-      for (const p of profilesRes.data || []) {
-        if (p.uuid) {
-          profileByUuid.set(p.uuid, { name: p.name || '', email: p.email || null });
-        }
-        if (p.tenant_id) {
-          const list = profilesByTenant.get(p.tenant_id) || [];
-          list.push(p);
-          profilesByTenant.set(p.tenant_id, list);
-        }
-      }
-
       const branchCountsByTenant = new Map<string, number>();
-      if (!branchesRes.error && branchesRes.data) {
-        for (const b of branchesRes.data) {
-          if (b.tenant_id && b.is_active !== false) {
-            branchCountsByTenant.set(b.tenant_id, (branchCountsByTenant.get(b.tenant_id) || 0) + 1);
-          }
-        }
-      }
-
       const orderCountsByTenant = new Map<string, number>();
-      let totalOrders = 0;
-      if (!ordersRes.error && ordersRes.data) {
-        for (const o of ordersRes.data) {
-          totalOrders += 1;
-          if (o.tenant_id) {
-            orderCountsByTenant.set(o.tenant_id, (orderCountsByTenant.get(o.tenant_id) || 0) + 1);
+
+      if (pageTenantIds.length > 0) {
+        const [profilesRes, branchesRes, perTenantOrderCounts] = await Promise.all([
+          adminClient
+            .from('profiles')
+            .select('tenant_id, uuid, name, level, email, created_at')
+            .in('tenant_id', pageTenantIds),
+          adminClient
+            .from('branches')
+            .select('tenant_id, is_active')
+            .in('tenant_id', pageTenantIds),
+          Promise.all(
+            pageTenantIds.map(async (tid) => {
+              const { count } = await adminClient
+                .from('orders')
+                .select('id', { count: 'exact', head: true })
+                .eq('tenant_id', tid);
+              return { tenantId: tid, count: count || 0 };
+            })
+          ),
+        ]);
+
+        if (profilesRes.error) {
+          return res.status(500).json({ error: `Gagal memuat data profil pengguna: ${profilesRes.error.message}` });
+        }
+
+        for (const p of profilesRes.data || []) {
+          if (p.uuid) {
+            profileByUuid.set(p.uuid, { name: p.name || '', email: p.email || null });
           }
+          if (p.tenant_id) {
+            const list = profilesByTenant.get(p.tenant_id) || [];
+            list.push(p);
+            profilesByTenant.set(p.tenant_id, list);
+          }
+        }
+
+        const missingOwnerIds = Array.from(
+          new Set(
+            tenantRows
+              .map((t) => t.owner_user_id)
+              .filter((uid): uid is string => Boolean(uid) && !profileByUuid.has(String(uid)))
+          )
+        );
+        if (missingOwnerIds.length > 0) {
+          const { data: extraOwners } = await adminClient
+            .from('profiles')
+            .select('uuid, name, email')
+            .in('uuid', missingOwnerIds);
+          for (const eo of extraOwners || []) {
+            if (eo.uuid) {
+              profileByUuid.set(eo.uuid, { name: eo.name || '', email: eo.email || null });
+            }
+          }
+        }
+
+        if (!branchesRes.error && branchesRes.data) {
+          for (const b of branchesRes.data) {
+            if (b.tenant_id && b.is_active !== false) {
+              branchCountsByTenant.set(b.tenant_id, (branchCountsByTenant.get(b.tenant_id) || 0) + 1);
+            }
+          }
+        }
+
+        for (const oc of perTenantOrderCounts) {
+          orderCountsByTenant.set(oc.tenantId, oc.count);
         }
       }
 
-      const tenants = (tenantsRes.data || []).map((t) => {
+      const tenants = tenantRows.map((t) => {
         const tenantProfiles = profilesByTenant.get(t.id) || [];
         const ownerFromUid = t.owner_user_id ? profileByUuid.get(t.owner_user_id) : undefined;
         const ownerFallback = tenantProfiles.find((p) => p.level === 'Admin') || tenantProfiles[0];
@@ -2211,14 +2340,16 @@ export function createApiApp(): express.Express {
         };
       });
 
+      const tenantsTotal = typeof tenantsRes.count === 'number' ? tenantsRes.count : tenants.length;
+
       const stats = {
-        totalTenants: tenants.length,
-        activeTenants: tenants.filter((t) => t.status === 'active').length,
-        trialTenants: tenants.filter((t) => t.status === 'trial').length,
-        pastDueTenants: tenants.filter((t) => t.status === 'past_due').length,
-        suspendedTenants: tenants.filter((t) => t.status === 'suspended').length,
-        totalUsers: (profilesRes.data || []).length,
-        totalOrders,
+        totalTenants: totalTenantsRes.count || 0,
+        activeTenants: activeTenantsRes.count || 0,
+        trialTenants: trialTenantsRes.count || 0,
+        pastDueTenants: pastDueTenantsRes.count || 0,
+        suspendedTenants: suspendedTenantsRes.count || 0,
+        totalUsers: totalUsersRes.count || 0,
+        totalOrders: totalOrdersRes.count || 0,
       };
 
       const rawBranding = (brandingRes.data?.value || {}) as Record<string, unknown>;
@@ -2240,10 +2371,89 @@ export function createApiApp(): express.Express {
         permissions,
         stats,
         tenants,
+        tenantsPagination: {
+          page,
+          limit,
+          total: tenantsTotal,
+          totalPages: Math.max(1, Math.ceil(tenantsTotal / limit)),
+        },
+        auditLogsTotal: auditLogsCountRes.count || 0,
         platformBranding,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Terjadi kesalahan server.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Audit Log Tindakan Administratif dengan server-side pagination (default 10 log terakhir)
+  app.get('/api/super-admin/audit-logs', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const { page, limit, from, to } = parseSuperAdminPagination(req.query, 10, 100);
+      const safeSearch = sanitizePostgrestSearch(req.query.search);
+      const roleParam = String(req.query.role || 'all').trim().toLowerCase();
+
+      let auditQuery = adminClient
+        .from('admin_audit_logs')
+        .select(
+          'id, actor_email, actor_role, action, target_type, target_id, before_data, after_data, reason, created_at',
+          { count: 'exact' }
+        );
+
+      if (roleParam === 'super_admin' || roleParam === 'support_admin') {
+        auditQuery = auditQuery.eq('actor_role', roleParam);
+      }
+
+      if (safeSearch) {
+        auditQuery = auditQuery.or(
+          [
+            `actor_email.ilike.%${safeSearch}%`,
+            `action.ilike.%${safeSearch}%`,
+            `target_type.ilike.%${safeSearch}%`,
+            `target_id.ilike.%${safeSearch}%`,
+            `reason.ilike.%${safeSearch}%`,
+          ].join(',')
+        );
+      }
+
+      const { data, count, error } = await auditQuery
+        .order('created_at', { ascending: false })
+        .range(from, to);
+
+      if (error) {
+        return res.status(500).json({ error: `Gagal memuat audit log: ${error.message}` });
+      }
+
+      const items = (data || []).map((a) => ({
+        id: a.id,
+        actorEmail: a.actor_email,
+        actorRole: a.actor_role || null,
+        action: a.action,
+        targetType: a.target_type,
+        targetId: a.target_id,
+        beforeData: a.before_data,
+        afterData: a.after_data,
+        reason: a.reason,
+        createdAt: a.created_at,
+      }));
+
+      const total = typeof count === 'number' ? count : items.length;
+
+      return res.json({
+        items,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal memuat audit log.';
       return res.status(500).json({ error: msg });
     }
   });
@@ -2476,52 +2686,161 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin / Support Billing Monitoring (Invoices, Transaksi, Paket, Rekening SaaS, Shadow Logs, Audit Logs)
+  // Super Admin / Support Billing Config & Lightweight Counter Summary (Paket, Rekening SaaS, Enforcement, Badge Counts)
   app.get('/api/super-admin/billing', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
       if (!ctx) return;
       const { adminClient, callerRole } = ctx;
 
-      const [plansRes, platformCfg, tenantsRes, profilesRes, invoicesRes, txRes, shadowRes, auditRes] =
-        await Promise.all([
-          adminClient.from('subscription_plans').select('*').order('sort_order', { ascending: true }),
-          getBillingPlatformConfigs(adminClient),
-          adminClient.from('tenants').select('id, name, owner_user_id'),
-          adminClient.from('profiles').select('tenant_id, uuid, level, email'),
-          adminClient.from('subscription_invoices').select('*').order('created_at', { ascending: false }).limit(200),
-          adminClient.from('payment_transactions').select('*').order('created_at', { ascending: false }).limit(200),
-          callerRole === 'super_admin'
-            ? adminClient.from('subscription_shadow_logs').select('*').order('evaluated_at', { ascending: false }).limit(100)
-            : Promise.resolve({ data: [] as any[], error: null }),
-          adminClient.from('admin_audit_logs').select('*').order('created_at', { ascending: false }).limit(150),
-        ]);
+      const [
+        plansRes,
+        platformCfg,
+        invoicesTotalRes,
+        waitingVerificationRes,
+        transactionsTotalRes,
+        shadowCountRes,
+        auditCountRes,
+        pendingPwReqRes,
+      ] = await Promise.all([
+        adminClient.from('subscription_plans').select('*').order('sort_order', { ascending: true }),
+        getBillingPlatformConfigs(adminClient),
+        adminClient.from('subscription_invoices').select('id', { count: 'exact', head: true }),
+        adminClient
+          .from('subscription_invoices')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'waiting_verification'),
+        adminClient.from('payment_transactions').select('id', { count: 'exact', head: true }),
+        callerRole === 'super_admin'
+          ? adminClient.from('subscription_shadow_logs').select('id', { count: 'exact', head: true })
+          : Promise.resolve({ count: 0, error: null }),
+        adminClient.from('admin_audit_logs').select('id', { count: 'exact', head: true }),
+        callerRole === 'super_admin'
+          ? adminClient
+              .from('password_change_requests')
+              .select('id', { count: 'exact', head: true })
+              .eq('status', 'pending')
+          : Promise.resolve({ count: 0, error: null }),
+      ]);
+
+      const pendingPasswordRequestsCount =
+        pendingPwReqRes && !pendingPwReqRes.error && typeof pendingPwReqRes.count === 'number'
+          ? pendingPwReqRes.count
+          : 0;
+
+      return res.json({
+        plans: (plansRes.data || []).map(mapPlanRow),
+        billingAccounts: platformCfg.accounts,
+        enforcement: platformCfg.enforcement,
+        counts: {
+          invoicesTotal: invoicesTotalRes.count || 0,
+          waitingVerification: waitingVerificationRes.count || 0,
+          transactionsTotal: transactionsTotalRes.count || 0,
+          shadowLogsTotal: shadowCountRes.count || 0,
+          auditLogsTotal: auditCountRes.count || 0,
+          pendingPasswordRequests: pendingPasswordRequestsCount,
+        },
+        auditLogsTotal: auditCountRes.count || 0,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+    }
+  });
+
+  // Verifikasi Bayar: Daftar Invoice Langganan (server-side pagination default 10 terbaru, signedUrl scoped ke halaman aktif)
+  app.get('/api/super-admin/invoices', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const { page, limit, from, to } = parseSuperAdminPagination(req.query, 10, 100);
+      const statusParam = String(req.query.status || 'all').trim().toLowerCase();
+      const allowedStatuses = new Set(['waiting_verification', 'pending', 'paid', 'rejected', 'failed', 'expired']);
+
+      let invQuery = adminClient
+        .from('subscription_invoices')
+        .select('*', { count: 'exact' });
+
+      if (allowedStatuses.has(statusParam)) {
+        invQuery = invQuery.eq('status', statusParam);
+      }
+
+      const [invoicesRes, allCountRes, waitingCountRes] = await Promise.all([
+        invQuery.order('created_at', { ascending: false }).range(from, to),
+        adminClient.from('subscription_invoices').select('id', { count: 'exact', head: true }),
+        adminClient
+          .from('subscription_invoices')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'waiting_verification'),
+      ]);
+
+      if (invoicesRes.error) {
+        return res.status(500).json({ error: `Gagal memuat daftar tagihan: ${invoicesRes.error.message}` });
+      }
+
+      const invoiceRows = invoicesRes.data || [];
+      const pageTenantIds = Array.from(new Set(invoiceRows.map((i) => i.tenant_id).filter(Boolean)));
+      const pageInvoiceIds = invoiceRows.map((i) => i.id).filter(Boolean);
 
       const tenantMap = new Map<string, { name: string; ownerEmail: string | null }>();
-      const profileByUuid = new Map<string, string>();
-      const adminEmailByTenant = new Map<string, string>();
-
-      for (const p of profilesRes.data || []) {
-        if (p.uuid && p.email) profileByUuid.set(p.uuid, p.email);
-        if (p.tenant_id && p.level === 'Admin' && p.email && !adminEmailByTenant.has(p.tenant_id)) {
-          adminEmailByTenant.set(p.tenant_id, p.email);
-        }
-      }
-
-      for (const t of tenantsRes.data || []) {
-        const ownerEmail = (t.owner_user_id && profileByUuid.get(t.owner_user_id)) || adminEmailByTenant.get(t.id) || null;
-        tenantMap.set(t.id, { name: t.name, ownerEmail });
-      }
-
       const txChannelByInvoice = new Map<string, 'bank_transfer' | 'qris'>();
-      for (const tx of txRes.data || []) {
-        if (tx.invoice_id && !txChannelByInvoice.has(tx.invoice_id)) {
-          txChannelByInvoice.set(tx.invoice_id, tx.payment_type === 'qris' ? 'qris' : 'bank_transfer');
+
+      if (pageTenantIds.length > 0 || pageInvoiceIds.length > 0) {
+        const [tenantsRes, profilesRes, txRes] = await Promise.all([
+          pageTenantIds.length > 0
+            ? adminClient.from('tenants').select('id, name, owner_user_id').in('id', pageTenantIds)
+            : Promise.resolve({ data: [] as any[], error: null }),
+          pageTenantIds.length > 0
+            ? adminClient.from('profiles').select('tenant_id, uuid, level, email').in('tenant_id', pageTenantIds)
+            : Promise.resolve({ data: [] as any[], error: null }),
+          pageInvoiceIds.length > 0
+            ? adminClient.from('payment_transactions').select('invoice_id, payment_type').in('invoice_id', pageInvoiceIds)
+            : Promise.resolve({ data: [] as any[], error: null }),
+        ]);
+
+        const profileByUuid = new Map<string, string>();
+        const adminEmailByTenant = new Map<string, string>();
+
+        for (const p of profilesRes.data || []) {
+          if (p.uuid && p.email) profileByUuid.set(p.uuid, p.email);
+          if (p.tenant_id && p.level === 'Admin' && p.email && !adminEmailByTenant.has(p.tenant_id)) {
+            adminEmailByTenant.set(p.tenant_id, p.email);
+          }
+        }
+
+        const missingOwnerIds = Array.from(
+          new Set(
+            (tenantsRes.data || [])
+              .map((t) => t.owner_user_id)
+              .filter((uid): uid is string => Boolean(uid) && !profileByUuid.has(String(uid)))
+          )
+        );
+        if (missingOwnerIds.length > 0) {
+          const { data: extraOwners } = await adminClient
+            .from('profiles')
+            .select('uuid, email')
+            .in('uuid', missingOwnerIds);
+          for (const eo of extraOwners || []) {
+            if (eo.uuid && eo.email) profileByUuid.set(eo.uuid, eo.email);
+          }
+        }
+
+        for (const t of tenantsRes.data || []) {
+          const ownerEmail =
+            (t.owner_user_id && profileByUuid.get(t.owner_user_id)) || adminEmailByTenant.get(t.id) || null;
+          tenantMap.set(t.id, { name: t.name, ownerEmail });
+        }
+
+        for (const tx of txRes.data || []) {
+          if (tx.invoice_id && !txChannelByInvoice.has(tx.invoice_id)) {
+            txChannelByInvoice.set(tx.invoice_id, tx.payment_type === 'qris' ? 'qris' : 'bank_transfer');
+          }
         }
       }
 
-      const invoices = await Promise.all(
-        (invoicesRes.data || []).map(async (inv) => {
+      const items = await Promise.all(
+        invoiceRows.map(async (inv) => {
           let signedUrl: string | null = null;
           if (inv.payment_proof_path) {
             const { data: signed } = await adminClient.storage
@@ -2563,52 +2882,133 @@ export function createApiApp(): express.Express {
         })
       );
 
+      const total = typeof invoicesRes.count === 'number' ? invoicesRes.count : items.length;
+
       return res.json({
-        plans: (plansRes.data || []).map(mapPlanRow),
-        billingAccounts: platformCfg.accounts,
-        enforcement: platformCfg.enforcement,
-        invoices,
-        transactions: (txRes.data || []).map((tx) => ({
-          id: tx.id,
-          invoiceId: tx.invoice_id,
-          tenantId: tx.tenant_id,
-          provider: tx.provider,
-          externalOrderId: tx.external_order_id,
-          externalTransactionId: tx.external_transaction_id,
-          idempotencyKey: tx.idempotency_key,
-          amount: tx.amount,
-          currency: tx.currency,
-          paymentType: tx.payment_type,
-          status: tx.status,
-          snapToken: tx.snap_token,
-          redirectUrl: tx.redirect_url,
-          verifiedAt: tx.verified_at,
-          createdAt: tx.created_at,
-        })),
-        shadowLogs: (shadowRes.data || []).map((s) => ({
-          id: s.id,
-          tenantId: s.tenant_id,
-          tenantName: tenantMap.get(s.tenant_id)?.name || '-',
-          currentStatus: s.current_status,
-          candidateStatus: s.candidate_status,
-          reason: s.reason,
-          evaluatedAt: s.evaluated_at,
-        })),
-        auditLogs: (auditRes.data || []).map((a) => ({
-          id: a.id,
-          actorEmail: a.actor_email,
-          actorRole: a.actor_role || null,
-          action: a.action,
-          targetType: a.target_type,
-          targetId: a.target_id,
-          beforeData: a.before_data,
-          afterData: a.after_data,
-          reason: a.reason,
-          createdAt: a.created_at,
-        })),
+        items,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
+        counts: {
+          all: allCountRes.count || 0,
+          waitingVerification: waitingCountRes.count || 0,
+        },
       });
     } catch (err: unknown) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memuat daftar tagihan.' });
+    }
+  });
+
+  // Verifikasi Bayar: Log Transaksi Pembayaran (server-side pagination default 10 terbaru)
+  app.get('/api/super-admin/transactions', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'any' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const { page, limit, from, to } = parseSuperAdminPagination(req.query, 10, 100);
+      const { data, count, error } = await adminClient
+        .from('payment_transactions')
+        .select('*', { count: 'exact' })
+        .order('created_at', { ascending: false })
+        .range(from, to);
+
+      if (error) {
+        return res.status(500).json({ error: `Gagal memuat log transaksi: ${error.message}` });
+      }
+
+      const items = (data || []).map((tx) => ({
+        id: tx.id,
+        invoiceId: tx.invoice_id,
+        tenantId: tx.tenant_id,
+        provider: tx.provider,
+        externalOrderId: tx.external_order_id,
+        externalTransactionId: tx.external_transaction_id,
+        idempotencyKey: tx.idempotency_key,
+        amount: tx.amount,
+        currency: tx.currency,
+        paymentType: tx.payment_type,
+        status: tx.status,
+        snapToken: tx.snap_token,
+        redirectUrl: tx.redirect_url,
+        verifiedAt: tx.verified_at,
+        createdAt: tx.created_at,
+      }));
+
+      const total = typeof count === 'number' ? count : items.length;
+
+      return res.json({
+        items,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memuat log transaksi.' });
+    }
+  });
+
+  // Shadow Mode & Lifecycle Logs (khusus Super Admin Owner, server-side pagination default 10 terbaru)
+  app.get('/api/super-admin/shadow-logs', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const { page, limit, from, to } = parseSuperAdminPagination(req.query, 10, 100);
+      const { data, count, error } = await adminClient
+        .from('subscription_shadow_logs')
+        .select('*', { count: 'exact' })
+        .order('evaluated_at', { ascending: false })
+        .range(from, to);
+
+      if (error) {
+        return res.status(500).json({ error: `Gagal memuat shadow log: ${error.message}` });
+      }
+
+      const rows = data || [];
+      const pageTenantIds = Array.from(new Set(rows.map((s) => s.tenant_id).filter(Boolean)));
+      const tenantNameMap = new Map<string, string>();
+
+      if (pageTenantIds.length > 0) {
+        const { data: tenantRows } = await adminClient
+          .from('tenants')
+          .select('id, name')
+          .in('id', pageTenantIds);
+        for (const t of tenantRows || []) {
+          tenantNameMap.set(t.id, t.name);
+        }
+      }
+
+      const items = rows.map((s) => ({
+        id: s.id,
+        tenantId: s.tenant_id,
+        tenantName: tenantNameMap.get(s.tenant_id) || '-',
+        currentStatus: s.current_status,
+        candidateStatus: s.candidate_status,
+        reason: s.reason,
+        evaluatedAt: s.evaluated_at,
+      }));
+
+      const total = typeof count === 'number' ? count : items.length;
+
+      return res.json({
+        items,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memuat shadow log.' });
     }
   });
 
@@ -3038,13 +3438,14 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Super Admin: Daftar permintaan ganti password 1x dari Admin/Owner toko
+  // Super Admin: Daftar permintaan ganti password 1x dari Admin/Owner toko (server-side pagination default 10 terbaru)
   app.get('/api/super-admin/password-requests', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
       const { adminClient } = ctx;
 
+      const { page, limit, from, to } = parseSuperAdminPagination(req.query, 10, 100);
       const nowIso = new Date().toISOString();
       const { error: expireErr } = await adminClient
         .from('password_change_requests')
@@ -3053,23 +3454,52 @@ export function createApiApp(): express.Express {
         .lt('expires_at', nowIso);
 
       if (isMissingPasswordRequestTableError(expireErr)) {
-        return res.json({ requests: [], migrationMissing: true });
+        return res.json({
+          requests: [],
+          migrationMissing: true,
+          pendingCount: 0,
+          pagination: { page: 1, limit, total: 0, totalPages: 1 },
+        });
       }
 
-      const { data: rows, error: listErr } = await adminClient
-        .from('password_change_requests')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(100);
+      const [listRes, pendingRes] = await Promise.all([
+        adminClient
+          .from('password_change_requests')
+          .select('*', { count: 'exact' })
+          .order('created_at', { ascending: false })
+          .range(from, to),
+        adminClient
+          .from('password_change_requests')
+          .select('id', { count: 'exact', head: true })
+          .eq('status', 'pending'),
+      ]);
 
-      if (listErr) {
-        if (isMissingPasswordRequestTableError(listErr)) {
-          return res.json({ requests: [], migrationMissing: true });
+      if (listRes.error) {
+        if (isMissingPasswordRequestTableError(listRes.error)) {
+          return res.json({
+            requests: [],
+            migrationMissing: true,
+            pendingCount: 0,
+            pagination: { page: 1, limit, total: 0, totalPages: 1 },
+          });
         }
-        return res.status(500).json({ error: listErr.message });
+        return res.status(500).json({ error: listRes.error.message });
       }
 
-      return res.json({ requests: rows || [], migrationMissing: false });
+      const rows = listRes.data || [];
+      const total = typeof listRes.count === 'number' ? listRes.count : rows.length;
+
+      return res.json({
+        requests: rows,
+        migrationMissing: false,
+        pendingCount: pendingRes.count || 0,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
+      });
     } catch (err: unknown) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
     }
@@ -3481,6 +3911,7 @@ export function createApiApp(): express.Express {
 
   // ============================================================================
   // AUDIT DATA MEMBER (2-TINGKAT PEMBERSIHAN + ARSIP) — KHUSUS SUPER ADMIN OWNER
+  // Server-side pagination (default 10 toko/halaman) & scoped Storage/DB lookup
   // ============================================================================
   app.get('/api/super-admin/member-audit', async (req: Request, res: Response) => {
     try {
@@ -3488,21 +3919,27 @@ export function createApiApp(): express.Express {
       if (!ctx) return;
       const { adminClient } = ctx;
 
-      const [platformCfg, tenantsRes, profilesRes, branchesRes, ordersRes, settingsRes, invoicesRes] =
-        await Promise.all([
-          getBillingPlatformConfigs(adminClient),
-          adminClient
-            .from('tenants')
-            .select(
-              'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, cancelled_at, data_retention_status, data_retention_note, data_retention_updated_at, data_retention_updated_by, storage_purged_at, storage_purged_by, created_at'
-            )
-            .order('created_at', { ascending: false }),
-          adminClient.from('profiles').select('tenant_id, uuid, name, level, email'),
-          adminClient.from('branches').select('tenant_id'),
-          adminClient.from('orders').select('tenant_id'),
-          adminClient.from('app_settings').select('tenant_id, value').eq('key', 'storeInfo'),
-          adminClient.from('subscription_invoices').select('tenant_id, payment_proof_path'),
-        ]);
+      const { page, limit, from, to } = parseSuperAdminPagination(req.query, 10, 50);
+      const rawSearch = String(req.query.search || '').trim();
+      const safeSearch = sanitizePostgrestSearch(rawSearch).toLowerCase();
+      const filterParam = String(req.query.filter || 'all').trim().toLowerCase();
+
+      const [platformCfg, tenantsRes, matchedProfilesRes] = await Promise.all([
+        getBillingPlatformConfigs(adminClient),
+        adminClient
+          .from('tenants')
+          .select(
+            'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, cancelled_at, data_retention_status, data_retention_note, data_retention_updated_at, data_retention_updated_by, storage_purged_at, storage_purged_by, created_at'
+          )
+          .order('created_at', { ascending: false }),
+        safeSearch
+          ? adminClient
+              .from('profiles')
+              .select('tenant_id, uuid')
+              .or(`name.ilike.%${safeSearch}%,email.ilike.%${safeSearch}%`)
+              .limit(200)
+          : Promise.resolve({ data: [] as any[], error: null }),
+      ]);
 
       if (tenantsRes.error) {
         return res.status(500).json({ error: `Gagal memuat audit data member: ${tenantsRes.error.message}` });
@@ -3510,47 +3947,165 @@ export function createApiApp(): express.Express {
 
       const graceDays = Math.max(1, Number(platformCfg.enforcement.gracePeriodDays || 1));
 
-      const profilesByTenant = new Map<string, Array<{ uuid: string | null; name: string; level: string; email: string | null }>>();
+      const matchedTenantIdSet = new Set<string>();
+      const matchedOwnerUuidSet = new Set<string>();
+      for (const p of matchedProfilesRes.data || []) {
+        if (p.tenant_id) matchedTenantIdSet.add(String(p.tenant_id));
+        if (p.uuid) matchedOwnerUuidSet.add(String(p.uuid));
+      }
+
+      const evaluatedTenants = (tenantsRes.data || []).map((t) => {
+        const baseEval = evaluateTenantCleanupEligibilityLocal(t, graceDays);
+        const suspended = String(t.status || '').trim().toLowerCase() === 'suspended';
+        const eligible = baseEval.eligible || suspended;
+        const expiryRef = baseEval.expiredAt || t.current_period_end || t.trial_ends_at;
+        const hasFuture = Boolean(expiryRef && Number.isFinite(Date.parse(expiryRef)) && Date.parse(expiryRef) > Date.now());
+        const eligibilityCode = !baseEval.eligible && suspended ? 'suspended' : baseEval.code;
+        const eligibilityReason =
+          !baseEval.eligible && suspended
+            ? hasFuture
+              ? 'Member berstatus Suspend (masih memiliki sisa masa berlaku) — dapat diaudit atau dibersihkan secara manual oleh Developer.'
+              : 'Member berstatus Suspend — memenuhi syarat audit dan pembersihan manual oleh Developer.'
+            : baseEval.reason;
+        const dataRetentionStatus = (t.data_retention_status || 'none') as 'none' | 'keep_archived' | 'storage_purged';
+        return {
+          tenant: t,
+          suspended,
+          eligible,
+          eligibilityCode,
+          eligibilityReason,
+          expiredAt: baseEval.expiredAt,
+          graceEndsAt: baseEval.graceEndsAt,
+          daysPastGrace: baseEval.daysPastGrace,
+          dataRetentionStatus,
+        };
+      });
+
+      // Urutkan agar tenant layak diaudit tampil paling atas
+      evaluatedTenants.sort((a, b) => {
+        if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+        return b.daysPastGrace - a.daysPastGrace;
+      });
+
+      const summaryCounts = {
+        totalTenants: evaluatedTenants.length,
+        eligibleCount: evaluatedTenants.filter((i) => i.eligible).length,
+        suspendedCount: evaluatedTenants.filter((i) => i.suspended).length,
+        archivedCount: evaluatedTenants.filter((i) => i.dataRetentionStatus === 'keep_archived').length,
+        storagePurgedCount: evaluatedTenants.filter((i) => i.dataRetentionStatus === 'storage_purged').length,
+        protectedCount: evaluatedTenants.filter((i) => !i.eligible).length,
+      };
+
+      const filteredEvaluated = evaluatedTenants.filter((entry) => {
+        if (filterParam === 'eligible' && !entry.eligible) return false;
+        if (filterParam === 'suspended' && !entry.suspended) return false;
+        if (filterParam === 'archived' && entry.dataRetentionStatus !== 'keep_archived') return false;
+        if (filterParam === 'storage_purged' && entry.dataRetentionStatus !== 'storage_purged') return false;
+        if (filterParam === 'protected' && entry.eligible) return false;
+        if (!safeSearch) return true;
+        const t = entry.tenant;
+        const qLower = rawSearch.toLowerCase();
+        return (
+          String(t.name || '').toLowerCase().includes(qLower) ||
+          String(t.id || '').toLowerCase().includes(qLower) ||
+          matchedTenantIdSet.has(String(t.id)) ||
+          (t.owner_user_id ? matchedOwnerUuidSet.has(String(t.owner_user_id)) : false)
+        );
+      });
+
+      const totalFiltered = filteredEvaluated.length;
+      const pageEntries = filteredEvaluated.slice(from, to + 1);
+      const pageTenantIds = pageEntries.map((e) => e.tenant.id).filter(Boolean);
+
+      const profilesByTenant = new Map<
+        string,
+        Array<{ uuid: string | null; name: string; level: string; email: string | null }>
+      >();
       const profileByUuid = new Map<string, { name: string; email: string | null }>();
-      for (const p of profilesRes.data || []) {
-        if (p.uuid) profileByUuid.set(p.uuid, { name: p.name || '', email: p.email || null });
-        if (p.tenant_id) {
-          const arr = profilesByTenant.get(p.tenant_id) || [];
-          arr.push(p);
-          profilesByTenant.set(p.tenant_id, arr);
-        }
-      }
-
       const branchCountByTenant = new Map<string, number>();
-      for (const b of branchesRes.data || []) {
-        if (b.tenant_id) branchCountByTenant.set(b.tenant_id, (branchCountByTenant.get(b.tenant_id) || 0) + 1);
-      }
-
       const orderCountByTenant = new Map<string, number>();
-      for (const o of ordersRes.data || []) {
-        if (o.tenant_id) orderCountByTenant.set(o.tenant_id, (orderCountByTenant.get(o.tenant_id) || 0) + 1);
-      }
-
       const hasLogoByTenant = new Map<string, boolean>();
-      for (const s of settingsRes.data || []) {
-        if (s.tenant_id && s.value && typeof s.value === 'object') {
-          const logoUrl = String((s.value as Record<string, unknown>).logoUrl || '').trim();
-          if (logoUrl) hasLogoByTenant.set(s.tenant_id, true);
-        }
-      }
-
       const proofCountByTenant = new Map<string, number>();
-      for (const inv of invoicesRes.data || []) {
-        if (inv.tenant_id && typeof inv.payment_proof_path === 'string' && inv.payment_proof_path.trim()) {
-          proofCountByTenant.set(inv.tenant_id, (proofCountByTenant.get(inv.tenant_id) || 0) + 1);
+
+      if (pageTenantIds.length > 0) {
+        const [profilesRes, branchesRes, perTenantOrders, settingsRes, invoicesRes] = await Promise.all([
+          adminClient
+            .from('profiles')
+            .select('tenant_id, uuid, name, level, email')
+            .in('tenant_id', pageTenantIds),
+          adminClient.from('branches').select('tenant_id').in('tenant_id', pageTenantIds),
+          Promise.all(
+            pageTenantIds.map(async (tid) => {
+              const { count } = await adminClient
+                .from('orders')
+                .select('id', { count: 'exact', head: true })
+                .eq('tenant_id', tid);
+              return { tenantId: tid, count: count || 0 };
+            })
+          ),
+          adminClient
+            .from('app_settings')
+            .select('tenant_id, value')
+            .eq('key', 'storeInfo')
+            .in('tenant_id', pageTenantIds),
+          adminClient
+            .from('subscription_invoices')
+            .select('tenant_id, payment_proof_path')
+            .in('tenant_id', pageTenantIds),
+        ]);
+
+        for (const p of profilesRes.data || []) {
+          if (p.uuid) profileByUuid.set(p.uuid, { name: p.name || '', email: p.email || null });
+          if (p.tenant_id) {
+            const arr = profilesByTenant.get(p.tenant_id) || [];
+            arr.push(p);
+            profilesByTenant.set(p.tenant_id, arr);
+          }
+        }
+
+        const missingOwnerIds = Array.from(
+          new Set(
+            pageEntries
+              .map((e) => e.tenant.owner_user_id)
+              .filter((uid): uid is string => Boolean(uid) && !profileByUuid.has(String(uid)))
+          )
+        );
+        if (missingOwnerIds.length > 0) {
+          const { data: extraOwners } = await adminClient
+            .from('profiles')
+            .select('uuid, name, email')
+            .in('uuid', missingOwnerIds);
+          for (const eo of extraOwners || []) {
+            if (eo.uuid) profileByUuid.set(eo.uuid, { name: eo.name || '', email: eo.email || null });
+          }
+        }
+
+        for (const b of branchesRes.data || []) {
+          if (b.tenant_id) branchCountByTenant.set(b.tenant_id, (branchCountByTenant.get(b.tenant_id) || 0) + 1);
+        }
+
+        for (const oc of perTenantOrders) {
+          orderCountByTenant.set(oc.tenantId, oc.count);
+        }
+
+        for (const s of settingsRes.data || []) {
+          if (s.tenant_id && s.value && typeof s.value === 'object') {
+            const logoUrl = String((s.value as Record<string, unknown>).logoUrl || '').trim();
+            if (logoUrl) hasLogoByTenant.set(s.tenant_id, true);
+          }
+        }
+
+        for (const inv of invoicesRes.data || []) {
+          if (inv.tenant_id && typeof inv.payment_proof_path === 'string' && inv.payment_proof_path.trim()) {
+            proofCountByTenant.set(inv.tenant_id, (proofCountByTenant.get(inv.tenant_id) || 0) + 1);
+          }
         }
       }
 
-      // Hitung ukuran & jumlah file Storage untuk tenant eligible & yang punya referensi storage (dibatasi paralelisasi ringan)
-      const tenantRows = tenantsRes.data || [];
+      // Hitung ukuran & jumlah file Storage HANYA untuk <= 10 tenant pada halaman aktif
       const items = await Promise.all(
-        tenantRows.map(async (t) => {
-          const evalResult = evaluateTenantCleanupEligibilityLocal(t, graceDays);
+        pageEntries.map(async (entry) => {
+          const t = entry.tenant;
           const tenantProfiles = profilesByTenant.get(t.id) || [];
           const ownerFromUid = t.owner_user_id ? profileByUuid.get(t.owner_user_id) : undefined;
           const ownerFallback = tenantProfiles.find((p) => p.level === 'Admin') || tenantProfiles[0];
@@ -3560,7 +4115,7 @@ export function createApiApp(): express.Express {
 
           let storageFileCount = 0;
           let storageBytes = 0;
-          if (evalResult.eligible || hasLogoReference || invoiceProofCount > 0) {
+          if (entry.eligible || hasLogoReference || invoiceProofCount > 0) {
             const [logos, proofs] = await Promise.all([
               listStorageObjectsRecursive(adminClient, 'store-logos', t.id),
               listStorageObjectsRecursive(adminClient, 'billing-proofs', t.id),
@@ -3581,13 +4136,13 @@ export function createApiApp(): express.Express {
             trialEndsAt: t.trial_ends_at,
             currentPeriodEnd: t.current_period_end,
             gracePeriodEndsAt: t.grace_period_ends_at,
-            expiredAt: evalResult.expiredAt,
-            graceEndsAt: evalResult.graceEndsAt,
-            daysPastGrace: evalResult.daysPastGrace,
-            eligible: evalResult.eligible,
-            eligibilityCode: evalResult.code,
-            eligibilityReason: evalResult.reason,
-            dataRetentionStatus: (t.data_retention_status || 'none') as 'none' | 'keep_archived' | 'storage_purged',
+            expiredAt: entry.expiredAt,
+            graceEndsAt: entry.graceEndsAt,
+            daysPastGrace: entry.daysPastGrace,
+            eligible: entry.eligible,
+            eligibilityCode: entry.eligibilityCode,
+            eligibilityReason: entry.eligibilityReason,
+            dataRetentionStatus: entry.dataRetentionStatus,
             dataRetentionNote: t.data_retention_note || null,
             dataRetentionUpdatedAt: t.data_retention_updated_at || null,
             dataRetentionUpdatedBy: t.data_retention_updated_by || null,
@@ -3604,21 +4159,17 @@ export function createApiApp(): express.Express {
         })
       );
 
-      // Urutkan agar tenant eligible tampil paling atas
-      items.sort((a, b) => {
-        if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
-        return b.daysPastGrace - a.daysPastGrace;
-      });
-
       return res.json({
         gracePeriodDays: graceDays,
         summary: {
-          totalTenants: items.length,
-          eligibleCount: items.filter((i) => i.eligible).length,
-          archivedCount: items.filter((i) => i.dataRetentionStatus === 'keep_archived').length,
-          storagePurgedCount: items.filter((i) => i.dataRetentionStatus === 'storage_purged').length,
-          protectedCount: items.filter((i) => !i.eligible).length,
+          ...summaryCounts,
           eligibleStorageBytes: items.filter((i) => i.eligible).reduce((s, i) => s + i.storageBytes, 0),
+        },
+        pagination: {
+          page,
+          limit,
+          total: totalFiltered,
+          totalPages: Math.max(1, Math.ceil(totalFiltered / limit)),
         },
         items,
       });

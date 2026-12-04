@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { type MemberAuditItem } from '../types';
 import {
   ArrowPathIcon,
@@ -9,6 +9,9 @@ import {
   ShieldCheckIcon,
   TrashIcon,
 } from './Icons';
+import Pagination from './Pagination';
+
+const MEMBER_AUDIT_PAGE_SIZE = 10;
 
 interface DevMemberAuditTabProps {
   getAccessToken: () => Promise<string | null>;
@@ -18,6 +21,7 @@ interface DevMemberAuditTabProps {
 interface MemberAuditSummary {
   totalTenants: number;
   eligibleCount: number;
+  suspendedCount: number;
   archivedCount: number;
   storagePurgedCount: number;
   protectedCount: number;
@@ -73,6 +77,15 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
 }) => {
   const [items, setItems] = useState<MemberAuditItem[]>([]);
   const [gracePeriodDays, setGracePeriodDays] = useState(1);
+  const [summary, setSummary] = useState<MemberAuditSummary>({
+    totalTenants: 0,
+    eligibleCount: 0,
+    suspendedCount: 0,
+    archivedCount: 0,
+    storagePurgedCount: 0,
+    protectedCount: 0,
+    eligibleStorageBytes: 0,
+  });
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -80,7 +93,13 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
   const [successMsg, setSuccessMsg] = useState('');
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'eligible' | 'suspended' | 'archived' | 'storage_purged' | 'protected'>('all');
+  const [page, setPage] = useState<number>(1);
+  const [totalFiltered, setTotalFiltered] = useState<number>(0);
+
+  const reqSeqRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
 
   // Modals
   const [auditPanelTarget, setAuditPanelTarget] = useState<MemberAuditItem | null>(null);
@@ -99,22 +118,45 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearchQuery((prev) => {
+        if (prev !== searchQuery) {
+          setPage(1);
+        }
+        return searchQuery;
+      });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
   const loadAuditData = useCallback(
     async (silent = false) => {
-      if (silent) setIsRefreshing(true);
+      const seq = ++reqSeqRef.current;
+      if (silent || hasLoadedOnceRef.current) setIsRefreshing(true);
       else setIsLoading(true);
       setErrorMsg('');
       try {
         const token = await getAccessToken();
         if (!token) throw new Error('Sesi login tidak ditemukan.');
 
-        const res = await fetch('/api/super-admin/member-audit', {
+        const params = new URLSearchParams({
+          page: String(page),
+          limit: String(MEMBER_AUDIT_PAGE_SIZE),
+          filter: filterMode,
+        });
+        if (debouncedSearchQuery.trim()) {
+          params.set('search', debouncedSearchQuery.trim());
+        }
+
+        const res = await fetch(`/api/super-admin/member-audit?${params.toString()}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         const json = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(json?.error || `Gagal memuat audit data member (HTTP ${res.status}).`);
         }
+        if (seq !== reqSeqRef.current) return;
 
         const rawItems: MemberAuditItem[] = Array.isArray(json.items) ? json.items : [];
         const normalized = rawItems.map((item) => {
@@ -131,64 +173,48 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
           };
         });
 
-        normalized.sort((a, b) => {
-          const aAudit = isItemAuditable(a);
-          const bAudit = isItemAuditable(b);
-          if (aAudit !== bAudit) return aAudit ? -1 : 1;
-          return b.daysPastGrace - a.daysPastGrace;
-        });
-
         setItems(normalized);
         setGracePeriodDays(Number(json.gracePeriodDays || 1));
+
+        if (json.summary && typeof json.summary === 'object') {
+          setSummary({
+            totalTenants: Number(json.summary.totalTenants || 0),
+            eligibleCount: Number(json.summary.eligibleCount || 0),
+            suspendedCount: Number(json.summary.suspendedCount || 0),
+            archivedCount: Number(json.summary.archivedCount || 0),
+            storagePurgedCount: Number(json.summary.storagePurgedCount || 0),
+            protectedCount: Number(json.summary.protectedCount || 0),
+            eligibleStorageBytes: Number(json.summary.eligibleStorageBytes || 0),
+          });
+        }
+
+        if (json.pagination && typeof json.pagination.total === 'number') {
+          setTotalFiltered(json.pagination.total);
+          const maxPage = Math.max(1, Number(json.pagination.totalPages || 1));
+          if (page > maxPage) {
+            setPage(maxPage);
+          }
+        } else {
+          setTotalFiltered(normalized.length);
+        }
+        hasLoadedOnceRef.current = true;
       } catch (err: unknown) {
-        setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat audit data member.');
+        if (seq === reqSeqRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat audit data member.');
+        }
       } finally {
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (seq === reqSeqRef.current) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
       }
     },
-    [getAccessToken]
+    [getAccessToken, page, filterMode, debouncedSearchQuery]
   );
 
   useEffect(() => {
     void loadAuditData(false);
   }, [loadAuditData]);
-
-  const summary: MemberAuditSummary = useMemo(() => {
-    const auditableItems = items.filter((item) => isItemAuditable(item));
-    return {
-      totalTenants: items.length,
-      eligibleCount: auditableItems.length,
-      archivedCount: items.filter((item) => item.dataRetentionStatus === 'keep_archived').length,
-      storagePurgedCount: items.filter((item) => item.dataRetentionStatus === 'storage_purged').length,
-      protectedCount: items.length - auditableItems.length,
-      eligibleStorageBytes: auditableItems.reduce((sum, item) => sum + (item.storageBytes || 0), 0),
-    };
-  }, [items]);
-
-  const suspendedCount = useMemo(
-    () => items.filter((item) => isSuspendedStatus(item.status)).length,
-    [items]
-  );
-
-  const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return items.filter((item) => {
-      const auditable = isItemAuditable(item);
-      if (filterMode === 'eligible' && !auditable) return false;
-      if (filterMode === 'suspended' && !isSuspendedStatus(item.status)) return false;
-      if (filterMode === 'archived' && item.dataRetentionStatus !== 'keep_archived') return false;
-      if (filterMode === 'storage_purged' && item.dataRetentionStatus !== 'storage_purged') return false;
-      if (filterMode === 'protected' && auditable) return false;
-      if (!q) return true;
-      return (
-        item.tenantName.toLowerCase().includes(q) ||
-        (item.ownerEmail || '').toLowerCase().includes(q) ||
-        (item.ownerName || '').toLowerCase().includes(q) ||
-        item.tenantId.toLowerCase().includes(q)
-      );
-    });
-  }, [items, filterMode, searchQuery]);
 
   const openPurgeModal = (item: MemberAuditItem) => {
     setAuditPanelTarget(null);
@@ -372,7 +398,8 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
               {summary.eligibleCount}
             </p>
             <p className="text-[11px] text-gray-500 tabular-nums truncate">
-              Hemat {formatBytes(summary.eligibleStorageBytes)}
+              {totalFiltered > MEMBER_AUDIT_PAGE_SIZE ? 'Hal. ini: ' : 'Hemat '}
+              {formatBytes(summary.eligibleStorageBytes)}
             </p>
           </div>
         </div>
@@ -447,13 +474,16 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
           <div className="flex items-center gap-2">
             <select
               value={filterMode}
-              onChange={(e) => setFilterMode(e.target.value as typeof filterMode)}
+              onChange={(e) => {
+                setFilterMode(e.target.value as typeof filterMode);
+                setPage(1);
+              }}
               aria-label="Filter status audit member"
               className="flex-1 sm:flex-none px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg bg-white"
             >
-              <option value="all">Semua Toko ({items.length})</option>
+              <option value="all">Semua Toko ({summary.totalTenants})</option>
               <option value="eligible">Layak Dibersihkan ({summary.eligibleCount})</option>
-              <option value="suspended">Status Suspend ({suspendedCount})</option>
+              <option value="suspended">Status Suspend ({summary.suspendedCount})</option>
               <option value="archived">Arsip Tersimpan ({summary.archivedCount})</option>
               <option value="storage_purged">Storage Sudah Dibersihkan ({summary.storagePurgedCount})</option>
               <option value="protected">Dilindungi / Aktif ({summary.protectedCount})</option>
@@ -473,15 +503,15 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
 
         {isLoading ? (
           <div className="p-10 text-center text-sm text-gray-500">Memeriksa kelayakan data &amp; aset Storage member...</div>
-        ) : filteredItems.length === 0 ? (
+        ) : items.length === 0 ? (
           <div className="p-10 text-center text-sm text-gray-500">
             Tidak ada toko yang cocok dengan filter Audit Data Member saat ini.
           </div>
         ) : (
-          <>
+          <div className={isRefreshing ? 'opacity-60 transition-opacity' : ''}>
             {/* Mobile & Tablet Card View (< lg) */}
             <div className="divide-y divide-gray-200 lg:hidden">
-              {filteredItems.map((item) => {
+              {items.map((item) => {
                 const suspended = isSuspendedStatus(item.status);
                 const auditable = isItemAuditable(item);
                 const st = STATUS_TEXT[String(item.status || '').toLowerCase()] || { label: item.status, tone: 'text-gray-700' };
@@ -585,7 +615,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 bg-white">
-                  {filteredItems.map((item) => {
+                  {items.map((item) => {
                     const suspended = isSuspendedStatus(item.status);
                     const auditable = isItemAuditable(item);
                     const st = STATUS_TEXT[String(item.status || '').toLowerCase()] || { label: item.status, tone: 'text-gray-700' };
@@ -678,7 +708,26 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                 </tbody>
               </table>
             </div>
-          </>
+
+            <div className="px-4 py-3 border-t border-gray-200 bg-gray-50/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <p className="text-xs text-gray-600 tabular-nums">
+                Menampilkan{' '}
+                <span className="font-semibold text-gray-900">
+                  {(page - 1) * MEMBER_AUDIT_PAGE_SIZE + 1}–
+                  {Math.min((page - 1) * MEMBER_AUDIT_PAGE_SIZE + items.length, totalFiltered)}
+                </span>{' '}
+                dari <span className="font-semibold text-gray-900">{totalFiltered}</span> toko (default 10 per halaman)
+              </p>
+              <div className="[&>nav]:mt-0">
+                <Pagination
+                  totalItems={totalFiltered}
+                  itemsPerPage={MEMBER_AUDIT_PAGE_SIZE}
+                  currentPage={page}
+                  onPageChange={setPage}
+                />
+              </div>
+            </div>
+          </div>
         )}
       </div>
 
