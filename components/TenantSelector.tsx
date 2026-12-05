@@ -107,14 +107,14 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
               Masuk Aplikasi Printing Digital
             </h1>
             <p className="text-center text-sm text-gray-500">
-              Masukan identitas toko anda.
+              Isi Dengan Nama Toko Percetakan Anda.
             </p>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4" autoComplete="off">
             <div>
               <label htmlFor="tenant-query" className="block text-sm font-medium text-gray-700">
-                Kode atau Nama Toko Percetakan
+                Apa Nama Toko Percetakan Anda?
               </label>
               <div className="mt-1">
                 <input
