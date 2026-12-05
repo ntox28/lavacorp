@@ -191,10 +191,112 @@ function getSupabaseAdmin(): { client: SupabaseClient | null; reason?: string } 
   };
 }
 
+const GLOBAL_APP_SETTINGS_KEYS = new Set([
+  'storeInfo',
+  'themeSettings',
+  'menuPermissions',
+  'notificationSettings',
+]);
+
+function computeBranchNotaPrefix(branch: { is_default?: boolean | null; code?: string | null }): string {
+  if (branch?.is_default) return 'INV-';
+  const cleanCode = String(branch?.code || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '')
+    .slice(0, 12);
+  return `INV-${cleanCode || 'CBG'}-`;
+}
+
+async function resolveBranchForRequest(
+  adminClient: SupabaseClient,
+  tenantId: string,
+  callerBranchId: string | null | undefined,
+  isOwner: boolean,
+  requestedBranchId?: string | null
+): Promise<
+  | {
+      ok: true;
+      branch: { id: string; name: string; code: string; is_default: boolean; is_active: boolean };
+      status?: number;
+      error?: string;
+    }
+  | {
+      ok: false;
+      branch?: { id: string; name: string; code: string; is_default: boolean; is_active: boolean };
+      status: number;
+      error: string;
+    }
+> {
+  const cleanRequested = typeof requestedBranchId === 'string' ? requestedBranchId.trim() : '';
+
+  if (!isOwner && cleanRequested && callerBranchId && cleanRequested !== callerBranchId) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Admin cabang hanya dapat mengakses data cabang tempat akunnya ditugaskan.',
+    };
+  }
+
+  const candidateId = isOwner && cleanRequested ? cleanRequested : (callerBranchId || '');
+
+  if (candidateId) {
+    if (!UUID_REGEX.test(candidateId)) {
+      return { ok: false, status: 400, error: 'ID cabang tidak valid.' };
+    }
+    const { data: branchRow } = await adminClient
+      .from('branches')
+      .select('id, name, code, is_default, is_active')
+      .eq('id', candidateId)
+      .eq('tenant_id', tenantId)
+      .maybeSingle();
+
+    if (branchRow) {
+      return {
+        ok: true,
+        branch: {
+          id: branchRow.id,
+          name: branchRow.name || 'Cabang',
+          code: branchRow.code || 'PUSAT',
+          is_default: Boolean(branchRow.is_default),
+          is_active: Boolean(branchRow.is_active),
+        },
+      };
+    }
+
+    if (isOwner && cleanRequested) {
+      return { ok: false, status: 404, error: 'Cabang yang dipilih tidak ditemukan di workspace Anda.' };
+    }
+  }
+
+  const { data: defaultBranch } = await adminClient
+    .from('branches')
+    .select('id, name, code, is_default, is_active')
+    .eq('tenant_id', tenantId)
+    .order('is_default', { ascending: false })
+    .order('created_at', { ascending: true })
+    .limit(1)
+    .maybeSingle();
+
+  if (!defaultBranch?.id) {
+    return { ok: false, status: 404, error: 'Cabang default workspace tidak ditemukan.' };
+  }
+
+  return {
+    ok: true,
+    branch: {
+      id: defaultBranch.id,
+      name: defaultBranch.name || 'Cabang Pusat',
+      code: defaultBranch.code || 'PUSAT',
+      is_default: Boolean(defaultBranch.is_default),
+      is_active: Boolean(defaultBranch.is_active),
+    },
+  };
+}
+
 async function authenticateTenantAdmin(
   req: Request,
   res: Response,
-  options?: { allowSuspended?: boolean }
+  options?: { allowSuspended?: boolean; requireOwner?: boolean }
 ) {
   const { client: adminClient, reason } = getSupabaseAdmin();
   if (!adminClient) {
@@ -242,6 +344,7 @@ async function authenticateTenantAdmin(
   let tenant: {
     id: string;
     name: string;
+    owner_user_id?: string | null;
     plan: string;
     status: string;
     max_users: number | null;
@@ -259,7 +362,7 @@ async function authenticateTenantAdmin(
     const { data: tenantRow } = await adminClient
       .from('tenants')
       .select(
-        'id, name, plan, status, max_users, max_branches, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, auto_renew, cancelled_at, cancel_at_period_end'
+        'id, name, owner_user_id, plan, status, max_users, max_branches, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, auto_renew, cancelled_at, cancel_at_period_end'
       )
       .eq('id', effectiveTenantId)
       .maybeSingle();
@@ -284,7 +387,7 @@ async function authenticateTenantAdmin(
         max_branches: 1,
       })
       .select(
-        'id, name, plan, status, max_users, max_branches, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, auto_renew, cancelled_at, cancel_at_period_end'
+        'id, name, owner_user_id, plan, status, max_users, max_branches, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, auto_renew, cancelled_at, cancel_at_period_end'
       )
       .single();
 
@@ -327,11 +430,23 @@ async function authenticateTenantAdmin(
     return null;
   }
 
+  const isOwner = Boolean(
+    tenant.owner_user_id
+      ? tenant.owner_user_id === userData.user.id
+      : callerProfile.level === 'Admin'
+  );
+
+  if (options?.requireOwner && !isOwner) {
+    res.status(403).json({ error: 'Fitur ini hanya dapat diakses oleh akun Owner utama toko.' });
+    return null;
+  }
+
   return {
     adminClient,
     callerUser: userData.user,
     callerProfile: { ...callerProfile, tenant_id: effectiveTenantId! },
     tenant,
+    isOwner,
   };
 }
 
@@ -1023,7 +1138,7 @@ export function createApiApp(): express.Express {
     try {
       const ctx = await authenticateTenantAdmin(req, res);
       if (!ctx) return;
-      const { adminClient, callerProfile, tenant } = ctx;
+      const { adminClient, callerProfile, tenant, isOwner } = ctx;
 
       const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
       const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
@@ -1045,36 +1160,21 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'Role tidak valid. Pilih Kasir, Office, Produksi, atau Admin.' });
       }
 
-      // Resolusi & validasi branch_id milik tenant (Cara A)
-      let targetBranchId = rawBranchId;
-      if (targetBranchId) {
-        if (!UUID_REGEX.test(targetBranchId)) {
-          return res.status(400).json({ error: 'ID cabang tidak valid.' });
-        }
-        const { data: branchRow } = await adminClient
-          .from('branches')
-          .select('id, is_active')
-          .eq('id', targetBranchId)
-          .eq('tenant_id', callerProfile.tenant_id)
-          .maybeSingle();
-        if (!branchRow || !branchRow.is_active) {
-          return res.status(400).json({ error: 'Cabang tidak ditemukan atau tidak aktif di toko Anda.' });
-        }
-      } else {
-        const { data: defaultBranch } = await adminClient
-          .from('branches')
-          .select('id')
-          .eq('tenant_id', callerProfile.tenant_id)
-          .eq('is_active', true)
-          .order('is_default', { ascending: false })
-          .order('created_at', { ascending: true })
-          .limit(1)
-          .maybeSingle();
-        if (!defaultBranch?.id) {
-          return res.status(400).json({ error: 'Cabang default workspace tidak ditemukan.' });
-        }
-        targetBranchId = defaultBranch.id;
+      // Resolusi & validasi branch_id milik tenant (Non-Owner dikunci ke cabangnya sendiri)
+      const branchRes = await resolveBranchForRequest(
+        adminClient,
+        callerProfile.tenant_id,
+        callerProfile.branch_id,
+        isOwner,
+        rawBranchId
+      );
+      if (!branchRes.ok) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
       }
+      if (!branchRes.branch.is_active) {
+        return res.status(400).json({ error: 'Cabang tidak aktif di toko Anda.' });
+      }
+      const targetBranchId = branchRes.branch.id;
 
       // Cek aturan paket (Trial & Basic: 1 akun per role; Pro/Enterprise: kuota per cabang)
       const planCode = String(tenant.plan || 'trial').toLowerCase();
@@ -1197,7 +1297,7 @@ export function createApiApp(): express.Express {
     try {
       const ctx = await authenticateTenantAdmin(req, res);
       if (!ctx) return;
-      const { adminClient, callerUser, callerProfile } = ctx;
+      const { adminClient, callerUser, callerProfile, tenant, isOwner } = ctx;
 
       const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
       const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
@@ -1208,19 +1308,25 @@ export function createApiApp(): express.Express {
       if (targetUserId === callerUser.id) {
         return res.status(400).json({ error: 'Anda tidak dapat mereset password akun sendiri melalui menu Reset Password Tim.' });
       }
+      if (tenant.owner_user_id && targetUserId === tenant.owner_user_id) {
+        return res.status(403).json({ error: 'Password akun Owner utama tidak dapat direset oleh akun tim.' });
+      }
       if (newPassword.length < 6 || newPassword.length > 128) {
         return res.status(400).json({ error: 'Password baru minimal 6 karakter.' });
       }
 
       const { data: targetProfile, error: targetErr } = await adminClient
         .from('profiles')
-        .select('uuid, tenant_id')
+        .select('uuid, tenant_id, branch_id')
         .eq('uuid', targetUserId)
         .eq('tenant_id', callerProfile.tenant_id)
         .single();
 
       if (targetErr || !targetProfile) {
         return res.status(404).json({ error: 'Anggota tim tidak ditemukan di toko Anda.' });
+      }
+      if (!isOwner && callerProfile.branch_id && targetProfile.branch_id !== callerProfile.branch_id) {
+        return res.status(403).json({ error: 'Admin cabang hanya dapat mereset password anggota tim di cabangnya sendiri.' });
       }
 
       const { error: updateErr } = await adminClient.auth.admin.updateUserById(targetUserId, {
@@ -1533,7 +1639,7 @@ export function createApiApp(): express.Express {
     try {
       const ctx = await authenticateTenantAdmin(req, res);
       if (!ctx) return;
-      const { adminClient, callerUser, callerProfile } = ctx;
+      const { adminClient, callerUser, callerProfile, tenant, isOwner } = ctx;
 
       const targetUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
       if (!UUID_REGEX.test(targetUserId)) {
@@ -1542,16 +1648,22 @@ export function createApiApp(): express.Express {
       if (targetUserId === callerUser.id) {
         return res.status(400).json({ error: 'Anda tidak dapat menghapus akun Anda sendiri.' });
       }
+      if (tenant.owner_user_id && targetUserId === tenant.owner_user_id) {
+        return res.status(403).json({ error: 'Akun Owner utama toko tidak dapat dihapus.' });
+      }
 
       const { data: targetProfile, error: targetErr } = await adminClient
         .from('profiles')
-        .select('uuid, tenant_id')
+        .select('uuid, tenant_id, branch_id')
         .eq('uuid', targetUserId)
         .eq('tenant_id', callerProfile.tenant_id)
         .single();
 
       if (targetErr || !targetProfile) {
         return res.status(404).json({ error: 'Anggota tim tidak ditemukan di toko Anda.' });
+      }
+      if (!isOwner && callerProfile.branch_id && targetProfile.branch_id !== callerProfile.branch_id) {
+        return res.status(403).json({ error: 'Admin cabang hanya dapat menghapus anggota tim di cabangnya sendiri.' });
       }
 
       const { error: delProfileErr } = await adminClient
@@ -1592,23 +1704,44 @@ export function createApiApp(): express.Express {
 
       const { data: callerProfile } = await adminClient
         .from('profiles')
-        .select('tenant_id')
+        .select('tenant_id, branch_id, level')
         .eq('uuid', userData.user.id)
         .maybeSingle();
       if (!callerProfile?.tenant_id) return res.status(403).json({ error: 'Workspace tenant tidak ditemukan.' });
 
-      const [branchesRes, profilesRes] = await Promise.all([
-        adminClient
-          .from('branches')
-          .select('*')
-          .eq('tenant_id', callerProfile.tenant_id)
-          .order('is_default', { ascending: false })
-          .order('created_at', { ascending: true }),
-        adminClient
-          .from('profiles')
-          .select('branch_id')
-          .eq('tenant_id', callerProfile.tenant_id),
-      ]);
+      const { data: tenantRow } = await adminClient
+        .from('tenants')
+        .select('owner_user_id')
+        .eq('id', callerProfile.tenant_id)
+        .maybeSingle();
+
+      const isOwner = Boolean(
+        tenantRow?.owner_user_id
+          ? tenantRow.owner_user_id === userData.user.id
+          : callerProfile.level === 'Admin'
+      );
+
+      let branchesQuery = adminClient
+        .from('branches')
+        .select('*')
+        .eq('tenant_id', callerProfile.tenant_id)
+        .order('is_default', { ascending: false })
+        .order('created_at', { ascending: true });
+
+      // Non-Owner hanya menerima data cabang tempat akunnya ditugaskan
+      if (!isOwner && callerProfile.branch_id) {
+        branchesQuery = branchesQuery.eq('id', callerProfile.branch_id);
+      }
+
+      let profilesQuery = adminClient
+        .from('profiles')
+        .select('branch_id')
+        .eq('tenant_id', callerProfile.tenant_id);
+      if (!isOwner && callerProfile.branch_id) {
+        profilesQuery = profilesQuery.eq('branch_id', callerProfile.branch_id);
+      }
+
+      const [branchesRes, profilesRes] = await Promise.all([branchesQuery, profilesQuery]);
 
       const counts = new Map<string, number>();
       for (const p of profilesRes.data || []) {
@@ -1628,7 +1761,7 @@ export function createApiApp(): express.Express {
         userCount: counts.get(b.id) || 0,
       }));
 
-      return res.json({ branches });
+      return res.json({ branches, isOwner });
     } catch (err: unknown) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Terjadi kesalahan server.' });
     }
@@ -1636,7 +1769,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/branches', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerProfile } = ctx;
 
@@ -1673,6 +1806,42 @@ export function createApiApp(): express.Express {
         return res.status(statusCode).json({ error: msg });
       }
 
+      // Pastikan urutan nota & metode pembayaran dasar cabang baru tersedia (idempoten dengan trigger SQL)
+      const notaPrefix = computeBranchNotaPrefix(created);
+      await adminClient
+        .from('app_sequences')
+        .upsert(
+          {
+            tenant_id: callerProfile.tenant_id,
+            branch_id: created.id,
+            name: 'order_nota',
+            current_value: 1,
+            prefix: notaPrefix,
+          },
+          { onConflict: 'tenant_id,branch_id,name', ignoreDuplicates: true }
+        )
+        .then(() => undefined, () => undefined);
+
+      const { data: existingPm } = await adminClient
+        .from('app_settings')
+        .select('key')
+        .eq('tenant_id', callerProfile.tenant_id)
+        .eq('branch_id', created.id)
+        .eq('key', 'paymentMethods')
+        .maybeSingle();
+
+      if (!existingPm) {
+        await adminClient
+          .from('app_settings')
+          .insert({
+            tenant_id: callerProfile.tenant_id,
+            branch_id: created.id,
+            key: 'paymentMethods',
+            value: [{ id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }],
+          })
+          .then(() => undefined, () => undefined);
+      }
+
       return res.status(201).json({
         branch: {
           id: created.id,
@@ -1696,11 +1865,15 @@ export function createApiApp(): express.Express {
     try {
       const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false });
       if (!ctx) return;
-      const { adminClient, callerProfile } = ctx;
+      const { adminClient, callerProfile, isOwner } = ctx;
 
       const branchId = String(req.params.branchId || '').trim();
       if (!UUID_REGEX.test(branchId)) {
         return res.status(400).json({ error: 'ID cabang tidak valid.' });
+      }
+
+      if (!isOwner && callerProfile.branch_id !== branchId) {
+        return res.status(403).json({ error: 'Admin cabang hanya dapat mengubah alamat/nomor WA cabangnya sendiri.' });
       }
 
       const { data: existing } = await adminClient
@@ -1716,6 +1889,9 @@ export function createApiApp(): express.Express {
 
       const updates: Record<string, unknown> = {};
       if (req.body?.name !== undefined) {
+        if (!isOwner) {
+          return res.status(403).json({ error: 'Hanya Owner utama yang dapat mengubah nama cabang.' });
+        }
         const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
         if (!name || name.length > 80) return res.status(400).json({ error: 'Nama cabang tidak valid.' });
         updates.name = name;
@@ -1727,11 +1903,18 @@ export function createApiApp(): express.Express {
         updates.phone = typeof req.body.phone === 'string' ? req.body.phone.trim().slice(0, 40) : '';
       }
       if (req.body?.isActive !== undefined) {
+        if (!isOwner) {
+          return res.status(403).json({ error: 'Hanya Owner utama yang dapat mengaktifkan/menonaktifkan cabang.' });
+        }
         const nextActive = Boolean(req.body.isActive);
         if (!nextActive && existing.is_default) {
           return res.status(400).json({ error: 'Cabang Pusat default tidak dapat dinonaktifkan.' });
         }
         updates.is_active = nextActive;
+      }
+
+      if (Object.keys(updates).length === 0) {
+        return res.status(400).json({ error: 'Tidak ada perubahan yang dikirim.' });
       }
 
       const { data: updated, error: updErr } = await adminClient
@@ -1770,7 +1953,7 @@ export function createApiApp(): express.Express {
   // ============================================================================
   app.get('/api/billing/overview', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerProfile, tenant } = ctx;
 
@@ -1910,7 +2093,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/billing/checkout', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerUser, callerProfile, tenant } = ctx;
 
@@ -1956,7 +2139,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/billing/invoices/:invoiceId/confirm-whatsapp', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerProfile } = ctx;
 
@@ -1978,7 +2161,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/billing/invoices/:invoiceId/submit-proof', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerProfile } = ctx;
 
@@ -2017,7 +2200,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/billing/invoices/:invoiceId/verify', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerProfile, callerUser } = ctx;
 
@@ -2064,7 +2247,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/billing/invoices/:invoiceId/cancel', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerProfile } = ctx;
 
@@ -2100,7 +2283,7 @@ export function createApiApp(): express.Express {
 
   app.post('/api/billing/subscription/cancel', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerUser, tenant } = ctx;
 
@@ -2139,7 +2322,7 @@ export function createApiApp(): express.Express {
 
   app.patch('/api/billing/subscription/auto-renew', async (req: Request, res: Response) => {
     try {
-      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
       if (!ctx) return;
       const { adminClient, callerUser, tenant } = ctx;
 
@@ -5114,14 +5297,27 @@ export function createApiApp(): express.Express {
   });
 
   // ============================================================================
-  // TENANT EXCEL BACKUP IMPORT ROUTES (Hanya Admin/Owner Toko Aktif)
+  // TENANT EXCEL BACKUP IMPORT ROUTES (Per-Cabang, Terisolasi Penuh)
   // ============================================================================
   app.get('/api/tenant/import-backup/status', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateTenantAdmin(req, res);
       if (!ctx) return;
-      const { adminClient, callerProfile, tenant } = ctx;
+      const { adminClient, callerProfile, tenant, isOwner } = ctx;
       const tenantId = callerProfile.tenant_id as string;
+
+      const requestedBranchId = typeof req.query?.branchId === 'string' ? req.query.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        adminClient,
+        tenantId,
+        callerProfile.branch_id,
+        isOwner,
+        requestedBranchId
+      );
+      if (!branchRes.ok) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+      const targetBranch = branchRes.branch;
 
       const countTables = [
         'categories',
@@ -5137,29 +5333,29 @@ export function createApiApp(): express.Express {
         'attendance',
       ];
 
-      const [countResults, defaultBranchRes, storeInfoRes] = await Promise.all([
+      const [countResults, storeInfoRes] = await Promise.all([
         Promise.all(
           countTables.map(async (tbl) => {
             const { count, error } = await adminClient
               .from(tbl)
               .select('*', { count: 'exact', head: true })
-              .eq('tenant_id', tenantId);
+              .eq('tenant_id', tenantId)
+              .eq('branch_id', targetBranch.id);
+            if (error && (error.message || '').toLowerCase().includes('branch_id')) {
+              const fallback = await adminClient
+                .from(tbl)
+                .select('*', { count: 'exact', head: true })
+                .eq('tenant_id', tenantId);
+              return { table: tbl, count: fallback.error ? 0 : (fallback.count || 0) };
+            }
             return { table: tbl, count: error ? 0 : (count || 0) };
           })
         ),
         adminClient
-          .from('branches')
-          .select('id, name, code')
-          .eq('tenant_id', tenantId)
-          .eq('is_active', true)
-          .order('is_default', { ascending: false })
-          .order('created_at', { ascending: true })
-          .limit(1)
-          .maybeSingle(),
-        adminClient
           .from('app_settings')
           .select('value')
           .eq('tenant_id', tenantId)
+          .is('branch_id', null)
           .eq('key', 'storeInfo')
           .maybeSingle(),
       ]);
@@ -5175,8 +5371,12 @@ export function createApiApp(): express.Express {
         ok: true,
         tenantId,
         tenantName: tenant.name,
-        defaultBranchId: defaultBranchRes.data?.id || null,
-        defaultBranchName: defaultBranchRes.data?.name || 'Cabang Pusat',
+        defaultBranchId: targetBranch.id,
+        defaultBranchName: targetBranch.name,
+        targetBranchId: targetBranch.id,
+        targetBranchName: targetBranch.name,
+        targetBranchCode: targetBranch.code,
+        isDefaultBranch: targetBranch.is_default,
         existingCounts,
         totalExistingKeyRows,
         existingStoreInfo:
@@ -5195,8 +5395,21 @@ export function createApiApp(): express.Express {
     try {
       const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
       if (!ctx) return;
-      const { adminClient, callerProfile } = ctx;
+      const { adminClient, callerProfile, isOwner } = ctx;
       const tenantId = callerProfile.tenant_id as string;
+
+      const requestedBranchId = typeof req.query?.branchId === 'string' ? req.query.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        adminClient,
+        tenantId,
+        callerProfile.branch_id,
+        isOwner,
+        requestedBranchId
+      );
+      if (!branchRes.ok) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+      const targetBranch = branchRes.branch;
 
       const rawTable = typeof req.query?.table === 'string' ? req.query.table.trim() : '';
       const isAllowedExportTable = rawTable === 'profiles' || IMPORTABLE_TABLES_ALLOWLIST.has(rawTable);
@@ -5225,12 +5438,33 @@ export function createApiApp(): express.Express {
         ? 'id'
         : spec.compositePkCol || spec.columns[0].name;
 
-      const { data, count, error } = await adminClient
+      let exportQuery = adminClient
         .from(rawTable)
         .select(selectCols, { count: 'exact' })
-        .eq('tenant_id', tenantId)
+        .eq('tenant_id', tenantId);
+
+      if (rawTable === 'app_settings') {
+        exportQuery = exportQuery.or(`branch_id.eq.${targetBranch.id},branch_id.is.null`);
+      } else {
+        exportQuery = exportQuery.eq('branch_id', targetBranch.id);
+      }
+
+      let { data, count, error } = await exportQuery
         .order(orderCol, { ascending: true })
         .range(offset, offset + limit - 1);
+
+      // Fallback kompatibilitas sementara bila SQL migrasi 08 belum dijalankan
+      if (error && (error.message || '').toLowerCase().includes('branch_id')) {
+        const fb = await adminClient
+          .from(rawTable)
+          .select(selectCols, { count: 'exact' })
+          .eq('tenant_id', tenantId)
+          .order(orderCol, { ascending: true })
+          .range(offset, offset + limit - 1);
+        data = fb.data;
+        count = fb.count;
+        error = fb.error;
+      }
 
       if (error) {
         return res.status(500).json({ error: `Gagal mengambil data ${spec.displayName}.` });
@@ -5243,6 +5477,8 @@ export function createApiApp(): express.Express {
       return res.json({
         ok: true,
         table: rawTable,
+        branchId: targetBranch.id,
+        branchName: targetBranch.name,
         rows,
         totalCount,
         hasMore,
@@ -5258,12 +5494,25 @@ export function createApiApp(): express.Express {
     try {
       const ctx = await authenticateTenantAdmin(req, res);
       if (!ctx) return;
-      const { adminClient, callerProfile, tenant } = ctx;
+      const { adminClient, callerProfile, tenant, isOwner } = ctx;
       const tenantId = callerProfile.tenant_id as string;
 
       if (req.body?.confirmReset !== true) {
         return res.status(400).json({ error: 'Konfirmasi pembersihan data wajib dikirim.' });
       }
+
+      const requestedBranchId = typeof req.body?.branchId === 'string' ? req.body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        adminClient,
+        tenantId,
+        callerProfile.branch_id,
+        isOwner,
+        requestedBranchId
+      );
+      if (!branchRes.ok) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+      const targetBranch = branchRes.branch;
 
       const mode = req.body?.mode === 'standalone_reset' ? 'standalone_reset' : 'before_import';
 
@@ -5273,11 +5522,13 @@ export function createApiApp(): express.Express {
           .from('app_settings')
           .select('value')
           .eq('tenant_id', tenantId)
+          .is('branch_id', null)
           .eq('key', 'storeInfo')
           .maybeSingle();
 
         const allowedNames = new Set<string>();
         if (tenant.name && tenant.name.trim()) allowedNames.add(tenant.name.trim());
+        if (targetBranch.name && targetBranch.name.trim()) allowedNames.add(targetBranch.name.trim());
         const storeInfoObj =
           storeInfoRow?.value && typeof storeInfoRow.value === 'object'
             ? (storeInfoRow.value as { name?: unknown })
@@ -5288,7 +5539,7 @@ export function createApiApp(): express.Express {
 
         if (!typedName || !allowedNames.has(typedName)) {
           return res.status(400).json({
-            error: 'Nama toko konfirmasi tidak sesuai. Ketik nama toko dengan tepat untuk melanjutkan reset.',
+            error: 'Nama toko/cabang konfirmasi tidak sesuai. Ketik nama toko atau cabang dengan tepat untuk melanjutkan reset.',
           });
         }
       }
@@ -5296,17 +5547,14 @@ export function createApiApp(): express.Express {
       const clearedTables: string[] = [];
       const errors: Array<{ table: string; error: string }> = [];
 
-      // Hapus seluruh data operasional tenant ini secara berurutan (anak -> induk),
-      // tidak menyentuh tenants, branches, profiles (tim toko), maupun data tenant lain.
+      // Hapus seluruh data operasional HANYA milik cabang target (tidak menyentuh cabang lain, tenants, branches, profiles, maupun setting global!)
       for (const table of RESET_ORDER_TABLES) {
-        let query = adminClient.from(table).delete().eq('tenant_id', tenantId);
-        if (table === 'app_settings') {
-          if (mode === 'standalone_reset') {
-            query = query.not('key', 'in', '("themeSettings","storeInfo")');
-          } else {
-            query = query.neq('key', 'themeSettings');
-          }
-        }
+        const query = adminClient
+          .from(table)
+          .delete()
+          .eq('tenant_id', tenantId)
+          .eq('branch_id', targetBranch.id);
+
         const { error } = await query;
         if (error) {
           errors.push({ table, error: error.message });
@@ -5315,32 +5563,39 @@ export function createApiApp(): express.Express {
         }
       }
 
-      // Pada reset penuh mandiri, siapkan kembali nomor nota mulai 1 dan metode bayar dasar Tunai
+      // Pada reset penuh mandiri, siapkan kembali nomor nota mulai 1 (prefix cabang) dan metode bayar dasar Tunai
       if (mode === 'standalone_reset') {
+        const branchPrefix = computeBranchNotaPrefix(targetBranch);
         await Promise.all([
           adminClient.from('app_sequences').upsert(
-            { name: 'order_nota', tenant_id: tenantId, current_value: 1, prefix: 'INV-' },
-            { onConflict: 'tenant_id,name' }
-          ),
-          adminClient.from('app_settings').upsert(
             {
-              key: 'paymentMethods',
+              name: 'order_nota',
               tenant_id: tenantId,
-              value: [{ id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }],
+              branch_id: targetBranch.id,
+              current_value: 1,
+              prefix: branchPrefix,
             },
-            { onConflict: 'tenant_id,key' }
+            { onConflict: 'tenant_id,branch_id,name' }
           ),
+          adminClient.from('app_settings').insert({
+            key: 'paymentMethods',
+            tenant_id: tenantId,
+            branch_id: targetBranch.id,
+            value: [{ id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }],
+          }),
         ]);
       }
 
       return res.json({
         ok: errors.length === 0,
+        branchId: targetBranch.id,
+        branchName: targetBranch.name,
         clearedTables,
         errors,
       });
     } catch (err: unknown) {
       return res.status(500).json({
-        error: err instanceof Error ? err.message : 'Gagal membersihkan data operasional toko.',
+        error: err instanceof Error ? err.message : 'Gagal membersihkan data operasional cabang.',
       });
     }
   });
@@ -5349,8 +5604,21 @@ export function createApiApp(): express.Express {
     try {
       const ctx = await authenticateTenantAdmin(req, res);
       if (!ctx) return;
-      const { adminClient, callerProfile } = ctx;
+      const { adminClient, callerProfile, isOwner } = ctx;
       const tenantId = callerProfile.tenant_id as string;
+
+      const requestedBranchId = typeof req.body?.branchId === 'string' ? req.body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        adminClient,
+        tenantId,
+        callerProfile.branch_id,
+        isOwner,
+        requestedBranchId
+      );
+      if (!branchRes.ok) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+      const targetBranch = branchRes.branch;
 
       const rawTable = typeof req.body?.table === 'string' ? req.body.table.trim() : '';
       if (!rawTable || !IMPORTABLE_TABLES_ALLOWLIST.has(rawTable)) {
@@ -5368,20 +5636,6 @@ export function createApiApp(): express.Express {
       }
       if (rawRows.length > 500) {
         return res.status(400).json({ error: 'Maksimal 500 baris per permintaan batch.' });
-      }
-
-      let defaultBranchId: string | null = null;
-      if (rawTable === 'orders') {
-        const { data: branchRow } = await adminClient
-          .from('branches')
-          .select('id')
-          .eq('tenant_id', tenantId)
-          .eq('is_active', true)
-          .order('is_default', { ascending: false })
-          .order('created_at', { ascending: true })
-          .limit(1)
-          .maybeSingle();
-        defaultBranchId = branchRow?.id || null;
       }
 
       interface PreparedBatchRow {
@@ -5413,21 +5667,27 @@ export function createApiApp(): express.Express {
             ? (entryObj.data as Record<string, unknown>)
             : entryObj;
 
-        // Filter ketat app_settings hanya untuk key aktif SaaS
+        // Filter ketat app_settings:
+        // - Key global (storeInfo, themeSettings, menuPermissions, notificationSettings) hanya diimpor jika Owner me-restore Cabang Pusat
+        // - Key operasional selalu masuk ke branch_id target
+        let isGlobalSettingRow = false;
         if (rawTable === 'app_settings') {
           const settingKey = typeof sourceData.key === 'string' ? sourceData.key.trim() : '';
           if (!ACTIVE_APP_SETTINGS_KEYS.has(settingKey)) {
             continue;
           }
+          if (GLOBAL_APP_SETTINGS_KEYS.has(settingKey)) {
+            if (!isOwner || !targetBranch.is_default) {
+              continue;
+            }
+            isGlobalSettingRow = true;
+          }
         }
 
         const sanitized: Record<string, unknown> = {
           tenant_id: tenantId,
+          branch_id: isGlobalSettingRow ? null : targetBranch.id,
         };
-
-        if (rawTable === 'orders' && defaultBranchId) {
-          sanitized.branch_id = defaultBranchId;
-        }
 
         let rowValid = true;
         for (const col of spec.columns) {
@@ -5442,7 +5702,7 @@ export function createApiApp(): express.Express {
 
         if (!rowValid) continue;
 
-        // Pastikan kolom id tidak pernah dikirim untuk tabel auto_id agar bebas bentrok antar tenant
+        // Pastikan kolom id tidak pernah dikirim untuk tabel auto_id agar bebas bentrok antar tenant/cabang
         if (spec.pkMode === 'auto_id') {
           delete sanitized.id;
         }
@@ -5454,6 +5714,7 @@ export function createApiApp(): express.Express {
         return res.json({
           ok: rowErrors.length === 0,
           table: rawTable,
+          branchId: targetBranch.id,
           insertedCount: 0,
           failedCount: rowErrors.length,
           idMappings: [],
@@ -5464,7 +5725,41 @@ export function createApiApp(): express.Express {
       let insertedCount = 0;
       const idMappings: Array<{ oldId: number | string; newId: number }> = [];
 
-      if (spec.pkMode === 'auto_id') {
+      if (rawTable === 'app_settings') {
+        // app_settings menggunakan partial unique index (global vs branch), jadi lakukan select -> update/insert aman
+        for (const item of prepared) {
+          const settingKey = String(item.payload.key || '');
+          const rowBranchId = item.payload.branch_id as string | null;
+          let findQ = adminClient
+            .from('app_settings')
+            .select('id')
+            .eq('tenant_id', tenantId)
+            .eq('key', settingKey);
+          findQ = rowBranchId ? findQ.eq('branch_id', rowBranchId) : findQ.is('branch_id', null);
+
+          const { data: existingSetting } = await findQ.maybeSingle();
+          if (existingSetting?.id) {
+            const { error: updErr } = await adminClient
+              .from('app_settings')
+              .update({ value: item.payload.value })
+              .eq('id', existingSetting.id);
+            if (updErr) {
+              rowErrors.push({ rowNumber: item.rowNumber, error: updErr.message });
+            } else {
+              insertedCount += 1;
+            }
+          } else {
+            const { error: insErr } = await adminClient
+              .from('app_settings')
+              .insert(item.payload);
+            if (insErr) {
+              rowErrors.push({ rowNumber: item.rowNumber, error: insErr.message });
+            } else {
+              insertedCount += 1;
+            }
+          }
+        }
+      } else if (spec.pkMode === 'auto_id') {
         const writeAutoChunk = async (chunk: PreparedBatchRow[]): Promise<void> => {
           const { data, error } = await adminClient
             .from(rawTable)
@@ -5507,7 +5802,6 @@ export function createApiApp(): express.Express {
 
         await writeAutoChunk(prepared);
       } else {
-        // Composite PK (tenant_id, compositePkCol): deduplikasi dalam 1 batch agar upsert Postgres tidak error
         const pkCol = spec.compositePkCol!;
         const dedupMap = new Map<string, PreparedBatchRow>();
         for (const item of prepared) {
@@ -5515,7 +5809,9 @@ export function createApiApp(): express.Express {
           dedupMap.set(pkVal, item);
         }
         const dedupedRows = Array.from(dedupMap.values());
-        const onConflictTarget = `tenant_id,${pkCol}`;
+        const onConflictTarget = rawTable === 'app_sequences'
+          ? `tenant_id,branch_id,${pkCol}`
+          : `tenant_id,${pkCol}`;
 
         const writeUpsertChunk = async (chunk: PreparedBatchRow[]): Promise<void> => {
           const { error } = await adminClient
@@ -5556,6 +5852,7 @@ export function createApiApp(): express.Express {
       return res.json({
         ok: rowErrors.length === 0,
         table: rawTable,
+        branchId: targetBranch.id,
         insertedCount,
         failedCount: rowErrors.length,
         idMappings,
@@ -5564,6 +5861,274 @@ export function createApiApp(): express.Express {
     } catch (err: unknown) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Terjadi kesalahan saat memproses batch impor.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // LAPORAN SEMUA CABANG (READ-ONLY, KHUSUS OWNER UTAMA)
+  // ============================================================================
+  app.get('/api/owner/consolidated-report', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
+      if (!ctx) return;
+      const { adminClient, callerProfile, tenant } = ctx;
+      const tenantId = callerProfile.tenant_id as string;
+
+      const startDate = typeof req.query?.startDate === 'string' ? req.query.startDate.trim() : '';
+      const endDate = typeof req.query?.endDate === 'string' ? req.query.endDate.trim() : '';
+      const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+      const hasStart = dateRegex.test(startDate);
+      const hasEnd = dateRegex.test(endDate);
+
+      const fetchTenantRows = async <T,>(table: string, selectCols: string): Promise<T[]> => {
+        const rows: T[] = [];
+        const pageSize = 1000;
+        let from = 0;
+        while (from < 20000) {
+          const { data, error } = await adminClient
+            .from(table)
+            .select(selectCols)
+            .eq('tenant_id', tenantId)
+            .range(from, from + pageSize - 1);
+          if (error || !Array.isArray(data) || data.length === 0) break;
+          rows.push(...(data as T[]));
+          if (data.length < pageSize) break;
+          from += pageSize;
+        }
+        return rows;
+      };
+
+      const [branchesRes, orders, receivables, expenses, customers, products, profiles] = await Promise.all([
+        adminClient
+          .from('branches')
+          .select('id, name, code, address, phone, is_default, is_active')
+          .eq('tenant_id', tenantId)
+          .order('is_default', { ascending: false })
+          .order('created_at', { ascending: true }),
+        fetchTenantRows<{
+          id: string;
+          branch_id?: string | null;
+          customer?: string | null;
+          orderDate?: string | null;
+          totalPrice?: number | null;
+          details?: string | null;
+        }>('orders', 'id, branch_id, customer, "orderDate", "totalPrice", details'),
+        fetchTenantRows<{
+          id: string;
+          branch_id?: string | null;
+          amount?: number | null;
+          paid?: number | null;
+          paymentStatus?: string | null;
+          productionStatus?: string | null;
+        }>('receivables', 'id, branch_id, amount, paid, "paymentStatus", "productionStatus"'),
+        fetchTenantRows<{
+          id: number;
+          branch_id?: string | null;
+          date?: string | null;
+          amount?: number | null;
+          category?: string | null;
+        }>('expenses', 'id, branch_id, date, amount, category'),
+        fetchTenantRows<{ id: number; branch_id?: string | null }>('customers', 'id, branch_id'),
+        fetchTenantRows<{ id: number; branch_id?: string | null }>('products', 'id, branch_id'),
+        fetchTenantRows<{ id: number; branch_id?: string | null }>('profiles', 'id, branch_id'),
+      ]);
+
+      const branchList = branchesRes.data || [];
+      const defaultBranchId = branchList.find((b) => b.is_default)?.id || branchList[0]?.id || 'default';
+
+      const inRange = (rawDate?: string | null): boolean => {
+        if (!hasStart && !hasEnd) return true;
+        const ymd = String(rawDate || '').slice(0, 10);
+        if (!dateRegex.test(ymd)) return false;
+        if (hasStart && ymd < startDate) return false;
+        if (hasEnd && ymd > endDate) return false;
+        return true;
+      };
+
+      const receivableById = new Map<string, (typeof receivables)[number]>();
+      for (const r of receivables) {
+        receivableById.set(r.id, r);
+      }
+
+      type BranchAgg = {
+        branchId: string;
+        name: string;
+        code: string;
+        address: string;
+        phone: string;
+        isDefault: boolean;
+        isActive: boolean;
+        teamCount: number;
+        customerCount: number;
+        productCount: number;
+        totalOrders: number;
+        totalSales: number;
+        totalPaid: number;
+        totalReceivables: number;
+        totalExpenses: number;
+        netProfit: number;
+        unprocessedCount: number;
+        inProductionCount: number;
+        completedCount: number;
+      };
+
+      const aggMap = new Map<string, BranchAgg>();
+      for (const b of branchList) {
+        aggMap.set(b.id, {
+          branchId: b.id,
+          name: b.name,
+          code: b.code,
+          address: b.address || '',
+          phone: b.phone || '',
+          isDefault: Boolean(b.is_default),
+          isActive: Boolean(b.is_active),
+          teamCount: 0,
+          customerCount: 0,
+          productCount: 0,
+          totalOrders: 0,
+          totalSales: 0,
+          totalPaid: 0,
+          totalReceivables: 0,
+          totalExpenses: 0,
+          netProfit: 0,
+          unprocessedCount: 0,
+          inProductionCount: 0,
+          completedCount: 0,
+        });
+      }
+
+      const resolveAgg = (branchId?: string | null): BranchAgg | undefined => {
+        if (branchId && aggMap.has(branchId)) return aggMap.get(branchId);
+        return aggMap.get(defaultBranchId);
+      };
+
+      for (const p of profiles) {
+        const a = resolveAgg(p.branch_id);
+        if (a) a.teamCount += 1;
+      }
+      for (const c of customers) {
+        const a = resolveAgg(c.branch_id);
+        if (a) a.customerCount += 1;
+      }
+      for (const pr of products) {
+        const a = resolveAgg(pr.branch_id);
+        if (a) a.productCount += 1;
+      }
+
+      const recentOrdersRaw: Array<{
+        id: string;
+        branchId: string;
+        branchName: string;
+        customer: string;
+        orderDate: string;
+        totalPrice: number;
+        paymentStatus: string;
+        productionStatus: string;
+      }> = [];
+
+      for (const o of orders) {
+        if (!inRange(o.orderDate)) continue;
+        const agg = resolveAgg(o.branch_id);
+        if (!agg) continue;
+
+        const rec = receivableById.get(o.id);
+        const orderTotal = Number(rec?.amount ?? o.totalPrice ?? 0) || 0;
+        const paid = Number(rec?.paid ?? 0) || 0;
+        const remaining = Math.max(0, orderTotal - paid);
+        const prodStatus = String(rec?.productionStatus || 'Belum Diproses');
+        const payStatus = rec
+          ? String(rec.paymentStatus || (remaining <= 0 ? 'Lunas' : 'Belum Lunas'))
+          : 'Belum Diproses';
+
+        agg.totalOrders += 1;
+        agg.totalSales += orderTotal;
+        agg.totalPaid += paid;
+        agg.totalReceivables += remaining;
+
+        if (!rec || prodStatus === 'Belum Diproses') {
+          agg.unprocessedCount += 1;
+        } else if (prodStatus === 'Telah Dikirim' || prodStatus === 'Data Lama') {
+          agg.completedCount += 1;
+        } else {
+          agg.inProductionCount += 1;
+        }
+
+        recentOrdersRaw.push({
+          id: o.id,
+          branchId: agg.branchId,
+          branchName: agg.name,
+          customer: String(o.customer || 'Pelanggan'),
+          orderDate: String(o.orderDate || ''),
+          totalPrice: orderTotal,
+          paymentStatus: payStatus,
+          productionStatus: prodStatus,
+        });
+      }
+
+      for (const ex of expenses) {
+        if (!inRange(ex.date)) continue;
+        const agg = resolveAgg(ex.branch_id);
+        if (!agg) continue;
+        agg.totalExpenses += Number(ex.amount || 0) || 0;
+      }
+
+      const branchesSummary = Array.from(aggMap.values()).map((a) => ({
+        ...a,
+        netProfit: a.totalSales - a.totalExpenses,
+      }));
+
+      const grandTotals = branchesSummary.reduce(
+        (acc, b) => ({
+          totalBranches: acc.totalBranches + 1,
+          activeBranches: acc.activeBranches + (b.isActive ? 1 : 0),
+          teamCount: acc.teamCount + b.teamCount,
+          customerCount: acc.customerCount + b.customerCount,
+          productCount: acc.productCount + b.productCount,
+          totalOrders: acc.totalOrders + b.totalOrders,
+          totalSales: acc.totalSales + b.totalSales,
+          totalPaid: acc.totalPaid + b.totalPaid,
+          totalReceivables: acc.totalReceivables + b.totalReceivables,
+          totalExpenses: acc.totalExpenses + b.totalExpenses,
+          netProfit: acc.netProfit + b.netProfit,
+          unprocessedCount: acc.unprocessedCount + b.unprocessedCount,
+          inProductionCount: acc.inProductionCount + b.inProductionCount,
+          completedCount: acc.completedCount + b.completedCount,
+        }),
+        {
+          totalBranches: 0,
+          activeBranches: 0,
+          teamCount: 0,
+          customerCount: 0,
+          productCount: 0,
+          totalOrders: 0,
+          totalSales: 0,
+          totalPaid: 0,
+          totalReceivables: 0,
+          totalExpenses: 0,
+          netProfit: 0,
+          unprocessedCount: 0,
+          inProductionCount: 0,
+          completedCount: 0,
+        }
+      );
+
+      recentOrdersRaw.sort((a, b) => (b.orderDate || '').localeCompare(a.orderDate || ''));
+
+      return res.json({
+        ok: true,
+        tenantName: tenant.name,
+        period: {
+          startDate: hasStart ? startDate : null,
+          endDate: hasEnd ? endDate : null,
+        },
+        grandTotals,
+        branches: branchesSummary,
+        recentOrders: recentOrdersRaw.slice(0, 20),
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memuat laporan gabungan semua cabang.',
       });
     }
   });

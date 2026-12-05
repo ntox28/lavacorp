@@ -15,6 +15,7 @@ export type MenuKey =
   | 'production'
   | 'printLayout'
   | 'reports'
+  | 'allBranchesReport'
   | 'settings'
   | 'superAdmin';
 
@@ -373,6 +374,7 @@ export interface PlatformBranding {
 export interface TenantInfo {
   id: string;
   name: string;
+  ownerUserId?: string | null;
   plan: string;
   status: string;
   trialEndsAt?: string | null;

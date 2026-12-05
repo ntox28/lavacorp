@@ -103,6 +103,12 @@ export const MENU_ITEMS: MenuItem[] = [
   },
 ];
 
+export const ALL_BRANCHES_REPORT_MENU_ITEM: MenuItem = {
+    key: 'allBranchesReport',
+    label: 'Laporan Semua Cabang',
+    icon: <ChartBarIcon />,
+};
+
 export const SETTINGS_MENU_ITEM: MenuItem = { 
     key: 'settings', 
     label: 'Pengaturan', 

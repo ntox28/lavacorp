@@ -203,6 +203,31 @@ class DemoQueryBuilder implements PromiseLike<DemoQueryResult<any>> {
     return this;
   }
 
+  is(column: string, value: any): this {
+    this.filters.push((row) => (value === null ? row[column] === null || row[column] === undefined : row[column] === value));
+    return this;
+  }
+
+  or(expression: string): this {
+    const parts = String(expression || '')
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      this.filters.push((row) =>
+        parts.some((part) => {
+          const [col, op, ...rest] = part.split('.');
+          const val = rest.join('.');
+          if (!col || !op) return true;
+          if (op === 'is' && val === 'null') return row[col] === null || row[col] === undefined;
+          if (op === 'eq') return String(row[col] ?? '') === val;
+          return true;
+        })
+      );
+    }
+    return this;
+  }
+
   order(column: string, options?: { ascending?: boolean }): this {
     this.orderSpec = { column, ascending: options?.ascending !== false };
     return this;

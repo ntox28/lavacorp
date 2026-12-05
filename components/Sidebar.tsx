@@ -1,8 +1,8 @@
 import React from 'react';
-import { MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
-import { type MenuKey, type Profile, type MenuPermissions, type StoreInfo } from '../types';
+import { ALL_BRANCHES_REPORT_MENU_ITEM, MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
+import { type BranchItem, type MenuKey, type Profile, type MenuPermissions, type StoreInfo } from '../types';
 import { resolveStoreBranding } from './storeBrandingUtils';
-import { LockClosedIcon } from './Icons';
+import { BuildingStorefrontIcon, LockClosedIcon } from './Icons';
 import {
   getLockedBadgeLabel,
   getLockedTooltip,
@@ -20,6 +20,9 @@ interface SidebarProps {
   resolvedLogoUrl?: string;
   isDemoMode?: boolean;
   plan?: string | null;
+  isTenantOwner?: boolean;
+  activeBranch?: BranchItem | null;
+  branchesCount?: number;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -41,6 +44,9 @@ const Sidebar: React.FC<SidebarProps> = ({
   resolvedLogoUrl,
   isDemoMode = false,
   plan,
+  isTenantOwner = false,
+  activeBranch = null,
+  branchesCount = 0,
 }) => {
   const baseTransition = 'transition-all duration-300 ease-in-out';
 
@@ -155,6 +161,22 @@ const Sidebar: React.FC<SidebarProps> = ({
         )}
       </div>
 
+      {/* Active Branch Indicator Strip */}
+      {isOpen && !isDemoMode && activeBranch && (
+        <div
+          className="px-4 py-2 bg-pink-50/70 border-b border-pink-100 flex items-center gap-2 text-xs text-pink-900 flex-shrink-0"
+          title={`Cabang aktif: ${activeBranch.name}${branchesCount > 1 ? ` (${branchesCount} cabang)` : ''}`}
+        >
+          <BuildingStorefrontIcon className="h-4 w-4 text-pink-600 flex-shrink-0" />
+          <span className="font-semibold truncate flex-1">{activeBranch.name}</span>
+          {activeBranch.code && (
+            <span className="text-[10px] font-mono bg-white border border-pink-200 text-pink-700 px-1.5 py-0.5 rounded flex-shrink-0">
+              {activeBranch.code}
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Main scrollable menu */}
       <nav className="flex-1 px-3 py-4 space-y-2 overflow-y-auto">
         {accessibleMenuItems.map((item) => (
@@ -165,10 +187,13 @@ const Sidebar: React.FC<SidebarProps> = ({
       {/* Bottom fixed items */}
       <div className="flex-shrink-0">
 
-        {/* Settings Link */}
-        {canSeeSettings && (
-          <div className="px-3 py-3 space-y-2 border-t">
-            <SidebarLink item={SETTINGS_MENU_ITEM} />
+        {/* Owner Consolidated Report + Settings Links */}
+        {((isTenantOwner && !isDemoMode) || canSeeSettings) && (
+          <div className="px-3 py-3 space-y-1.5 border-t">
+            {isTenantOwner && !isDemoMode && (
+              <SidebarLink item={ALL_BRANCHES_REPORT_MENU_ITEM} />
+            )}
+            {canSeeSettings && <SidebarLink item={SETTINGS_MENU_ITEM} />}
           </div>
         )}
 

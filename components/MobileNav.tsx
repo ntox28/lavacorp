@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
-import { type MenuItem, type MenuKey, type MenuPermissions, type Profile, type StoreInfo } from '../types';
+import { ALL_BRANCHES_REPORT_MENU_ITEM, MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
+import { type BranchItem, type MenuItem, type MenuKey, type MenuPermissions, type Profile, type StoreInfo } from '../types';
 import {
+  BuildingStorefrontIcon,
   CreditCardIcon,
   CurrencyDollarIcon,
   HomeIcon,
@@ -28,6 +29,10 @@ interface MobileNavProps {
   resolvedLogoUrl?: string;
   isDemoMode?: boolean;
   plan?: string | null;
+  isTenantOwner?: boolean;
+  branches?: BranchItem[];
+  activeBranch?: BranchItem | null;
+  onSwitchBranch?: (branchId: string) => void;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -71,6 +76,10 @@ const MobileNav: React.FC<MobileNavProps> = ({
   resolvedLogoUrl,
   isDemoMode = false,
   plan,
+  isTenantOwner = false,
+  branches = [],
+  activeBranch = null,
+  onSwitchBranch,
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [menuSearch, setMenuSearch] = useState('');
@@ -101,10 +110,16 @@ const MobileNav: React.FC<MobileNavProps> = ({
 
   const canSeeSettings = isDemoMode ? true : accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
 
-  const allDrawerItems = useMemo<MenuItem[]>(
-    () => (canSeeSettings ? [...accessibleMenuItems, SETTINGS_MENU_ITEM] : accessibleMenuItems),
-    [accessibleMenuItems, canSeeSettings]
-  );
+  const allDrawerItems = useMemo<MenuItem[]>(() => {
+    const items = [...accessibleMenuItems];
+    if (isTenantOwner && !isDemoMode) {
+      items.push(ALL_BRANCHES_REPORT_MENU_ITEM);
+    }
+    if (canSeeSettings) {
+      items.push(SETTINGS_MENU_ITEM);
+    }
+    return items;
+  }, [accessibleMenuItems, canSeeSettings, isTenantOwner, isDemoMode]);
 
   const primaryBottomItems = useMemo(() => {
     const items: Array<{ key: MenuKey; label: string; icon: React.ReactNode }> = [];
@@ -232,6 +247,44 @@ const MobileNav: React.FC<MobileNavProps> = ({
                 </svg>
               </button>
             </div>
+
+            {/* Mobile Branch Switcher (Owner) / Static Branch Info (Non-Owner) */}
+            {!isDemoMode && isTenantOwner && branches.length > 0 && onSwitchBranch ? (
+              <div className="px-4 py-2.5 border-b border-pink-100 bg-pink-50/70 flex items-center gap-2.5 flex-shrink-0">
+                <BuildingStorefrontIcon className="h-5 w-5 text-pink-600 flex-shrink-0" />
+                <div className="flex-1 min-w-0">
+                  <label htmlFor="mobile-branch-switcher" className="block text-[10px] font-semibold uppercase tracking-wider text-pink-700">
+                    Cabang Aktif (Owner)
+                  </label>
+                  <select
+                    id="mobile-branch-switcher"
+                    value={activeBranch?.id || branches[0]?.id || ''}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      if (nextId && nextId !== activeBranch?.id) {
+                        setIsDrawerOpen(false);
+                        onSwitchBranch(nextId);
+                      }
+                    }}
+                    className="w-full mt-0.5 bg-white border border-pink-200 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-gray-900 focus:outline-none focus:ring-2 focus:ring-pink-500"
+                  >
+                    {branches
+                      .filter((b) => b.isActive || b.id === activeBranch?.id)
+                      .map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}{b.isDefault ? ' (Pusat)' : ''}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+            ) : !isDemoMode && activeBranch ? (
+              <div className="px-4 py-2 border-b border-gray-100 bg-gray-50 flex items-center gap-2 text-xs text-gray-700 flex-shrink-0">
+                <BuildingStorefrontIcon className="h-4 w-4 text-pink-600 flex-shrink-0" />
+                <span className="text-gray-500">Cabang Anda:</span>
+                <span className="font-semibold text-gray-900 truncate">{activeBranch.name}</span>
+              </div>
+            ) : null}
 
             {/* Instant Search / Filter Menu */}
             <div className="px-4 py-3 border-b border-gray-100 bg-white flex-shrink-0">

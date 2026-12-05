@@ -149,6 +149,8 @@ const AddTeamMemberModal: React.FC<{
     branches: BranchItem[];
     tenantInfo: TenantInfo | null;
     existingUsers: Profile[];
+    isTenantOwner?: boolean;
+    activeBranch?: BranchItem | null;
     onSave: (data: {
         name: string;
         email: string;
@@ -158,10 +160,13 @@ const AddTeamMemberModal: React.FC<{
         branchId?: string;
     }) => Promise<{ ok: boolean; error?: string }>;
     onClose: () => void;
-}> = ({ branches, tenantInfo, existingUsers, onSave, onClose }) => {
+}> = ({ branches, tenantInfo, existingUsers, isTenantOwner = true, activeBranch = null, onSave, onClose }) => {
     const activeBranches = branches.filter((b) => b.isActive);
     const defaultBranchId =
-        activeBranches.find((b) => b.isDefault)?.id || activeBranches[0]?.id || '';
+        activeBranch?.id ||
+        activeBranches.find((b) => b.isDefault)?.id ||
+        activeBranches[0]?.id ||
+        '';
 
     const [name, setName] = useState('');
     const [email, setEmail] = useState('');
@@ -173,9 +178,14 @@ const AddTeamMemberModal: React.FC<{
     const [isSaving, setIsSaving] = useState(false);
     const [error, setError] = useState('');
 
+    const lockedBranchId = !isTenantOwner ? (activeBranch?.id || defaultBranchId) : branchId;
     const planCode = (tenantInfo?.plan || 'trial').toLowerCase();
     const isStrictOnePerRole = planCode === 'trial' || planCode === 'basic';
-    const roleAlreadyUsed = isStrictOnePerRole && existingUsers.some((u) => u.level === level);
+    const roleAlreadyUsed =
+        isStrictOnePerRole &&
+        existingUsers.some(
+            (u) => u.level === level && (!lockedBranchId || !u.branchId || u.branchId === lockedBranchId)
+        );
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -191,7 +201,7 @@ const AddTeamMemberModal: React.FC<{
             password,
             level,
             position: position.trim() || undefined,
-            ...(branchId ? { branchId } : {}),
+            ...(lockedBranchId ? { branchId: lockedBranchId } : {}),
         });
         setIsSaving(false);
         if (result.ok) {
@@ -254,22 +264,30 @@ const AddTeamMemberModal: React.FC<{
                             </button>
                         </div>
                     </div>
-                    {activeBranches.length > 0 && (
+                    {(activeBranches.length > 0 || activeBranch) && (
                         <div>
                             <label className="block text-sm font-medium text-gray-700">Penempatan Cabang</label>
-                            <select
-                                value={branchId}
-                                onChange={(e) => setBranchId(e.target.value)}
-                                className="mt-1 w-full p-2 border border-gray-300 bg-white rounded-md"
-                            >
-                                {activeBranches.map((b) => (
-                                    <option key={b.id} value={b.id}>
-                                        {b.name} ({b.code})
-                                    </option>
-                                ))}
-                            </select>
+                            {isTenantOwner ? (
+                                <select
+                                    value={branchId}
+                                    onChange={(e) => setBranchId(e.target.value)}
+                                    className="mt-1 w-full p-2 border border-gray-300 bg-white rounded-md"
+                                >
+                                    {activeBranches.map((b) => (
+                                        <option key={b.id} value={b.id}>
+                                            {b.name} ({b.code})
+                                        </option>
+                                    ))}
+                                </select>
+                            ) : (
+                                <div className="mt-1 w-full p-2 border border-gray-200 bg-gray-100 rounded-md text-sm font-semibold text-gray-700">
+                                    {activeBranch ? `${activeBranch.name} (${activeBranch.code})` : 'Cabang Anda'}
+                                </div>
+                            )}
                             <p className="text-xs text-gray-500 mt-1">
-                                {isStrictOnePerRole
+                                {!isTenantOwner
+                                    ? 'Admin Cabang hanya dapat menambahkan tim untuk cabang sendiri.'
+                                    : isStrictOnePerRole
                                     ? `Paket ${planCode.toUpperCase()} membatasi ketat 1 akun per role (Admin, Kasir, Office, Produksi).`
                                     : `Maksimal ${tenantInfo?.maxUsers ?? 15} akun pada cabang ini.`}
                             </p>
@@ -819,6 +837,13 @@ interface SettingsProps {
     onUpdateThemeSettings: (newTheme: ThemeSettings) => Promise<void> | void;
     onUpdatePaymentMethods: (newMethods: PaymentMethod[]) => void;
     isDemoMode?: boolean;
+    activeBranch?: BranchItem | null;
+    isTenantOwner?: boolean;
+    displayStoreInfo?: StoreInfo;
+    onUpdateBranchContact?: (
+        branchId: string,
+        contact: { address: string; phone: string }
+    ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const TABS_ADMIN = [
@@ -828,6 +853,13 @@ const TABS_ADMIN = [
     { key: 'branches', label: 'Manajemen Cabang' },
     { key: 'subscription', label: 'Paket & Langganan' },
     { key: 'notifications', label: 'Notifikasi & Piutang' },
+    { key: 'backupImport', label: 'Backup & Restore Data' },
+];
+
+const TABS_BRANCH_ADMIN = [
+    { key: 'storeInfo', label: 'Identitas & Kontak Cabang' },
+    { key: 'paymentMethods', label: 'Metode Pembayaran' },
+    { key: 'userManagement', label: 'Manajemen Tim Cabang' },
     { key: 'backupImport', label: 'Backup & Restore Data' },
 ];
 
@@ -1193,21 +1225,24 @@ const Settings: React.FC<SettingsProps> = ({
     onUpdateThemeSettings,
     onUpdatePaymentMethods,
     isDemoMode = false,
+    activeBranch = null,
+    isTenantOwner = true,
+    displayStoreInfo,
+    onUpdateBranchContact,
 }) => {
+    const effectiveIsOwner = isDemoMode ? true : Boolean(isTenantOwner);
     const isSuspended = (tenantInfo?.status || '').toLowerCase() === 'suspended';
     const accessCtx = useMemo(
         () => ({ isDemoMode, plan: tenantInfo?.plan, isSuspended }),
         [isDemoMode, tenantInfo?.plan, isSuspended]
     );
-    const rawTabs = useMemo(
-        () =>
-            currentUserLevel !== 'Admin'
-                ? TABS_USER
-                : isSuspended
-                ? TABS_ADMIN.filter((t) => t.key === 'subscription')
-                : TABS_ADMIN,
-        [currentUserLevel, isSuspended]
-    );
+    const rawTabs = useMemo(() => {
+        if (currentUserLevel !== 'Admin') return TABS_USER;
+        if (isSuspended) {
+            return effectiveIsOwner ? TABS_ADMIN.filter((t) => t.key === 'subscription') : [];
+        }
+        return effectiveIsOwner ? TABS_ADMIN : TABS_BRANCH_ADMIN;
+    }, [currentUserLevel, isSuspended, effectiveIsOwner]);
     const accessibleTabs = useMemo(
         () => rawTabs.filter((t) => isTabAllowed(`settings/${t.key}`, accessCtx)),
         [rawTabs, accessCtx]
@@ -1238,6 +1273,10 @@ const Settings: React.FC<SettingsProps> = ({
         email: '',
         openHours: '',
     });
+    const [branchContact, setBranchContact] = useState<{ address: string; phone: string }>({
+        address: '',
+        phone: '',
+    });
     const [localLogoPreview, setLocalLogoPreview] = useState<string>('');
     const [isUploadingLogo, setIsUploadingLogo] = useState(false);
     const [logoFeedback, setLogoFeedback] = useState<string>('');
@@ -1263,6 +1302,22 @@ const Settings: React.FC<SettingsProps> = ({
             });
         }
     }, [storeInfo]);
+
+    useEffect(() => {
+        const nextAddress =
+            (activeBranch?.address ?? '').trim() ||
+            (activeBranch?.isDefault ? storeInfo?.address || '' : '') ||
+            (!activeBranch ? displayStoreInfo?.address || storeInfo?.address || '' : '');
+        const nextPhone =
+            (activeBranch?.phone ?? '').trim() ||
+            (activeBranch?.isDefault ? storeInfo?.phone || '' : '') ||
+            (!activeBranch ? displayStoreInfo?.phone || storeInfo?.phone || '' : '');
+        setBranchContact({
+            address: nextAddress,
+            phone: nextPhone,
+        });
+        setStoreFeedback(null);
+    }, [activeBranch?.id, activeBranch?.address, activeBranch?.phone, activeBranch?.isDefault, storeInfo?.address, storeInfo?.phone, displayStoreInfo?.address, displayStoreInfo?.phone]);
 
     useEffect(() => {
         if (resolvedLogoUrl) {
@@ -1333,12 +1388,70 @@ const Settings: React.FC<SettingsProps> = ({
     const handleSaveStoreInfo = async () => {
         setIsSavingStore(true);
         setStoreFeedback(null);
-        const res = await onUpdateStoreInfo(localStoreInfo);
+
+        const cleanAddress = branchContact.address.trim();
+        const cleanPhone = branchContact.phone.trim();
+
+        // Admin Cabang (non-Owner): hanya memperbarui alamat & WA cabang sendiri
+        if (!effectiveIsOwner) {
+            if (!activeBranch?.id || !onUpdateBranchContact) {
+                setIsSavingStore(false);
+                setStoreFeedback({ type: 'error', text: 'Data cabang aktif tidak ditemukan.' });
+                return;
+            }
+            const branchRes = await onUpdateBranchContact(activeBranch.id, {
+                address: cleanAddress,
+                phone: cleanPhone,
+            });
+            setIsSavingStore(false);
+            if (!branchRes.ok) {
+                setStoreFeedback({ type: 'error', text: branchRes.error || 'Gagal menyimpan kontak cabang.' });
+            } else {
+                setStoreFeedback({
+                    type: 'success',
+                    text: `Alamat & WhatsApp cabang "${activeBranch.name}" berhasil disimpan dan langsung aktif di Nota, Struk, Invoice, dan Lacak Pesanan.`,
+                });
+            }
+            return;
+        }
+
+        // Owner: simpan identitas global (Nama/Logo/Slogan/Email/Jam Operasional) + alamat/WA cabang aktif
+        const isDefaultOrSingleBranch = !activeBranch || activeBranch.isDefault;
+        const payloadStoreInfo: StoreInfo = isDefaultOrSingleBranch
+            ? {
+                  ...localStoreInfo,
+                  address: cleanAddress,
+                  phone: cleanPhone,
+              }
+            : {
+                  ...localStoreInfo,
+                  address: storeInfo?.address || localStoreInfo.address,
+                  phone: storeInfo?.phone || localStoreInfo.phone,
+              };
+
+        const res = await onUpdateStoreInfo(payloadStoreInfo);
+        let branchErr = '';
+        if (activeBranch?.id && onUpdateBranchContact && !isDemoMode) {
+            const branchRes = await onUpdateBranchContact(activeBranch.id, {
+                address: cleanAddress,
+                phone: cleanPhone,
+            });
+            if (!branchRes.ok) {
+                branchErr = branchRes.error || 'Gagal memperbarui alamat/WA cabang.';
+            }
+        }
         setIsSavingStore(false);
         if (res && !res.ok) {
             setStoreFeedback({ type: 'error', text: res.error || 'Gagal menyimpan info toko.' });
+        } else if (branchErr) {
+            setStoreFeedback({ type: 'error', text: `Identitas global tersimpan, namun: ${branchErr}` });
         } else {
-            setStoreFeedback({ type: 'success', text: 'Identitas toko berhasil disimpan & langsung aktif di Sidebar, Nota Dot Matrix, Struk, dan Invoice.' });
+            setStoreFeedback({
+                type: 'success',
+                text: activeBranch
+                    ? `Identitas toko global & kontak cabang "${activeBranch.name}" berhasil disimpan dan langsung aktif di Nota, Struk, Invoice, dan Lacak Pesanan.`
+                    : 'Identitas toko berhasil disimpan & langsung aktif di Sidebar, Nota Dot Matrix, Struk, dan Invoice.',
+            });
         }
     };
 
@@ -1495,6 +1608,8 @@ const Settings: React.FC<SettingsProps> = ({
                     branches={branches}
                     tenantInfo={tenantInfo}
                     existingUsers={users}
+                    isTenantOwner={effectiveIsOwner}
+                    activeBranch={activeBranch}
                     onClose={() => setIsAddModalOpen(false)}
                     onSave={async (payload) => {
                         const res = await onCreateTeamMember(payload);
@@ -1538,16 +1653,26 @@ const Settings: React.FC<SettingsProps> = ({
                     )}
                     {activeTab === 'storeInfo' && isTabAllowed('settings/storeInfo', accessCtx) && (
                         <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-                            {/* Left Column: Identitas & Logo Toko */}
+                            {/* Left Column: Identitas Toko & Kontak Cabang */}
                             <div className="space-y-4">
                                 <div className="flex items-center gap-2 border-b pb-2">
                                     <PhotoIcon className="h-5 w-5 text-pink-600" />
-                                    <h3 className="text-lg font-bold text-gray-800">Identitas &amp; Branding Toko</h3>
+                                    <h3 className="text-lg font-bold text-gray-800">
+                                        {effectiveIsOwner ? 'Identitas & Branding Toko' : 'Identitas Toko & Kontak Cabang'}
+                                    </h3>
                                 </div>
+
+                                {!effectiveIsOwner && (
+                                    <div className="p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900">
+                                        Logo, Nama Toko, dan Tema Warna mengikuti pengaturan global Toko Pusat (hanya dapat diubah oleh Owner). Anda dapat memperbarui <strong>Alamat Workshop</strong> dan <strong>Nomor Telp / WhatsApp</strong> khusus untuk cabang <strong>{activeBranch?.name || 'Anda'}</strong> di bawah ini.
+                                    </div>
+                                )}
 
                                 {/* Upload Logo & Live Sidebar Header Preview */}
                                 <div className="bg-gray-50 border rounded-xl p-4 space-y-3">
-                                    <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">Preview Pojok Kiri Atas (Sidebar)</p>
+                                    <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">
+                                        {effectiveIsOwner ? 'Preview Pojok Kiri Atas (Sidebar — Berlaku Semua Cabang)' : 'Identitas Brand Toko (Global)'}
+                                    </p>
                                     <div className="bg-white border rounded-lg p-3 flex items-center gap-3 shadow-sm w-64 max-w-full">
                                         {localLogoPreview ? (
                                             <img src={localLogoPreview} alt="Logo Toko" className="h-10 w-10 rounded-lg object-contain bg-gray-50 border flex-shrink-0" />
@@ -1566,127 +1691,163 @@ const Settings: React.FC<SettingsProps> = ({
                                             <p className="text-[11px] text-gray-500 leading-tight truncate mt-0.5">{previewSlogan}</p>
                                         </div>
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                                        <label className="cursor-pointer inline-flex items-center bg-pink-600 text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold hover:bg-pink-700 transition-colors">
-                                            <PhotoIcon className="h-4 w-4 mr-1.5" />
-                                            {isUploadingLogo ? 'Mengunggah...' : 'Upload Logo Toko'}
-                                            <input
-                                                type="file"
-                                                accept="image/png,image/jpeg,image/webp,image/svg+xml"
-                                                onChange={handleLogoFileSelect}
-                                                className="hidden"
-                                                disabled={isUploadingLogo}
-                                            />
-                                        </label>
-                                        {localLogoPreview && (
-                                            <button
-                                                type="button"
-                                                onClick={handleRemoveLogo}
-                                                className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 text-xs font-semibold hover:bg-red-50"
-                                            >
-                                                Hapus Logo
-                                            </button>
-                                        )}
-                                        <span className="text-[11px] text-gray-500">PNG, JPG, WEBP, atau SVG (disarankan rasio 1:1).</span>
-                                    </div>
-                                    {logoFeedback && (
-                                        <p className="text-xs text-pink-700 bg-pink-50 border border-pink-200 px-2.5 py-1.5 rounded">{logoFeedback}</p>
+                                    {effectiveIsOwner && (
+                                        <>
+                                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                                                <label className="cursor-pointer inline-flex items-center bg-pink-600 text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold hover:bg-pink-700 transition-colors">
+                                                    <PhotoIcon className="h-4 w-4 mr-1.5" />
+                                                    {isUploadingLogo ? 'Mengunggah...' : 'Upload Logo Toko'}
+                                                    <input
+                                                        type="file"
+                                                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                                                        onChange={handleLogoFileSelect}
+                                                        className="hidden"
+                                                        disabled={isUploadingLogo}
+                                                    />
+                                                </label>
+                                                {localLogoPreview && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={handleRemoveLogo}
+                                                        className="px-3 py-1.5 rounded-lg border border-red-200 text-red-600 text-xs font-semibold hover:bg-red-50"
+                                                    >
+                                                        Hapus Logo
+                                                    </button>
+                                                )}
+                                                <span className="text-[11px] text-gray-500">PNG, JPG, WEBP, atau SVG (disarankan rasio 1:1).</span>
+                                            </div>
+                                            {logoFeedback && (
+                                                <p className="text-xs text-pink-700 bg-pink-50 border border-pink-200 px-2.5 py-1.5 rounded">{logoFeedback}</p>
+                                            )}
+                                        </>
                                     )}
                                 </div>
 
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-700">Nama Lengkap Toko (Tampil di Nota Dot Matrix, Invoice &amp; Laporan)</label>
-                                    <input
-                                        type="text"
-                                        name="name"
-                                        placeholder="Contoh: Percetakan Maju Jaya Digital Printing"
-                                        value={localStoreInfo.name}
-                                        onChange={handleStoreInfoChange}
-                                        className="mt-1 w-full p-2 border border-gray-300 rounded-md"
-                                    />
-                                </div>
-
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                    <div>
-                                        <div className="flex justify-between items-center">
-                                            <label className="block text-sm font-medium text-gray-700">Judul Pendek (Kiri Atas &amp; Struk)</label>
-                                            <span className="text-xs text-gray-400">{(localStoreInfo.shortTitle || '').length}/15</span>
+                                {effectiveIsOwner ? (
+                                    <>
+                                        <div>
+                                            <label className="block text-sm font-medium text-gray-700">Nama Lengkap Toko (Global — Tampil di Nota, Invoice &amp; Laporan)</label>
+                                            <input
+                                                type="text"
+                                                name="name"
+                                                placeholder="Contoh: Percetakan Maju Jaya Digital Printing"
+                                                value={localStoreInfo.name}
+                                                onChange={handleStoreInfoChange}
+                                                className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+                                            />
                                         </div>
-                                        <input
-                                            type="text"
-                                            name="shortTitle"
-                                            maxLength={15}
-                                            placeholder="Maks 15 huruf"
-                                            value={localStoreInfo.shortTitle || ''}
-                                            onChange={handleStoreInfoChange}
-                                            className="mt-1 w-full p-2 border border-gray-300 rounded-md"
-                                        />
+
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                            <div>
+                                                <div className="flex justify-between items-center">
+                                                    <label className="block text-sm font-medium text-gray-700">Judul Pendek (Kiri Atas &amp; Struk)</label>
+                                                    <span className="text-xs text-gray-400">{(localStoreInfo.shortTitle || '').length}/15</span>
+                                                </div>
+                                                <input
+                                                    type="text"
+                                                    name="shortTitle"
+                                                    maxLength={15}
+                                                    placeholder="Maks 15 huruf"
+                                                    value={localStoreInfo.shortTitle || ''}
+                                                    onChange={handleStoreInfoChange}
+                                                    className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+                                                />
+                                            </div>
+                                            <div>
+                                                <div className="flex justify-between items-center">
+                                                    <label className="block text-sm font-medium text-gray-700">Slogan Toko</label>
+                                                    <span className="text-xs text-gray-400">{(localStoreInfo.slogan || '').length}/30</span>
+                                                </div>
+                                                <input
+                                                    type="text"
+                                                    name="slogan"
+                                                    maxLength={30}
+                                                    placeholder="Maks 30 huruf"
+                                                    value={localStoreInfo.slogan || ''}
+                                                    onChange={handleStoreInfoChange}
+                                                    className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+                                                />
+                                            </div>
+                                        </div>
+                                    </>
+                                ) : (
+                                    <div className="p-3.5 rounded-lg bg-gray-50 border border-gray-200 text-sm space-y-1">
+                                        <p className="text-xs text-gray-500">Nama Lengkap Toko</p>
+                                        <p className="font-bold text-gray-800">{localStoreInfo.name || tenantInfo?.name || '-'}</p>
+                                    </div>
+                                )}
+
+                                {/* Alamat & Telp/WhatsApp Khusus Cabang Aktif */}
+                                <div className="p-4 rounded-xl bg-pink-50/50 border border-pink-200 space-y-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <p className="text-xs font-bold uppercase tracking-wider text-pink-800">
+                                            Kontak &amp; Alamat Cabang Aktif: {activeBranch?.name || 'Cabang Pusat'}
+                                        </p>
+                                        {activeBranch?.code && (
+                                            <span className="text-[11px] font-mono bg-white border border-pink-200 text-pink-700 px-2 py-0.5 rounded">
+                                                {activeBranch.code}
+                                            </span>
+                                        )}
+                                    </div>
+                                    <p className="text-[11px] text-gray-600">
+                                        Alamat dan nomor WhatsApp ini tercetak khusus di Nota, Struk, Invoice, pesan WA, dan halaman Lacak Pesanan untuk cabang ini.
+                                    </p>
+                                    <div>
+                                        <label className="block text-sm font-medium text-gray-700">Alamat Workshop / Cabang</label>
+                                        <textarea
+                                            name="branchAddress"
+                                            placeholder="Alamat lengkap cabang ini untuk tercetak di nota & pesan WhatsApp"
+                                            value={branchContact.address}
+                                            onChange={(e) => {
+                                                setStoreFeedback(null);
+                                                setBranchContact((prev) => ({ ...prev, address: e.target.value }));
+                                            }}
+                                            className="mt-1 w-full p-2 border border-gray-300 bg-white rounded-md"
+                                            rows={2}
+                                        ></textarea>
                                     </div>
                                     <div>
-                                        <div className="flex justify-between items-center">
-                                            <label className="block text-sm font-medium text-gray-700">Slogan Toko</label>
-                                            <span className="text-xs text-gray-400">{(localStoreInfo.slogan || '').length}/30</span>
-                                        </div>
-                                        <input
-                                            type="text"
-                                            name="slogan"
-                                            maxLength={30}
-                                            placeholder="Maks 30 huruf"
-                                            value={localStoreInfo.slogan || ''}
-                                            onChange={handleStoreInfoChange}
-                                            className="mt-1 w-full p-2 border border-gray-300 rounded-md"
-                                        />
-                                    </div>
-                                </div>
-
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-700">Alamat Workshop / Toko</label>
-                                    <textarea
-                                        name="address"
-                                        placeholder="Alamat lengkap toko untuk tercetak di nota & pesan WhatsApp"
-                                        value={localStoreInfo.address}
-                                        onChange={handleStoreInfoChange}
-                                        className="mt-1 w-full p-2 border border-gray-300 rounded-md"
-                                        rows={2}
-                                    ></textarea>
-                                </div>
-
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                    <div>
-                                        <label className="block text-sm font-medium text-gray-700">Telp / WhatsApp</label>
+                                        <label className="block text-sm font-medium text-gray-700">Telp / WhatsApp Cabang</label>
                                         <input
                                             type="tel"
-                                            name="phone"
+                                            name="branchPhone"
                                             placeholder="08xx-xxxx-xxxx"
-                                            value={localStoreInfo.phone}
-                                            onChange={handleStoreInfoChange}
-                                            className="mt-1 w-full p-2 border border-gray-300 rounded-md"
-                                        />
-                                    </div>
-                                    <div>
-                                        <label className="block text-sm font-medium text-gray-700">Email Toko</label>
-                                        <input
-                                            type="email"
-                                            name="email"
-                                            placeholder="halo@percetakananda.com"
-                                            value={localStoreInfo.email}
-                                            onChange={handleStoreInfoChange}
-                                            className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+                                            value={branchContact.phone}
+                                            onChange={(e) => {
+                                                setStoreFeedback(null);
+                                                setBranchContact((prev) => ({ ...prev, phone: e.target.value }));
+                                            }}
+                                            className="mt-1 w-full p-2 border border-gray-300 bg-white rounded-md"
                                         />
                                     </div>
                                 </div>
 
-                                <div>
-                                    <label className="block text-sm font-medium text-gray-700">Jam Operasional (Untuk Info WA Siap Ambil)</label>
-                                    <input
-                                        type="text"
-                                        name="openHours"
-                                        placeholder="Contoh: Senin - Sabtu, 08.00 - 20.00 WIB"
-                                        value={localStoreInfo.openHours || ''}
-                                        onChange={handleStoreInfoChange}
-                                        className="mt-1 w-full p-2 border border-gray-300 rounded-md"
-                                    />
-                                </div>
+                                {effectiveIsOwner && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                        <div>
+                                            <label className="block text-sm font-medium text-gray-700">Email Toko</label>
+                                            <input
+                                                type="email"
+                                                name="email"
+                                                placeholder="halo@percetakananda.com"
+                                                value={localStoreInfo.email}
+                                                onChange={handleStoreInfoChange}
+                                                className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-sm font-medium text-gray-700">Jam Operasional (Info WA Siap Ambil)</label>
+                                            <input
+                                                type="text"
+                                                name="openHours"
+                                                placeholder="Contoh: Senin - Sabtu, 08.00 - 20.00 WIB"
+                                                value={localStoreInfo.openHours || ''}
+                                                onChange={handleStoreInfoChange}
+                                                className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+                                            />
+                                        </div>
+                                    </div>
+                                )}
 
                                 {storeFeedback && (
                                     <div
@@ -1707,12 +1868,17 @@ const Settings: React.FC<SettingsProps> = ({
                                         disabled={isSavingStore}
                                         className="bg-pink-600 text-white px-5 py-2 rounded-lg text-sm font-semibold hover:bg-pink-700 transition-colors disabled:opacity-50"
                                     >
-                                        {isSavingStore ? 'Menyimpan...' : 'Simpan Identitas Toko'}
+                                        {isSavingStore
+                                            ? 'Menyimpan...'
+                                            : effectiveIsOwner
+                                            ? 'Simpan Identitas & Kontak Cabang'
+                                            : 'Simpan Kontak Cabang'}
                                     </button>
                                 </div>
                             </div>
 
-                            {/* Right Column: Highlight Warna & Colour Viewer */}
+                            {/* Right Column: Highlight Warna & Colour Viewer (Owner only) */}
+                            {effectiveIsOwner ? (
                             <div className="space-y-4">
                                 <div className="flex items-center justify-between border-b pb-2">
                                     <div className="flex items-center gap-2">
@@ -1911,6 +2077,25 @@ const Settings: React.FC<SettingsProps> = ({
                                     </button>
                                 </div>
                             </div>
+                            ) : (
+                            <div className="space-y-4">
+                                <div className="flex items-center gap-2 border-b pb-2">
+                                    <ShieldCheckIcon className="h-5 w-5 text-pink-600" />
+                                    <h3 className="text-lg font-bold text-gray-800">Informasi Cabang &amp; Akses</h3>
+                                </div>
+                                <div className="p-4 rounded-xl bg-gray-50 border border-gray-200 space-y-2.5 text-xs text-gray-700">
+                                    <p className="font-semibold text-gray-900">
+                                        Cabang Anda: {activeBranch?.name || 'Cabang Anda'}{activeBranch?.code ? ` (${activeBranch.code})` : ''}
+                                    </p>
+                                    <p>
+                                        Seluruh data order, produk, pelanggan, stok, keuangan, dan laporan di cabang ini terpisah penuh dari cabang lain.
+                                    </p>
+                                    <p>
+                                        Pengaturan global seperti Logo, Nama Toko, Warna Tema, Manajemen Cabang, Paket Langganan, dan Hak Akses Menu dikelola terpusat oleh Owner.
+                                    </p>
+                                </div>
+                            </div>
+                            )}
                         </div>
                     )}
 
@@ -1974,8 +2159,13 @@ const Settings: React.FC<SettingsProps> = ({
                                                 </tr>
                                             </thead>
                                             <tbody className="divide-y divide-gray-200">
-                                                {users.map(user => {
+                                                {(effectiveIsOwner || !activeBranch?.id
+                                                    ? users
+                                                    : users.filter((u) => u.branchId === activeBranch.id || u.id === currentUser?.id)
+                                                ).map(user => {
                                                     const isSelf = user.id === currentUser?.id;
+                                                    const isOwnerAccount = Boolean(tenantInfo?.ownerUserId && user.id === tenantInfo.ownerUserId);
+                                                    const canModifyRow = effectiveIsOwner || !isOwnerAccount;
                                                     const userBranch = branches.find(b => b.id === user.branchId);
                                                     return (
                                                         <tr key={user.id}>
@@ -1984,6 +2174,11 @@ const Settings: React.FC<SettingsProps> = ({
                                                                 {isSelf && (
                                                                     <span className="ml-2 text-xs text-pink-700 font-semibold">
                                                                         · Anda
+                                                                    </span>
+                                                                )}
+                                                                {isOwnerAccount && (
+                                                                    <span className="ml-2 text-[11px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                                                                        Owner
                                                                     </span>
                                                                 )}
                                                             </td>
@@ -1998,24 +2193,25 @@ const Settings: React.FC<SettingsProps> = ({
                                                             <td className="py-3.5 px-4 whitespace-nowrap text-sm space-x-2">
                                                                 <button
                                                                     onClick={() => setModalState({ isOpen: true, user })}
-                                                                    className="p-1.5 text-gray-500 hover:text-blue-600"
-                                                                    title="Edit Profil & Role"
+                                                                    disabled={!canModifyRow}
+                                                                    className="p-1.5 text-gray-500 hover:text-blue-600 disabled:opacity-30 disabled:cursor-not-allowed"
+                                                                    title={canModifyRow ? 'Edit Profil & Role' : 'Akun Owner tidak dapat diubah'}
                                                                 >
                                                                     <PencilIcon className="h-4 w-4" />
                                                                 </button>
                                                                 <button
                                                                     onClick={() => setResetPasswordUser(user)}
-                                                                    disabled={isSelf}
+                                                                    disabled={isSelf || !canModifyRow}
                                                                     className="p-1.5 text-gray-500 hover:text-amber-600 disabled:opacity-30 disabled:cursor-not-allowed"
-                                                                    title={isSelf ? 'Gunakan panel Keamanan Akun Admin/Owner di bawah untuk mengajukan ganti password sendiri' : 'Reset Password'}
+                                                                    title={isSelf ? 'Gunakan panel Keamanan Akun Admin/Owner di bawah untuk mengajukan ganti password sendiri' : !canModifyRow ? 'Akun Owner tidak dapat direset' : 'Reset Password'}
                                                                 >
                                                                     <KeyIcon className="h-4 w-4" />
                                                                 </button>
                                                                 <button
                                                                     onClick={() => handleDeleteMemberClick(user)}
-                                                                    disabled={isSelf}
+                                                                    disabled={isSelf || !canModifyRow}
                                                                     className="p-1.5 text-gray-500 hover:text-red-600 disabled:opacity-30 disabled:cursor-not-allowed"
-                                                                    title={isSelf ? 'Tidak dapat menghapus akun sendiri' : 'Hapus Anggota'}
+                                                                    title={isSelf ? 'Tidak dapat menghapus akun sendiri' : !canModifyRow ? 'Akun Owner tidak dapat dihapus' : 'Hapus Anggota'}
                                                                 >
                                                                     <TrashIcon className="h-4 w-4" />
                                                                 </button>
@@ -2026,13 +2222,17 @@ const Settings: React.FC<SettingsProps> = ({
                                             </tbody>
                                         </table>
                                     </div>
-                                    <OwnerPasswordChangeCard
-                                        getAccessToken={getAccessToken}
-                                        currentUser={currentUser}
-                                        isDemoMode={isDemoMode}
-                                        supportContact={platformBranding?.supportContact}
-                                    />
-                                    <MenuAccessManager permissions={menuPermissions} onSave={onUpdateMenuPermissions} />
+                                    {effectiveIsOwner && (
+                                        <>
+                                            <OwnerPasswordChangeCard
+                                                getAccessToken={getAccessToken}
+                                                currentUser={currentUser}
+                                                isDemoMode={isDemoMode}
+                                                supportContact={platformBranding?.supportContact}
+                                            />
+                                            <MenuAccessManager permissions={menuPermissions} onSave={onUpdateMenuPermissions} />
+                                        </>
+                                    )}
                                 </>
                             ) : (
                                 currentUser && (
@@ -2071,7 +2271,7 @@ const Settings: React.FC<SettingsProps> = ({
                         </div>
                     )}
 
-                    {activeTab === 'branches' && currentUserLevel === 'Admin' && isTabAllowed('settings/branches', accessCtx) && (
+                    {activeTab === 'branches' && effectiveIsOwner && currentUserLevel === 'Admin' && isTabAllowed('settings/branches', accessCtx) && (
                         <BranchesManager
                             branches={branches}
                             tenantInfo={tenantInfo}
@@ -2081,7 +2281,7 @@ const Settings: React.FC<SettingsProps> = ({
                         />
                     )}
 
-                    {activeTab === 'subscription' && currentUserLevel === 'Admin' && isTabAllowed('settings/subscription', accessCtx) && (
+                    {activeTab === 'subscription' && effectiveIsOwner && currentUserLevel === 'Admin' && isTabAllowed('settings/subscription', accessCtx) && (
                         <TenantBillingPanel
                             tenantInfo={tenantInfo}
                             platformBranding={platformBranding}
@@ -2096,7 +2296,7 @@ const Settings: React.FC<SettingsProps> = ({
                         />
                     )}
 
-                    {activeTab === 'notifications' && isTabAllowed('settings/notifications', accessCtx) && (
+                    {activeTab === 'notifications' && effectiveIsOwner && isTabAllowed('settings/notifications', accessCtx) && (
                         <NotificationSettingsManager
                             settings={notificationSettings}
                             onSave={onUpdateNotificationSettings}
@@ -2107,6 +2307,7 @@ const Settings: React.FC<SettingsProps> = ({
                         <BackupImportPanel
                             tenantInfo={tenantInfo}
                             storeName={localStoreInfo.name}
+                            activeBranch={activeBranch}
                             getAccessToken={getAccessToken}
                             onImportCompleted={async () => {
                                 if (onImportCompleted) await onImportCompleted();

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { type TenantInfo } from '../types';
+import { type BranchItem, type TenantInfo } from '../types';
 import {
   ArrowUpTrayIcon,
   ArrowDownTrayIcon,
@@ -24,6 +24,7 @@ import {
 interface BackupImportPanelProps {
   tenantInfo: TenantInfo | null;
   storeName: string;
+  activeBranch?: BranchItem | null;
   getAccessToken: () => Promise<string | null>;
   onImportCompleted: () => Promise<void> | void;
   isDemoMode?: boolean;
@@ -76,6 +77,7 @@ function downloadLogText(filename: string, issues: RowIssue[], headerLines: stri
 const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
   tenantInfo,
   storeName,
+  activeBranch = null,
   getAccessToken,
   onImportCompleted,
   isDemoMode = false,
@@ -122,7 +124,16 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
   const isBusy = isExporting || isImporting || isParsing || isResettingStore;
 
   const activeStoreTitle = (storeName || statusData?.tenantName || tenantInfo?.name || 'Toko Anda').trim();
-  const isResetConfirmMatch = resetConfirmInput.trim() === activeStoreTitle && activeStoreTitle.length > 0;
+  const targetBranchId = activeBranch?.id || statusData?.targetBranchId || statusData?.defaultBranchId || null;
+  const activeBranchTitle = (
+    activeBranch?.name ||
+    statusData?.targetBranchName ||
+    statusData?.defaultBranchName ||
+    'Cabang Pusat'
+  ).trim();
+  const resetConfirmTarget = activeBranch ? activeBranchTitle : activeStoreTitle;
+  const isResetConfirmMatch =
+    resetConfirmInput.trim() === resetConfirmTarget && resetConfirmTarget.length > 0;
 
   const loadTenantStatus = async () => {
     if (isDemoMode) return;
@@ -134,12 +145,13 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
         setStatusError('Sesi login tidak ditemukan. Silakan muat ulang halaman.');
         return;
       }
-      const res = await fetch('/api/tenant/import-backup/status', {
+      const query = activeBranch?.id ? `?branchId=${encodeURIComponent(activeBranch.id)}` : '';
+      const res = await fetch(`/api/tenant/import-backup/status${query}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setStatusError(json?.error || 'Gagal memeriksa ringkasan data toko saat ini.');
+        setStatusError(json?.error || 'Gagal memeriksa ringkasan data cabang saat ini.');
         return;
       }
       setStatusData(json as TenantImportStatusResponse);
@@ -152,8 +164,14 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
 
   useEffect(() => {
     if (isDemoMode) return;
+    setParsed(null);
+    setExecution(null);
+    setConfirmReady(false);
+    setShowResetForm(false);
+    setResetConfirmInput('');
+    setResetFeedback(null);
     void loadTenantStatus();
-  }, [isDemoMode]);
+  }, [isDemoMode, activeBranch?.id]);
 
   useEffect(() => {
     if (!isImporting || !execution?.startedAtMs) return;
@@ -170,6 +188,8 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
     try {
       await exportTenantBackupToExcel({
         storeName: activeStoreTitle,
+        branchId: targetBranchId,
+        branchName: activeBranchTitle,
         getAccessToken,
         signal: controller.signal,
         onProgress: (prog) => setExportProgress(prog),
@@ -209,13 +229,14 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
           confirmReset: true,
           mode: 'standalone_reset',
           confirmStoreName: resetConfirmInput.trim(),
+          ...(targetBranchId ? { branchId: targetBranchId } : {}),
         }),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
         setResetFeedback({
           type: 'error',
-          text: json?.error || 'Gagal mereset data toko. Silakan coba kembali.',
+          text: json?.error || 'Gagal mereset data cabang. Silakan coba kembali.',
         });
         return;
       }
@@ -229,7 +250,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
 
       setResetFeedback({
         type: 'success',
-        text: `Seluruh data operasional ${activeStoreTitle} berhasil dihapus permanen hingga bersih. Profil toko, cabang, akun tim, dan paket langganan Anda tetap aman.`,
+        text: `Seluruh data operasional cabang "${activeBranchTitle}" berhasil dihapus permanen hingga bersih. Cabang lain, profil toko, akun tim, dan paket langganan Anda tetap aman.`,
       });
 
       setRefreshingApp(true);
@@ -288,6 +309,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
         parsed,
         cleanReplace,
         existingStoreInfo: statusData?.existingStoreInfo || null,
+        branchId: targetBranchId,
         getAccessToken,
         signal: controller.signal,
         onProgress: (prog) => {
@@ -376,20 +398,20 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
             <p className="text-slate-400">Nama Toko Aktif</p>
             <p className="font-bold text-sm text-white mt-0.5 truncate">{activeStoreTitle}</p>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Seluruh proses cadangan &amp; pemulihan berlaku khusus untuk toko ini
+              Identitas brand &amp; logo global tetap terlindungi
+            </p>
+          </div>
+          <div className="bg-pink-500/20 border border-pink-400/30 rounded-lg p-3">
+            <p className="text-pink-200">Target Cabang Aktif</p>
+            <p className="font-bold text-sm text-white mt-0.5 truncate">
+              {activeBranchTitle}
+            </p>
+            <p className="text-[11px] text-pink-100/80 mt-0.5">
+              Backup, restore &amp; reset hanya memproses cabang ini — cabang lain tetap aman
             </p>
           </div>
           <div className="bg-white/5 rounded-lg p-3">
-            <p className="text-slate-400">Cabang Utama</p>
-            <p className="font-bold text-sm text-white mt-0.5">
-              {statusData?.defaultBranchName || 'Cabang Pusat'}
-            </p>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Riwayat transaksi yang dipulihkan otomatis terhubung ke cabang utama
-            </p>
-          </div>
-          <div className="bg-white/5 rounded-lg p-3">
-            <p className="text-slate-400">Data Operasional Saat Ini</p>
+            <p className="text-slate-400">Data Operasional Cabang Ini</p>
             <p className="font-bold text-sm text-white mt-0.5">
               {statusLoading
                 ? 'Memeriksa...'
@@ -398,7 +420,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
             <p className="text-[11px] text-slate-400 mt-0.5">
               {statusData && statusData.totalExistingKeyRows > 0
                 ? `Order: ${(statusData.existingCounts.orders || 0).toLocaleString('id-ID')} · Pelanggan: ${(statusData.existingCounts.customers || 0).toLocaleString('id-ID')} · Produk: ${(statusData.existingCounts.products || 0).toLocaleString('id-ID')}`
-                : 'Belum ada data operasional pada toko ini'}
+                : 'Belum ada data operasional pada cabang ini'}
             </p>
           </div>
         </div>
@@ -877,13 +899,13 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
               />
               <span className="text-xs text-gray-800">
                 <strong className="text-red-700">
-                  Ganti seluruh data operasional toko saat ini dengan isi file cadangan
+                  Ganti seluruh data operasional cabang &ldquo;{activeBranchTitle}&rdquo; dengan isi file cadangan
                 </strong>
                 <br />
                 <span className="text-gray-600">
-                  Menghapus data produk, pelanggan, transaksi, piutang, stok, SDM, dan laporan keuangan yang ada di
-                  toko ini terlebih dahulu agar tidak terjadi data ganda. Akun login tim, cabang, warna tema, dan
-                  paket langganan Anda tidak dihapus.
+                  Hanya menghapus data produk, pelanggan, transaksi, piutang, stok, SDM, dan laporan keuangan milik
+                  cabang <strong>{activeBranchTitle}</strong> agar tidak terjadi data ganda. Cabang lain, akun login
+                  tim, nama/logo toko, warna tema, dan paket langganan tidak dihapus.
                 </span>
               </span>
             </label>
@@ -898,8 +920,8 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
               />
               <span className="text-xs text-gray-800">
                 Saya telah memeriksa ringkasan di atas dan siap memulihkan{' '}
-                <strong>{parsed.totalValidRows.toLocaleString('id-ID')} data</strong> ke toko{' '}
-                <strong>{activeStoreTitle}</strong>.
+                <strong>{parsed.totalValidRows.toLocaleString('id-ID')} data</strong> ke cabang{' '}
+                <strong>{activeBranchTitle}</strong> ({activeStoreTitle}).
               </span>
             </label>
           </div>
@@ -1048,18 +1070,18 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
         </div>
       )}
 
-      {/* Bagian 4: Zona Berbahaya — Reset Seluruh Data Toko (In-Frame) */}
+      {/* Bagian 4: Zona Berbahaya — Reset Seluruh Data Cabang Aktif (In-Frame) */}
       <div className="bg-white border border-red-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1 max-w-2xl">
             <h4 className="font-bold text-red-700 text-base flex items-center gap-2">
               <TrashIcon className="h-5 w-5 text-red-600" />
-              Reset Seluruh Data Toko
+              Reset Seluruh Data Cabang ({activeBranchTitle})
             </h4>
             <p className="text-xs text-gray-600 leading-relaxed">
-              Kosongkan seluruh data operasional toko Anda (produk, pelanggan, transaksi, piutang, stok,
-              pembelian, SDM, dan keuangan) agar benar-benar bersih seperti awal. Profil toko, cabang,
-              akun tim toko, warna tema, dan paket langganan tidak akan dihapus.
+              Kosongkan seluruh data operasional khusus cabang <strong>{activeBranchTitle}</strong> (produk, pelanggan,
+              transaksi, piutang, stok, pembelian, SDM, dan keuangan) agar bersih seperti awal. Cabang lain, profil
+              toko, akun tim, warna tema, dan paket langganan tidak akan dihapus.
             </p>
           </div>
           {!showResetForm && (
@@ -1074,7 +1096,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-red-300 bg-red-50 text-red-700 text-sm font-bold hover:bg-red-600 hover:text-white transition-colors disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
             >
               <TrashIcon className="h-4 w-4" />
-              Reset Data Toko
+              Reset Data Cabang
             </button>
           )}
         </div>
@@ -1107,20 +1129,20 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
                 <ExclamationTriangleIcon className="h-5 w-5" />
               </div>
               <div className="space-y-1.5 text-sm text-red-950">
-                <p className="font-bold text-red-800">Konfirmasi Penghapusan Permanen</p>
+                <p className="font-bold text-red-800">Konfirmasi Penghapusan Permanen Cabang</p>
                 <p className="text-xs sm:text-sm leading-relaxed text-red-900">
-                  Tindakan ini tidak dapat dibatalkan. Ini akan menghapus seluruh data{' '}
-                  <strong className="font-bold underline">{activeStoreTitle}</strong> secara permanen dan
-                  menghapus semua riwayat transaksi, produk, pelanggan, stok, SDM, serta laporan keuangan
-                  (kecuali profil toko dan tim toko Anda). Pastikan Anda telah melakukan{' '}
-                  <strong>Backup Data</strong> sebelum mengambil tindakan ini.
+                  Tindakan ini tidak dapat dibatalkan. Ini akan menghapus seluruh data operasional cabang{' '}
+                  <strong className="font-bold underline">{activeBranchTitle}</strong> secara permanen (riwayat
+                  transaksi, produk, pelanggan, stok, SDM, serta laporan keuangan cabang ini saja). Data cabang lain,
+                  identitas toko, dan akun tim tetap aman. Pastikan Anda telah melakukan{' '}
+                  <strong>Backup Data</strong> sebelum melanjutkan.
                 </p>
               </div>
             </div>
 
             <div className="bg-white rounded-lg border border-red-200 p-4 space-y-3">
               <label htmlFor="reset-store-confirm-input" className="block text-xs sm:text-sm text-gray-800">
-                Ketik <strong className="font-bold text-red-700 select-all">&ldquo;{activeStoreTitle}&rdquo;</strong>{' '}
+                Ketik <strong className="font-bold text-red-700 select-all">&ldquo;{resetConfirmTarget}&rdquo;</strong>{' '}
                 untuk konfirmasi.
               </label>
               <input
@@ -1128,7 +1150,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
                 type="text"
                 value={resetConfirmInput}
                 onChange={(e) => setResetConfirmInput(e.target.value)}
-                placeholder="Masukkan karakter di atas"
+                placeholder="Masukkan nama cabang di atas"
                 disabled={isResettingStore}
                 autoComplete="off"
                 spellCheck={false}
@@ -1136,7 +1158,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
               />
               {resetConfirmInput.length > 0 && !isResetConfirmMatch && (
                 <p className="text-[11px] text-red-600">
-                  Karakter belum cocok dengan <strong>{activeStoreTitle}</strong> (perhatikan huruf besar/kecil).
+                  Karakter belum cocok dengan <strong>{resetConfirmTarget}</strong> (perhatikan huruf besar/kecil).
                 </p>
               )}
 
@@ -1148,8 +1170,8 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
                 >
                   <TrashIcon className="h-4 w-4" />
                   {isResettingStore
-                    ? 'Menghapus Seluruh Data Toko...'
-                    : 'Saya mengerti, hapus seluruh data toko ini'}
+                    ? 'Menghapus Data Cabang...'
+                    : `Saya mengerti, hapus seluruh data ${activeBranchTitle}`}
                 </button>
                 <button
                   type="button"

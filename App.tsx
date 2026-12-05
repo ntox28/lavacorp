@@ -20,6 +20,7 @@ import Login from './components/Login';
 import TenantSelector from './components/TenantSelector';
 import RegisterPage from './components/RegisterPage';
 import PrintLayout from './components/PrintLayout';
+import AllBranchesReport from './components/AllBranchesReport';
 import {
   clearSelectedTenant,
   getStoredSelectedTenant,
@@ -51,10 +52,86 @@ import { isMenuAllowed, isTabAllowed } from './src/utils/planAccess';
 import { applyThemeToDocument, DEFAULT_THEME_SETTINGS } from './components/themeUtils';
 
 let demoModeClientFlag = false;
+let activeBranchIdGlobal: string | null = null;
+
+const BRANCH_SCOPED_TABLES = new Set<string>([
+  'orders',
+  'receivables',
+  'products',
+  'categories',
+  'finishings',
+  'customers',
+  'suppliers',
+  'employees',
+  'salaries',
+  'attendance',
+  'payroll_records',
+  'inventory',
+  'expenses',
+  'legacy_data',
+  'legacy_expense',
+  'legacy_receivables',
+  'assets',
+  'debts',
+  'purchases',
+  'supplier_bills',
+  'product_cost_metadata',
+  'inventory_metadata',
+  'expense_metadata',
+  'owner_transactions',
+  'cash_drawer_logs',
+  'cash_transfers',
+  'private_expenses',
+]);
+
+const GLOBAL_APP_SETTINGS_KEYS = new Set<string>([
+  'storeInfo',
+  'themeSettings',
+  'menuPermissions',
+  'notificationSettings',
+]);
+
+const attachActiveBranchToPayload = (values: any, branchId: string): any => {
+  if (Array.isArray(values)) {
+    return values.map((item) =>
+      item && typeof item === 'object' && item.branch_id === undefined
+        ? { ...item, branch_id: branchId }
+        : item
+    );
+  }
+  if (values && typeof values === 'object' && values.branch_id === undefined) {
+    return { ...values, branch_id: branchId };
+  }
+  return values;
+};
+
 const supabase: typeof prodSupabase = new Proxy({} as typeof prodSupabase, {
   get(_target, prop) {
     const activeClient: any = demoModeClientFlag ? demoSupabase : prodSupabase;
     if (!activeClient) return undefined;
+    if (prop === 'from') {
+      return (tableName: string) => {
+        const builder = activeClient.from(tableName);
+        if (demoModeClientFlag || !activeBranchIdGlobal || !BRANCH_SCOPED_TABLES.has(tableName)) {
+          return builder;
+        }
+        const branchIdSnapshot = activeBranchIdGlobal;
+        return new Proxy(builder, {
+          get(bTarget, bProp) {
+            const bVal = bTarget[bProp];
+            if (bProp === 'insert' && typeof bVal === 'function') {
+              return (values: any, options?: any) =>
+                bVal.call(bTarget, attachActiveBranchToPayload(values, branchIdSnapshot), options);
+            }
+            if (bProp === 'upsert' && typeof bVal === 'function') {
+              return (values: any, options?: any) =>
+                bVal.call(bTarget, attachActiveBranchToPayload(values, branchIdSnapshot), options);
+            }
+            return typeof bVal === 'function' ? bVal.bind(bTarget) : bVal;
+          },
+        });
+      };
+    }
     const value = activeClient[prop];
     return typeof value === 'function' ? value.bind(activeClient) : value;
   },
@@ -82,7 +159,7 @@ const createDefaultCashDrawerState = (openingCash = 0): CashDrawerState => ({
     settledCashTransferInOnStartDate: 0,
     settledCashTransferOutOnStartDate: 0,
 });
-import { MENU_ITEMS, ALL_PERMISSIONS_LIST } from './constants';
+import { MENU_ITEMS, ALL_BRANCHES_REPORT_MENU_ITEM, ALL_PERMISSIONS_LIST } from './constants';
 import { ShoppingCartIcon, ExclamationTriangleIcon, CreditCardIcon, KeyIcon, EyeIcon, EyeSlashIcon } from './components/Icons';
 
 const normalizePathname = (rawPath: string): string => {
@@ -217,35 +294,52 @@ const DEFAULT_OWNER_FINANCE_CONFIG: OwnerFinanceConfig = {
     lossCarryForwardMode: 'carry_forward',
 };
 
-// Helper function to fetch all data from a table with pagination
-const fetchAllWithPagination = async (tableName: string) => {
+// Helper function to fetch all data from a table with pagination & branch isolation
+const fetchAllWithPagination = async (
+    tableName: string,
+    options?: { branchId?: string | null; mode?: 'branch' | 'app_settings' | 'none' }
+) => {
     const BATCH_SIZE = 1000;
-    let allData: any[] = [];
-    let from = 0;
-    
-    while (true) {
-        const { data, error } = await supabase
-            .from(tableName)
-            .select('*')
-            .range(from, from + BATCH_SIZE - 1);
-            
-        if (error) {
-            console.error(`Error fetching paginated data for ${tableName}:`, error);
-            return { data: null, error };
-        }
+    const branchId = !demoModeClientFlag ? (options?.branchId || null) : null;
+    const mode = options?.mode || (BRANCH_SCOPED_TABLES.has(tableName) || tableName === 'profiles' ? 'branch' : 'none');
 
-        if (data) {
-            allData = allData.concat(data);
+    const runPaginated = async (applyBranchFilter: boolean) => {
+        let allData: any[] = [];
+        let from = 0;
+        while (true) {
+            let query: any = supabase.from(tableName).select('*');
+            if (applyBranchFilter && branchId) {
+                if (mode === 'app_settings') {
+                    query = query.or(`branch_id.eq.${branchId},branch_id.is.null`);
+                } else if (mode === 'branch') {
+                    query = query.eq('branch_id', branchId);
+                }
+            }
+            const { data, error } = await query.range(from, from + BATCH_SIZE - 1);
+            if (error) {
+                return { data: null, error };
+            }
+            if (data) {
+                allData = allData.concat(data);
+            }
+            if (!data || data.length < BATCH_SIZE) {
+                break;
+            }
+            from += BATCH_SIZE;
         }
-        
-        if (!data || data.length < BATCH_SIZE) {
-            break; // Last page
+        return { data: allData, error: null };
+    };
+
+    const primary = await runPaginated(Boolean(branchId && mode !== 'none'));
+    if (primary.error) {
+        const msg = (primary.error.message || '').toLowerCase();
+        // Fallback sementara bila migrasi SQL 08 belum dijalankan di database
+        if (branchId && msg.includes('branch_id')) {
+            return await runPaginated(false);
         }
-        
-        from += BATCH_SIZE;
+        console.error(`Error fetching paginated data for ${tableName}:`, primary.error);
     }
-    
-    return { data: allData, error: null };
+    return primary;
 };
 
 
@@ -288,6 +382,10 @@ const App: React.FC = () => {
   const [themeSettings, setThemeSettings] = useState<ThemeSettings>(DEFAULT_THEME_SETTINGS);
   const [tenantInfo, setTenantInfo] = useState<TenantInfo | null>(null);
   const [branches, setBranches] = useState<BranchItem[]>([]);
+  const [activeBranchId, setActiveBranchId] = useState<string | null>(null);
+  const [isOwnerFlag, setIsOwnerFlag] = useState<boolean>(false);
+  const [isSwitchingBranch, setIsSwitchingBranch] = useState<boolean>(false);
+  const activeBranchIdRef = React.useRef<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
   const [showSuspendedExport, setShowSuspendedExport] = useState(false);
   const [platformBranding, setPlatformBranding] = useState<PlatformBranding>(DEFAULT_PLATFORM_BRANDING);
@@ -348,6 +446,11 @@ const App: React.FC = () => {
     return active;
   });
   demoModeClientFlag = isDemoMode;
+
+  useEffect(() => {
+    activeBranchIdRef.current = activeBranchId;
+    activeBranchIdGlobal = isDemoMode ? null : activeBranchId;
+  }, [activeBranchId, isDemoMode]);
 
   const [demoRemainingMs, setDemoRemainingMs] = useState<number>(() =>
     isDemoMode ? getDemoRemainingMs() : 0
@@ -512,33 +615,59 @@ const App: React.FC = () => {
 
   const upsertAppSettingRow = useCallback(async (key: string, value: any) => {
     const tenantId = tenantIdRef.current;
-    const payload: Record<string, any> = tenantId
-      ? { tenant_id: tenantId, key, value }
-      : { key, value };
-    const conflictTarget = tenantId ? 'tenant_id,key' : 'key';
-    const upsertRes = await supabase.from('app_settings').upsert(payload, { onConflict: conflictTarget });
-    if (!upsertRes.error) return upsertRes;
+    const isGlobalKey = GLOBAL_APP_SETTINGS_KEYS.has(key);
+    const branchId = isDemoMode || isGlobalKey ? null : activeBranchIdRef.current;
 
-    // Fallback untuk DB yang migrasi dari primary key lama ("key") sebelum PK ("tenant_id","key") diterapkan
-    const msg = (upsertRes.error.message || '').toLowerCase();
-    if (msg.includes('on conflict') || msg.includes('constraint') || upsertRes.error.code === '42P10') {
-      let query = supabase.from('app_settings').select('key').eq('key', key);
-      if (tenantId) {
-        query = query.eq('tenant_id', tenantId);
-      }
-      const { data: existingRow } = await query.maybeSingle();
-      if (existingRow) {
-        let updateQuery = supabase.from('app_settings').update({ value }).eq('key', key);
-        if (tenantId) {
-          updateQuery = updateQuery.eq('tenant_id', tenantId);
-        }
-        return await updateQuery;
-      }
-      return await supabase.from('app_settings').insert(payload);
+    if (isDemoMode) {
+      const payload: Record<string, any> = tenantId
+        ? { tenant_id: tenantId, key, value }
+        : { key, value };
+      return await supabase.from('app_settings').upsert(payload, { onConflict: tenantId ? 'tenant_id,key' : 'key' });
     }
 
-    return upsertRes;
-  }, []);
+    // Gunakan select -> update/insert agar 100% kompatibel dengan partial unique index (global vs per-cabang)
+    let findQuery: any = supabase.from('app_settings').select('id, key').eq('key', key);
+    if (tenantId) findQuery = findQuery.eq('tenant_id', tenantId);
+    if (isGlobalKey) {
+      findQuery = findQuery.is('branch_id', null);
+    } else if (branchId) {
+      findQuery = findQuery.eq('branch_id', branchId);
+    }
+
+    let { data: existingRow, error: findErr } = await findQuery.maybeSingle();
+
+    // Fallback bila kolom branch_id belum ada di DB (sebelum migrasi SQL 08 dijalankan)
+    if (findErr && (findErr.message || '').toLowerCase().includes('branch_id')) {
+      const legacyPayload: Record<string, any> = tenantId
+        ? { tenant_id: tenantId, key, value }
+        : { key, value };
+      return await supabase.from('app_settings').upsert(legacyPayload, { onConflict: tenantId ? 'tenant_id,key' : 'key' });
+    }
+
+    if (existingRow) {
+      let updateQuery: any = supabase.from('app_settings').update({ value });
+      if (existingRow.id !== undefined && existingRow.id !== null) {
+        updateQuery = updateQuery.eq('id', existingRow.id);
+      } else {
+        updateQuery = updateQuery.eq('key', key);
+        if (tenantId) updateQuery = updateQuery.eq('tenant_id', tenantId);
+        updateQuery = isGlobalKey
+          ? updateQuery.is('branch_id', null)
+          : branchId
+          ? updateQuery.eq('branch_id', branchId)
+          : updateQuery;
+      }
+      return await updateQuery;
+    }
+
+    const insertPayload: Record<string, any> = {
+      key,
+      value,
+      ...(tenantId ? { tenant_id: tenantId } : {}),
+      branch_id: isGlobalKey ? null : branchId,
+    };
+    return await supabase.from('app_settings').insert(insertPayload);
+  }, [isDemoMode]);
   const [productCostGroups, setProductCostGroups] = useState<ProductCostGroup[]>([]);
   const productCostGroupsRef = React.useRef<ProductCostGroup[]>([]);
   useEffect(() => {
@@ -614,6 +743,11 @@ const App: React.FC = () => {
     setOwnerMonthlyClosings([]);
     setFinishingSpaceRules(DEFAULT_FINISHING_SPACE_RULES);
     setNotifications([]);
+    setBranches([]);
+    setActiveBranchId(null);
+    activeBranchIdRef.current = null;
+    activeBranchIdGlobal = null;
+    setIsOwnerFlag(false);
   }, []);
 
   const getAccessToken = useCallback(async (): Promise<string | null> => {
@@ -622,24 +756,26 @@ const App: React.FC = () => {
     return data?.session?.access_token || null;
   }, [isDemoMode]);
 
-  const fetchBranches = useCallback(async (tokenOverride?: string | null) => {
+  const fetchBranches = useCallback(async (tokenOverride?: string | null): Promise<{ branches: BranchItem[]; isOwner: boolean }> => {
     if (isDemoMode) {
       setBranches([]);
-      return;
+      return { branches: [], isOwner: true };
     }
     try {
       const token = tokenOverride || (await getAccessToken());
-      if (!token) return;
+      if (!token) return { branches: [], isOwner: false };
       const res = await fetch('/api/branches', {
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (!res.ok) return;
+      if (!res.ok) return { branches: [], isOwner: false };
       const body = await res.json().catch(() => ({}));
-      if (Array.isArray(body?.branches)) {
-        setBranches(body.branches);
-      }
+      const list: BranchItem[] = Array.isArray(body?.branches) ? body.branches : [];
+      const ownerFlag = Boolean(body?.isOwner);
+      setBranches(list);
+      setIsOwnerFlag(ownerFlag);
+      return { branches: list, isOwner: ownerFlag };
     } catch {
-      // Abaikan gangguan jaringan sementara saat memuat daftar cabang
+      return { branches: [], isOwner: false };
     }
   }, [getAccessToken, isDemoMode]);
 
@@ -649,13 +785,14 @@ const App: React.FC = () => {
     if (!activeTenantId || !prodSupabase) return;
     const { data: tenantRow } = await prodSupabase
       .from('tenants')
-      .select('id, name, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
+      .select('id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
       .eq('id', activeTenantId)
       .single();
     if (tenantRow) {
       setTenantInfo({
         id: tenantRow.id,
         name: tenantRow.name,
+        ownerUserId: tenantRow.owner_user_id || null,
         plan: tenantRow.plan,
         status: tenantRow.status,
         trialEndsAt: tenantRow.trial_ends_at,
@@ -672,39 +809,55 @@ const App: React.FC = () => {
     }
   }, [isDemoMode]);
 
-  const fetchAllData = useCallback(async () => {
-    console.log("Fetching all data from Supabase...");
+  const fetchAllData = useCallback(async (branchIdOverride?: string | null) => {
+    const effectiveBranchId = isDemoMode ? null : (branchIdOverride ?? activeBranchIdRef.current ?? null);
+    console.log("Fetching all data from Supabase for branch:", effectiveBranchId || 'default');
+
+    const fetchSequenceForBranch = async () => {
+      if (effectiveBranchId) {
+        const res = await supabase
+          .from('app_sequences')
+          .select('current_value, prefix')
+          .eq('name', 'order_nota')
+          .eq('branch_id', effectiveBranchId)
+          .maybeSingle();
+        if (!res.error) return res;
+        if (!(res.error.message || '').toLowerCase().includes('branch_id')) return res;
+      }
+      return await supabase.from('app_sequences').select('current_value, prefix').eq('name', 'order_nota').maybeSingle();
+    };
+
     const tableFetchPromises = {
-        orders: fetchAllWithPagination('orders'),
-        receivables: fetchAllWithPagination('receivables'),
-        products: fetchAllWithPagination('products'),
-        categories: fetchAllWithPagination('categories'),
-        finishings: fetchAllWithPagination('finishings'),
-        customers: fetchAllWithPagination('customers'),
-        suppliers: fetchAllWithPagination('suppliers'),
-        employees: fetchAllWithPagination('employees'),
-        salaries: fetchAllWithPagination('salaries'),
-        attendance: fetchAllWithPagination('attendance'),
-        payroll_records: fetchAllWithPagination('payroll_records'),
-        inventory: fetchAllWithPagination('inventory'),
-        expenses: fetchAllWithPagination('expenses'),
-        profiles: fetchAllWithPagination('profiles'),
-        legacy_data: fetchAllWithPagination('legacy_data'),
-        legacy_expense: fetchAllWithPagination('legacy_expense'),
-        legacy_receivables: fetchAllWithPagination('legacy_receivables'),
-        assets: fetchAllWithPagination('assets'),
-        debts: fetchAllWithPagination('debts'),
-        purchases: fetchAllWithPagination('purchases'),
-        supplier_bills: fetchAllWithPagination('supplier_bills'),
-        product_cost_metadata: fetchAllWithPagination('product_cost_metadata'),
-        inventory_metadata: fetchAllWithPagination('inventory_metadata'),
-        expense_metadata: fetchAllWithPagination('expense_metadata'),
-        owner_transactions: fetchAllWithPagination('owner_transactions'),
-        cash_drawer_logs: fetchAllWithPagination('cash_drawer_logs'),
-        cash_transfers: fetchAllWithPagination('cash_transfers'),
-        private_expenses: fetchAllWithPagination('private_expenses'),
-        app_settings: fetchAllWithPagination('app_settings'),
-        app_sequences: supabase.from('app_sequences').select('current_value, prefix').eq('name', 'order_nota').maybeSingle(),
+        orders: fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch' }),
+        receivables: fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch' }),
+        products: fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch' }),
+        categories: fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch' }),
+        finishings: fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch' }),
+        customers: fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch' }),
+        suppliers: fetchAllWithPagination('suppliers', { branchId: effectiveBranchId, mode: 'branch' }),
+        employees: fetchAllWithPagination('employees', { branchId: effectiveBranchId, mode: 'branch' }),
+        salaries: fetchAllWithPagination('salaries', { branchId: effectiveBranchId, mode: 'branch' }),
+        attendance: fetchAllWithPagination('attendance', { branchId: effectiveBranchId, mode: 'branch' }),
+        payroll_records: fetchAllWithPagination('payroll_records', { branchId: effectiveBranchId, mode: 'branch' }),
+        inventory: fetchAllWithPagination('inventory', { branchId: effectiveBranchId, mode: 'branch' }),
+        expenses: fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch' }),
+        profiles: fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch' }),
+        legacy_data: fetchAllWithPagination('legacy_data', { branchId: effectiveBranchId, mode: 'branch' }),
+        legacy_expense: fetchAllWithPagination('legacy_expense', { branchId: effectiveBranchId, mode: 'branch' }),
+        legacy_receivables: fetchAllWithPagination('legacy_receivables', { branchId: effectiveBranchId, mode: 'branch' }),
+        assets: fetchAllWithPagination('assets', { branchId: effectiveBranchId, mode: 'branch' }),
+        debts: fetchAllWithPagination('debts', { branchId: effectiveBranchId, mode: 'branch' }),
+        purchases: fetchAllWithPagination('purchases', { branchId: effectiveBranchId, mode: 'branch' }),
+        supplier_bills: fetchAllWithPagination('supplier_bills', { branchId: effectiveBranchId, mode: 'branch' }),
+        product_cost_metadata: fetchAllWithPagination('product_cost_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
+        inventory_metadata: fetchAllWithPagination('inventory_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
+        expense_metadata: fetchAllWithPagination('expense_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
+        owner_transactions: fetchAllWithPagination('owner_transactions', { branchId: effectiveBranchId, mode: 'branch' }),
+        cash_drawer_logs: fetchAllWithPagination('cash_drawer_logs', { branchId: effectiveBranchId, mode: 'branch' }),
+        cash_transfers: fetchAllWithPagination('cash_transfers', { branchId: effectiveBranchId, mode: 'branch' }),
+        private_expenses: fetchAllWithPagination('private_expenses', { branchId: effectiveBranchId, mode: 'branch' }),
+        app_settings: fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings' }),
+        app_sequences: fetchSequenceForBranch(),
     };
 
     const results = await Promise.all(Object.values(tableFetchPromises));
@@ -732,9 +885,12 @@ const App: React.FC = () => {
     if (dataMap.app_sequences) {
         setNoteCounter(dataMap.app_sequences.current_value);
         setNotePrefix(dataMap.app_sequences.prefix || 'INV-');
+    } else {
+        setNoteCounter(1);
+        setNotePrefix('INV-');
     }
     
-    const profilesFromDB = dataMap.profiles as { id: number, uuid: string | null, tenant_id?: string | null, branch_id?: string | null, name: string, level: UserLevel, position?: string | null, email?: string | null }[];
+    const profilesFromDB = (Array.isArray(dataMap.profiles) ? dataMap.profiles : []) as { id: number, uuid: string | null, tenant_id?: string | null, branch_id?: string | null, name: string, level: UserLevel, position?: string | null, email?: string | null }[];
     const mappedProfiles: Profile[] = profilesFromDB.map(p => ({
         id: p.uuid || `temp-id-${p.id}`,
         name: p.name,
@@ -752,32 +908,44 @@ const App: React.FC = () => {
     setAssets(dataMap.assets);
     setDebts(dataMap.debts);
     
-    // Process settings
-    const settings = dataMap.app_settings;
-    const menuPermsSetting = settings.find((s:any) => s.key === 'menuPermissions');
-    const notifSetting = settings.find((s:any) => s.key === 'notificationSettings');
-    const storeInfoSetting = settings.find((s:any) => s.key === 'storeInfo');
-    const themeSetting = settings.find((s:any) => s.key === 'themeSettings');
-    const initialCashSetting = settings.find((s:any) => s.key === 'initialCash');
-    const paymentMethodsSetting = settings.find((s:any) => s.key === 'paymentMethods');
-    const finishingSpaceRulesSetting = settings.find((s:any) => s.key === 'finishingSpaceRules');
-    const expenseMetadataSetting = settings.find((s:any) => s.key === 'expenseMetadata');
-    const inventoryMetadataSetting = settings.find((s:any) => s.key === 'inventoryMetadata');
-    const inventoryCheckStatusSetting = settings.find((s:any) => s.key === 'inventoryCheckStatus');
-    const productCostMetadataSetting = settings.find((s:any) => s.key === 'productCostMetadata');
-    const productCostGroupsSetting = settings.find((s:any) => s.key === 'productCostGroups');
-    const purchasesSetting = settings.find((s:any) => s.key === 'purchases');
-    const supplierBillsSetting = settings.find((s:any) => s.key === 'supplierBills');
-    const bankInstallmentsSetting = settings.find((s:any) => s.key === 'bankInstallments');
-    const privateExpensesSetting = settings.find((s:any) => s.key === 'privateExpenses');
+    // Process settings (prioritaskan baris cabang aktif untuk key operasional, dan baris global untuk branding/tema/akses)
+    const settings = Array.isArray(dataMap.app_settings) ? dataMap.app_settings : [];
+    const pickSetting = (key: string) => {
+        const matches = settings.filter((s: any) => s.key === key);
+        if (matches.length === 0) return undefined;
+        if (GLOBAL_APP_SETTINGS_KEYS.has(key)) {
+            return matches.find((s: any) => !s.branch_id) || matches[0];
+        }
+        if (effectiveBranchId) {
+            return matches.find((s: any) => s.branch_id === effectiveBranchId) || undefined;
+        }
+        return matches[0];
+    };
 
-    const cashDrawerStateSetting = settings.find((s:any) => s.key === 'cashDrawerState');
-    const cashDrawerLogsSetting = settings.find((s:any) => s.key === 'cashDrawerLogs');
-    const cashTransfersSetting = settings.find((s:any) => s.key === 'cashTransfers');
-    const accountBalancesMetaSetting = settings.find((s:any) => s.key === 'accountBalancesMeta');
-    const ownerFinanceConfigSetting = settings.find((s:any) => s.key === 'ownerFinanceConfig');
-    const ownerTransactionsSetting = settings.find((s:any) => s.key === 'ownerTransactions');
-    const ownerMonthlyClosingsSetting = settings.find((s:any) => s.key === 'ownerMonthlyClosings');
+    const menuPermsSetting = pickSetting('menuPermissions');
+    const notifSetting = pickSetting('notificationSettings');
+    const storeInfoSetting = pickSetting('storeInfo');
+    const themeSetting = pickSetting('themeSettings');
+    const initialCashSetting = pickSetting('initialCash');
+    const paymentMethodsSetting = pickSetting('paymentMethods');
+    const finishingSpaceRulesSetting = pickSetting('finishingSpaceRules');
+    const expenseMetadataSetting = pickSetting('expenseMetadata');
+    const inventoryMetadataSetting = pickSetting('inventoryMetadata');
+    const inventoryCheckStatusSetting = pickSetting('inventoryCheckStatus');
+    const productCostMetadataSetting = pickSetting('productCostMetadata');
+    const productCostGroupsSetting = pickSetting('productCostGroups');
+    const purchasesSetting = pickSetting('purchases');
+    const supplierBillsSetting = pickSetting('supplierBills');
+    const bankInstallmentsSetting = pickSetting('bankInstallments');
+    const privateExpensesSetting = pickSetting('privateExpenses');
+
+    const cashDrawerStateSetting = pickSetting('cashDrawerState');
+    const cashDrawerLogsSetting = pickSetting('cashDrawerLogs');
+    const cashTransfersSetting = pickSetting('cashTransfers');
+    const accountBalancesMetaSetting = pickSetting('accountBalancesMeta');
+    const ownerFinanceConfigSetting = pickSetting('ownerFinanceConfig');
+    const ownerTransactionsSetting = pickSetting('ownerTransactions');
+    const ownerMonthlyClosingsSetting = pickSetting('ownerMonthlyClosings');
 
     if (menuPermsSetting && menuPermsSetting.value) {
         setMenuPermissions(normalizeMenuPermissions(menuPermsSetting.value as MenuPermissions));
@@ -793,6 +961,8 @@ const App: React.FC = () => {
     }
     if (paymentMethodsSetting && Array.isArray(paymentMethodsSetting.value)) {
         setPaymentMethods(paymentMethodsSetting.value);
+    } else {
+        setPaymentMethods(DEFAULT_PAYMENT_METHODS);
     }
     if (Array.isArray(dataMap.expense_metadata)) {
         const expMetaMap: Record<number, ExpenseMetadata> = {};
@@ -812,6 +982,8 @@ const App: React.FC = () => {
         setExpenseMetadata(expMetaMap);
     } else if (expenseMetadataSetting && expenseMetadataSetting.value && typeof expenseMetadataSetting.value === 'object') {
         setExpenseMetadata(expenseMetadataSetting.value);
+    } else {
+        setExpenseMetadata({});
     }
     if (Array.isArray(dataMap.inventory_metadata)) {
         const invMetaMap: Record<number, InventoryItemMeta> = {};
@@ -829,9 +1001,13 @@ const App: React.FC = () => {
         setInventoryMetadata(invMetaMap);
     } else if (inventoryMetadataSetting && inventoryMetadataSetting.value && typeof inventoryMetadataSetting.value === 'object') {
         setInventoryMetadata(inventoryMetadataSetting.value);
+    } else {
+        setInventoryMetadata({});
     }
     if (inventoryCheckStatusSetting && inventoryCheckStatusSetting.value && typeof inventoryCheckStatusSetting.value === 'object') {
         setInventoryCheckStatus(inventoryCheckStatusSetting.value);
+    } else {
+        setInventoryCheckStatus({});
     }
     if (Array.isArray(dataMap.product_cost_metadata)) {
         const costMap: Record<number, ProductCostMeta> = {};
@@ -848,10 +1024,16 @@ const App: React.FC = () => {
         productCostMetadataRef.current = costMap;
         setProductCostMetadata(costMap);
     } else if (productCostMetadataSetting && productCostMetadataSetting.value && typeof productCostMetadataSetting.value === 'object') {
+        productCostMetadataRef.current = productCostMetadataSetting.value;
         setProductCostMetadata(productCostMetadataSetting.value);
+    } else {
+        productCostMetadataRef.current = {};
+        setProductCostMetadata({});
     }
     if (productCostGroupsSetting && Array.isArray(productCostGroupsSetting.value)) {
         setProductCostGroups(productCostGroupsSetting.value);
+    } else {
+        setProductCostGroups([]);
     }
     if (Array.isArray(dataMap.purchases)) {
         const normalizedPurchases: PurchaseRecord[] = [...dataMap.purchases]
@@ -860,6 +1042,8 @@ const App: React.FC = () => {
         setPurchases(normalizedPurchases);
     } else if (purchasesSetting && Array.isArray(purchasesSetting.value)) {
         setPurchases(purchasesSetting.value);
+    } else {
+        setPurchases([]);
     }
     if (Array.isArray(dataMap.supplier_bills)) {
         const normalizedBills: SupplierBill[] = [...dataMap.supplier_bills]
@@ -868,9 +1052,13 @@ const App: React.FC = () => {
         setSupplierBills(normalizedBills);
     } else if (supplierBillsSetting && Array.isArray(supplierBillsSetting.value)) {
         setSupplierBills(supplierBillsSetting.value);
+    } else {
+        setSupplierBills([]);
     }
     if (bankInstallmentsSetting && Array.isArray(bankInstallmentsSetting.value)) {
         setBankInstallments(bankInstallmentsSetting.value);
+    } else {
+        setBankInstallments([]);
     }
     if (Array.isArray(dataMap.private_expenses)) {
         const sortedPrivate = ([...dataMap.private_expenses] as PrivateExpenseItem[]).sort(
@@ -879,11 +1067,13 @@ const App: React.FC = () => {
         setPrivateExpenses(sortedPrivate);
     } else if (privateExpensesSetting && Array.isArray(privateExpensesSetting.value)) {
         setPrivateExpenses(privateExpensesSetting.value);
+    } else {
+        setPrivateExpenses([]);
     }
     if (finishingSpaceRulesSetting && Array.isArray(finishingSpaceRulesSetting.value)) {
         setFinishingSpaceRules(finishingSpaceRulesSetting.value);
         try {
-            const storageKey = getFinishingRulesStorageKey(tenantIdRef.current);
+            const storageKey = getFinishingRulesStorageKey(effectiveBranchId || tenantIdRef.current);
             if (storageKey) {
                 localStorage.setItem(storageKey, JSON.stringify(finishingSpaceRulesSetting.value));
             }
@@ -891,18 +1081,7 @@ const App: React.FC = () => {
             // Ignore storage error
         }
     } else {
-        try {
-            const storageKey = getFinishingRulesStorageKey(tenantIdRef.current);
-            const saved = storageKey ? localStorage.getItem(storageKey) : null;
-            if (saved) {
-                const parsed = JSON.parse(saved);
-                if (Array.isArray(parsed)) {
-                    setFinishingSpaceRules(parsed);
-                }
-            }
-        } catch {
-            // Ignore storage error
-        }
+        setFinishingSpaceRules(DEFAULT_FINISHING_SPACE_RULES);
     }
     const parsedInitialCash = (initialCashSetting && typeof initialCashSetting.value === 'number') ? initialCashSetting.value : 0;
     setInitialCash(parsedInitialCash);
@@ -918,6 +1097,8 @@ const App: React.FC = () => {
         setCashDrawerLogs(sortedLogs);
     } else if (cashDrawerLogsSetting && Array.isArray(cashDrawerLogsSetting.value)) {
         setCashDrawerLogs(cashDrawerLogsSetting.value);
+    } else {
+        setCashDrawerLogs([]);
     }
     if (Array.isArray(dataMap.cash_transfers)) {
         const sortedTransfers = ([...dataMap.cash_transfers] as CashTransferRecord[]).sort(
@@ -926,12 +1107,18 @@ const App: React.FC = () => {
         setCashTransfers(sortedTransfers);
     } else if (cashTransfersSetting && Array.isArray(cashTransfersSetting.value)) {
         setCashTransfers(cashTransfersSetting.value);
+    } else {
+        setCashTransfers([]);
     }
     if (accountBalancesMetaSetting && accountBalancesMetaSetting.value && typeof accountBalancesMetaSetting.value === 'object') {
         setAccountBalancesMeta(accountBalancesMetaSetting.value);
+    } else {
+        setAccountBalancesMeta({});
     }
     if (ownerFinanceConfigSetting && ownerFinanceConfigSetting.value && typeof ownerFinanceConfigSetting.value === 'object') {
         setOwnerFinanceConfig({ ...DEFAULT_OWNER_FINANCE_CONFIG, ...ownerFinanceConfigSetting.value });
+    } else {
+        setOwnerFinanceConfig(DEFAULT_OWNER_FINANCE_CONFIG);
     }
     if (Array.isArray(dataMap.owner_transactions)) {
         const sortedOwnerTxs = ([...dataMap.owner_transactions] as OwnerTransaction[]).sort(
@@ -940,12 +1127,41 @@ const App: React.FC = () => {
         setOwnerTransactions(sortedOwnerTxs);
     } else if (ownerTransactionsSetting && Array.isArray(ownerTransactionsSetting.value)) {
         setOwnerTransactions(ownerTransactionsSetting.value);
+    } else {
+        setOwnerTransactions([]);
     }
     if (ownerMonthlyClosingsSetting && Array.isArray(ownerMonthlyClosingsSetting.value)) {
         setOwnerMonthlyClosings(ownerMonthlyClosingsSetting.value);
+    } else {
+        setOwnerMonthlyClosings([]);
     }
     console.log("All data fetched and processed.");
-  }, []);
+  }, [isDemoMode]);
+
+  const handleSwitchBranch = useCallback(async (nextBranchId: string) => {
+    if (isDemoMode || !nextBranchId || nextBranchId === activeBranchIdRef.current) return;
+    if (!isOwnerFlag) return;
+    const targetExists = branches.some((b) => b.id === nextBranchId);
+    if (!targetExists) return;
+
+    setIsSwitchingBranch(true);
+    try {
+      activeBranchIdRef.current = nextBranchId;
+      activeBranchIdGlobal = nextBranchId;
+      setActiveBranchId(nextBranchId);
+      try {
+        if (tenantIdRef.current) {
+          sessionStorage.setItem(`active_branch_${tenantIdRef.current}`, nextBranchId);
+        }
+      } catch {
+        // Ignore storage error
+      }
+      await fetchAllData(nextBranchId);
+      setActiveMenu((prev) => (prev === 'allBranchesReport' ? 'dashboard' : prev));
+    } finally {
+      setIsSwitchingBranch(false);
+    }
+  }, [branches, fetchAllData, isDemoMode, isOwnerFlag]);
 
   const handleEnterDemoMode = useCallback(() => {
     let demoRec = getDemoSession();
@@ -1217,16 +1433,24 @@ const App: React.FC = () => {
             };
             setProfile(mappedProfile);
 
+            let resolvedOwnerFlag = false;
             if (userProfile.tenant_id) {
               const { data: tenantRow } = await prodSupabase
                 .from('tenants')
-                .select('id, name, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
+                .select('id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
                 .eq('id', userProfile.tenant_id)
                 .single();
               if (tenantRow) {
+                resolvedOwnerFlag = Boolean(
+                  tenantRow.owner_user_id
+                    ? tenantRow.owner_user_id === session.user.id
+                    : userProfile.level === 'Admin'
+                );
+                setIsOwnerFlag(resolvedOwnerFlag);
                 setTenantInfo({
                   id: tenantRow.id,
                   name: tenantRow.name,
+                  ownerUserId: tenantRow.owner_user_id || null,
                   plan: tenantRow.plan,
                   status: tenantRow.status,
                   trialEndsAt: tenantRow.trial_ends_at,
@@ -1243,10 +1467,34 @@ const App: React.FC = () => {
               }
             }
 
-            await Promise.all([
-              fetchAllData(),
-              fetchBranches(session.access_token),
-            ]);
+            const branchFetchResult = await fetchBranches(session.access_token);
+            const isOwnerEffective = branchFetchResult.isOwner || resolvedOwnerFlag;
+            let initialBranchId: string | null = userProfile.branch_id || null;
+
+            if (isOwnerEffective && branchFetchResult.branches.length > 0) {
+              let savedBranchId: string | null = null;
+              try {
+                if (userProfile.tenant_id) {
+                  savedBranchId = sessionStorage.getItem(`active_branch_${userProfile.tenant_id}`);
+                }
+              } catch {
+                savedBranchId = null;
+              }
+              const matchedSaved = savedBranchId
+                ? branchFetchResult.branches.find((b) => b.id === savedBranchId)
+                : null;
+              const defaultBranch =
+                branchFetchResult.branches.find((b) => b.isDefault) || branchFetchResult.branches[0];
+              initialBranchId = matchedSaved?.id || initialBranchId || defaultBranch?.id || null;
+            } else if (!initialBranchId && branchFetchResult.branches.length > 0) {
+              initialBranchId = branchFetchResult.branches[0].id;
+            }
+
+            activeBranchIdRef.current = initialBranchId;
+            activeBranchIdGlobal = initialBranchId;
+            setActiveBranchId(initialBranchId);
+
+            await fetchAllData(initialBranchId);
 
             if (typeof window !== 'undefined' && normalizePathname(window.location.pathname) === '/login') {
               window.history.replaceState({}, '', '/');
@@ -1362,6 +1610,18 @@ const App: React.FC = () => {
         const recordTenantId = newRecord?.tenant_id || oldRecord?.tenant_id;
         if (activeTenantId && recordTenantId && recordTenantId !== activeTenantId) {
             return;
+        }
+        // Isolasi Realtime Per-Cabang: abaikan perubahan dari cabang lain
+        const currentBranch = activeBranchIdRef.current;
+        if (!isDemoMode && currentBranch && table !== 'tenants') {
+            const recordBranchId = newRecord?.branch_id ?? oldRecord?.branch_id;
+            if (table === 'app_settings') {
+                if (recordBranchId && recordBranchId !== currentBranch) {
+                    return;
+                }
+            } else if (recordBranchId && recordBranchId !== currentBranch) {
+                return;
+            }
         }
         console.log('Real-time change received!', payload);
         
@@ -2311,7 +2571,16 @@ const App: React.FC = () => {
   }> => {
     if (offsetFallback === 0) {
       try {
-        const { data, error } = await supabase.rpc('next_order_nota_number');
+        const branchParam = !isDemoMode && activeBranchIdRef.current
+          ? { p_branch_id: activeBranchIdRef.current }
+          : undefined;
+        let rpcResult = branchParam
+          ? await supabase.rpc('next_order_nota_number', branchParam)
+          : await supabase.rpc('next_order_nota_number');
+        if (rpcResult.error && branchParam && (rpcResult.error.message || '').toLowerCase().includes('next_order_nota_number')) {
+          rpcResult = await supabase.rpc('next_order_nota_number');
+        }
+        const { data, error } = rpcResult;
         if (!error && data && typeof data === 'object' && typeof (data as any).nota_id === 'string') {
           const rpcRes = data as { nota_id: string; used_value?: number; next_value?: number; prefix?: string };
           const nextPrefix = rpcRes.prefix || notePrefix || 'INV-';
@@ -2346,31 +2615,44 @@ const App: React.FC = () => {
       usedCounter: fallbackVal,
       prefixUsed,
     };
-  }, [noteCounter, notePrefix]);
+  }, [isDemoMode, noteCounter, notePrefix]);
 
   const syncAppSequenceFallback = useCallback(async (prefix: string, nextValue: number) => {
     const tenantId = tenantIdRef.current;
+    const branchId = isDemoMode ? null : activeBranchIdRef.current;
     const payload: Record<string, any> = tenantId
-      ? { tenant_id: tenantId, name: 'order_nota', prefix, current_value: nextValue }
+      ? {
+          tenant_id: tenantId,
+          ...(branchId ? { branch_id: branchId } : {}),
+          name: 'order_nota',
+          prefix,
+          current_value: nextValue,
+        }
       : { name: 'order_nota', prefix, current_value: nextValue };
-    const conflictTarget = tenantId ? 'tenant_id,name' : 'name';
+    const conflictTarget = tenantId
+      ? (branchId ? 'tenant_id,branch_id,name' : 'tenant_id,name')
+      : 'name';
     const upsertRes = await supabase.from('app_sequences').upsert(payload, { onConflict: conflictTarget });
     if (!upsertRes.error) return upsertRes;
 
     const msg = (upsertRes.error.message || '').toLowerCase();
-    if (msg.includes('on conflict') || msg.includes('constraint') || upsertRes.error.code === '42P10') {
-      let query = supabase.from('app_sequences').select('name').eq('name', 'order_nota');
+    if (msg.includes('on conflict') || msg.includes('constraint') || msg.includes('branch_id') || upsertRes.error.code === '42P10') {
+      let query: any = supabase.from('app_sequences').select('name').eq('name', 'order_nota');
       if (tenantId) query = query.eq('tenant_id', tenantId);
+      if (branchId && !msg.includes('branch_id')) query = query.eq('branch_id', branchId);
       const { data: existing } = await query.maybeSingle();
       if (existing) {
-        let upd = supabase.from('app_sequences').update({ prefix, current_value: nextValue }).eq('name', 'order_nota');
+        let upd: any = supabase.from('app_sequences').update({ prefix, current_value: nextValue }).eq('name', 'order_nota');
         if (tenantId) upd = upd.eq('tenant_id', tenantId);
+        if (branchId && !msg.includes('branch_id')) upd = upd.eq('branch_id', branchId);
         return await upd;
       }
-      return await supabase.from('app_sequences').insert(payload);
+      const cleanPayload = { ...payload };
+      if (msg.includes('branch_id')) delete cleanPayload.branch_id;
+      return await supabase.from('app_sequences').insert(cleanPayload);
     }
     return upsertRes;
-  }, []);
+  }, [isDemoMode]);
 
   const handleSaveOrder = useCallback(async (newOrder: SavedOrder): Promise<{ ok: boolean; savedId?: string; error?: string }> => {
       if (tenantInfo?.status === 'suspended') {
@@ -5105,6 +5387,22 @@ const App: React.FC = () => {
     await prodSupabase.auth.signOut();
   };
 
+  const isTenantOwner = React.useMemo(() => {
+    if (isDemoMode) return true;
+    if (!profile) return false;
+    if (tenantInfo?.ownerUserId) return tenantInfo.ownerUserId === profile.id;
+    return isOwnerFlag || profile.level === 'Admin';
+  }, [isDemoMode, profile, tenantInfo?.ownerUserId, isOwnerFlag]);
+
+  const activeBranch = React.useMemo<BranchItem | null>(() => {
+    if (branches.length === 0) return null;
+    if (activeBranchId) {
+      const found = branches.find((b) => b.id === activeBranchId);
+      if (found) return found;
+    }
+    return branches.find((b) => b.isDefault) || branches[0] || null;
+  }, [branches, activeBranchId]);
+
   const displayStoreInfo: StoreInfo = React.useMemo(() => {
     const resolved = resolveStoreBranding(
       {
@@ -5113,14 +5411,56 @@ const App: React.FC = () => {
       },
       tenantInfo?.name
     );
+    // Nama Toko & Logo tetap dari Toko Pusat (global), sedangkan Alamat & No. WA/Telepon mengikuti cabang aktif
+    const branchAddress = activeBranch
+      ? (activeBranch.isDefault
+          ? (activeBranch.address?.trim() || storeInfo.address)
+          : (activeBranch.address?.trim() || ''))
+      : storeInfo.address;
+    const branchPhone = activeBranch
+      ? (activeBranch.isDefault
+          ? (activeBranch.phone?.trim() || storeInfo.phone)
+          : (activeBranch.phone?.trim() || ''))
+      : storeInfo.phone;
     return {
       ...storeInfo,
       name: resolved.displayName,
       shortTitle: resolved.displayShortTitle,
       slogan: resolved.slogan,
       logoUrl: resolved.logoUrl,
+      address: branchAddress,
+      phone: branchPhone,
     };
-  }, [storeInfo, resolvedLogoUrl, tenantInfo?.name]);
+  }, [storeInfo, resolvedLogoUrl, tenantInfo?.name, activeBranch]);
+
+  const handleUpdateBranchContact = useCallback(async (branchId: string, contact: { address: string; phone: string }): Promise<{ ok: boolean; error?: string }> => {
+    if (isDemoMode) {
+      return { ok: true };
+    }
+    try {
+      const token = await getAccessToken();
+      if (!token) return { ok: false, error: 'Sesi login tidak ditemukan. Silakan masuk ulang.' };
+      const res = await fetch(`/api/branches/${branchId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          address: contact.address,
+          phone: contact.phone,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: body?.error || 'Gagal menyimpan alamat & WhatsApp cabang.' };
+      }
+      await fetchBranches(token);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Gagal terhubung ke server untuk menyimpan informasi cabang.' };
+    }
+  }, [fetchBranches, getAccessToken, isDemoMode]);
 
   const handlePlatformBrandingUpdated = useCallback((nextBranding: PlatformBranding) => {
     const merged: PlatformBranding = { ...DEFAULT_PLATFORM_BRANDING, ...nextBranding };
@@ -5132,6 +5472,12 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (!profile) return;
+    if (activeMenu === 'allBranchesReport') {
+      if (!isTenantOwner || isDemoMode) {
+        setActiveMenu('dashboard');
+      }
+      return;
+    }
     const accessCtx = { isDemoMode, plan: tenantInfo?.plan };
     const userPerms = menuPermissions[profile.level] || [];
     const allowed = isMenuAllowed(activeMenu, accessCtx) && (isDemoMode || userPerms.includes(activeMenu));
@@ -5141,9 +5487,23 @@ const App: React.FC = () => {
       );
       setActiveMenu(firstAccessible ? firstAccessible.key : 'dashboard');
     }
-  }, [activeMenu, isDemoMode, tenantInfo?.plan, profile, menuPermissions]);
+  }, [activeMenu, isDemoMode, isTenantOwner, tenantInfo?.plan, profile, menuPermissions]);
 
   const renderContent = () => {
+    if (activeMenu === 'allBranchesReport') {
+      if (!isTenantOwner || isDemoMode) {
+        return <div>Mengalihkan...</div>;
+      }
+      return (
+        <AllBranchesReport
+          getAccessToken={getAccessToken}
+          activeBranchId={activeBranch?.id || activeBranchId}
+          onSwitchBranch={handleSwitchBranch}
+          isDemoMode={isDemoMode}
+        />
+      );
+    }
+
     const userPermissions = profile ? menuPermissions[profile.level] : [];
     const accessCtx = { isDemoMode, plan: tenantInfo?.plan };
     const canAccessCurrentMenu =
@@ -5170,7 +5530,7 @@ const App: React.FC = () => {
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} />;
       case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
-      case 'settings': return <Settings users={users} branches={branches} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={fetchAllData} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
+      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => fetchAllData(activeBranchIdRef.current)} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
       default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
     }
   };
@@ -5521,10 +5881,14 @@ const App: React.FC = () => {
     );
   }
 
-  const activeMenuItem = [...MENU_ITEMS, { key: 'settings', label: 'Pengaturan' }].find(item => item.key === activeMenu) || { label: 'Dashboard' };
+  const activeMenuItem = [
+    ...MENU_ITEMS,
+    ALL_BRANCHES_REPORT_MENU_ITEM,
+    { key: 'settings', label: 'Pengaturan' },
+  ].find(item => item.key === activeMenu) || { label: 'Dashboard' };
 
   const subscriptionWarning = (() => {
-    if (isDemoMode || profile?.level !== 'Admin' || !tenantInfo || isExpiryBannerDismissed) return null;
+    if (isDemoMode || !isTenantOwner || !tenantInfo || isExpiryBannerDismissed) return null;
     const statusKey = (tenantInfo.status || '').toLowerCase();
     const targetEnd = statusKey === 'trial'
       ? (tenantInfo.trialEndsAt || tenantInfo.currentPeriodEnd)
@@ -5569,6 +5933,9 @@ const App: React.FC = () => {
         resolvedLogoUrl={resolvedLogoUrl}
         isDemoMode={isDemoMode}
         plan={tenantInfo?.plan}
+        isTenantOwner={isTenantOwner}
+        activeBranch={activeBranch}
+        branchesCount={branches.length}
       />
       <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
         {isDemoMode && (
@@ -5621,6 +5988,12 @@ const App: React.FC = () => {
           onDismissNotification={handleDismissNotification}
           storeInfo={displayStoreInfo}
           resolvedLogoUrl={resolvedLogoUrl}
+          branches={branches}
+          activeBranch={activeBranch}
+          isTenantOwner={isTenantOwner}
+          isSwitchingBranch={isSwitchingBranch}
+          onSwitchBranch={handleSwitchBranch}
+          isDemoMode={isDemoMode}
         />
         {subscriptionWarning && (
           <div className={`px-3 sm:px-4 py-2 text-xs font-medium flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 ${subscriptionWarning.tone}`}>
@@ -5655,7 +6028,17 @@ const App: React.FC = () => {
           </div>
         )}
         <main className="flex-1 min-w-0 overflow-x-hidden overflow-y-auto bg-gray-100 p-3 sm:p-6 lg:p-8 pb-24 md:pb-8">
-          {tenantInfo?.status === 'suspended' && activeMenu !== 'settings' ? (
+          {isSwitchingBranch ? (
+            <div className="max-w-md mx-auto mt-16 bg-white rounded-xl shadow-sm border border-gray-200 p-8 text-center space-y-3">
+              <div className="w-9 h-9 rounded-full border-2 border-gray-200 border-t-pink-600 animate-spin mx-auto" />
+              <p className="text-sm font-semibold text-gray-800">
+                Memuat data {activeBranch?.name || 'cabang'}...
+              </p>
+              <p className="text-xs text-gray-500">
+                Seluruh data order, produk, keuangan, dan laporan sedang disinkronkan khusus untuk cabang ini.
+              </p>
+            </div>
+          ) : tenantInfo?.status === 'suspended' && activeMenu !== 'settings' ? (
             showSuspendedExport ? (
               <SuspendedDataExportPanel
                 storeInfo={displayStoreInfo}
@@ -5731,6 +6114,10 @@ const App: React.FC = () => {
         resolvedLogoUrl={resolvedLogoUrl}
         isDemoMode={isDemoMode}
         plan={tenantInfo?.plan}
+        isTenantOwner={isTenantOwner}
+        branches={branches}
+        activeBranch={activeBranch}
+        onSwitchBranch={handleSwitchBranch}
       />
     </div>
   );

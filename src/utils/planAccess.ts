@@ -73,6 +73,9 @@ export const isMenuAllowed = (
   }
 
   const key = String(menuKey);
+  if (key === 'allBranchesReport') {
+    return true;
+  }
   const plan = normalizePlanCode(ctx.plan);
 
   switch (plan) {

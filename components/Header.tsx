@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { BellIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
-import { type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type NotificationItem, type StoreInfo } from '../types';
+import { BellIcon, BuildingStorefrontIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
+import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type NotificationItem, type StoreInfo } from '../types';
 import CommandPalette from './CommandPalette';
 import { resolveStoreBranding } from './storeBrandingUtils';
 
@@ -95,6 +95,12 @@ interface HeaderProps {
   onDismissNotification: (id: string) => void;
   storeInfo?: StoreInfo | null;
   resolvedLogoUrl?: string;
+  branches?: BranchItem[];
+  activeBranch?: BranchItem | null;
+  isTenantOwner?: boolean;
+  isSwitchingBranch?: boolean;
+  onSwitchBranch?: (branchId: string) => void;
+  isDemoMode?: boolean;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -108,7 +114,9 @@ const getInitials = (text: string, fallback = 'TC'): string => {
 const Header: React.FC<HeaderProps> = ({ 
     title, onToggleSidebar, currentUser, onLogout, onNavigateToSettings, 
     onNavigateToPage, allOrders, customers, products, expenses, employees, menuPermissions,
-    notifications, onDismissNotification, storeInfo, resolvedLogoUrl
+    notifications, onDismissNotification, storeInfo, resolvedLogoUrl,
+    branches = [], activeBranch = null, isTenantOwner = false, isSwitchingBranch = false,
+    onSwitchBranch, isDemoMode = false
 }) => {
   const [isNotificationsOpen, setNotificationsOpen] = useState(false);
   const [isProfileOpen, setProfileOpen] = useState(false);
@@ -180,7 +188,7 @@ const Header: React.FC<HeaderProps> = ({
 
         <div className="min-w-0 flex-1">
           <p className="md:hidden text-[11px] font-semibold text-pink-600 leading-tight truncate">
-            {brandTitle}
+            {brandTitle}{!isDemoMode && activeBranch ? ` · ${activeBranch.name}` : ''}
           </p>
           <h1 className="text-base sm:text-xl md:text-2xl font-bold text-gray-800 leading-tight truncate">
             {title}
@@ -188,7 +196,45 @@ const Header: React.FC<HeaderProps> = ({
         </div>
       </div>
 
-      <div className="flex items-center gap-1 sm:gap-3 flex-shrink-0">
+      <div className="flex items-center gap-1.5 sm:gap-3 flex-shrink-0">
+        {/* Branch Switcher (Owner only) / Static Branch Indicator (Admin Cabang & Staf) */}
+        {!isDemoMode && isTenantOwner && branches.length > 0 && onSwitchBranch ? (
+          <div className="hidden sm:flex items-center gap-1.5 bg-pink-50 border border-pink-200 rounded-lg px-2.5 py-1.5 max-w-[230px]">
+            <BuildingStorefrontIcon className="h-4 w-4 text-pink-600 flex-shrink-0" />
+            <select
+              aria-label="Pilih Cabang Aktif"
+              value={activeBranch?.id || branches[0]?.id || ''}
+              disabled={isSwitchingBranch}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                if (nextId && nextId !== activeBranch?.id) {
+                  onSwitchBranch(nextId);
+                }
+              }}
+              className="bg-transparent text-xs font-semibold text-pink-900 focus:outline-none cursor-pointer truncate max-w-[175px] disabled:opacity-60"
+              title="Pindah cabang aktif (Owner)"
+            >
+              {branches
+                .filter((b) => b.isActive || b.id === activeBranch?.id)
+                .map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}{b.isDefault ? ' (Pusat)' : ''}
+                  </option>
+                ))}
+            </select>
+          </div>
+        ) : !isDemoMode && activeBranch ? (
+          <div
+            className="hidden sm:inline-flex items-center gap-1.5 bg-gray-100 border border-gray-200 rounded-lg px-3 py-1.5 max-w-[210px]"
+            title={`Cabang Anda: ${activeBranch.name}`}
+          >
+            <BuildingStorefrontIcon className="h-4 w-4 text-pink-600 flex-shrink-0" />
+            <span className="text-xs font-semibold text-gray-700 truncate">
+              {activeBranch.name}
+            </span>
+          </div>
+        ) : null}
+
         {/* Mobile search trigger for existing CommandPalette */}
         <button
           type="button"
@@ -199,7 +245,7 @@ const Header: React.FC<HeaderProps> = ({
           <MagnifyingGlassIcon className="h-6 w-6" />
         </button>
 
-        <div className="relative hidden md:block w-64">
+        <div className="relative hidden lg:block w-56 xl:w-64">
             <button
                 onClick={() => setCommandPaletteOpen(true)}
                 className="w-full pl-4 pr-2 py-2 border rounded-full text-sm text-left text-gray-500 bg-gray-100 hover:bg-gray-200 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-transparent flex justify-between items-center"
@@ -246,7 +292,14 @@ const Header: React.FC<HeaderProps> = ({
             <div className="absolute top-full right-0 mt-2 w-56 max-w-[calc(100vw-1.5rem)] bg-white rounded-md shadow-lg border z-50">
               <div className="p-3 border-b">
                   <p className="font-semibold text-gray-800 truncate">{currentUser.name}</p>
-                  <p className="text-sm text-gray-500">{currentUser.level}</p>
+                  <p className="text-xs text-gray-500">
+                    {currentUser.level}{isTenantOwner && !isDemoMode ? ' · Owner' : ''}
+                  </p>
+                  {!isDemoMode && activeBranch && (
+                    <p className="text-[11px] text-pink-700 font-medium mt-0.5 truncate">
+                      {activeBranch.name}
+                    </p>
+                  )}
               </div>
               <div className="py-1">
                   <a

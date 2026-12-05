@@ -73,6 +73,10 @@ export interface TenantImportStatusResponse {
   tenantName: string;
   defaultBranchId: string | null;
   defaultBranchName: string;
+  targetBranchId?: string | null;
+  targetBranchName?: string;
+  targetBranchCode?: string;
+  isDefaultBranch?: boolean;
   existingCounts: Record<string, number>;
   totalExistingKeyRows: number;
   existingStoreInfo: Record<string, unknown> | null;
@@ -830,11 +834,12 @@ export async function executeBatchedBackupImport(options: {
   parsed: ParsedBackupWorkbook;
   cleanReplace: boolean;
   existingStoreInfo: Record<string, unknown> | null;
+  branchId?: string | null;
   getAccessToken: () => Promise<string | null>;
   signal: AbortSignal;
   onProgress: (progress: ImportExecutionProgress) => void;
 }): Promise<ImportExecutionProgress> {
-  const { parsed, cleanReplace, existingStoreInfo, getAccessToken, signal, onProgress } = options;
+  const { parsed, cleanReplace, existingStoreInfo, branchId, getAccessToken, signal, onProgress } = options;
 
   const idMaps: IdMaps = {
     categories: new Map<number, number>(),
@@ -915,7 +920,10 @@ export async function executeBatchedBackupImport(options: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ confirmReset: true }),
+      body: JSON.stringify({
+        confirmReset: true,
+        ...(branchId ? { branchId } : {}),
+      }),
       signal,
     });
     const resetJson = await resetRes.json().catch(() => ({}));
@@ -1043,6 +1051,7 @@ export async function executeBatchedBackupImport(options: {
           body: JSON.stringify({
             table: spec.table,
             rows: batch,
+            ...(branchId ? { branchId } : {}),
           }),
           signal,
         });
@@ -1211,11 +1220,13 @@ function formatWibFileTimestamp(date: Date): { fileStamp: string; readable: stri
 
 export async function exportTenantBackupToExcel(options: {
   storeName: string;
+  branchId?: string | null;
+  branchName?: string | null;
   getAccessToken: () => Promise<string | null>;
   signal: AbortSignal;
   onProgress: (progress: ExportBackupProgress) => void;
 }): Promise<ExportBackupProgress> {
-  const { storeName, getAccessToken, signal, onProgress } = options;
+  const { storeName, branchId, branchName, getAccessToken, signal, onProgress } = options;
   const totalSections = BACKUP_TABLE_SPECS.length;
   let completedSections = 0;
   let totalRowsExported = 0;
@@ -1285,8 +1296,9 @@ export async function exportTenantBackupToExcel(options: {
               : `Mengambil data ${spec.displayName}...`,
         });
 
+        const branchParam = branchId ? `&branchId=${encodeURIComponent(branchId)}` : '';
         const res = await fetch(
-          `/api/tenant/export-backup/table?table=${encodeURIComponent(spec.table)}&offset=${offset}&limit=${limit}`,
+          `/api/tenant/export-backup/table?table=${encodeURIComponent(spec.table)}&offset=${offset}&limit=${limit}${branchParam}`,
           {
             headers: { Authorization: `Bearer ${token}` },
             signal,
@@ -1338,10 +1350,11 @@ export async function exportTenantBackupToExcel(options: {
     const { fileStamp, readable } = formatWibFileTimestamp(now);
     const wb = XLSX.utils.book_new();
 
+    const summaryLabel = branchName ? `${storeName || 'Toko Anda'} — ${branchName}` : (storeName || 'Toko Anda');
     const summarySheetData = [
       {
         Kelompok: 'INFO CADANGAN',
-        'Nama Lembar': storeName || 'Toko Anda',
+        'Nama Lembar': summaryLabel,
         'Kode Data': `Dibuat pada ${readable}`,
         'Jumlah Baris': totalRowsExported,
       },
@@ -1361,8 +1374,15 @@ export async function exportTenantBackupToExcel(options: {
     const safeStoreSlug = (storeName || 'Toko')
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
       .replace(/^_+|_+$/g, '')
-      .slice(0, 30) || 'Toko';
-    const fileName = `Backup_Data_${safeStoreSlug}_${fileStamp}.xlsx`;
+      .slice(0, 24) || 'Toko';
+    const safeBranchSlug = branchName
+      ? '_' +
+        branchName
+          .replace(/[^a-zA-Z0-9_-]+/g, '_')
+          .replace(/^_+|_+$/g, '')
+          .slice(0, 18)
+      : '';
+    const fileName = `Backup_Data_${safeStoreSlug}${safeBranchSlug}_${fileStamp}.xlsx`;
 
     XLSX.writeFile(wb, fileName);
 
