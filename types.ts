@@ -448,6 +448,7 @@ export interface MemberAuditItem {
   orderCount: number;
   storageFileCount: number;
   storageBytes: number;
+  storageScanned?: boolean;
   hasLogoReference: boolean;
   invoiceProofCount: number;
 }

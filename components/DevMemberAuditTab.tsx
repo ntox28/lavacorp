@@ -12,9 +12,12 @@ import {
 import Pagination from './Pagination';
 
 const MEMBER_AUDIT_PAGE_SIZE = 10;
+const MEMBER_AUDIT_SWR_TTL_MS = 30_000;
 
 interface DevMemberAuditTabProps {
   getAccessToken: () => Promise<string | null>;
+  isActive?: boolean;
+  refreshTrigger?: number;
   onAuditChanged?: () => void;
 }
 
@@ -73,6 +76,8 @@ const hasFutureExpiry = (iso?: string | null): boolean => {
 
 const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
   getAccessToken,
+  isActive = true,
+  refreshTrigger = 0,
   onAuditChanged,
 }) => {
   const [items, setItems] = useState<MemberAuditItem[]>([]);
@@ -89,6 +94,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
 
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isBackgroundRefreshing, setIsBackgroundRefreshing] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
@@ -99,10 +105,17 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
   const [totalFiltered, setTotalFiltered] = useState<number>(0);
 
   const reqSeqRef = useRef(0);
+  const scanSeqRef = useRef(0);
   const hasLoadedOnceRef = useRef(false);
+  const lastFetchedAtRef = useRef(0);
+  const prevActiveRef = useRef(isActive);
+  const prevRefreshTriggerRef = useRef(refreshTrigger);
+  const storageCacheRef = useRef<Record<string, { storageFileCount: number; storageBytes: number }>>({});
 
   // Modals
   const [auditPanelTarget, setAuditPanelTarget] = useState<MemberAuditItem | null>(null);
+  const [isScanningStorage, setIsScanningStorage] = useState(false);
+  const [storageScanError, setStorageScanError] = useState('');
 
   const [archiveTarget, setArchiveTarget] = useState<{ item: MemberAuditItem; nextStatus: 'keep_archived' | 'none' } | null>(null);
   const [archiveNote, setArchiveNote] = useState('');
@@ -131,11 +144,16 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
   }, [searchQuery]);
 
   const loadAuditData = useCallback(
-    async (silent = false) => {
+    async (silent = false, background = false) => {
       const seq = ++reqSeqRef.current;
-      if (silent || hasLoadedOnceRef.current) setIsRefreshing(true);
-      else setIsLoading(true);
-      setErrorMsg('');
+      if (background && hasLoadedOnceRef.current) {
+        setIsBackgroundRefreshing(true);
+      } else if (silent || hasLoadedOnceRef.current) {
+        setIsRefreshing(true);
+      } else {
+        setIsLoading(true);
+      }
+      if (!background) setErrorMsg('');
       try {
         const token = await getAccessToken();
         if (!token) throw new Error('Sesi login tidak ditemukan.');
@@ -159,7 +177,19 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
         if (seq !== reqSeqRef.current) return;
 
         const rawItems: MemberAuditItem[] = Array.isArray(json.items) ? json.items : [];
-        const normalized = rawItems.map((item) => {
+        const normalized = rawItems.map((raw) => {
+          const cachedStorage = storageCacheRef.current[raw.tenantId];
+          const item: MemberAuditItem = cachedStorage
+            ? {
+                ...raw,
+                storageFileCount: cachedStorage.storageFileCount,
+                storageBytes: cachedStorage.storageBytes,
+                storageScanned: true,
+              }
+            : {
+                ...raw,
+                storageScanned: Boolean(raw.storageScanned),
+              };
           const suspended = isSuspendedStatus(item.status);
           if (!suspended || item.eligible) return item;
           const remaining = hasFutureExpiry(item.expiredAt || item.currentPeriodEnd || item.trialEndsAt);
@@ -198,6 +228,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
           setTotalFiltered(normalized.length);
         }
         hasLoadedOnceRef.current = true;
+        lastFetchedAtRef.current = Date.now();
       } catch (err: unknown) {
         if (seq === reqSeqRef.current) {
           setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat audit data member.');
@@ -206,6 +237,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
         if (seq === reqSeqRef.current) {
           setIsLoading(false);
           setIsRefreshing(false);
+          setIsBackgroundRefreshing(false);
         }
       }
     },
@@ -215,6 +247,94 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
   useEffect(() => {
     void loadAuditData(false);
   }, [loadAuditData]);
+
+  // SWR: refresh diam-diam saat tab dibuka kembali jika data > 30 detik
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = isActive;
+    if (!wasActive && isActive && hasLoadedOnceRef.current) {
+      if (Date.now() - lastFetchedAtRef.current >= MEMBER_AUDIT_SWR_TTL_MS) {
+        void loadAuditData(true, true);
+      }
+    }
+  }, [isActive, loadAuditData]);
+
+  // Ikut segarkan saat tombol Segarkan header ditekan
+  useEffect(() => {
+    if (refreshTrigger === prevRefreshTriggerRef.current) return;
+    prevRefreshTriggerRef.current = refreshTrigger;
+    if (isActive) {
+      void loadAuditData(true, false);
+    } else {
+      lastFetchedAtRef.current = 0;
+    }
+  }, [refreshTrigger, isActive, loadAuditData]);
+
+  const handleOpenAuditPanel = useCallback(
+    async (item: MemberAuditItem) => {
+      setStorageScanError('');
+      const cached = storageCacheRef.current[item.tenantId];
+      if (item.storageScanned || cached) {
+        const merged: MemberAuditItem = cached
+          ? {
+              ...item,
+              storageFileCount: cached.storageFileCount,
+              storageBytes: cached.storageBytes,
+              storageScanned: true,
+            }
+          : item;
+        setAuditPanelTarget(merged);
+        setIsScanningStorage(false);
+        return;
+      }
+
+      setAuditPanelTarget(item);
+      const seq = ++scanSeqRef.current;
+      setIsScanningStorage(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+        const res = await fetch(`/api/super-admin/member-audit/${item.tenantId}/storage`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal memindai Storage (HTTP ${res.status}).`);
+        }
+        if (seq !== scanSeqRef.current) return;
+
+        const fileCount = Number(json.storageFileCount || 0);
+        const bytes = Number(json.storageBytes || 0);
+        storageCacheRef.current[item.tenantId] = {
+          storageFileCount: fileCount,
+          storageBytes: bytes,
+        };
+
+        setItems((prev) =>
+          prev.map((row) =>
+            row.tenantId === item.tenantId
+              ? { ...row, storageFileCount: fileCount, storageBytes: bytes, storageScanned: true }
+              : row
+          )
+        );
+        setAuditPanelTarget((prev) =>
+          prev && prev.tenantId === item.tenantId
+            ? { ...prev, storageFileCount: fileCount, storageBytes: bytes, storageScanned: true }
+            : prev
+        );
+      } catch (err: unknown) {
+        if (seq === scanSeqRef.current) {
+          setStorageScanError(err instanceof Error ? err.message : 'Gagal memindai ukuran Storage.');
+        }
+      } finally {
+        if (seq === scanSeqRef.current) {
+          setIsScanningStorage(false);
+        }
+      }
+    },
+    [getAccessToken]
+  );
 
   const openPurgeModal = (item: MemberAuditItem) => {
     setAuditPanelTarget(null);
@@ -307,6 +427,10 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
         throw new Error(json?.error || `Gagal membersihkan aset Storage (HTTP ${res.status}).`);
       }
 
+      storageCacheRef.current[purgeTarget.tenantId] = {
+        storageFileCount: 0,
+        storageBytes: 0,
+      };
       const totalFiles = Number(json.removedLogos || 0) + Number(json.removedProofs || 0);
       setSuccessMsg(
         `Tingkat 1 selesai untuk "${purgeTarget.tenantName}": ${totalFiles} file Storage (${formatBytes(
@@ -398,8 +522,9 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
               {summary.eligibleCount}
             </p>
             <p className="text-[11px] text-gray-500 tabular-nums truncate">
-              {totalFiltered > MEMBER_AUDIT_PAGE_SIZE ? 'Hal. ini: ' : 'Hemat '}
-              {formatBytes(summary.eligibleStorageBytes)}
+              {summary.suspendedCount > 0
+                ? `${summary.suspendedCount} berstatus Suspend`
+                : 'Pindai Storage per toko'}
             </p>
           </div>
         </div>
@@ -490,25 +615,27 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
             </select>
             <button
               type="button"
-              onClick={() => void loadAuditData(true)}
+              onClick={() => void loadAuditData(true, false)}
               disabled={isLoading || isRefreshing}
               aria-label="Periksa ulang audit data member"
               title="Periksa ulang"
               className="inline-flex items-center justify-center min-h-[42px] min-w-[42px] rounded-lg border border-gray-300 bg-white text-gray-600 hover:bg-gray-50 hover:text-gray-900 disabled:opacity-50 shrink-0 transition-colors"
             >
-              <ArrowPathIcon className={`h-4 w-4 ${isRefreshing ? 'animate-spin text-pink-600' : ''}`} />
+              <ArrowPathIcon
+                className={`h-4 w-4 ${isRefreshing || isBackgroundRefreshing ? 'animate-spin text-pink-600' : ''}`}
+              />
             </button>
           </div>
         </div>
 
         {isLoading ? (
-          <div className="p-10 text-center text-sm text-gray-500">Memeriksa kelayakan data &amp; aset Storage member...</div>
+          <div className="p-10 text-center text-sm text-gray-500">Memuat daftar Audit Data Member...</div>
         ) : items.length === 0 ? (
           <div className="p-10 text-center text-sm text-gray-500">
             Tidak ada toko yang cocok dengan filter Audit Data Member saat ini.
           </div>
         ) : (
-          <div className={isRefreshing ? 'opacity-60 transition-opacity' : ''}>
+          <div className={isRefreshing && !isBackgroundRefreshing ? 'opacity-60 transition-opacity' : ''}>
             {/* Mobile & Tablet Card View (< lg) */}
             <div className="divide-y divide-gray-200 lg:hidden">
               {items.map((item) => {
@@ -552,7 +679,13 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                       <div>
                         <p className="text-gray-500">Data &amp; Storage</p>
                         <p className="font-semibold text-gray-900 mt-0.5">
-                          {item.storageFileCount} file ({formatBytes(item.storageBytes)})
+                          {item.storageScanned
+                            ? `${item.storageFileCount} file (${formatBytes(item.storageBytes)})`
+                            : item.hasLogoReference || item.invoiceProofCount > 0
+                            ? 'Ada aset · cek saat Audit'
+                            : item.dataRetentionStatus === 'storage_purged'
+                            ? '0 file (sudah dibersihkan)'
+                            : 'Cek ukuran saat Audit'}
                         </p>
                         <p className="text-[11px] text-gray-500">
                           {item.userCount} akun · {item.orderCount} order
@@ -585,7 +718,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                       <div className="flex flex-col sm:flex-row gap-2 pt-1">
                         <button
                           type="button"
-                          onClick={() => setAuditPanelTarget(item)}
+                          onClick={() => void handleOpenAuditPanel(item)}
                           className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-2"
                         >
                           <ShieldCheckIcon className="h-4 w-4" />
@@ -659,7 +792,13 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                         </td>
                         <td className="px-4 py-3 align-top tabular-nums">
                           <p className="font-semibold text-gray-900">
-                            {item.storageFileCount} file · {formatBytes(item.storageBytes)}
+                            {item.storageScanned
+                              ? `${item.storageFileCount} file · ${formatBytes(item.storageBytes)}`
+                              : item.hasLogoReference || item.invoiceProofCount > 0
+                              ? 'Ada aset · pindai saat Audit'
+                              : item.dataRetentionStatus === 'storage_purged'
+                              ? '0 file (sudah dibersihkan)'
+                              : 'Belum dipindai'}
                           </p>
                           <p className="text-gray-500 mt-0.5">
                             {item.branchCount} cabang · {item.userCount} akun · {item.orderCount} order
@@ -688,7 +827,7 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                             <div className="inline-flex flex-col items-end gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => setAuditPanelTarget(item)}
+                                onClick={() => void handleOpenAuditPanel(item)}
                                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-900 text-white font-semibold hover:bg-slate-800 transition-colors whitespace-nowrap"
                               >
                                 <ShieldCheckIcon className="h-4 w-4" />
@@ -778,10 +917,20 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
               <div>
                 <p className="text-gray-500">Storage</p>
                 <p className="font-bold text-gray-900 mt-0.5">
-                  {auditPanelTarget.storageFileCount} file ({formatBytes(auditPanelTarget.storageBytes)})
+                  {isScanningStorage
+                    ? 'Memindai...'
+                    : storageScanError
+                    ? 'Gagal pindai'
+                    : `${auditPanelTarget.storageFileCount} file (${formatBytes(auditPanelTarget.storageBytes)})`}
                 </p>
               </div>
             </div>
+
+            {storageScanError && (
+              <div className="bg-red-50 border border-red-200 rounded-lg p-2.5 text-xs text-red-700">
+                {storageScanError}
+              </div>
+            )}
 
             {isSuspendedStatus(auditPanelTarget.status) && (
               <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900 space-y-1">
@@ -826,7 +975,11 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                   <span className="text-[11px] font-semibold text-amber-800">Hemat Storage</span>
                 </div>
                 <p className="text-xs text-amber-900/80 mt-0.5">
-                  Menghapus permanen {auditPanelTarget.storageFileCount} file ({formatBytes(auditPanelTarget.storageBytes)}) logo &amp; bukti bayar. Data toko, akun, dan transaksi tetap utuh.
+                  {isScanningStorage
+                    ? 'Menghitung total file & ukuran logo serta bukti bayar di Storage...'
+                    : `Menghapus permanen ${auditPanelTarget.storageFileCount} file (${formatBytes(
+                        auditPanelTarget.storageBytes
+                      )}) logo & bukti bayar. Data toko, akun, dan transaksi tetap utuh.`}
                 </p>
               </button>
 
@@ -843,7 +996,9 @@ const DevMemberAuditTab: React.FC<DevMemberAuditTabProps> = ({
                   <span className="text-[11px] font-bold text-red-700">Permanen</span>
                 </div>
                 <p className="text-xs text-red-800/80 mt-0.5">
-                  Menghapus menyeluruh seluruh data toko, {auditPanelTarget.userCount} akun, {auditPanelTarget.orderCount} order, dan {auditPanelTarget.storageFileCount} file Storage. Tidak dapat dipulihkan.
+                  {isScanningStorage
+                    ? `Menghapus menyeluruh seluruh data toko, ${auditPanelTarget.userCount} akun, ${auditPanelTarget.orderCount} order, dan seluruh aset Storage terkait. Tidak dapat dipulihkan.`
+                    : `Menghapus menyeluruh seluruh data toko, ${auditPanelTarget.userCount} akun, ${auditPanelTarget.orderCount} order, dan ${auditPanelTarget.storageFileCount} file Storage. Tidak dapat dipulihkan.`}
                 </p>
               </button>
             </div>

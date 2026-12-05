@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { type DeveloperRole, type DeveloperTeamMemberItem } from '../types';
 import {
   ArrowPathIcon,
@@ -9,9 +9,13 @@ import {
   TrashIcon,
 } from './Icons';
 
+const DEV_TEAM_SWR_TTL_MS = 30_000;
+
 interface DevTeamTabProps {
   getAccessToken: () => Promise<string | null>;
   currentUserEmail: string;
+  isActive?: boolean;
+  refreshTrigger?: number;
   onTeamChanged?: () => void;
 }
 
@@ -31,6 +35,8 @@ const formatDateTimeId = (iso?: string | null): string => {
 const DevTeamTab: React.FC<DevTeamTabProps> = ({
   getAccessToken,
   currentUserEmail,
+  isActive = true,
+  refreshTrigger = 0,
   onTeamChanged,
 }) => {
   const [members, setMembers] = useState<DeveloperTeamMemberItem[]>([]);
@@ -39,6 +45,11 @@ const DevTeamTab: React.FC<DevTeamTabProps> = ({
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const lastFetchedAtRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
+  const prevActiveRef = useRef(isActive);
+  const prevRefreshTriggerRef = useRef(refreshTrigger);
 
   // Add Member Modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -83,6 +94,8 @@ const DevTeamTab: React.FC<DevTeamTabProps> = ({
           throw new Error(json?.error || `Gagal memuat Tim Developer (HTTP ${res.status}).`);
         }
         setMembers(Array.isArray(json.members) ? json.members : []);
+        lastFetchedAtRef.current = Date.now();
+        hasLoadedOnceRef.current = true;
       } catch (err: unknown) {
         setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat Tim Developer.');
       } finally {
@@ -96,6 +109,28 @@ const DevTeamTab: React.FC<DevTeamTabProps> = ({
   useEffect(() => {
     void loadTeam(false);
   }, [loadTeam]);
+
+  // SWR: refresh diam-diam saat kembali ke tab jika cache > 30 detik
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = isActive;
+    if (!wasActive && isActive && hasLoadedOnceRef.current) {
+      if (Date.now() - lastFetchedAtRef.current >= DEV_TEAM_SWR_TTL_MS) {
+        void loadTeam(true);
+      }
+    }
+  }, [isActive, loadTeam]);
+
+  // Ikut segarkan saat tombol Segarkan header ditekan
+  useEffect(() => {
+    if (refreshTrigger === prevRefreshTriggerRef.current) return;
+    prevRefreshTriggerRef.current = refreshTrigger;
+    if (isActive) {
+      void loadTeam(true);
+    } else {
+      lastFetchedAtRef.current = 0;
+    }
+  }, [refreshTrigger, isActive, loadTeam]);
 
   const handleAddMember = async (e: React.FormEvent) => {
     e.preventDefault();

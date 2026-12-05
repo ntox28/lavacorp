@@ -395,21 +395,31 @@ async function resolveDeveloperAccess(
   }
 
   if (adminClient) {
-    const { data: teamByEmail, error: teamErr } = await adminClient
-      .from('developer_team_members')
-      .select('id, user_id, email, full_name, role, can_create_trial, can_extend_trial, is_active')
-      .eq('email', callerEmail)
-      .maybeSingle();
+    const safeEmail = callerEmail.replace(/[,()%*'\\"]/g, '');
+    const validUid =
+      authUser.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(authUser.id)
+        ? authUser.id
+        : '';
 
-    let teamRow = !teamErr ? teamByEmail : null;
-    if (!teamRow && !teamErr && authUser.id) {
-      const { data: teamByUid } = await adminClient
-        .from('developer_team_members')
-        .select('id, user_id, email, full_name, role, can_create_trial, can_extend_trial, is_active')
-        .eq('user_id', authUser.id)
-        .maybeSingle();
-      teamRow = teamByUid || null;
-    }
+    const teamSelect = 'id, user_id, email, full_name, role, can_create_trial, can_extend_trial, is_active';
+    const query = validUid
+      ? adminClient
+          .from('developer_team_members')
+          .select(teamSelect)
+          .or(`email.eq.${safeEmail},user_id.eq.${validUid}`)
+          .limit(2)
+      : adminClient
+          .from('developer_team_members')
+          .select(teamSelect)
+          .eq('email', callerEmail)
+          .limit(1);
+
+    const { data: teamRows, error: teamErr } = await query;
+    const rows = !teamErr && Array.isArray(teamRows) ? teamRows : [];
+    const teamRow =
+      rows.find((r) => String(r.email || '').trim().toLowerCase() === callerEmail) ||
+      rows.find((r) => validUid && r.user_id === validUid) ||
+      null;
 
     if (teamRow) {
       if (teamRow.is_active === false) {
@@ -4102,68 +4112,55 @@ export function createApiApp(): express.Express {
         }
       }
 
-      // Hitung ukuran & jumlah file Storage HANYA untuk <= 10 tenant pada halaman aktif
-      const items = await Promise.all(
-        pageEntries.map(async (entry) => {
-          const t = entry.tenant;
-          const tenantProfiles = profilesByTenant.get(t.id) || [];
-          const ownerFromUid = t.owner_user_id ? profileByUuid.get(t.owner_user_id) : undefined;
-          const ownerFallback = tenantProfiles.find((p) => p.level === 'Admin') || tenantProfiles[0];
+      // Scan Storage dilakukan on-demand via /member-audit/:tenantId/storage saat tombol "Audit Data" diklik
+      const items = pageEntries.map((entry) => {
+        const t = entry.tenant;
+        const tenantProfiles = profilesByTenant.get(t.id) || [];
+        const ownerFromUid = t.owner_user_id ? profileByUuid.get(t.owner_user_id) : undefined;
+        const ownerFallback = tenantProfiles.find((p) => p.level === 'Admin') || tenantProfiles[0];
 
-          const hasLogoReference = Boolean(hasLogoByTenant.get(t.id));
-          const invoiceProofCount = proofCountByTenant.get(t.id) || 0;
+        const hasLogoReference = Boolean(hasLogoByTenant.get(t.id));
+        const invoiceProofCount = proofCountByTenant.get(t.id) || 0;
 
-          let storageFileCount = 0;
-          let storageBytes = 0;
-          if (entry.eligible || hasLogoReference || invoiceProofCount > 0) {
-            const [logos, proofs] = await Promise.all([
-              listStorageObjectsRecursive(adminClient, 'store-logos', t.id),
-              listStorageObjectsRecursive(adminClient, 'billing-proofs', t.id),
-            ]);
-            storageFileCount = logos.length + proofs.length;
-            storageBytes =
-              logos.reduce((s, o) => s + o.size, 0) + proofs.reduce((s, o) => s + o.size, 0);
-          }
-
-          return {
-            tenantId: t.id,
-            tenantName: t.name,
-            ownerName: ownerFromUid?.name || ownerFallback?.name || null,
-            ownerEmail: ownerFromUid?.email || ownerFallback?.email || null,
-            plan: t.plan,
-            status: t.status,
-            createdAt: t.created_at,
-            trialEndsAt: t.trial_ends_at,
-            currentPeriodEnd: t.current_period_end,
-            gracePeriodEndsAt: t.grace_period_ends_at,
-            expiredAt: entry.expiredAt,
-            graceEndsAt: entry.graceEndsAt,
-            daysPastGrace: entry.daysPastGrace,
-            eligible: entry.eligible,
-            eligibilityCode: entry.eligibilityCode,
-            eligibilityReason: entry.eligibilityReason,
-            dataRetentionStatus: entry.dataRetentionStatus,
-            dataRetentionNote: t.data_retention_note || null,
-            dataRetentionUpdatedAt: t.data_retention_updated_at || null,
-            dataRetentionUpdatedBy: t.data_retention_updated_by || null,
-            storagePurgedAt: t.storage_purged_at || null,
-            storagePurgedBy: t.storage_purged_by || null,
-            userCount: tenantProfiles.length,
-            branchCount: branchCountByTenant.get(t.id) || 0,
-            orderCount: orderCountByTenant.get(t.id) || 0,
-            storageFileCount,
-            storageBytes,
-            hasLogoReference,
-            invoiceProofCount,
-          };
-        })
-      );
+        return {
+          tenantId: t.id,
+          tenantName: t.name,
+          ownerName: ownerFromUid?.name || ownerFallback?.name || null,
+          ownerEmail: ownerFromUid?.email || ownerFallback?.email || null,
+          plan: t.plan,
+          status: t.status,
+          createdAt: t.created_at,
+          trialEndsAt: t.trial_ends_at,
+          currentPeriodEnd: t.current_period_end,
+          gracePeriodEndsAt: t.grace_period_ends_at,
+          expiredAt: entry.expiredAt,
+          graceEndsAt: entry.graceEndsAt,
+          daysPastGrace: entry.daysPastGrace,
+          eligible: entry.eligible,
+          eligibilityCode: entry.eligibilityCode,
+          eligibilityReason: entry.eligibilityReason,
+          dataRetentionStatus: entry.dataRetentionStatus,
+          dataRetentionNote: t.data_retention_note || null,
+          dataRetentionUpdatedAt: t.data_retention_updated_at || null,
+          dataRetentionUpdatedBy: t.data_retention_updated_by || null,
+          storagePurgedAt: t.storage_purged_at || null,
+          storagePurgedBy: t.storage_purged_by || null,
+          userCount: tenantProfiles.length,
+          branchCount: branchCountByTenant.get(t.id) || 0,
+          orderCount: orderCountByTenant.get(t.id) || 0,
+          storageFileCount: 0,
+          storageBytes: 0,
+          storageScanned: false,
+          hasLogoReference,
+          invoiceProofCount,
+        };
+      });
 
       return res.json({
         gracePeriodDays: graceDays,
         summary: {
           ...summaryCounts,
-          eligibleStorageBytes: items.filter((i) => i.eligible).reduce((s, i) => s + i.storageBytes, 0),
+          eligibleStorageBytes: 0,
         },
         pagination: {
           page,
@@ -4175,6 +4172,38 @@ export function createApiApp(): express.Express {
       });
     } catch (err: unknown) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memuat audit data member.' });
+    }
+  });
+
+  // On-demand scan ukuran & jumlah file Storage untuk 1 tenant saja (dipanggil saat klik "Audit Data")
+  app.get('/api/super-admin/member-audit/:tenantId/storage', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const tenantId = String(req.params.tenantId || '').trim();
+      if (!UUID_PATTERN.test(tenantId)) {
+        return res.status(400).json({ error: 'ID tenant tidak valid.' });
+      }
+
+      const [logos, proofs] = await Promise.all([
+        listStorageObjectsRecursive(adminClient, 'store-logos', tenantId),
+        listStorageObjectsRecursive(adminClient, 'billing-proofs', tenantId),
+      ]);
+
+      const storageFileCount = logos.length + proofs.length;
+      const storageBytes =
+        logos.reduce((s, o) => s + o.size, 0) + proofs.reduce((s, o) => s + o.size, 0);
+
+      return res.json({
+        tenantId,
+        storageFileCount,
+        storageBytes,
+        storageScanned: true,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Gagal memeriksa ukuran Storage.' });
     }
   });
 

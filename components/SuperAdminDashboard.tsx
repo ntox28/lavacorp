@@ -340,6 +340,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [pendingPasswordRequestsCount, setPendingPasswordRequestsCount] = useState<number>(0);
   const [isLoadingPasswordRequests, setIsLoadingPasswordRequests] = useState<boolean>(false);
 
+  const TAB_SWR_TTL_MS = 30_000;
+  const [visitedTabs, setVisitedTabs] = useState<Set<SuperAdminTab>>(() => new Set(['tenants']));
+  const [childRefreshSignal, setChildRefreshSignal] = useState(0);
+
   const hasMountedTenantsEffectRef = useRef(false);
   const tenantsReqSeqRef = useRef(0);
   const auditReqSeqRef = useRef(0);
@@ -347,6 +351,13 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const transactionsReqSeqRef = useRef(0);
   const shadowReqSeqRef = useRef(0);
   const passwordReqSeqRef = useRef(0);
+  const tabCacheRef = useRef<{
+    invoices?: { key: string; fetchedAt: number };
+    transactions?: { key: string; fetchedAt: number };
+    shadow?: { key: string; fetchedAt: number };
+    audit?: { key: string; fetchedAt: number };
+    password_requests?: { key: string; fetchedAt: number };
+  }>({});
   const latestQueryRef = useRef({
     activeTab: 'tenants' as SuperAdminTab,
     tenantsPage: 1,
@@ -528,9 +539,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   );
 
   const loadAuditLogsPageData = useCallback(
-    async (page: number) => {
+    async (page: number, silent = false) => {
       const seq = ++auditReqSeqRef.current;
-      setIsLoadingAuditLogs(true);
+      if (!silent) setIsLoadingAuditLogs(true);
       try {
         const token = await getAccessToken();
         if (!token) {
@@ -554,6 +565,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         if (json.pagination && typeof json.pagination.total === 'number') {
           setAuditLogsTotal(json.pagination.total);
         }
+        tabCacheRef.current.audit = { key: String(page), fetchedAt: Date.now() };
       } catch (err: unknown) {
         if (seq === auditReqSeqRef.current) {
           setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat audit log.');
@@ -568,9 +580,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   );
 
   const loadInvoicesPageData = useCallback(
-    async (page: number, status: string) => {
+    async (page: number, status: string, silent = false) => {
       const seq = ++invoicesReqSeqRef.current;
-      setIsLoadingInvoices(true);
+      if (!silent) setIsLoadingInvoices(true);
       try {
         const token = await getAccessToken();
         if (!token) {
@@ -599,6 +611,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
             setWaitingVerificationCount(json.counts.waitingVerification);
           }
         }
+        tabCacheRef.current.invoices = { key: `${page}:${status}`, fetchedAt: Date.now() };
       } catch (err: unknown) {
         if (seq === invoicesReqSeqRef.current) {
           setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat daftar tagihan.');
@@ -613,9 +626,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   );
 
   const loadTransactionsPageData = useCallback(
-    async (page: number) => {
+    async (page: number, silent = false) => {
       const seq = ++transactionsReqSeqRef.current;
-      setIsLoadingTransactions(true);
+      if (!silent) setIsLoadingTransactions(true);
       try {
         const token = await getAccessToken();
         if (!token) {
@@ -637,6 +650,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         if (json.pagination && typeof json.pagination.total === 'number') {
           setTransactionsTotal(json.pagination.total);
         }
+        tabCacheRef.current.transactions = { key: String(page), fetchedAt: Date.now() };
       } catch (err: unknown) {
         if (seq === transactionsReqSeqRef.current) {
           setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat log transaksi.');
@@ -651,9 +665,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   );
 
   const loadShadowLogsPageData = useCallback(
-    async (page: number) => {
+    async (page: number, silent = false) => {
       const seq = ++shadowReqSeqRef.current;
-      setIsLoadingShadowLogs(true);
+      if (!silent) setIsLoadingShadowLogs(true);
       try {
         const token = await getAccessToken();
         if (!token) {
@@ -675,6 +689,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         if (json.pagination && typeof json.pagination.total === 'number') {
           setShadowLogsTotal(json.pagination.total);
         }
+        tabCacheRef.current.shadow = { key: String(page), fetchedAt: Date.now() };
       } catch (err: unknown) {
         if (seq === shadowReqSeqRef.current) {
           setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat shadow log.');
@@ -689,9 +704,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   );
 
   const loadPasswordRequestsPageData = useCallback(
-    async (page: number) => {
+    async (page: number, silent = false) => {
       const seq = ++passwordReqSeqRef.current;
-      setIsLoadingPasswordRequests(true);
+      if (!silent) setIsLoadingPasswordRequests(true);
       try {
         const token = await getAccessToken();
         if (!token) {
@@ -719,6 +734,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         if (json.pagination && typeof json.pagination.total === 'number') {
           setPasswordRequestsTotal(json.pagination.total);
         }
+        tabCacheRef.current.password_requests = { key: String(page), fetchedAt: Date.now() };
       } catch (err: unknown) {
         if (seq === passwordReqSeqRef.current) {
           setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat permintaan password.');
@@ -733,7 +749,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   );
 
   const loadAllSuperAdminData = useCallback(
-    async (silent = false) => {
+    async (silent = false, refreshActiveChild = false) => {
       if (silent) {
         setIsRefreshing(true);
       } else {
@@ -792,18 +808,25 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           }
         }
 
+        // Tandai cache tab lain sebagai stale agar direfresh diam-diam saat dikunjungi kembali
+        tabCacheRef.current = {};
+
         // Refresh tab aktif yang menggunakan lazy-loading server-side pagination
         if (q.activeTab === 'billing') {
           await Promise.all([
-            loadInvoicesPageData(q.invoicesPage, q.invoiceStatusFilter),
-            loadTransactionsPageData(q.transactionsPage),
+            loadInvoicesPageData(q.invoicesPage, q.invoiceStatusFilter, silent),
+            loadTransactionsPageData(q.transactionsPage, silent),
           ]);
         } else if (q.activeTab === 'shadow') {
-          await loadShadowLogsPageData(q.shadowLogsPage);
+          await loadShadowLogsPageData(q.shadowLogsPage, silent);
         } else if (q.activeTab === 'audit') {
-          await loadAuditLogsPageData(q.auditLogsPage);
+          await loadAuditLogsPageData(q.auditLogsPage, silent);
         } else if (q.activeTab === 'password_requests') {
-          await loadPasswordRequestsPageData(q.passwordRequestsPage);
+          await loadPasswordRequestsPageData(q.passwordRequestsPage, silent);
+        }
+
+        if (refreshActiveChild) {
+          setChildRefreshSignal((n) => n + 1);
         }
       } catch (err: unknown) {
         setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat data Super Admin.');
@@ -828,6 +851,16 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     void loadAllSuperAdminData(false);
   }, [loadAllSuperAdminData]);
 
+  // Catat tab yang sudah pernah dikunjungi untuk keep-alive komponen tab mandiri
+  useEffect(() => {
+    setVisitedTabs((prev) => {
+      if (prev.has(activeTab)) return prev;
+      const next = new Set(prev);
+      next.add(activeTab);
+      return next;
+    });
+  }, [activeTab]);
+
   // Debounce pencarian Daftar Toko dan reset halaman ke 1 dalam 1 render batch
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -850,34 +883,69 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     void loadTenantsPageData(tenantsPage, debouncedSearchQuery, statusFilter, planFilter);
   }, [tenantsPage, debouncedSearchQuery, statusFilter, planFilter, loadTenantsPageData]);
 
-  // Lazy load Tagihan & Invoice hanya saat tab Verifikasi Bayar aktif atau halaman/filter berubah
+  // Lazy load Tagihan & Invoice dengan SWR cache (instant saat pindah balik, refresh diam-diam jika > 30 detik)
   useEffect(() => {
     if (activeTab !== 'billing') return;
-    void loadInvoicesPageData(invoicesPage, invoiceStatusFilter);
+    const key = `${invoicesPage}:${invoiceStatusFilter}`;
+    const cached = tabCacheRef.current.invoices;
+    if (cached && cached.key === key) {
+      if (Date.now() - cached.fetchedAt < TAB_SWR_TTL_MS) return;
+      void loadInvoicesPageData(invoicesPage, invoiceStatusFilter, true);
+      return;
+    }
+    void loadInvoicesPageData(invoicesPage, invoiceStatusFilter, false);
   }, [activeTab, invoicesPage, invoiceStatusFilter, loadInvoicesPageData]);
 
-  // Lazy load Log Transaksi Pembayaran saat tab Verifikasi Bayar aktif atau halaman berubah
+  // Lazy load Log Transaksi Pembayaran dengan SWR cache
   useEffect(() => {
     if (activeTab !== 'billing') return;
-    void loadTransactionsPageData(transactionsPage);
+    const key = String(transactionsPage);
+    const cached = tabCacheRef.current.transactions;
+    if (cached && cached.key === key) {
+      if (Date.now() - cached.fetchedAt < TAB_SWR_TTL_MS) return;
+      void loadTransactionsPageData(transactionsPage, true);
+      return;
+    }
+    void loadTransactionsPageData(transactionsPage, false);
   }, [activeTab, transactionsPage, loadTransactionsPageData]);
 
-  // Lazy load Shadow Mode Logs hanya saat tab Shadow Mode aktif atau halaman berubah
+  // Lazy load Shadow Mode Logs dengan SWR cache
   useEffect(() => {
     if (activeTab !== 'shadow' || !permissions.canRunShadowMode) return;
-    void loadShadowLogsPageData(shadowLogsPage);
+    const key = String(shadowLogsPage);
+    const cached = tabCacheRef.current.shadow;
+    if (cached && cached.key === key) {
+      if (Date.now() - cached.fetchedAt < TAB_SWR_TTL_MS) return;
+      void loadShadowLogsPageData(shadowLogsPage, true);
+      return;
+    }
+    void loadShadowLogsPageData(shadowLogsPage, false);
   }, [activeTab, shadowLogsPage, permissions.canRunShadowMode, loadShadowLogsPageData]);
 
-  // Lazy load Audit Log hanya saat tab Audit Log dibuka atau halaman berubah
+  // Lazy load Audit Log dengan SWR cache
   useEffect(() => {
     if (activeTab !== 'audit') return;
-    void loadAuditLogsPageData(auditLogsPage);
+    const key = String(auditLogsPage);
+    const cached = tabCacheRef.current.audit;
+    if (cached && cached.key === key) {
+      if (Date.now() - cached.fetchedAt < TAB_SWR_TTL_MS) return;
+      void loadAuditLogsPageData(auditLogsPage, true);
+      return;
+    }
+    void loadAuditLogsPageData(auditLogsPage, false);
   }, [activeTab, auditLogsPage, loadAuditLogsPageData]);
 
-  // Lazy load Permintaan Ganti Password hanya saat tab aktif atau halaman berubah
+  // Lazy load Permintaan Ganti Password dengan SWR cache
   useEffect(() => {
     if (activeTab !== 'password_requests' || !permissions.isOwnerSuperAdmin) return;
-    void loadPasswordRequestsPageData(passwordRequestsPage);
+    const key = String(passwordRequestsPage);
+    const cached = tabCacheRef.current.password_requests;
+    if (cached && cached.key === key) {
+      if (Date.now() - cached.fetchedAt < TAB_SWR_TTL_MS) return;
+      void loadPasswordRequestsPageData(passwordRequestsPage, true);
+      return;
+    }
+    void loadPasswordRequestsPageData(passwordRequestsPage, false);
   }, [activeTab, passwordRequestsPage, permissions.isOwnerSuperAdmin, loadPasswordRequestsPageData]);
 
   useEffect(() => {
@@ -1591,7 +1659,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       auditLogsCount={auditLogsTotal}
       isRefreshing={isRefreshing}
       isLoading={isLoading}
-      onRefresh={() => void loadAllSuperAdminData(true)}
+      onRefresh={() => void loadAllSuperAdminData(true, true)}
       onLogout={onLogout}
     >
       <div className="space-y-4 sm:space-y-5 min-w-0">
@@ -2189,21 +2257,29 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           </div>
         )}
 
-      {/* Tab Audit Data Member (Super Admin Owner Only) */}
-      {activeTab === 'member_audit' && permissions.canAuditMemberData && (
-        <DevMemberAuditTab
-          getAccessToken={getAccessToken}
-          onAuditChanged={() => void loadAllSuperAdminData(true)}
-        />
+      {/* Tab Audit Data Member (Super Admin Owner Only) - Keep-Alive setelah kunjungan pertama */}
+      {visitedTabs.has('member_audit') && permissions.canAuditMemberData && (
+        <div className={activeTab === 'member_audit' ? '' : 'hidden'}>
+          <DevMemberAuditTab
+            getAccessToken={getAccessToken}
+            isActive={activeTab === 'member_audit'}
+            refreshTrigger={childRefreshSignal}
+            onAuditChanged={() => void loadAllSuperAdminData(true)}
+          />
+        </div>
       )}
 
-      {/* Tab Tim Developer (Super Admin Owner Only) */}
-      {activeTab === 'team' && permissions.canManageTeam && (
-        <DevTeamTab
-          getAccessToken={getAccessToken}
-          currentUserEmail={callerEmail}
-          onTeamChanged={() => void loadAllSuperAdminData(true)}
-        />
+      {/* Tab Tim Developer (Super Admin Owner Only) - Keep-Alive setelah kunjungan pertama */}
+      {visitedTabs.has('team') && permissions.canManageTeam && (
+        <div className={activeTab === 'team' ? '' : 'hidden'}>
+          <DevTeamTab
+            getAccessToken={getAccessToken}
+            currentUserEmail={callerEmail}
+            isActive={activeTab === 'team'}
+            refreshTrigger={childRefreshSignal}
+            onTeamChanged={() => void loadAllSuperAdminData(true)}
+          />
+        </div>
       )}
 
       {/* Tab 2: Verifikasi Pembayaran & Invoice */}

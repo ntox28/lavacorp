@@ -34,6 +34,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   const hasInitialCheckDoneRef = useRef(false);
   const verifiedEmailRef = useRef<string | null>(null);
   const isSuperAdminRef = useRef(false);
+  const verifySeqRef = useRef(0);
 
   // Login form state
   const [email, setEmail] = useState('');
@@ -49,18 +50,21 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   }, []);
 
   const verifyDeveloperSession = useCallback(async (silent = false) => {
+    const seq = ++verifySeqRef.current;
     if (!isSupabaseConfigured || !supabase) {
       hasInitialCheckDoneRef.current = true;
       setIsChecking(false);
       return;
     }
-    if (!silent && !hasInitialCheckDoneRef.current) {
+    const shouldShowChecking = !isSuperAdminRef.current && (!silent || !hasInitialCheckDoneRef.current);
+    if (shouldShowChecking) {
       setIsChecking(true);
     }
     setVerifyError('');
     setDeniedReason('');
     try {
       const { data, error } = await supabase.auth.getSession();
+      if (seq !== verifySeqRef.current) return;
       if (error || !data?.session?.user) {
         verifiedEmailRef.current = null;
         isSuperAdminRef.current = false;
@@ -77,24 +81,32 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
         return;
       }
 
+      if (!isSuperAdminRef.current) {
+        setIsChecking(true);
+      }
+
       const token = data.session.access_token;
-      setSessionEmail(rawEmail || null);
 
       const res = await fetch('/api/super-admin/check', {
         headers: { Authorization: `Bearer ${token}` },
       });
       const json = await res.json().catch(() => ({}));
+      if (seq !== verifySeqRef.current) return;
+
       if (!res.ok) {
         verifiedEmailRef.current = null;
         isSuperAdminRef.current = false;
+        setSessionEmail(rawEmail || null);
         setIsSuperAdmin(false);
         setDeveloperPermissions(undefined);
         setVerifyError(json?.error || `Gagal memverifikasi otoritas Developer (HTTP ${res.status}).`);
         return;
       }
+
       const allowed = Boolean(json?.isSuperAdmin);
       verifiedEmailRef.current = allowed ? normalizedEmail : null;
       isSuperAdminRef.current = allowed;
+      setSessionEmail(rawEmail || null);
       setIsSuperAdmin(allowed);
       if (allowed) {
         setDeveloperRole(json?.role === 'super_admin' ? 'super_admin' : 'support_admin');
@@ -105,13 +117,15 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
         setDeniedReason(typeof json?.deniedReason === 'string' ? json.deniedReason : '');
       }
     } catch {
-      if (!isSuperAdminRef.current) {
+      if (seq === verifySeqRef.current && !isSuperAdminRef.current) {
         setIsSuperAdmin(false);
         setVerifyError('Koneksi ke server verifikasi gagal.');
       }
     } finally {
-      hasInitialCheckDoneRef.current = true;
-      setIsChecking(false);
+      if (seq === verifySeqRef.current) {
+        hasInitialCheckDoneRef.current = true;
+        setIsChecking(false);
+      }
     }
   }, []);
 
@@ -120,6 +134,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
     if (!isSupabaseConfigured || !supabase) return;
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (event === 'SIGNED_OUT' || !nextSession?.user) {
+        verifySeqRef.current += 1;
         verifiedEmailRef.current = null;
         isSuperAdminRef.current = false;
         setSessionEmail(null);
@@ -136,7 +151,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
         return;
       }
 
-      void verifyDeveloperSession(true);
+      void verifyDeveloperSession(false);
     });
     return () => {
       subscription.unsubscribe();
