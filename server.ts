@@ -861,6 +861,163 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // Verifikasi & pencarian tenant (Toko Percetakan) untuk tahap 1 login multi-tenant
+  app.post('/api/public/resolve-tenant', async (req: Request, res: Response) => {
+    try {
+      const rawQuery = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+      if (!rawQuery || rawQuery.length > 120) {
+        return res.status(400).json({
+          error: 'Masukkan kode atau nama toko percetakan yang valid.',
+        });
+      }
+
+      const normalizeKey = (val: unknown): string =>
+        typeof val === 'string'
+          ? val
+              .trim()
+              .toLowerCase()
+              .replace(/[\s_-]+/g, '')
+          : '';
+
+      const normalizedInput = normalizeKey(rawQuery);
+      if (!normalizedInput) {
+        return res.status(400).json({
+          error: 'Masukkan kode atau nama toko percetakan yang valid.',
+        });
+      }
+
+      const { client: adminClient, reason } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({
+          error: reason || 'Layanan verifikasi toko belum terkonfigurasi di server.',
+        });
+      }
+
+      const { data: tenantRows, error: tenantErr } = await adminClient
+        .from('tenants')
+        .select('*')
+        .order('created_at', { ascending: true });
+
+      if (tenantErr || !Array.isArray(tenantRows)) {
+        return res.status(500).json({
+          error: 'Gagal memuat data toko percetakan. Silakan coba lagi.',
+        });
+      }
+
+      // Ambil metadata storeInfo (nama/shortTitle/logoUrl) agar pencarian & logo toko sinkron dengan pengaturan
+      const { data: storeSettingRows } = await adminClient
+        .from('app_settings')
+        .select('tenant_id, value')
+        .eq('key', 'storeInfo');
+
+      const storeInfoByTenant = new Map<string, Record<string, unknown>>();
+      if (Array.isArray(storeSettingRows)) {
+        for (const row of storeSettingRows) {
+          if (row && typeof row.tenant_id === 'string' && row.value && typeof row.value === 'object') {
+            storeInfoByTenant.set(row.tenant_id, row.value as Record<string, unknown>);
+          }
+        }
+      }
+
+      let matchedTenant: Record<string, unknown> | null = null;
+
+      // Prioritas 1: cocokkan kolom public_slug / slug / code / name pada tabel tenants
+      for (const row of tenantRows as Array<Record<string, unknown>>) {
+        const candidates = [row.public_slug, row.slug, row.code, row.name];
+        if (candidates.some((c) => {
+          const norm = normalizeKey(c);
+          return norm !== '' && norm === normalizedInput;
+        })) {
+          matchedTenant = row;
+          break;
+        }
+      }
+
+      // Prioritas 2: cocokkan storeInfo.name / storeInfo.shortTitle bila tenant mengubah nama tampilan di pengaturan
+      if (!matchedTenant) {
+        for (const row of tenantRows as Array<Record<string, unknown>>) {
+          const tenantId = typeof row.id === 'string' ? row.id : '';
+          if (!tenantId) continue;
+          const info = storeInfoByTenant.get(tenantId);
+          if (!info) continue;
+          const candidates = [info.name, info.shortTitle];
+          if (candidates.some((c) => {
+            const norm = normalizeKey(c);
+            return norm !== '' && norm === normalizedInput;
+          })) {
+            matchedTenant = row;
+            break;
+          }
+        }
+      }
+
+      if (!matchedTenant || typeof matchedTenant.id !== 'string') {
+        return res.status(404).json({
+          error: 'Toko percetakan tidak ditemukan. Periksa kembali kode atau nama toko Anda.',
+        });
+      }
+
+      const tenantId = matchedTenant.id;
+      const tenantStatus = String(matchedTenant.status || 'trial').trim().toLowerCase();
+      const allowedActiveStatuses = new Set(['active', 'trial', 'past_due']);
+      if (!allowedActiveStatuses.has(tenantStatus)) {
+        return res.status(403).json({
+          error: 'Status toko percetakan sedang tidak aktif. Silakan hubungi pengelola toko atau CS.',
+        });
+      }
+
+      const storeInfo = storeInfoByTenant.get(tenantId) || null;
+      const rawStoreName = typeof storeInfo?.name === 'string' ? storeInfo.name.trim() : '';
+      const hasCustomStoreName =
+        Boolean(rawStoreName) && rawStoreName.toLowerCase() !== 'percetakan anda';
+      const displayName = hasCustomStoreName
+        ? rawStoreName
+        : String(matchedTenant.name || rawQuery).trim();
+
+      const slug = String(
+        matchedTenant.public_slug || matchedTenant.slug || matchedTenant.code || ''
+      ).trim();
+
+      // Resolusi logo_url (prioritas storeInfo.logoUrl lalu kolom tenants.logo_url bila ada)
+      const rawLogoCandidate =
+        (typeof storeInfo?.logoUrl === 'string' && storeInfo.logoUrl.trim()) ||
+        (typeof matchedTenant.logo_url === 'string' && matchedTenant.logo_url.trim()) ||
+        '';
+
+      let resolvedLogoUrl: string | null = null;
+      if (rawLogoCandidate.startsWith('storage:')) {
+        const storagePath = rawLogoCandidate.slice('storage:'.length).trim();
+        if (
+          storagePath &&
+          storagePath.startsWith(`${tenantId}/`) &&
+          !storagePath.includes('..')
+        ) {
+          const { data: signedData } = await adminClient.storage
+            .from('store-logos')
+            .createSignedUrl(storagePath, 60 * 60 * 24);
+          if (signedData?.signedUrl && isSafePlatformLogoUrl(signedData.signedUrl)) {
+            resolvedLogoUrl = signedData.signedUrl;
+          }
+        }
+      } else if (rawLogoCandidate && isSafePlatformLogoUrl(rawLogoCandidate)) {
+        resolvedLogoUrl = rawLogoCandidate;
+      }
+
+      return res.json({
+        tenant: {
+          id: tenantId,
+          name: displayName,
+          slug,
+          logo_url: resolvedLogoUrl,
+        },
+      });
+    } catch {
+      return res.status(500).json({
+        error: 'Terjadi gangguan pada server saat memverifikasi toko percetakan.',
+      });
+    }
+  });
+
   // Owner/Admin membuat akun tim (email + password langsung) untuk tenant-nya
   app.post('/api/team/create-member', async (req: Request, res: Response) => {
     try {
@@ -3816,7 +3973,7 @@ export function createApiApp(): express.Express {
         }
 
         // 5. Inisialisasi sequence & pengaturan toko dasar
-        const shortTitle = storeName.slice(0, 10) || 'Toko Cetak';
+        const shortTitle = storeName.slice(0, 15) || 'Toko Cetak';
         await Promise.all([
           adminClient.from('app_sequences').upsert(
             { name: 'order_nota', tenant_id: createdTenantId, current_value: 1, prefix: 'INV-' },

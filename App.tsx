@@ -17,8 +17,15 @@ import Header from './components/Header';
 import MobileNav from './components/MobileNav';
 import Payroll from './components/Payroll';
 import Login from './components/Login';
+import TenantSelector from './components/TenantSelector';
 import RegisterPage from './components/RegisterPage';
 import PrintLayout from './components/PrintLayout';
+import {
+  clearSelectedTenant,
+  getStoredSelectedTenant,
+  saveSelectedTenant,
+  type SelectedTenant,
+} from './src/utils/tenantSelection';
 
 const DeveloperPortal = React.lazy(() => import('./components/DeveloperPortal'));
 import Purchases from './components/Purchases';
@@ -287,6 +294,11 @@ const App: React.FC = () => {
   const [currentPathname, setCurrentPathname] = useState<string>(() =>
     typeof window !== 'undefined' ? normalizePathname(window.location.pathname) : '/'
   );
+  const [selectedTenant, setSelectedTenant] = useState<SelectedTenant | null>(() =>
+    getStoredSelectedTenant()
+  );
+  const isVerifyingTenantLoginRef = React.useRef<boolean>(false);
+  const initializeSessionRef = React.useRef<(() => Promise<void>) | null>(null);
   const [unprovisionedNotice, setUnprovisionedNotice] = useState<string>('');
   const [isExpiryBannerDismissed, setIsExpiryBannerDismissed] = useState<boolean>(false);
   const [forcedNewPassword, setForcedNewPassword] = useState('');
@@ -385,16 +397,33 @@ const App: React.FC = () => {
       return;
     }
     if (isBlockedDevPathOnAppDomain && !isLoading) {
-      const targetPath = session ? '/' : '/login';
-      window.history.replaceState({}, '', targetPath);
-      setCurrentPathname(targetPath);
+      window.history.replaceState({}, '', '/');
+      setCurrentPathname('/');
       return;
     }
-    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isDemoRoute && !isDemoMode && !isLoading && !session && currentPathname === '/') {
-      window.history.replaceState({}, '', '/login');
-      setCurrentPathname('/login');
+    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isDemoRoute && !isDemoMode && !isLoading) {
+      if (session) {
+        if (currentPathname === '/login') {
+          window.history.replaceState({}, '', '/');
+          setCurrentPathname('/');
+        }
+        return;
+      }
+
+      const storedTenant = selectedTenant || getStoredSelectedTenant();
+      if (currentPathname === '/login') {
+        if (!storedTenant) {
+          window.history.replaceState({}, '', '/');
+          setCurrentPathname('/');
+        } else if (!selectedTenant) {
+          setSelectedTenant(storedTenant);
+        }
+      } else if (currentPathname !== '/') {
+        window.history.replaceState({}, '', '/');
+        setCurrentPathname('/');
+      }
     }
-  }, [isAdminDomain, isBlockedDevPathOnAppDomain, isDevRoute, isRegisterRoute, isDemoRoute, isDemoMode, isLoading, session, currentPathname]);
+  }, [isAdminDomain, isBlockedDevPathOnAppDomain, isDevRoute, isRegisterRoute, isDemoRoute, isDemoMode, isLoading, session, currentPathname, selectedTenant]);
   const [noteCounter, setNoteCounter] = useState(1);
   const [notePrefix, setNotePrefix] = useState('INV-');
   const [initialCash, setInitialCash] = useState<number>(0);
@@ -960,11 +989,50 @@ const App: React.FC = () => {
     } else {
       setIsDemoExpiredModalOpen(false);
       if (typeof window !== 'undefined') {
-        window.history.replaceState({}, '', '/login');
-        setCurrentPathname('/login');
+        window.history.replaceState({}, '', '/');
+        setCurrentPathname('/');
       }
     }
   }, [clearAllData]);
+
+  const handleTenantSelected = useCallback((tenant: SelectedTenant) => {
+    saveSelectedTenant(tenant);
+    setSelectedTenant(tenant);
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/login');
+      setCurrentPathname('/login');
+    }
+  }, []);
+
+  const handleChangeTenant = useCallback(() => {
+    clearSelectedTenant();
+    setSelectedTenant(null);
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/');
+      setCurrentPathname('/');
+    }
+  }, []);
+
+  const handleNavigateToRegister = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.history.pushState({}, '', '/register');
+      setCurrentPathname('/register');
+    }
+  }, []);
+
+  const handleSignInStart = useCallback(() => {
+    isVerifyingTenantLoginRef.current = true;
+  }, []);
+
+  const handleSignInComplete = useCallback((success: boolean, verifiedSession?: any) => {
+    isVerifyingTenantLoginRef.current = false;
+    if (success && verifiedSession) {
+      clearAllDemoStorage();
+      resetDemoDatabase();
+      setSession(verifiedSession);
+      void initializeSessionRef.current?.();
+    }
+  }, []);
 
   const handleRestartDemo = useCallback(() => {
     const fresh = generateDemoCredentials({
@@ -1197,10 +1265,15 @@ const App: React.FC = () => {
       }
     };
 
+    initializeSessionRef.current = initializeSession;
     initializeSession();
 
     const { data: { subscription } } = prodSupabase.auth.onAuthStateChange((_event, session) => {
       console.log("Auth state changed, event:", _event);
+      // Tahan pembaruan state saat halaman /login sedang memverifikasi kecocokan tenant_id
+      if (isVerifyingTenantLoginRef.current) {
+        return;
+      }
       setSession(session);
       if (_event === 'SIGNED_OUT') {
         activeUserIdRef.current = null;
@@ -1212,8 +1285,9 @@ const App: React.FC = () => {
             !isAppDomain &&
             (activePath === '/dev' || activePath === '/dev/admin' || activePath.startsWith('/dev/'));
           if (activePath !== '/register' && activePath !== '/demo' && !isAllowedLocalDevPath) {
-            window.history.replaceState({}, '', '/login');
-            setCurrentPathname('/login');
+            const nextPath = getStoredSelectedTenant() ? '/login' : '/';
+            window.history.replaceState({}, '', nextPath);
+            setCurrentPathname(nextPath);
           }
         }
       } else if (_event === 'SIGNED_IN') {
@@ -1230,6 +1304,7 @@ const App: React.FC = () => {
     
     return () => {
       console.log("Cleaning up auth subscription.");
+      initializeSessionRef.current = null;
       subscription.unsubscribe();
     };
   }, [fetchAllData, fetchBranches, clearAllData, handleExitDemoMode, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute, isDemoMode]);
@@ -1888,7 +1963,7 @@ const App: React.FC = () => {
 
   const handleUpdateStoreInfo = useCallback(async (newInfo: StoreInfo): Promise<{ ok: boolean; error?: string }> => {
     const rawName = (newInfo.name || '').trim();
-    const rawShort = (newInfo.shortTitle || '').trim().slice(0, 10);
+    const rawShort = (newInfo.shortTitle || '').trim().slice(0, 15);
     const hasCustomName = Boolean(rawName) && rawName.toLowerCase() !== DEFAULT_STORE_FULL_NAME.toLowerCase();
     const hasCustomShort = Boolean(rawShort) && rawShort.toLowerCase() !== DEFAULT_STORE_SHORT_TITLE.toLowerCase();
 
@@ -1900,7 +1975,7 @@ const App: React.FC = () => {
     const resolvedShort = hasCustomShort
       ? rawShort
       : hasCustomName
-        ? rawName.slice(0, 10)
+        ? rawName.slice(0, 15)
         : (rawShort || DEFAULT_STORE_SHORT_TITLE);
 
     const sanitized: StoreInfo = {
@@ -5163,13 +5238,13 @@ const App: React.FC = () => {
               onClick={() => {
                 setIsDemoExpiredModalOpen(false);
                 if (typeof window !== 'undefined') {
-                  window.history.replaceState({}, '', '/login');
-                  setCurrentPathname('/login');
+                  window.history.replaceState({}, '', '/');
+                  setCurrentPathname('/');
                 }
               }}
               className="flex-1 py-2.5 px-4 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-sm font-semibold transition-colors"
             >
-              Ke Halaman Login
+              Ke Halaman Masuk
             </button>
           </div>
         </div>
@@ -5207,7 +5282,25 @@ const App: React.FC = () => {
   }
 
   if (!session) {
-    return <Login platformBranding={platformBranding} onEnterDemoMode={handleEnterDemoMode} />;
+    if (currentPathname === '/login' && selectedTenant) {
+      return (
+        <Login
+          selectedTenant={selectedTenant}
+          platformBranding={platformBranding}
+          onChangeTenant={handleChangeTenant}
+          onSignInStart={handleSignInStart}
+          onSignInComplete={handleSignInComplete}
+        />
+      );
+    }
+    return (
+      <TenantSelector
+        platformBranding={platformBranding}
+        onTenantSelected={handleTenantSelected}
+        onNavigateToRegister={handleNavigateToRegister}
+        onEnterDemoMode={handleEnterDemoMode}
+      />
+    );
   }
 
   if (unprovisionedNotice) {

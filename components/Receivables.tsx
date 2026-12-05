@@ -2571,6 +2571,9 @@ const Receivables: React.FC<ReceivablesProps> = ({
         </tr>
     ` : '';
 
+    const receiptTitleFontSize =
+      storeShortTitle.length > 13 ? '17px' : storeShortTitle.length > 10 ? '20px' : '24px';
+
     const printContent = `
         <html>
             <head>
@@ -2586,11 +2589,11 @@ const Receivables: React.FC<ReceivablesProps> = ({
     width: 80mm; /* penuh selebar kertas */
     line-height: 1.3;
   }
-  .container { width: 100%; }
+  .container { width: 100%; box-sizing: border-box; }
   .center { text-align: center; }
   .bold { font-weight: bold; }
   .uppercase { text-transform: uppercase; }
-  .h1 { font-size: 24px; font-weight: bold; margin: 0; line-height: 1.15; }
+  .h1 { font-size: ${receiptTitleFontSize}; font-weight: bold; margin: 0; padding: 0 2mm; line-height: 1.15; letter-spacing: -0.2px; max-width: 100%; box-sizing: border-box; overflow-wrap: break-word; word-break: break-word; }
   .larger-text { font-size: 14px; }
   .address { font-size: 11px; }
   .divider { border: 0; border-top: 1px dashed black; margin: 5px 0; }

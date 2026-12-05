@@ -1299,7 +1299,7 @@ const Settings: React.FC<SettingsProps> = ({
         setStoreFeedback(null);
         if (name === 'shortTitle') {
             setLocalStoreInfo(prev => {
-                const nextShort = value.slice(0, 10);
+                const nextShort = value.slice(0, 15);
                 const prevName = (prev.name || '').trim();
                 const shouldSyncName = !prevName || prevName === DEFAULT_STORE_FULL_NAME || prevName === (prev.shortTitle || '').trim();
                 return {
@@ -1318,11 +1318,11 @@ const Settings: React.FC<SettingsProps> = ({
             setLocalStoreInfo(prev => {
                 const prevShort = (prev.shortTitle || '').trim();
                 const prevName = (prev.name || '').trim();
-                const shouldSyncShort = !prevShort || prevShort === DEFAULT_STORE_SHORT_TITLE || prevShort === prevName.slice(0, 10);
+                const shouldSyncShort = !prevShort || prevShort === DEFAULT_STORE_SHORT_TITLE || prevShort === prevName.slice(0, 15);
                 return {
                     ...prev,
                     name: value,
-                    ...(shouldSyncShort ? { shortTitle: value.trim().slice(0, 10) } : {}),
+                    ...(shouldSyncShort ? { shortTitle: value.trim().slice(0, 15) } : {}),
                 };
             });
             return;
@@ -1548,7 +1548,7 @@ const Settings: React.FC<SettingsProps> = ({
                                 {/* Upload Logo & Live Sidebar Header Preview */}
                                 <div className="bg-gray-50 border rounded-xl p-4 space-y-3">
                                     <p className="text-xs font-semibold uppercase tracking-wider text-gray-500">Preview Pojok Kiri Atas (Sidebar)</p>
-                                    <div className="bg-white border rounded-lg p-3 flex items-center gap-3 shadow-sm max-w-xs">
+                                    <div className="bg-white border rounded-lg p-3 flex items-center gap-3 shadow-sm w-64 max-w-full">
                                         {localLogoPreview ? (
                                             <img src={localLogoPreview} alt="Logo Toko" className="h-10 w-10 rounded-lg object-contain bg-gray-50 border flex-shrink-0" />
                                         ) : (
@@ -1556,9 +1556,14 @@ const Settings: React.FC<SettingsProps> = ({
                                                 {previewTitle.slice(0, 2).toUpperCase()}
                                             </div>
                                         )}
-                                        <div className="min-w-0">
-                                            <p className="font-extrabold text-base text-gray-900 leading-tight truncate">{previewTitle}</p>
-                                            <p className="text-[11px] text-gray-500 leading-tight truncate">{previewSlogan}</p>
+                                        <div className="min-w-0 flex-1">
+                                            <p
+                                                title={previewTitle}
+                                                className={`font-extrabold ${previewTitle.length > 11 ? 'text-sm' : 'text-base'} text-gray-900 leading-tight truncate tracking-tight`}
+                                            >
+                                                {previewTitle}
+                                            </p>
+                                            <p className="text-[11px] text-gray-500 leading-tight truncate mt-0.5">{previewSlogan}</p>
                                         </div>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -1605,13 +1610,13 @@ const Settings: React.FC<SettingsProps> = ({
                                     <div>
                                         <div className="flex justify-between items-center">
                                             <label className="block text-sm font-medium text-gray-700">Judul Pendek (Kiri Atas &amp; Struk)</label>
-                                            <span className="text-xs text-gray-400">{(localStoreInfo.shortTitle || '').length}/10</span>
+                                            <span className="text-xs text-gray-400">{(localStoreInfo.shortTitle || '').length}/15</span>
                                         </div>
                                         <input
                                             type="text"
                                             name="shortTitle"
-                                            maxLength={10}
-                                            placeholder="Maks 10 huruf"
+                                            maxLength={15}
+                                            placeholder="Maks 15 huruf"
                                             value={localStoreInfo.shortTitle || ''}
                                             onChange={handleStoreInfoChange}
                                             className="mt-1 w-full p-2 border border-gray-300 rounded-md"

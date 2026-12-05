@@ -140,7 +140,10 @@ const Sidebar: React.FC<SidebarProps> = ({
         )}
         {isOpen && (
           <div className="min-w-0 flex-1">
-            <p className="font-extrabold text-base text-gray-900 leading-tight truncate tracking-tight">
+            <p
+              title={brandTitle}
+              className={`font-extrabold ${brandTitle.length > 11 ? 'text-sm' : 'text-base'} text-gray-900 leading-tight truncate tracking-tight`}
+            >
               {brandTitle}
             </p>
             {brandSlogan && (

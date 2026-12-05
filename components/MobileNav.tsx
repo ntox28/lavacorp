@@ -209,8 +209,11 @@ const MobileNav: React.FC<MobileNavProps> = ({
                     {storeInitials}
                   </div>
                 )}
-                <div className="min-w-0">
-                  <p className="text-base font-bold text-gray-900 truncate leading-tight">
+                <div className="min-w-0 flex-1">
+                  <p
+                    title={brandTitle}
+                    className={`${brandTitle.length > 11 ? 'text-sm' : 'text-base'} font-bold text-gray-900 truncate leading-tight`}
+                  >
                     {brandTitle}
                   </p>
                   <p className="text-xs text-gray-500 truncate mt-0.5">

@@ -774,7 +774,7 @@ function remapRowBeforeSend(
         const existing = context.existingStoreInfo || {};
         const name = String(legacyInfo.name || existing.name || 'Percetakan Anda').trim();
         data.value = {
-          shortTitle: String(existing.shortTitle || name.slice(0, 10) || 'Toko Cetak'),
+          shortTitle: String(existing.shortTitle || name.slice(0, 15) || 'Toko Cetak'),
           slogan: String(existing.slogan || 'Slogan Percetakan Anda'),
           logoUrl: String(existing.logoUrl || ''),
           openHours: String(existing.openHours || ''),

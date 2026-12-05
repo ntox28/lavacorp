@@ -1,54 +1,56 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { supabase, isSupabaseConfigured } from '../supabaseClient';
 import { type PlatformBranding } from '../types';
-import { EyeIcon, EyeSlashIcon, SparklesIcon } from './Icons';
-import {
-  generateDemoCredentials,
-  activateDemoSession,
-  validateDemoLogin,
-  getDemoSession,
-  clearAllDemoStorage,
-} from '../src/demo/demoSessionManager';
+import { EyeIcon, EyeSlashIcon } from './Icons';
+import { clearAllDemoStorage } from '../src/demo/demoSessionManager';
 import { resetDemoDatabase } from '../src/demo/demoSupabaseAdapter';
 import { isSafeImageUrl } from './storeBrandingUtils';
+import {
+  clearSelectedTenant,
+  sanitizeTenantLogoUrl,
+  type SelectedTenant,
+} from '../src/utils/tenantSelection';
 
 interface LoginProps {
+  selectedTenant: SelectedTenant;
   platformBranding?: PlatformBranding;
-  onEnterDemoMode?: () => void;
+  onChangeTenant: () => void;
+  onSignInStart?: () => void;
+  onSignInComplete?: (success: boolean, session?: any) => void;
 }
 
-const Login: React.FC<LoginProps> = ({ platformBranding, onEnterDemoMode }) => {
+const Login: React.FC<LoginProps> = ({
+  selectedTenant,
+  platformBranding,
+  onChangeTenant,
+  onSignInStart,
+  onSignInComplete,
+}) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [showForgotInfo, setShowForgotInfo] = useState(false);
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
 
-  const brandName = platformBranding?.platformName?.trim() || 'Aplikasi Digital Printing';
-  const brandSlogan = platformBranding?.platformSlogan?.trim() || 'Terpadu';
-  const rawCustomLogo = platformBranding?.platformLogoUrl?.trim() || '';
-  const hasCustomLogo = Boolean(rawCustomLogo) && isSafeImageUrl(rawCustomLogo);
-  const brandLogoUrl = hasCustomLogo ? rawCustomLogo : '/logo-full.svg';
+  useEffect(() => {
+    setLogoLoadFailed(false);
+  }, [selectedTenant.id, selectedTenant.logo_url]);
 
-  // Fungsi untuk pintasan "Coba Demo Cepat (1 Jam)" langsung di halaman login
-  const handleQuickDemoClick = () => {
-    setError('');
-    // Cek apakah sudah ada demo aktif, jika belum buatkan baru
-    let demo = getDemoSession();
-    if (!demo) {
-      demo = generateDemoCredentials({
-        storeName: 'Cetak Cepat Studio Demo',
-        ownerName: 'Pengguna Demo Cepat',
-      });
-      resetDemoDatabase(demo);
-    }
-    activateDemoSession(demo);
-    if (onEnterDemoMode) {
-      onEnterDemoMode();
-    } else {
-      window.location.href = '/';
-    }
+  const rawPlatformLogo = platformBranding?.platformLogoUrl?.trim() || '';
+  const defaultPlatformLogoUrl =
+    Boolean(rawPlatformLogo) && isSafeImageUrl(rawPlatformLogo)
+      ? rawPlatformLogo
+      : '/logo-full.svg';
+
+  const safeTenantLogo = sanitizeTenantLogoUrl(selectedTenant.logo_url);
+  const displayedLogoUrl =
+    safeTenantLogo && !logoLoadFailed ? safeTenantLogo : defaultPlatformLogoUrl;
+
+  const handleSwitchTenant = () => {
+    clearSelectedTenant();
+    onChangeTenant();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -58,47 +60,61 @@ const Login: React.FC<LoginProps> = ({ platformBranding, onEnterDemoMode }) => {
 
     const cleanEmail = email.trim();
 
-    // 1. Cek terlebih dahulu apakah kredensial yang dimasukkan cocok dengan demo lokal (tanpa Supabase)
-    const demoValidation = validateDemoLogin(cleanEmail, password);
-    if (demoValidation.ok && demoValidation.session) {
-      activateDemoSession(demoValidation.session);
-      if (onEnterDemoMode) {
-        onEnterDemoMode();
-      } else {
-        window.location.href = '/';
-      }
-      return;
-    }
-
-    // Jika pesan error demo adalah karena sudah kedaluwarsa, tampilkan peringatan tersebut
-    if (demoValidation.expired) {
-      setError(demoValidation.error || 'Masa berlaku akun demo 1 jam telah habis.');
-      setIsSubmitting(false);
-      return;
-    }
-
-    // 2. Pastikan sisa data/kredensial demo lokal dibersihkan sebelum masuk ke akun produksi
+    // Pastikan sisa data/kredensial demo lokal dibersihkan sebelum masuk ke akun produksi
     clearAllDemoStorage();
     resetDemoDatabase();
 
-    // 3. Lanjutkan ke autentikasi Supabase produksi
     if (!isSupabaseConfigured || !supabase) {
-      setError('Email atau password salah (atau gunakan tombol Coba Demo Cepat di bawah).');
+      setError('Koneksi layanan autentikasi belum tersedia. Silakan hubungi tim pengelola sistem.');
       setIsSubmitting(false);
       return;
     }
 
+    onSignInStart?.();
+
     try {
-      const { error: signInError } = await supabase.auth.signInWithPassword({
+      const { data: authData, error: signInError } = await supabase.auth.signInWithPassword({
         email: cleanEmail,
         password,
       });
 
-      if (signInError) {
+      if (signInError || !authData?.user) {
+        onSignInComplete?.(false);
         setError('Email atau password salah.');
         setIsSubmitting(false);
+        return;
       }
+
+      // Validasi keanggotaan user terhadap tenant_id yang dipilih
+      const { data: userProfile, error: profileError } = await supabase
+        .from('profiles')
+        .select('tenant_id')
+        .eq('uuid', authData.user.id)
+        .maybeSingle();
+
+      if (
+        profileError ||
+        !userProfile ||
+        !userProfile.tenant_id ||
+        userProfile.tenant_id !== selectedTenant.id
+      ) {
+        await supabase.auth.signOut();
+        onSignInComplete?.(false);
+        setError(
+          `Akun Anda tidak terdaftar pada toko "${selectedTenant.name}". Pastikan Anda memilih toko percetakan yang benar.`
+        );
+        setIsSubmitting(false);
+        return;
+      }
+
+      onSignInComplete?.(true, authData.session);
     } catch {
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // Abaikan error signOut saat koneksi terputus
+      }
+      onSignInComplete?.(false);
       setError('Terjadi gangguan koneksi. Silakan coba lagi.');
       setIsSubmitting(false);
     }
@@ -107,26 +123,33 @@ const Login: React.FC<LoginProps> = ({ platformBranding, onEnterDemoMode }) => {
   return (
     <div className="min-h-screen bg-gray-100 flex flex-col justify-center items-center p-4">
       <div className="w-full max-w-md">
-        <div className="flex flex-col items-center mb-6">
-          <img
-            src={brandLogoUrl}
-            alt={brandName}
-            referrerPolicy="no-referrer"
-            className="h-16 max-w-[240px] w-auto object-contain"
-          />
-          {hasCustomLogo && (
-            <p className="text-sm font-bold text-gray-800 mt-2">{brandName}</p>
-          )}
-        </div>
-
         <div className="bg-white rounded-xl shadow-lg border border-gray-200 p-6 sm:p-8 space-y-6">
-          <div>
-            <h1 className="text-xl font-bold text-center text-gray-900 mb-1">
-              Masuk Aplikasi
-            </h1>
-            <p className="text-center text-sm text-gray-500">
-              {brandName} — {brandSlogan}
-            </p>
+          <div className="flex items-center justify-start">
+            <button
+              type="button"
+              onClick={handleSwitchTenant}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-gray-500 hover:text-gray-800 transition-colors"
+            >
+              <span>← Ganti Toko</span>
+            </button>
+          </div>
+
+          <div className="flex flex-col items-center text-center space-y-2">
+            <img
+              src={displayedLogoUrl}
+              alt={selectedTenant.name}
+              referrerPolicy="no-referrer"
+              onError={() => setLogoLoadFailed(true)}
+              className="h-16 max-w-[240px] w-auto object-contain"
+            />
+            <div>
+              <h1 className="text-xl font-bold text-gray-900">
+                {selectedTenant.name}
+              </h1>
+              <p className="text-sm text-gray-500 mt-0.5">
+                Masuk menggunakan akun staf atau admin toko
+              </p>
+            </div>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4" autoComplete="off">
@@ -205,22 +228,6 @@ const Login: React.FC<LoginProps> = ({ platformBranding, onEnterDemoMode }) => {
               </button>
             </div>
           </form>
-
-          {/* Kotak Pintasan Uji Cepat Demo 1 Jam */}
-          <div className="pt-4 border-t border-slate-200 space-y-3 text-center">
-            <p className="text-xs text-slate-500">Ingin mencoba langsung tanpa mendaftar akun?</p>
-            <button
-              type="button"
-              onClick={handleQuickDemoClick}
-              className="w-full py-2.5 px-4 rounded-lg bg-pink-50 hover:bg-pink-100 border border-pink-300 text-pink-700 text-sm font-bold transition-colors flex items-center justify-center gap-2 shadow-sm"
-            >
-              <SparklesIcon className="h-4 w-4" />
-              <span>Coba Demo Cepat (1 Jam)</span>
-            </button>
-            <p className="text-[11px] text-amber-700 font-medium leading-relaxed">
-              Akun uji cepat berlaku tepat 1 jam secara lokal di browser dan tidak memengaruhi data utama.
-            </p>
-          </div>
         </div>
       </div>
     </div>

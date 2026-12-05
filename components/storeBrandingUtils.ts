@@ -3,6 +3,7 @@ import type { StoreInfo } from '../types';
 export const DEFAULT_STORE_FULL_NAME = 'Percetakan Anda';
 export const DEFAULT_STORE_SHORT_TITLE = 'Toko Cetak';
 export const DEFAULT_STORE_SLOGAN = 'Slogan Percetakan Anda';
+export const MAX_STORE_SHORT_TITLE_LENGTH = 15;
 
 export function escapeHtml(raw?: string | number | null): string {
   const s = raw === undefined || raw === null ? '' : String(raw);
@@ -64,9 +65,11 @@ export function resolveStoreBranding(
         : hasCustomTenant
           ? rawTenant
           : rawShort || DEFAULT_STORE_SHORT_TITLE
-  ).slice(0, 10);
+  ).slice(0, MAX_STORE_SHORT_TITLE_LENGTH);
 
-  const receiptHeaderTitle = (hasCustomShort ? rawShort : displayName).toUpperCase();
+  const receiptHeaderTitle = (
+    hasCustomShort ? rawShort.slice(0, MAX_STORE_SHORT_TITLE_LENGTH) : displayName
+  ).toUpperCase();
 
   const rawSlogan = (storeInfo?.slogan || '').trim();
   const customSlogan = rawSlogan.toLowerCase() === DEFAULT_STORE_SLOGAN.toLowerCase() ? '' : rawSlogan;
