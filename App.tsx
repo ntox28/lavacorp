@@ -308,15 +308,20 @@ const fetchAllWithPagination = async (
         branchId?: string | null;
         mode?: 'branch' | 'app_settings' | 'none';
         onBatchLoaded?: (batchCount: number) => void;
+        reportEveryBatches?: number;
     }
 ) => {
     const BATCH_SIZE = 1000;
     const branchId = !demoModeClientFlag ? (options?.branchId || null) : null;
     const mode = options?.mode || (BRANCH_SCOPED_TABLES.has(tableName) || tableName === 'profiles' ? 'branch' : 'none');
+    const reportEveryBatches = Math.max(1, Math.floor(options?.reportEveryBatches ?? 1));
 
     const runPaginated = async (applyBranchFilter: boolean) => {
-        let allData: any[] = [];
+        const allData: any[] = [];
         let from = 0;
+        let batchIndex = 0;
+        let pendingReportedCount = 0;
+
         while (true) {
             let query: any = supabase.from(tableName).select('*');
             if (applyBranchFilter && branchId) {
@@ -330,16 +335,25 @@ const fetchAllWithPagination = async (
             if (error) {
                 return { data: null, error };
             }
-            if (data) {
-                allData = allData.concat(data);
-                if (data.length > 0) {
-                    options?.onBatchLoaded?.(data.length);
+            if (data && data.length > 0) {
+                for (let i = 0; i < data.length; i += 1) {
+                    allData.push(data[i]);
+                }
+                batchIndex += 1;
+                pendingReportedCount += data.length;
+                if (options?.onBatchLoaded && batchIndex % reportEveryBatches === 0) {
+                    options.onBatchLoaded(pendingReportedCount);
+                    pendingReportedCount = 0;
                 }
             }
             if (!data || data.length < BATCH_SIZE) {
                 break;
             }
             from += BATCH_SIZE;
+        }
+
+        if (pendingReportedCount > 0) {
+            options?.onBatchLoaded?.(pendingReportedCount);
         }
         return { data: allData, error: null };
     };
@@ -919,9 +933,17 @@ const App: React.FC = () => {
         : 'Memuat data inti toko & riwayat transaksi...'
     );
     const totalModules = CORE_STARTUP_MODULE_COUNT;
+    const PROGRESS_MIN_INTERVAL_MS = 450;
+    const PROGRESS_RECORD_STEP = 3000;
+    const PROGRESS_MODULE_STEP = 2;
+
     let completedModules = 0;
     let loadedRecords = 0;
     let lastReportAt = 0;
+    let lastCommittedModules = -1;
+    let lastCommittedRecords = -1;
+    let lastCommittedSubtitle = '';
+    let progressFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
     const getDynamicSubtitle = (done: number) => {
       if (progressOptions?.subtitle && done < 2) return progressOptions.subtitle;
@@ -931,22 +953,85 @@ const App: React.FC = () => {
       return 'Menyelesaikan penyiapan dashboard & workspace utama...';
     };
 
-    const reportProgress = (force = false) => {
-      const now = Date.now();
-      if (!force && now - lastReportAt < 120) return;
-      lastReportAt = now;
-      setWorkspaceLoadProgress({
+    const clearPendingProgressFlush = () => {
+      if (progressFlushTimer !== null) {
+        clearTimeout(progressFlushTimer);
+        progressFlushTimer = null;
+      }
+    };
+
+    const commitProgress = (force = false) => {
+      if (requestEpoch !== fetchEpochRef.current) return;
+      const nextSubtitle = getDynamicSubtitle(completedModules);
+      if (
+        !force &&
+        completedModules === lastCommittedModules &&
+        loadedRecords === lastCommittedRecords &&
+        nextSubtitle === lastCommittedSubtitle
+      ) {
+        return;
+      }
+      lastReportAt = Date.now();
+      lastCommittedModules = completedModules;
+      lastCommittedRecords = loadedRecords;
+      lastCommittedSubtitle = nextSubtitle;
+      const snapshot: WorkspaceLoadProgress = {
         title: baseTitle,
-        subtitle: getDynamicSubtitle(completedModules),
+        subtitle: nextSubtitle,
         completedModules,
         totalModules,
         loadedRecords,
-      });
+      };
+      setWorkspaceLoadProgress((prev) =>
+        prev.title === snapshot.title &&
+        prev.subtitle === snapshot.subtitle &&
+        prev.completedModules === snapshot.completedModules &&
+        prev.totalModules === snapshot.totalModules &&
+        prev.loadedRecords === snapshot.loadedRecords
+          ? prev
+          : snapshot
+      );
+    };
+
+    const reportProgress = (force = false) => {
+      if (requestEpoch !== fetchEpochRef.current) return;
+      if (force) {
+        clearPendingProgressFlush();
+        commitProgress(true);
+        return;
+      }
+
+      const elapsed = Date.now() - lastReportAt;
+      const moduleDelta = completedModules - lastCommittedModules;
+      const recordDelta = loadedRecords - lastCommittedRecords;
+      const hasMeaningfulChange =
+        moduleDelta >= PROGRESS_MODULE_STEP ||
+        recordDelta >= PROGRESS_RECORD_STEP ||
+        (moduleDelta > 0 && elapsed >= PROGRESS_MIN_INTERVAL_MS);
+
+      if (!hasMeaningfulChange && moduleDelta === 0) {
+        return;
+      }
+
+      if (elapsed >= PROGRESS_MIN_INTERVAL_MS && hasMeaningfulChange) {
+        clearPendingProgressFlush();
+        commitProgress(false);
+        return;
+      }
+
+      if (progressFlushTimer === null) {
+        const waitMs = Math.max(50, PROGRESS_MIN_INTERVAL_MS - elapsed);
+        progressFlushTimer = setTimeout(() => {
+          progressFlushTimer = null;
+          commitProgress(false);
+        }, waitMs);
+      }
     };
 
     reportProgress(true);
 
     const trackBatch = (batchCount: number) => {
+      if (batchCount <= 0) return;
       loadedRecords += batchCount;
       reportProgress(false);
     };
@@ -973,19 +1058,24 @@ const App: React.FC = () => {
 
     // Fase 1 — 10 modul inti wajib di awal (tanpa memotong receivables agar Piutang Aktif 100% akurat)
     const coreFetchPromises = {
-      orders: trackModule(fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-      receivables: trackModule(fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-      products: trackModule(fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-      categories: trackModule(fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-      finishings: trackModule(fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-      customers: trackModule(fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-      expenses: trackModule(fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-      profiles: trackModule(fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-      app_settings: trackModule(fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings', onBatchLoaded: trackBatch })),
+      orders: trackModule(fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
+      receivables: trackModule(fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
+      products: trackModule(fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+      categories: trackModule(fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+      finishings: trackModule(fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+      customers: trackModule(fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
+      expenses: trackModule(fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
+      profiles: trackModule(fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+      app_settings: trackModule(fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
       app_sequences: trackModule(fetchSequenceForBranch()),
     };
 
-    const results = await Promise.all(Object.values(coreFetchPromises));
+    let results: any[];
+    try {
+      results = await Promise.all(Object.values(coreFetchPromises));
+    } finally {
+      clearPendingProgressFlush();
+    }
     if (requestEpoch !== fetchEpochRef.current) return;
 
     const dataMap: { [key: string]: any } = {};

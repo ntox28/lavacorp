@@ -28,7 +28,7 @@ interface WorkspaceInitOverlayProps {
   onLogout?: () => void;
 }
 
-export const WorkspaceInitOverlay: React.FC<WorkspaceInitOverlayProps> = ({
+export const WorkspaceInitOverlay: React.FC<WorkspaceInitOverlayProps> = React.memo(({
   logoUrl,
   storeName,
   branchName,
@@ -196,7 +196,8 @@ export const WorkspaceInitOverlay: React.FC<WorkspaceInitOverlayProps> = ({
       </div>
     </div>
   );
-};
+});
+WorkspaceInitOverlay.displayName = 'WorkspaceInitOverlay';
 
 interface WorkspaceSyncCardProps {
   title: string;
@@ -205,7 +206,7 @@ interface WorkspaceSyncCardProps {
   progress?: WorkspaceLoadProgress;
 }
 
-export const WorkspaceSyncCard: React.FC<WorkspaceSyncCardProps> = ({
+export const WorkspaceSyncCard: React.FC<WorkspaceSyncCardProps> = React.memo(({
   title,
   subtitle,
   branchName,
@@ -262,7 +263,8 @@ export const WorkspaceSyncCard: React.FC<WorkspaceSyncCardProps> = ({
       </div>
     </div>
   );
-};
+});
+WorkspaceSyncCard.displayName = 'WorkspaceSyncCard';
 
 interface ModuleLazyLoadingCardProps {
   moduleName: string;
@@ -271,7 +273,7 @@ interface ModuleLazyLoadingCardProps {
   onRetry?: () => void;
 }
 
-export const ModuleLazyLoadingCard: React.FC<ModuleLazyLoadingCardProps> = ({
+export const ModuleLazyLoadingCard: React.FC<ModuleLazyLoadingCardProps> = React.memo(({
   moduleName,
   details,
   errorMessage,
@@ -328,5 +330,6 @@ export const ModuleLazyLoadingCard: React.FC<ModuleLazyLoadingCardProps> = ({
       </div>
     </div>
   );
-};
+});
+ModuleLazyLoadingCard.displayName = 'ModuleLazyLoadingCard';
 
