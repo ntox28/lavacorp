@@ -11,6 +11,12 @@ import {
     hasOrderItemSnapshot,
     resolveLockedOrderItemTotals,
 } from './reportUtils';
+import {
+    isDateRangeCovered,
+    type DateRangeWindow,
+    type HistorySearchSummary,
+    type PeriodLoadSummary,
+} from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -834,6 +840,35 @@ interface ManagementProps {
   onAddInventoryItem: (newItem: Omit<InventoryItem, 'id'>, meta?: Partial<InventoryItemMeta>) => void;
   onUpdateInventoryItem: (updatedItem: InventoryItem, meta?: Partial<InventoryItemMeta>) => void;
   onDeleteInventoryItem: (itemId: number) => void;
+  isDemoMode?: boolean;
+  isFullHistoryLoaded?: boolean;
+  loadedCutoffYmd?: string;
+  loadedHistoryRanges?: DateRangeWindow[];
+  onLoadHistoryPeriod?: (params: {
+    startDate: string;
+    endDate: string;
+    includeOrders?: boolean;
+    includeReceivables?: boolean;
+    includeExpenses?: boolean;
+    includeExpenseMeta?: boolean;
+  }) => Promise<PeriodLoadSummary>;
+  onSearchOrdersHistory?: (params: {
+    query?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }) => Promise<HistorySearchSummary>;
+  onSearchExpensesHistory?: (params: {
+    query?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }) => Promise<HistorySearchSummary>;
+  onSearchMasterData?: (params: {
+    tab: 'products' | 'categories' | 'finishings' | 'customers' | 'suppliers' | 'karyawan';
+    query: string;
+    limit?: number;
+  }) => Promise<HistorySearchSummary>;
 }
 
 const TABS = [
@@ -858,11 +893,23 @@ const Management: React.FC<ManagementProps> = ({
     onDeleteCustomer, onUpdateSupplier, onDeleteSupplier,
     onUpdateExpense, onDeleteExpense, onUpdateEmployee, onDeleteEmployee, onDeleteEmployeesBatch,
     onAddSalary, onUpdateSalary, onDeleteSalary,
-    onAddInventoryItem, onUpdateInventoryItem, onDeleteInventoryItem
+    onAddInventoryItem, onUpdateInventoryItem, onDeleteInventoryItem,
+    isDemoMode = false,
+    isFullHistoryLoaded = true,
+    loadedCutoffYmd = '',
+    loadedHistoryRanges = [],
+    onLoadHistoryPeriod,
+    onSearchOrdersHistory,
+    onSearchExpensesHistory,
+    onSearchMasterData,
 }) => {
     const accessibleTabs = useMemo(() => TABS.filter(tab => menuPermissions.includes(`managementData/${tab.key}`)), [menuPermissions]);
     const [activeTab, setActiveTab] = useState(accessibleTabs.length > 0 ? accessibleTabs[0].key : '');
     const [searchQuery, setSearchQuery] = useState('');
+    const [filterStartDate, setFilterStartDate] = useState('');
+    const [filterEndDate, setFilterEndDate] = useState('');
+    const [isLoadingServer, setIsLoadingServer] = useState(false);
+    const [serverNotice, setServerNotice] = useState<string | null>(null);
     const [currentPage, setCurrentPage] = useState(1);
     const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' } | null>(null);
 
@@ -891,6 +938,9 @@ const Management: React.FC<ManagementProps> = ({
 
     useEffect(() => {
         setSearchQuery('');
+        setFilterStartDate('');
+        setFilterEndDate('');
+        setServerNotice(null);
         setCurrentPage(1);
         setSortConfig(null);
         setSelectedEmployeeIds([]);
@@ -898,7 +948,83 @@ const Management: React.FC<ManagementProps> = ({
     
     useEffect(() => {
         setCurrentPage(1);
-    }, [searchQuery, sortConfig]);
+    }, [searchQuery, filterStartDate, filterEndDate, sortConfig]);
+
+    const isTransactionalTab = activeTab === 'penjualan' || activeTab === 'pengeluaran';
+    const isSelectedPeriodCovered = useMemo(() => {
+        if (isDemoMode || isFullHistoryLoaded || !isTransactionalTab) return true;
+        if (!filterStartDate) return true;
+        return isDateRangeCovered(filterStartDate, filterEndDate || undefined, loadedCutoffYmd, loadedHistoryRanges, isFullHistoryLoaded);
+    }, [isDemoMode, isFullHistoryLoaded, isTransactionalTab, filterStartDate, filterEndDate, loadedCutoffYmd, loadedHistoryRanges]);
+
+    const handleLoadManagementPeriod = async () => {
+        if (isDemoMode || !onLoadHistoryPeriod || !filterStartDate) return;
+        const effectiveEnd = filterEndDate || new Date().toISOString().substring(0, 10);
+        setIsLoadingServer(true);
+        setServerNotice(null);
+        try {
+            const res = await onLoadHistoryPeriod({
+                startDate: filterStartDate,
+                endDate: effectiveEnd,
+                includeOrders: activeTab === 'penjualan',
+                includeReceivables: activeTab === 'penjualan',
+                includeExpenses: activeTab === 'pengeluaran',
+                includeExpenseMeta: activeTab === 'pengeluaran',
+            });
+            if (res.message) setServerNotice(res.message);
+        } finally {
+            setIsLoadingServer(false);
+        }
+    };
+
+    const masterTabMap: Record<string, 'products' | 'categories' | 'finishings' | 'customers' | 'suppliers' | 'karyawan'> = {
+        produk: 'products',
+        kategori: 'categories',
+        finishing: 'finishings',
+        pelanggan: 'customers',
+        supplier: 'suppliers',
+        karyawan: 'karyawan',
+    };
+
+    const canServerSearchActiveTab =
+        !isDemoMode &&
+        ((activeTab === 'penjualan' && Boolean(onSearchOrdersHistory)) ||
+            (activeTab === 'pengeluaran' && Boolean(onSearchExpensesHistory)) ||
+            (Boolean(masterTabMap[activeTab]) && Boolean(onSearchMasterData)));
+
+    const handleServerSearchActiveTab = async () => {
+        if (isDemoMode || !searchQuery.trim()) return;
+        setIsLoadingServer(true);
+        setServerNotice(null);
+        try {
+            if (activeTab === 'penjualan' && onSearchOrdersHistory) {
+                const res = await onSearchOrdersHistory({
+                    query: searchQuery.trim(),
+                    startDate: filterStartDate || undefined,
+                    endDate: filterEndDate || undefined,
+                    limit: 200,
+                });
+                if (res.message) setServerNotice(res.message);
+            } else if (activeTab === 'pengeluaran' && onSearchExpensesHistory) {
+                const res = await onSearchExpensesHistory({
+                    query: searchQuery.trim(),
+                    startDate: filterStartDate || undefined,
+                    endDate: filterEndDate || undefined,
+                    limit: 200,
+                });
+                if (res.message) setServerNotice(res.message);
+            } else if (masterTabMap[activeTab] && onSearchMasterData) {
+                const res = await onSearchMasterData({
+                    tab: masterTabMap[activeTab],
+                    query: searchQuery.trim(),
+                    limit: 200,
+                });
+                if (res.message) setServerNotice(res.message);
+            }
+        } finally {
+            setIsLoadingServer(false);
+        }
+    };
 
     const requestSort = (key: string) => {
         let order: 'asc' | 'desc' = 'asc';
@@ -1042,14 +1168,30 @@ const Management: React.FC<ManagementProps> = ({
         let data: any[] = [];
 
         switch (activeTab) {
-            case 'penjualan': data = [...allOrders].filter(order => order.id.toLowerCase().includes(lowerCaseQuery) || order.customer.toLowerCase().includes(lowerCaseQuery) || order.details.toLowerCase().includes(lowerCaseQuery)); break;
+            case 'penjualan':
+                data = [...allOrders].filter(order => {
+                    if (filterStartDate && order.orderDate < filterStartDate) return false;
+                    if (filterEndDate && order.orderDate > filterEndDate) return false;
+                    return (
+                        order.id.toLowerCase().includes(lowerCaseQuery) ||
+                        order.customer.toLowerCase().includes(lowerCaseQuery) ||
+                        order.details.toLowerCase().includes(lowerCaseQuery)
+                    );
+                });
+                break;
             case 'produk': data = products.filter(p => p.name.toLowerCase().includes(lowerCaseQuery) || p.category.toLowerCase().includes(lowerCaseQuery)); break;
             case 'stok': data = inventory.filter(i => i.name.toLowerCase().includes(lowerCaseQuery) || i.sku.toLowerCase().includes(lowerCaseQuery)); break;
             case 'kategori': data = categories.filter(c => c.name.toLowerCase().includes(lowerCaseQuery)); break;
             case 'finishing': data = finishings.filter(f => f.name.toLowerCase().includes(lowerCaseQuery)); break;
             case 'pelanggan': data = customers.filter(c => c.name.toLowerCase().includes(lowerCaseQuery) || c.contact.toLowerCase().includes(lowerCaseQuery)); break;
             case 'supplier': data = suppliers.filter(s => s.name.toLowerCase().includes(lowerCaseQuery) || s.contactPerson.toLowerCase().includes(lowerCaseQuery)); break;
-            case 'pengeluaran': data = expenses.filter(e => e.name.toLowerCase().includes(lowerCaseQuery) || e.category.toLowerCase().includes(lowerCaseQuery)); break;
+            case 'pengeluaran':
+                data = expenses.filter(e => {
+                    if (filterStartDate && e.date < filterStartDate) return false;
+                    if (filterEndDate && e.date > filterEndDate) return false;
+                    return e.name.toLowerCase().includes(lowerCaseQuery) || e.category.toLowerCase().includes(lowerCaseQuery);
+                });
+                break;
             case 'karyawan': data = employees.filter(e => e.name.toLowerCase().includes(lowerCaseQuery) || e.contact.toLowerCase().includes(lowerCaseQuery)); break;
             case 'gaji': data = salaries.filter(s => employees.find(e => e.id === s.employeeId)?.name.toLowerCase().includes(lowerCaseQuery)); break;
         }
@@ -1075,7 +1217,7 @@ const Management: React.FC<ManagementProps> = ({
 
         const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
         return { paginatedData: data.slice(startIndex, startIndex + ITEMS_PER_PAGE), totalItems: data.length };
-    }, [activeTab, searchQuery, currentPage, sortConfig, allOrders, products, inventory, categories, finishings, customers, suppliers, expenses, employees, salaries]);
+    }, [activeTab, searchQuery, filterStartDate, filterEndDate, currentPage, sortConfig, allOrders, products, inventory, categories, finishings, customers, suppliers, expenses, employees, salaries]);
     
     const SortableHeader: React.FC<{ label: string; sortKey: string; className?: string; }> = ({ label, sortKey, className }) => {
         const isSorted = sortConfig?.key === sortKey;
@@ -1235,17 +1377,98 @@ const Management: React.FC<ManagementProps> = ({
                 </div>
             )}
             
-            <div className="relative my-4">
-                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                    <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
+            <div className="my-4 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[220px] max-w-xl">
+                        <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                            <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
+                        </div>
+                        <input
+                            type="text"
+                            placeholder={getSearchPlaceholder()}
+                            value={searchQuery}
+                            onChange={(e) => setSearchQuery(e.target.value)}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter' && canServerSearchActiveTab && searchQuery.trim()) {
+                                    e.preventDefault();
+                                    void handleServerSearchActiveTab();
+                                }
+                            }}
+                            className="w-full pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500 text-sm"
+                        />
+                    </div>
+                    {canServerSearchActiveTab && (
+                        <button
+                            type="button"
+                            disabled={isLoadingServer || !searchQuery.trim()}
+                            onClick={() => void handleServerSearchActiveTab()}
+                            className="px-3.5 py-2 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-gray-300 whitespace-nowrap"
+                        >
+                            {isLoadingServer ? 'Mencari...' : 'Cari di Database'}
+                        </button>
+                    )}
+                    {isTransactionalTab && (
+                        <div className="flex flex-wrap items-center gap-2">
+                            <input
+                                type="date"
+                                value={filterStartDate}
+                                onChange={(e) => setFilterStartDate(e.target.value)}
+                                className="p-2 border rounded-lg text-xs bg-white"
+                                title="Dari Tanggal"
+                            />
+                            <span className="text-xs text-gray-400">s/d</span>
+                            <input
+                                type="date"
+                                value={filterEndDate}
+                                onChange={(e) => setFilterEndDate(e.target.value)}
+                                className="p-2 border rounded-lg text-xs bg-white"
+                                title="Sampai Tanggal"
+                            />
+                            {!isDemoMode && onLoadHistoryPeriod && filterStartDate && !isSelectedPeriodCovered && (
+                                <button
+                                    type="button"
+                                    disabled={isLoadingServer}
+                                    onClick={() => void handleLoadManagementPeriod()}
+                                    className="px-3 py-2 rounded-lg bg-cyan-600 text-white text-xs font-semibold hover:bg-cyan-700 disabled:bg-cyan-300 whitespace-nowrap"
+                                >
+                                    {isLoadingServer ? 'Memuat...' : 'Muat Periode'}
+                                </button>
+                            )}
+                            {(filterStartDate || filterEndDate) && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setFilterStartDate('');
+                                        setFilterEndDate('');
+                                    }}
+                                    className="text-xs text-pink-600 font-semibold hover:underline"
+                                >
+                                    Reset Tanggal
+                                </button>
+                            )}
+                        </div>
+                    )}
                 </div>
-                <input
-                    type="text"
-                    placeholder={getSearchPlaceholder()}
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="w-full md:w-1/2 pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500"
-                />
+
+                {!isDemoMode && (isLoadingServer || serverNotice || (isTransactionalTab && !isFullHistoryLoaded)) && (
+                    <div className="px-3 py-2 rounded-lg bg-gray-50 border border-gray-200 text-xs text-gray-600 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                            {isLoadingServer && (
+                                <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block" aria-hidden="true" />
+                            )}
+                            <span>
+                                {isLoadingServer
+                                    ? 'Memuat data dari database...'
+                                    : serverNotice || `Default menampilkan data sejak ${loadedCutoffYmd || '30 hari terakhir'}. Gunakan "Cari di Database" (mis. INV-1234) atau pilih periode lalu klik "Muat Periode".`}
+                            </span>
+                        </div>
+                        {serverNotice && !isLoadingServer && (
+                            <button type="button" onClick={() => setServerNotice(null)} className="text-pink-600 font-semibold hover:underline">
+                                Tutup
+                            </button>
+                        )}
+                    </div>
+                )}
             </div>
 
             <div className="overflow-x-auto min-h-[50vh] flex-1">

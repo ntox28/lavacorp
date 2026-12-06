@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem } from '../types';
 import { ShoppingCartIcon, UserIcon, CubeIcon, ReceiptTaxIcon, CircleStackIcon, UsersIcon } from './Icons';
 import { ALL_MENU_ITEMS } from '../constants';
+import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 
 const useDebounce = <T,>(value: T, delay: number): T => {
     const [debouncedValue, setDebouncedValue] = useState<T>(value);
@@ -45,7 +46,10 @@ interface CommandPaletteProps {
     inventory?: InventoryItem[];
     menuPermissions: string[];
     onEnsureSearchDataLoaded?: () => Promise<void>;
+    onSearchGlobalArchive?: (query: string) => Promise<HistorySearchSummary>;
+    onSelectOrderFromSearch?: (orderId: string) => void;
     isSearchDataLoading?: boolean;
+    isDemoMode?: boolean;
 }
 
 const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -61,11 +65,16 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     inventory = [],
     menuPermissions,
     onEnsureSearchDataLoaded,
+    onSearchGlobalArchive,
+    onSelectOrderFromSearch,
     isSearchDataLoading = false,
+    isDemoMode = false,
 }) => {
     const [query, setQuery] = useState('');
     const [results, setResults] = useState<SearchResult[]>([]);
     const [activeIndex, setActiveIndex] = useState(0);
+    const [isSearchingArchive, setIsSearchingArchive] = useState(false);
+    const [archiveStatusMessage, setArchiveStatusMessage] = useState<string | null>(null);
     const inputRef = useRef<HTMLInputElement>(null);
     const resultsRef = useRef<HTMLDivElement>(null);
 
@@ -98,8 +107,14 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                         id: `order-${order.id}`,
                         icon: <ShoppingCartIcon className="h-5 w-5 text-gray-500"/>,
                         label: order.id,
-                        description: `Pelanggan: ${order.customer}`,
-                        action: () => onNavigate('receivables'),
+                        description: `Pelanggan: ${order.customer} · ${order.orderDate}`,
+                        action: () => {
+                            if (onSelectOrderFromSearch) {
+                                onSelectOrderFromSearch(order.id);
+                            } else {
+                                onNavigate('receivables');
+                            }
+                        },
                     });
                 }
             });
@@ -141,12 +156,12 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
         const expenseResults: SearchResultItem[] = [];
         if (menuPermissions.includes('expenses')) {
             expenses.forEach(exp => {
-                if ((exp.description || '').toLowerCase().includes(lowerQuery) || (exp.type || '').toLowerCase().includes(lowerQuery)) {
+                if ((exp.name || '').toLowerCase().includes(lowerQuery) || (exp.category || '').toLowerCase().includes(lowerQuery)) {
                     expenseResults.push({
                         id: `expense-${exp.id}`,
                         icon: <ReceiptTaxIcon className="h-5 w-5 text-gray-500" />,
-                        label: exp.description || exp.type,
-                        description: `${exp.type} · ${exp.date}`,
+                        label: exp.name || exp.category,
+                        description: `${exp.category} · ${exp.date}`,
                         action: () => onNavigate('expenses'),
                     });
                 }
@@ -220,7 +235,23 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
 
         setResults(searchResults);
         setActiveIndex(0);
-    }, [allOrders, customers, products, expenses, employees, suppliers, inventory, menuPermissions, onNavigate]);
+    }, [allOrders, customers, products, expenses, employees, suppliers, inventory, menuPermissions, onNavigate, onSelectOrderFromSearch]);
+
+    const handleTriggerArchiveSearch = async () => {
+        const trimmed = query.trim();
+        if (!trimmed || isDemoMode || !onSearchGlobalArchive || isSearchingArchive) return;
+        setIsSearchingArchive(true);
+        setArchiveStatusMessage(`Mencari "${trimmed}" di seluruh riwayat database...`);
+        try {
+            const res = await onSearchGlobalArchive(trimmed);
+            setArchiveStatusMessage(res.message);
+        } catch (err) {
+            console.error('Error searching global archive:', err);
+            setArchiveStatusMessage('Gagal mencari di riwayat database. Silakan coba lagi.');
+        } finally {
+            setIsSearchingArchive(false);
+        }
+    };
 
     useEffect(() => {
         if (isOpen) {
@@ -229,11 +260,16 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     }, [debouncedQuery, isOpen, performSearch]);
 
     useEffect(() => {
+        setArchiveStatusMessage(null);
+    }, [query]);
+
+    useEffect(() => {
         if (isOpen) {
             inputRef.current?.focus();
             setActiveIndex(0);
         } else {
             setQuery('');
+            setArchiveStatusMessage(null);
         }
     }, [isOpen]);
     
@@ -303,6 +339,27 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                         <span>Memuat data modul tambahan (karyawan, pemasok, stok) untuk pencarian lengkap...</span>
                     </div>
                 )}
+                {!isDemoMode && onSearchGlobalArchive && query.trim().length >= 2 && (
+                    <div className="px-4 py-2 bg-gray-50 border-b flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-gray-600">
+                            {archiveStatusMessage || `Butuh mencari nota/pengeluaran lama (>30 hari) untuk "${query.trim()}"?`}
+                        </span>
+                        <button
+                            type="button"
+                            onMouseDown={(e) => {
+                                e.preventDefault();
+                                void handleTriggerArchiveSearch();
+                            }}
+                            disabled={isSearchingArchive}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+                        >
+                            {isSearchingArchive && (
+                                <span className="h-3 w-3 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />
+                            )}
+                            <span>{isSearchingArchive ? 'Mencari di Riwayat...' : 'Cari di Riwayat Database'}</span>
+                        </button>
+                    </div>
+                )}
                 <div ref={resultsRef} className="max-h-[60vh] overflow-y-auto">
                     {results.length > 0 ? (
                         results.map(group => (
@@ -331,16 +388,30 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                             </div>
                         ))
                     ) : debouncedQuery.trim() ? (
-                        <div className="text-center text-gray-500 py-10">
-                            {isSearchDataLoading ? (
-                                <p>Mencari "{debouncedQuery.trim()}" di seluruh modul...</p>
+                        <div className="text-center text-gray-500 py-10 px-4">
+                            {isSearchDataLoading || isSearchingArchive ? (
+                                <p>Mencari "{debouncedQuery.trim()}" di seluruh modul & riwayat...</p>
                             ) : (
-                                <p>Tidak ada hasil untuk "{debouncedQuery.trim()}".</p>
+                                <div className="space-y-2">
+                                    <p>Tidak ada hasil cepat untuk "{debouncedQuery.trim()}" pada data 30 hari terakhir.</p>
+                                    {!isDemoMode && onSearchGlobalArchive && debouncedQuery.trim().length >= 2 && (
+                                        <button
+                                            type="button"
+                                            onMouseDown={(e) => {
+                                                e.preventDefault();
+                                                void handleTriggerArchiveSearch();
+                                            }}
+                                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700"
+                                        >
+                                            Cari "{debouncedQuery.trim()}" di seluruh riwayat database
+                                        </button>
+                                    )}
+                                </div>
                             )}
                         </div>
                     ) : (
                          <div className="text-center text-gray-400 py-10">
-                            <p>Cari berdasarkan No. Nota, pelanggan, produk, karyawan, stok, atau navigasi halaman.</p>
+                            <p>Cari berdasarkan No. Nota (mis. INV-1234), pelanggan, produk, karyawan, stok, atau navigasi halaman.</p>
                         </div>
                     )}
                 </div>

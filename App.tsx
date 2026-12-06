@@ -57,6 +57,27 @@ import {
 } from './src/demo/demoSessionManager';
 import { isMenuAllowed, isTabAllowed } from './src/utils/planAccess';
 import { applyThemeToDocument, DEFAULT_THEME_SETTINGS } from './components/themeUtils';
+import {
+  buildWorkspaceCacheKey,
+  clearWorkspaceSessionCache,
+  getWorkspaceSessionCache,
+  invalidateWorkspaceBranchCache,
+  setWorkspaceSessionCache,
+} from './src/utils/workspaceSessionCache';
+import {
+  DEFAULT_STARTUP_WINDOW_DAYS,
+  fetchRowsByIdsChunked,
+  getMonthRangeYmd,
+  isMissingRpcOrBranchColumnError,
+  isValidYmd,
+  mergeUniqueRecordsById,
+  resolveEffectiveCutoffYmd,
+  sanitizePostgrestSearchTerm,
+  yieldToMainThread,
+  type DateRangeWindow,
+  type HistorySearchSummary,
+  type PeriodLoadSummary,
+} from './src/utils/supabaseRangeQuery';
 
 let demoModeClientFlag = false;
 let activeBranchIdGlobal: string | null = null;
@@ -301,7 +322,7 @@ const DEFAULT_OWNER_FINANCE_CONFIG: OwnerFinanceConfig = {
     lossCarryForwardMode: 'carry_forward',
 };
 
-// Helper function to fetch all data from a table with pagination & branch isolation
+// Helper function to fetch all data from a table with pagination, optional filters & branch isolation
 const fetchAllWithPagination = async (
     tableName: string,
     options?: {
@@ -309,6 +330,7 @@ const fetchAllWithPagination = async (
         mode?: 'branch' | 'app_settings' | 'none';
         onBatchLoaded?: (batchCount: number) => void;
         reportEveryBatches?: number;
+        applyFilters?: (query: any) => any;
     }
 ) => {
     const BATCH_SIZE = 1000;
@@ -331,6 +353,9 @@ const fetchAllWithPagination = async (
                     query = query.eq('branch_id', branchId);
                 }
             }
+            if (!demoModeClientFlag && options?.applyFilters) {
+                query = options.applyFilters(query);
+            }
             const { data, error } = await query.range(from, from + BATCH_SIZE - 1);
             if (error) {
                 return { data: null, error };
@@ -344,6 +369,10 @@ const fetchAllWithPagination = async (
                 if (options?.onBatchLoaded && batchIndex % reportEveryBatches === 0) {
                     options.onBatchLoaded(pendingReportedCount);
                     pendingReportedCount = 0;
+                }
+                // Beri napas singkat ke main thread pada muatan besar agar browser tidak freeze
+                if (batchIndex % 4 === 0) {
+                    await yieldToMainThread();
                 }
             }
             if (!data || data.length < BATCH_SIZE) {
@@ -370,9 +399,42 @@ const fetchAllWithPagination = async (
     return primary;
 };
 
+// Bounded branch-scoped search query helper for on-demand cross-history lookups (Fase 2)
+const runBranchScopedLimitedQuery = async <T,>(
+    tableName: string,
+    branchId: string | null,
+    buildQuery: (query: any) => any,
+    limit = 200
+): Promise<{ data: T[]; error: any; truncated: boolean }> => {
+    const safeLimit = Math.max(10, Math.min(500, Math.floor(limit)));
+    const execute = async (applyBranchFilter: boolean) => {
+        let query: any = supabase.from(tableName).select('*');
+        if (applyBranchFilter && branchId && BRANCH_SCOPED_TABLES.has(tableName)) {
+            query = query.eq('branch_id', branchId);
+        }
+        query = buildQuery(query);
+        const { data, error } = await query.limit(safeLimit + 1);
+        if (error) return { data: [] as T[], error, truncated: false };
+        const rows = Array.isArray(data) ? (data as T[]) : [];
+        const truncated = rows.length > safeLimit;
+        return {
+            data: truncated ? rows.slice(0, safeLimit) : rows,
+            error: null,
+            truncated,
+        };
+    };
+
+    const primary = await execute(Boolean(!demoModeClientFlag && branchId));
+    if (primary.error && branchId && String(primary.error.message || '').toLowerCase().includes('branch_id')) {
+        return await execute(false);
+    }
+    return primary;
+};
+
 const CORE_STARTUP_MODULE_COUNT = 10;
 
 type LazyModuleGroup =
+  | 'fullHistory'
   | 'hrPayroll'
   | 'procurement'
   | 'financeDetail'
@@ -380,6 +442,7 @@ type LazyModuleGroup =
   | 'archiveAssets';
 
 const ALL_LAZY_MODULE_GROUPS: LazyModuleGroup[] = [
+  'fullHistory',
   'hrPayroll',
   'procurement',
   'financeDetail',
@@ -388,6 +451,7 @@ const ALL_LAZY_MODULE_GROUPS: LazyModuleGroup[] = [
 ];
 
 const LAZY_GROUP_LABELS: Record<LazyModuleGroup, string> = {
+  fullHistory: 'Riwayat Lengkap Order, Piutang & Pengeluaran',
   hrPayroll: 'SDM, Absensi & Penggajian',
   procurement: 'Pemasok, Pembelian & Tagihan Supplier',
   financeDetail: 'Kas Detail & Keuangan Owner',
@@ -402,7 +466,7 @@ const MENU_LAZY_MODULES: Partial<Record<MenuKey, LazyModuleGroup[]>> = {
   purchases: ['procurement', 'inventoryMeta'],
   inventory: ['inventoryMeta', 'procurement'],
   cashFlow: ['financeDetail', 'procurement', 'inventoryMeta', 'archiveAssets'],
-  ownerFinance: ['hrPayroll', 'procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
+  ownerFinance: ['fullHistory', 'hrPayroll', 'procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
   payroll: ['hrPayroll'],
   masterData: ['hrPayroll', 'procurement', 'inventoryMeta'],
   managementData: ['hrPayroll', 'procurement', 'inventoryMeta'],
@@ -482,6 +546,7 @@ const App: React.FC = () => {
   const [isSwitchingBranch, setIsSwitchingBranch] = useState<boolean>(false);
   const activeBranchIdRef = React.useRef<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
+  const [receivablesSearchPreset, setReceivablesSearchPreset] = useState<{ query: string; nonce: number } | null>(null);
   const [showSuspendedExport, setShowSuspendedExport] = useState(false);
   const [platformBranding, setPlatformBranding] = useState<PlatformBranding>(DEFAULT_PLATFORM_BRANDING);
   const [currentPathname, setCurrentPathname] = useState<string>(() =>
@@ -781,6 +846,15 @@ const App: React.FC = () => {
     tid ? `saas_finishing_space_rules_${tid}` : null;
 
 
+  const [coreLoadedCutoffYmd, setCoreLoadedCutoffYmd] = useState<string>('');
+  const [loadedHistoryRanges, setLoadedHistoryRanges] = useState<DateRangeWindow[]>([]);
+  const [purchasesLoadedCutoffYmd, setPurchasesLoadedCutoffYmd] = useState<string>('');
+  const [loadedPurchaseRanges, setLoadedPurchaseRanges] = useState<DateRangeWindow[]>([]);
+  const [isFullPurchasesLoaded, setIsFullPurchasesLoaded] = useState<boolean>(false);
+  const [payrollLoadedCutoffYmd, setPayrollLoadedCutoffYmd] = useState<string>('');
+  const [loadedPayrollRanges, setLoadedPayrollRanges] = useState<DateRangeWindow[]>([]);
+  const [isFullPayrollLoaded, setIsFullPayrollLoaded] = useState<boolean>(false);
+
   const resetLazyModulesState = useCallback(() => {
     fetchEpochRef.current += 1;
     loadedLazyModulesRef.current = new Set();
@@ -788,6 +862,14 @@ const App: React.FC = () => {
     setLoadedLazyModules([]);
     setLoadingLazyModules([]);
     setLazyModuleError(null);
+    setCoreLoadedCutoffYmd('');
+    setLoadedHistoryRanges([]);
+    setPurchasesLoadedCutoffYmd('');
+    setLoadedPurchaseRanges([]);
+    setIsFullPurchasesLoaded(false);
+    setPayrollLoadedCutoffYmd('');
+    setLoadedPayrollRanges([]);
+    setIsFullPayrollLoaded(false);
     // Reset seluruh state modul lazy ke fallback aman agar tidak ada undefined/NaN atau data cabang lama
     setEmployees([]);
     setSalaries([]);
@@ -814,6 +896,7 @@ const App: React.FC = () => {
 
   const clearAllData = useCallback(() => {
     console.log("Clearing all application data.");
+    clearWorkspaceSessionCache();
     appSettingsFallbacksRef.current = {};
     resetLazyModulesState();
     setProfile(null);
@@ -835,6 +918,7 @@ const App: React.FC = () => {
     setTenantInfo(null);
     setBranches([]);
     setSettingsInitialTab(undefined);
+    setReceivablesSearchPreset(null);
     setShowSuspendedExport(false);
     setUnprovisionedNotice('');
     setIsExpiryBannerDismissed(false);
@@ -918,7 +1002,7 @@ const App: React.FC = () => {
 
   const fetchCoreData = useCallback(async (
     branchIdOverride?: string | null,
-    progressOptions?: { title?: string; subtitle?: string }
+    progressOptions?: { title?: string; subtitle?: string; forceFresh?: boolean }
   ) => {
     const effectiveBranchId = isDemoMode ? null : (branchIdOverride ?? activeBranchIdRef.current ?? null);
     console.log("Fetching core workspace data from Supabase for branch:", effectiveBranchId || 'default');
@@ -930,7 +1014,7 @@ const App: React.FC = () => {
     const baseTitle = progressOptions?.title || (
       isDemoMode
         ? 'Menyiapkan ruang simulasi demo...'
-        : 'Memuat data inti toko & riwayat transaksi...'
+        : 'Memuat data inti 30 hari terakhir & piutang aktif...'
     );
     const totalModules = CORE_STARTUP_MODULE_COUNT;
     const PROGRESS_MIN_INTERVAL_MS = 450;
@@ -948,7 +1032,11 @@ const App: React.FC = () => {
     const getDynamicSubtitle = (done: number) => {
       if (progressOptions?.subtitle && done < 2) return progressOptions.subtitle;
       const ratio = done / totalModules;
-      if (ratio < 0.45) return 'Mengambil order, piutang aktif penuh, pelanggan, dan katalog produk...';
+      if (ratio < 0.45) {
+        return isDemoMode
+          ? 'Mengambil order, piutang aktif penuh, pelanggan, dan katalog produk...'
+          : 'Mengambil transaksi 30 hari terakhir, seluruh piutang aktif, pelanggan, dan katalog produk...';
+      }
       if (ratio < 0.85) return 'Menyinkronkan pengeluaran operasional, profil tim, dan pengaturan toko...';
       return 'Menyelesaikan penyiapan dashboard & workspace utama...';
     };
@@ -1028,6 +1116,165 @@ const App: React.FC = () => {
       }
     };
 
+    const applyCoreDataMap = (dataMap: { [key: string]: any }) => {
+      setAllOrders(Array.isArray(dataMap.orders) ? dataMap.orders : []);
+      setReceivables(Array.isArray(dataMap.receivables) ? dataMap.receivables : []);
+      setProducts(Array.isArray(dataMap.products) ? dataMap.products : []);
+      setCategories(Array.isArray(dataMap.categories) ? dataMap.categories : []);
+      setFinishings(Array.isArray(dataMap.finishings) ? dataMap.finishings : []);
+      setCustomers(Array.isArray(dataMap.customers) ? dataMap.customers : []);
+      setExpenses(Array.isArray(dataMap.expenses) ? dataMap.expenses : []);
+
+      if (dataMap.app_sequences) {
+        setNoteCounter(dataMap.app_sequences.current_value);
+        setNotePrefix(dataMap.app_sequences.prefix || 'INV-');
+      } else {
+        setNoteCounter(1);
+        setNotePrefix('INV-');
+      }
+
+      const profilesFromDB = (Array.isArray(dataMap.profiles) ? dataMap.profiles : []) as { id: number, uuid: string | null, tenant_id?: string | null, branch_id?: string | null, name: string, level: UserLevel, position?: string | null, email?: string | null }[];
+      const mappedProfiles: Profile[] = profilesFromDB.map(p => ({
+        id: p.uuid || `temp-id-${p.id}`,
+        name: p.name,
+        level: p.level,
+        ...(p.position ? { position: p.position } : {}),
+        ...(p.email ? { email: p.email } : {}),
+        ...(p.tenant_id ? { tenantId: p.tenant_id } : {}),
+        ...(p.branch_id ? { branchId: p.branch_id } : {}),
+      }));
+      setUsers(mappedProfiles);
+
+      // Process settings (prioritaskan baris cabang aktif untuk key operasional, dan baris global untuk branding/tema/akses)
+      const settings = Array.isArray(dataMap.app_settings) ? dataMap.app_settings : [];
+      const pickSetting = (key: string) => {
+        const matches = settings.filter((s: any) => s.key === key);
+        if (matches.length === 0) return undefined;
+        if (GLOBAL_APP_SETTINGS_KEYS.has(key)) {
+          return matches.find((s: any) => !s.branch_id) || matches[0];
+        }
+        if (effectiveBranchId) {
+          return matches.find((s: any) => s.branch_id === effectiveBranchId) || undefined;
+        }
+        return matches[0];
+      };
+
+      const menuPermsSetting = pickSetting('menuPermissions');
+      const notifSetting = pickSetting('notificationSettings');
+      const storeInfoSetting = pickSetting('storeInfo');
+      const themeSetting = pickSetting('themeSettings');
+      const initialCashSetting = pickSetting('initialCash');
+      const paymentMethodsSetting = pickSetting('paymentMethods');
+      const finishingSpaceRulesSetting = pickSetting('finishingSpaceRules');
+      const inventoryCheckStatusSetting = pickSetting('inventoryCheckStatus');
+      const productCostGroupsSetting = pickSetting('productCostGroups');
+      const bankInstallmentsSetting = pickSetting('bankInstallments');
+      const cashDrawerStateSetting = pickSetting('cashDrawerState');
+      const accountBalancesMetaSetting = pickSetting('accountBalancesMeta');
+      const ownerFinanceConfigSetting = pickSetting('ownerFinanceConfig');
+      const ownerMonthlyClosingsSetting = pickSetting('ownerMonthlyClosings');
+
+      // Simpan fallback lama berbasis app_settings untuk modul lazy (kompatibilitas skema terdahulu)
+      appSettingsFallbacksRef.current = {
+        expenseMetadata: pickSetting('expenseMetadata')?.value,
+        inventoryMetadata: pickSetting('inventoryMetadata')?.value,
+        productCostMetadata: pickSetting('productCostMetadata')?.value,
+        purchases: pickSetting('purchases')?.value,
+        supplierBills: pickSetting('supplierBills')?.value,
+        privateExpenses: pickSetting('privateExpenses')?.value,
+        cashDrawerLogs: pickSetting('cashDrawerLogs')?.value,
+        cashTransfers: pickSetting('cashTransfers')?.value,
+        ownerTransactions: pickSetting('ownerTransactions')?.value,
+      };
+
+      if (menuPermsSetting && menuPermsSetting.value) {
+        setMenuPermissions(normalizeMenuPermissions(menuPermsSetting.value as MenuPermissions));
+      }
+      if (notifSetting && notifSetting.value) {
+        setNotificationSettings({ ...DEFAULT_NOTIFICATION_SETTINGS, ...notifSetting.value });
+      }
+      if (storeInfoSetting && storeInfoSetting.value) {
+        setStoreInfo({ ...DEFAULT_STORE_INFO, ...(storeInfoSetting.value as Partial<StoreInfo>) });
+      }
+      if (themeSetting && themeSetting.value) {
+        setThemeSettings({ ...DEFAULT_THEME_SETTINGS, ...(themeSetting.value as Partial<ThemeSettings>) });
+      }
+      if (paymentMethodsSetting && Array.isArray(paymentMethodsSetting.value)) {
+        setPaymentMethods(paymentMethodsSetting.value);
+      } else {
+        setPaymentMethods(DEFAULT_PAYMENT_METHODS);
+      }
+      if (inventoryCheckStatusSetting && inventoryCheckStatusSetting.value && typeof inventoryCheckStatusSetting.value === 'object') {
+        setInventoryCheckStatus(inventoryCheckStatusSetting.value);
+      } else {
+        setInventoryCheckStatus({});
+      }
+      if (productCostGroupsSetting && Array.isArray(productCostGroupsSetting.value)) {
+        setProductCostGroups(productCostGroupsSetting.value);
+      } else {
+        setProductCostGroups([]);
+      }
+      if (bankInstallmentsSetting && Array.isArray(bankInstallmentsSetting.value)) {
+        setBankInstallments(bankInstallmentsSetting.value);
+      } else {
+        setBankInstallments([]);
+      }
+      if (finishingSpaceRulesSetting && Array.isArray(finishingSpaceRulesSetting.value)) {
+        setFinishingSpaceRules(finishingSpaceRulesSetting.value);
+        try {
+          const storageKey = getFinishingRulesStorageKey(effectiveBranchId || tenantIdRef.current);
+          if (storageKey) {
+            localStorage.setItem(storageKey, JSON.stringify(finishingSpaceRulesSetting.value));
+          }
+        } catch {
+          // Ignore storage error
+        }
+      } else {
+        setFinishingSpaceRules(DEFAULT_FINISHING_SPACE_RULES);
+      }
+      const parsedInitialCash = (initialCashSetting && typeof initialCashSetting.value === 'number') ? initialCashSetting.value : 0;
+      setInitialCash(parsedInitialCash);
+      if (cashDrawerStateSetting && cashDrawerStateSetting.value && typeof cashDrawerStateSetting.value === 'object') {
+        setCashDrawerState(cashDrawerStateSetting.value as CashDrawerState);
+      } else {
+        setCashDrawerState(createDefaultCashDrawerState(parsedInitialCash));
+      }
+      if (accountBalancesMetaSetting && accountBalancesMetaSetting.value && typeof accountBalancesMetaSetting.value === 'object') {
+        setAccountBalancesMeta(accountBalancesMetaSetting.value);
+      } else {
+        setAccountBalancesMeta({});
+      }
+      if (ownerFinanceConfigSetting && ownerFinanceConfigSetting.value && typeof ownerFinanceConfigSetting.value === 'object') {
+        setOwnerFinanceConfig({ ...DEFAULT_OWNER_FINANCE_CONFIG, ...ownerFinanceConfigSetting.value });
+      } else {
+        setOwnerFinanceConfig(DEFAULT_OWNER_FINANCE_CONFIG);
+      }
+      if (ownerMonthlyClosingsSetting && Array.isArray(ownerMonthlyClosingsSetting.value)) {
+        setOwnerMonthlyClosings(ownerMonthlyClosingsSetting.value);
+      } else {
+        setOwnerMonthlyClosings([]);
+      }
+    };
+
+    const todayYmd = new Date().toISOString().substring(0, 10);
+    const coreCacheKey = buildWorkspaceCacheKey(
+      tenantIdRef.current,
+      effectiveBranchId,
+      'core_startup_30d',
+      todayYmd
+    );
+
+    if (!isDemoMode && !progressOptions?.forceFresh) {
+      const cachedCore = getWorkspaceSessionCache<{ [key: string]: any }>(coreCacheKey);
+      if (cachedCore) {
+        completedModules = totalModules;
+        reportProgress(true);
+        applyCoreDataMap(cachedCore);
+        console.log("Core startup data restored from bounded session cache.");
+        return;
+      }
+    }
+
     reportProgress(true);
 
     const trackBatch = (batchCount: number) => {
@@ -1056,174 +1303,278 @@ const App: React.FC = () => {
       return await supabase.from('app_sequences').select('current_value, prefix').eq('name', 'order_nota').maybeSingle();
     };
 
-    // Fase 1 — 10 modul inti wajib di awal (tanpa memotong receivables agar Piutang Aktif 100% akurat)
-    const coreFetchPromises = {
-      orders: trackModule(fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
-      receivables: trackModule(fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
-      products: trackModule(fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
-      categories: trackModule(fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
-      finishings: trackModule(fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
-      customers: trackModule(fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
-      expenses: trackModule(fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
-      profiles: trackModule(fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
-      app_settings: trackModule(fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
-      app_sequences: trackModule(fetchSequenceForBranch()),
-    };
+    // Mode Demo 1 Jam: tetap pakai jalur penuh lokal terisolasi (tanpa filter PostgREST / RPC produksi)
+    if (isDemoMode) {
+      const coreFetchPromises = {
+        orders: trackModule(fetchAllWithPagination('orders', { branchId: null, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
+        receivables: trackModule(fetchAllWithPagination('receivables', { branchId: null, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
+        products: trackModule(fetchAllWithPagination('products', { branchId: null, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+        categories: trackModule(fetchAllWithPagination('categories', { branchId: null, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+        finishings: trackModule(fetchAllWithPagination('finishings', { branchId: null, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+        customers: trackModule(fetchAllWithPagination('customers', { branchId: null, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
+        expenses: trackModule(fetchAllWithPagination('expenses', { branchId: null, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })),
+        profiles: trackModule(fetchAllWithPagination('profiles', { branchId: null, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+        app_settings: trackModule(fetchAllWithPagination('app_settings', { branchId: null, mode: 'app_settings', onBatchLoaded: trackBatch, reportEveryBatches: 2 })),
+        app_sequences: trackModule(fetchSequenceForBranch()),
+      };
 
-    let results: any[];
+      let results: any[];
+      try {
+        results = await Promise.all(Object.values(coreFetchPromises));
+      } finally {
+        clearPendingProgressFlush();
+      }
+      if (requestEpoch !== fetchEpochRef.current) return;
+
+      const dataMap: { [key: string]: any } = {};
+      Object.keys(coreFetchPromises).forEach((key, index) => {
+        const { data, error } = results[index];
+        if (error) console.error(`Error fetching ${key}:`, error.message);
+        dataMap[key] = data || (key === 'app_sequences' ? null : []);
+      });
+      reportProgress(true);
+      applyCoreDataMap(dataMap);
+      loadedLazyModulesRef.current.add('fullHistory');
+      setLoadedLazyModules((prev) => (prev.includes('fullHistory') ? prev : [...prev, 'fullHistory']));
+      setCoreLoadedCutoffYmd('');
+      setIsFullPurchasesLoaded(true);
+      setIsFullPayrollLoaded(true);
+      console.log("Core startup demo data fetched and processed.");
+      return;
+    }
+
+    // Produksi — Fase 1: Pemuatan default 30 hari terakhir + 100% piutang aktif & periode Kas Laci
+    const appSettingsPromise = trackModule(
+      fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings', onBatchLoaded: trackBatch, reportEveryBatches: 2 })
+    );
+    const appSequencesPromise = trackModule(fetchSequenceForBranch());
+    const profilesPromise = trackModule(
+      fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })
+    );
+    const categoriesPromise = trackModule(
+      fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })
+    );
+    const finishingsPromise = trackModule(
+      fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })
+    );
+    const productsPromise = trackModule(
+      fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 2 })
+    );
+    const customersPromise = trackModule(
+      fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch, reportEveryBatches: 3 })
+    );
+
+    let dataMap: { [key: string]: any };
     try {
-      results = await Promise.all(Object.values(coreFetchPromises));
+      // Ambil app_settings terlebih dahulu (tabel kecil) agar periodStartDate Kas Laci ikut tercakup
+      const appSettingsRes = await appSettingsPromise;
+      if (requestEpoch !== fetchEpochRef.current) return;
+
+      const settingsList = Array.isArray(appSettingsRes.data) ? appSettingsRes.data : [];
+      const cashDrawerRow = settingsList.find((s: any) =>
+        s.key === 'cashDrawerState' && (effectiveBranchId ? s.branch_id === effectiveBranchId : true)
+      );
+      const cashDrawerPeriodStart =
+        cashDrawerRow?.value && typeof cashDrawerRow.value === 'object'
+          ? (cashDrawerRow.value as CashDrawerState).periodStartDate
+          : null;
+
+      const effectiveCutoffYmd = resolveEffectiveCutoffYmd(DEFAULT_STARTUP_WINDOW_DAYS, [cashDrawerPeriodStart]);
+      setCoreLoadedCutoffYmd(effectiveCutoffYmd);
+
+      // Jalankan query terarah berbasis indeks (30 hari / periode kas laci + 100% piutang aktif & produksi berjalan)
+      const fetchTargetedReceivables = async () => {
+        const [unpaidRes, activeProdRes, recentDeliveryRes, recentDueRes, recentPaidIdsRes] = await Promise.all([
+          fetchAllWithPagination('receivables', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            onBatchLoaded: trackBatch,
+            reportEveryBatches: 3,
+            applyFilters: (q) => q.eq('paymentStatus', 'Belum Lunas'),
+          }),
+          fetchAllWithPagination('receivables', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            onBatchLoaded: trackBatch,
+            reportEveryBatches: 3,
+            applyFilters: (q) => q.neq('productionStatus', 'Telah Dikirim'),
+          }),
+          fetchAllWithPagination('receivables', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            onBatchLoaded: trackBatch,
+            reportEveryBatches: 3,
+            applyFilters: (q) => q.gte('deliveryDate', effectiveCutoffYmd),
+          }),
+          fetchAllWithPagination('receivables', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            onBatchLoaded: trackBatch,
+            reportEveryBatches: 3,
+            applyFilters: (q) => q.gte('due', effectiveCutoffYmd),
+          }),
+          supabase.rpc('get_recent_paid_receivable_ids', {
+            p_branch_id: effectiveBranchId,
+            p_since_date: effectiveCutoffYmd,
+          }),
+        ]);
+
+        const baseMerged = mergeUniqueRecordsById<ReceivableItem>(
+          Array.isArray(unpaidRes.data) ? unpaidRes.data : [],
+          Array.isArray(activeProdRes.data) ? activeProdRes.data : [],
+          Array.isArray(recentDeliveryRes.data) ? recentDeliveryRes.data : [],
+          Array.isArray(recentDueRes.data) ? recentDueRes.data : []
+        );
+
+        let extraPaidReceivables: ReceivableItem[] = [];
+        if (!recentPaidIdsRes.error && Array.isArray(recentPaidIdsRes.data) && recentPaidIdsRes.data.length > 0) {
+          const existingIds = new Set(baseMerged.map((r) => r.id));
+          const missingRecentPaidIds = recentPaidIdsRes.data
+            .map((row: any) => (typeof row === 'string' ? row : row?.id))
+            .filter((id: any): id is string => typeof id === 'string' && id.length > 0 && !existingIds.has(id));
+          if (missingRecentPaidIds.length > 0) {
+            const extraRes = await fetchRowsByIdsChunked<ReceivableItem>(
+              supabase,
+              'receivables',
+              missingRecentPaidIds,
+              { branchId: effectiveBranchId, onBatchLoaded: trackBatch }
+            );
+            if (!extraRes.error && Array.isArray(extraRes.data)) {
+              extraPaidReceivables = extraRes.data;
+            }
+          }
+        } else if (recentPaidIdsRes.error && !isMissingRpcOrBranchColumnError(recentPaidIdsRes.error)) {
+          console.warn('RPC get_recent_paid_receivable_ids skipped:', recentPaidIdsRes.error.message);
+        }
+
+        const firstError = unpaidRes.error || activeProdRes.error || recentDeliveryRes.error || recentDueRes.error;
+        return {
+          data: mergeUniqueRecordsById<ReceivableItem>(baseMerged, extraPaidReceivables),
+          error: firstError || null,
+        };
+      };
+
+      const expensesPromise = trackModule(
+        fetchAllWithPagination('expenses', {
+          branchId: effectiveBranchId,
+          mode: 'branch',
+          onBatchLoaded: trackBatch,
+          reportEveryBatches: 3,
+          applyFilters: (q) => q.gte('date', effectiveCutoffYmd),
+        })
+      );
+
+      const receivablesPromise = trackModule(fetchTargetedReceivables());
+
+      const recentOrdersPromise = fetchAllWithPagination('orders', {
+        branchId: effectiveBranchId,
+        mode: 'branch',
+        onBatchLoaded: trackBatch,
+        reportEveryBatches: 3,
+        applyFilters: (q) => q.gte('orderDate', effectiveCutoffYmd),
+      });
+
+      const olderUnprocessedOrdersPromise = supabase.rpc('get_older_unprocessed_orders', {
+        p_branch_id: effectiveBranchId,
+        p_before_date: effectiveCutoffYmd,
+      });
+
+      const ordersWithParentPromise = trackModule(
+        (async () => {
+          const [recentOrdersRes, olderUnprocessedRes, receivablesRes] = await Promise.all([
+            recentOrdersPromise,
+            olderUnprocessedOrdersPromise,
+            receivablesPromise,
+          ]);
+
+          const recentOrders = Array.isArray(recentOrdersRes.data) ? (recentOrdersRes.data as SavedOrder[]) : [];
+          let olderUnprocessed: SavedOrder[] = [];
+          if (!olderUnprocessedRes.error && Array.isArray(olderUnprocessedRes.data)) {
+            olderUnprocessed = olderUnprocessedRes.data as SavedOrder[];
+          } else if (olderUnprocessedRes.error && !isMissingRpcOrBranchColumnError(olderUnprocessedRes.error)) {
+            console.warn('RPC get_older_unprocessed_orders skipped:', olderUnprocessedRes.error.message);
+          }
+
+          const initialOrders = mergeUniqueRecordsById<SavedOrder>(recentOrders, olderUnprocessed);
+          const loadedOrderIds = new Set(initialOrders.map((o) => o.id));
+          const receivableList = Array.isArray(receivablesRes.data) ? (receivablesRes.data as ReceivableItem[]) : [];
+          const missingOrderIds = receivableList
+            .map((r) => r.id)
+            .filter((id) => Boolean(id) && !loadedOrderIds.has(id));
+
+          let parentOrders: SavedOrder[] = [];
+          if (missingOrderIds.length > 0) {
+            const parentRes = await fetchRowsByIdsChunked<SavedOrder>(
+              supabase,
+              'orders',
+              missingOrderIds,
+              { branchId: effectiveBranchId, onBatchLoaded: trackBatch }
+            );
+            if (!parentRes.error && Array.isArray(parentRes.data)) {
+              parentOrders = parentRes.data;
+            }
+          }
+
+          return {
+            data: mergeUniqueRecordsById<SavedOrder>(initialOrders, parentOrders),
+            error: recentOrdersRes.error || null,
+          };
+        })()
+      );
+
+      const [
+        ordersRes,
+        receivablesRes,
+        productsRes,
+        categoriesRes,
+        finishingsRes,
+        customersRes,
+        expensesRes,
+        profilesRes,
+        appSequencesRes,
+      ] = await Promise.all([
+        ordersWithParentPromise,
+        receivablesPromise,
+        productsPromise,
+        categoriesPromise,
+        finishingsPromise,
+        customersPromise,
+        expensesPromise,
+        profilesPromise,
+        appSequencesPromise,
+      ]);
+
+      if (requestEpoch !== fetchEpochRef.current) return;
+
+      const pairEntries: Array<[string, any]> = [
+        ['orders', ordersRes],
+        ['receivables', receivablesRes],
+        ['products', productsRes],
+        ['categories', categoriesRes],
+        ['finishings', finishingsRes],
+        ['customers', customersRes],
+        ['expenses', expensesRes],
+        ['profiles', profilesRes],
+        ['app_settings', appSettingsRes],
+        ['app_sequences', appSequencesRes],
+      ];
+
+      dataMap = {};
+      pairEntries.forEach(([key, res]) => {
+        if (res?.error) console.error(`Error fetching ${key}:`, res.error.message);
+        dataMap[key] = res?.data || (key === 'app_sequences' ? null : []);
+      });
     } finally {
       clearPendingProgressFlush();
     }
+
     if (requestEpoch !== fetchEpochRef.current) return;
-
-    const dataMap: { [key: string]: any } = {};
-    Object.keys(coreFetchPromises).forEach((key, index) => {
-      const { data, error } = results[index];
-      if (error) console.error(`Error fetching ${key}:`, error.message);
-      dataMap[key] = data || (key === 'app_sequences' ? null : []);
-    });
     reportProgress(true);
+    applyCoreDataMap(dataMap);
 
-    setAllOrders(Array.isArray(dataMap.orders) ? dataMap.orders : []);
-    setReceivables(Array.isArray(dataMap.receivables) ? dataMap.receivables : []);
-    setProducts(Array.isArray(dataMap.products) ? dataMap.products : []);
-    setCategories(Array.isArray(dataMap.categories) ? dataMap.categories : []);
-    setFinishings(Array.isArray(dataMap.finishings) ? dataMap.finishings : []);
-    setCustomers(Array.isArray(dataMap.customers) ? dataMap.customers : []);
-    setExpenses(Array.isArray(dataMap.expenses) ? dataMap.expenses : []);
-
-    if (dataMap.app_sequences) {
-      setNoteCounter(dataMap.app_sequences.current_value);
-      setNotePrefix(dataMap.app_sequences.prefix || 'INV-');
-    } else {
-      setNoteCounter(1);
-      setNotePrefix('INV-');
-    }
-
-    const profilesFromDB = (Array.isArray(dataMap.profiles) ? dataMap.profiles : []) as { id: number, uuid: string | null, tenant_id?: string | null, branch_id?: string | null, name: string, level: UserLevel, position?: string | null, email?: string | null }[];
-    const mappedProfiles: Profile[] = profilesFromDB.map(p => ({
-      id: p.uuid || `temp-id-${p.id}`,
-      name: p.name,
-      level: p.level,
-      ...(p.position ? { position: p.position } : {}),
-      ...(p.email ? { email: p.email } : {}),
-      ...(p.tenant_id ? { tenantId: p.tenant_id } : {}),
-      ...(p.branch_id ? { branchId: p.branch_id } : {}),
-    }));
-    setUsers(mappedProfiles);
-
-    // Process settings (prioritaskan baris cabang aktif untuk key operasional, dan baris global untuk branding/tema/akses)
-    const settings = Array.isArray(dataMap.app_settings) ? dataMap.app_settings : [];
-    const pickSetting = (key: string) => {
-      const matches = settings.filter((s: any) => s.key === key);
-      if (matches.length === 0) return undefined;
-      if (GLOBAL_APP_SETTINGS_KEYS.has(key)) {
-        return matches.find((s: any) => !s.branch_id) || matches[0];
-      }
-      if (effectiveBranchId) {
-        return matches.find((s: any) => s.branch_id === effectiveBranchId) || undefined;
-      }
-      return matches[0];
-    };
-
-    const menuPermsSetting = pickSetting('menuPermissions');
-    const notifSetting = pickSetting('notificationSettings');
-    const storeInfoSetting = pickSetting('storeInfo');
-    const themeSetting = pickSetting('themeSettings');
-    const initialCashSetting = pickSetting('initialCash');
-    const paymentMethodsSetting = pickSetting('paymentMethods');
-    const finishingSpaceRulesSetting = pickSetting('finishingSpaceRules');
-    const inventoryCheckStatusSetting = pickSetting('inventoryCheckStatus');
-    const productCostGroupsSetting = pickSetting('productCostGroups');
-    const bankInstallmentsSetting = pickSetting('bankInstallments');
-    const cashDrawerStateSetting = pickSetting('cashDrawerState');
-    const accountBalancesMetaSetting = pickSetting('accountBalancesMeta');
-    const ownerFinanceConfigSetting = pickSetting('ownerFinanceConfig');
-    const ownerMonthlyClosingsSetting = pickSetting('ownerMonthlyClosings');
-
-    // Simpan fallback lama berbasis app_settings untuk modul lazy (kompatibilitas skema terdahulu)
-    appSettingsFallbacksRef.current = {
-      expenseMetadata: pickSetting('expenseMetadata')?.value,
-      inventoryMetadata: pickSetting('inventoryMetadata')?.value,
-      productCostMetadata: pickSetting('productCostMetadata')?.value,
-      purchases: pickSetting('purchases')?.value,
-      supplierBills: pickSetting('supplierBills')?.value,
-      privateExpenses: pickSetting('privateExpenses')?.value,
-      cashDrawerLogs: pickSetting('cashDrawerLogs')?.value,
-      cashTransfers: pickSetting('cashTransfers')?.value,
-      ownerTransactions: pickSetting('ownerTransactions')?.value,
-    };
-
-    if (menuPermsSetting && menuPermsSetting.value) {
-      setMenuPermissions(normalizeMenuPermissions(menuPermsSetting.value as MenuPermissions));
-    }
-    if (notifSetting && notifSetting.value) {
-      setNotificationSettings({ ...DEFAULT_NOTIFICATION_SETTINGS, ...notifSetting.value });
-    }
-    if (storeInfoSetting && storeInfoSetting.value) {
-      setStoreInfo({ ...DEFAULT_STORE_INFO, ...(storeInfoSetting.value as Partial<StoreInfo>) });
-    }
-    if (themeSetting && themeSetting.value) {
-      setThemeSettings({ ...DEFAULT_THEME_SETTINGS, ...(themeSetting.value as Partial<ThemeSettings>) });
-    }
-    if (paymentMethodsSetting && Array.isArray(paymentMethodsSetting.value)) {
-      setPaymentMethods(paymentMethodsSetting.value);
-    } else {
-      setPaymentMethods(DEFAULT_PAYMENT_METHODS);
-    }
-    if (inventoryCheckStatusSetting && inventoryCheckStatusSetting.value && typeof inventoryCheckStatusSetting.value === 'object') {
-      setInventoryCheckStatus(inventoryCheckStatusSetting.value);
-    } else {
-      setInventoryCheckStatus({});
-    }
-    if (productCostGroupsSetting && Array.isArray(productCostGroupsSetting.value)) {
-      setProductCostGroups(productCostGroupsSetting.value);
-    } else {
-      setProductCostGroups([]);
-    }
-    if (bankInstallmentsSetting && Array.isArray(bankInstallmentsSetting.value)) {
-      setBankInstallments(bankInstallmentsSetting.value);
-    } else {
-      setBankInstallments([]);
-    }
-    if (finishingSpaceRulesSetting && Array.isArray(finishingSpaceRulesSetting.value)) {
-      setFinishingSpaceRules(finishingSpaceRulesSetting.value);
-      try {
-        const storageKey = getFinishingRulesStorageKey(effectiveBranchId || tenantIdRef.current);
-        if (storageKey) {
-          localStorage.setItem(storageKey, JSON.stringify(finishingSpaceRulesSetting.value));
-        }
-      } catch {
-        // Ignore storage error
-      }
-    } else {
-      setFinishingSpaceRules(DEFAULT_FINISHING_SPACE_RULES);
-    }
-    const parsedInitialCash = (initialCashSetting && typeof initialCashSetting.value === 'number') ? initialCashSetting.value : 0;
-    setInitialCash(parsedInitialCash);
-    if (cashDrawerStateSetting && cashDrawerStateSetting.value && typeof cashDrawerStateSetting.value === 'object') {
-      setCashDrawerState(cashDrawerStateSetting.value as CashDrawerState);
-    } else {
-      setCashDrawerState(createDefaultCashDrawerState(parsedInitialCash));
-    }
-    if (accountBalancesMetaSetting && accountBalancesMetaSetting.value && typeof accountBalancesMetaSetting.value === 'object') {
-      setAccountBalancesMeta(accountBalancesMetaSetting.value);
-    } else {
-      setAccountBalancesMeta({});
-    }
-    if (ownerFinanceConfigSetting && ownerFinanceConfigSetting.value && typeof ownerFinanceConfigSetting.value === 'object') {
-      setOwnerFinanceConfig({ ...DEFAULT_OWNER_FINANCE_CONFIG, ...ownerFinanceConfigSetting.value });
-    } else {
-      setOwnerFinanceConfig(DEFAULT_OWNER_FINANCE_CONFIG);
-    }
-    if (ownerMonthlyClosingsSetting && Array.isArray(ownerMonthlyClosingsSetting.value)) {
-      setOwnerMonthlyClosings(ownerMonthlyClosingsSetting.value);
-    } else {
-      setOwnerMonthlyClosings([]);
-    }
-    console.log("Core startup data fetched and processed.");
+    // Simpan snapshot startup 30 hari ke cache sesi in-memory terbatas (otomatis di-skip jika baris > 8.000)
+    setWorkspaceSessionCache(coreCacheKey, dataMap, { ttlMs: 3 * 60 * 1000 });
+    console.log("Core startup 30-day data fetched and processed.");
   }, [isDemoMode, resetLazyModulesState]);
 
   const loadLazyModules = useCallback(async (
@@ -1251,23 +1602,75 @@ const App: React.FC = () => {
         try {
           const fallbacks = appSettingsFallbacksRef.current;
 
-          if (group === 'hrPayroll') {
+          if (group === 'fullHistory') {
+            if (!isDemoMode) {
+              const [ordersRes, receivablesRes, expensesRes, allBillsRes] = await Promise.all([
+                fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch' }),
+                fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch' }),
+                fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch' }),
+                fetchAllWithPagination('supplier_bills', { branchId: effectiveBranchId, mode: 'branch' }),
+              ]);
+              if (requestEpoch !== fetchEpochRef.current) return;
+              if (Array.isArray(ordersRes.data)) {
+                setAllOrders((prev) => mergeUniqueRecordsById<SavedOrder>(ordersRes.data as SavedOrder[], prev));
+              }
+              if (Array.isArray(receivablesRes.data)) {
+                setReceivables((prev) => mergeUniqueRecordsById<ReceivableItem>(receivablesRes.data as ReceivableItem[], prev));
+              }
+              if (Array.isArray(expensesRes.data)) {
+                setExpenses((prev) => mergeUniqueRecordsById<ExpenseItem>(expensesRes.data as ExpenseItem[], prev));
+              }
+              if (Array.isArray(allBillsRes.data)) {
+                const normalizedBills: SupplierBill[] = [...allBillsRes.data]
+                  .map((b: any) => ({ ...b, payments: Array.isArray(b.payments) ? b.payments : [] }))
+                  .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.id || '').localeCompare(a.id || ''));
+                setSupplierBills((prev) => mergeUniqueRecordsById<SupplierBill>(normalizedBills, prev));
+              }
+            }
+          } else if (group === 'hrPayroll') {
+            const payrollCutoffYmd = resolveEffectiveCutoffYmd(90);
             const [empRes, salRes, attRes, payRes] = await Promise.all([
               fetchAllWithPagination('employees', { branchId: effectiveBranchId, mode: 'branch' }),
               fetchAllWithPagination('salaries', { branchId: effectiveBranchId, mode: 'branch' }),
-              fetchAllWithPagination('attendance', { branchId: effectiveBranchId, mode: 'branch' }),
-              fetchAllWithPagination('payroll_records', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('attendance', {
+                branchId: effectiveBranchId,
+                mode: 'branch',
+                ...(isDemoMode ? {} : { applyFilters: (q) => q.gte('date', payrollCutoffYmd) }),
+              }),
+              fetchAllWithPagination('payroll_records', {
+                branchId: effectiveBranchId,
+                mode: 'branch',
+                ...(isDemoMode ? {} : { applyFilters: (q) => q.gte('endDate', payrollCutoffYmd) }),
+              }),
             ]);
             if (requestEpoch !== fetchEpochRef.current) return;
             setEmployees(Array.isArray(empRes.data) ? empRes.data : []);
             setSalaries(Array.isArray(salRes.data) ? salRes.data : []);
             setAttendance(Array.isArray(attRes.data) ? attRes.data : []);
             setPayrollRecords(Array.isArray(payRes.data) ? payRes.data : []);
+            setPayrollLoadedCutoffYmd(isDemoMode ? '' : payrollCutoffYmd);
+            setIsFullPayrollLoaded(isDemoMode);
           } else if (group === 'procurement') {
-            const [supRes, purRes, billRes] = await Promise.all([
+            const purchasesCutoffYmd = resolveEffectiveCutoffYmd(60);
+            const [supRes, purRes, unpaidBillRes, recentBillRes] = await Promise.all([
               fetchAllWithPagination('suppliers', { branchId: effectiveBranchId, mode: 'branch' }),
-              fetchAllWithPagination('purchases', { branchId: effectiveBranchId, mode: 'branch' }),
-              fetchAllWithPagination('supplier_bills', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('purchases', {
+                branchId: effectiveBranchId,
+                mode: 'branch',
+                ...(isDemoMode ? {} : { applyFilters: (q) => q.gte('date', purchasesCutoffYmd) }),
+              }),
+              fetchAllWithPagination('supplier_bills', {
+                branchId: effectiveBranchId,
+                mode: 'branch',
+                ...(isDemoMode ? {} : { applyFilters: (q) => q.neq('status', 'Lunas') }),
+              }),
+              isDemoMode
+                ? Promise.resolve({ data: [], error: null })
+                : fetchAllWithPagination('supplier_bills', {
+                    branchId: effectiveBranchId,
+                    mode: 'branch',
+                    applyFilters: (q) => q.gte('date', purchasesCutoffYmd),
+                  }),
             ]);
             if (requestEpoch !== fetchEpochRef.current) return;
             setSuppliers(Array.isArray(supRes.data) ? supRes.data : []);
@@ -1281,8 +1684,14 @@ const App: React.FC = () => {
             } else {
               setPurchases([]);
             }
-            if (Array.isArray(billRes.data)) {
-              const normalizedBills: SupplierBill[] = [...billRes.data]
+            setPurchasesLoadedCutoffYmd(isDemoMode ? '' : purchasesCutoffYmd);
+            setIsFullPurchasesLoaded(isDemoMode);
+            const mergedBillsRaw = mergeUniqueRecordsById<SupplierBill>(
+              Array.isArray(unpaidBillRes.data) ? (unpaidBillRes.data as SupplierBill[]) : [],
+              Array.isArray(recentBillRes.data) ? (recentBillRes.data as SupplierBill[]) : []
+            );
+            if (Array.isArray(unpaidBillRes.data) || Array.isArray(recentBillRes.data)) {
+              const normalizedBills: SupplierBill[] = mergedBillsRaw
                 .map((b: any) => ({ ...b, payments: Array.isArray(b.payments) ? b.payments : [] }))
                 .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.id || '').localeCompare(a.id || ''));
               setSupplierBills(normalizedBills);
@@ -1454,6 +1863,1058 @@ const App: React.FC = () => {
     await loadLazyModules(GLOBAL_SEARCH_LAZY_MODULES);
   }, [loadLazyModules]);
 
+  const isFullHistoryLoaded = isDemoMode || loadedLazyModules.includes('fullHistory');
+
+  const handleSearchReceivablesHistory = useCallback(async (params: {
+    query?: string;
+    customer?: string;
+    status?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }): Promise<HistorySearchSummary> => {
+    if (isDemoMode) {
+      return {
+        foundCount: 0,
+        addedCount: 0,
+        truncated: false,
+        message: 'Mode Demo sudah memuat seluruh data simulasi secara lokal.',
+      };
+    }
+
+    const effectiveBranchId = activeBranchIdRef.current ?? null;
+    const requestEpoch = fetchEpochRef.current;
+    const cleanQuery = sanitizePostgrestSearchTerm(params.query || '');
+    const customerFilter = (params.customer || '').trim();
+    const statusFilter = (params.status || '').trim();
+    const startDate = (params.startDate || '').trim();
+    const endDate = (params.endDate || '').trim();
+    const limit = Math.max(20, Math.min(300, params.limit ?? 200));
+
+    if (!cleanQuery && !customerFilter && !startDate && !endDate) {
+      return {
+        foundCount: 0,
+        addedCount: 0,
+        truncated: false,
+        message: 'Masukkan nomor nota, nama pelanggan, atau rentang tanggal untuk mencari di riwayat lama.',
+      };
+    }
+
+    const cacheKey = buildWorkspaceCacheKey(
+      tenantIdRef.current,
+      effectiveBranchId,
+      'search_receivables_history',
+      JSON.stringify({ cleanQuery, customerFilter, statusFilter, startDate, endDate, limit })
+    );
+
+    const cached = getWorkspaceSessionCache<{ orders: SavedOrder[]; receivables: ReceivableItem[]; truncated: boolean }>(cacheKey);
+    if (cached) {
+      if (requestEpoch === fetchEpochRef.current) {
+        if (cached.orders.length > 0) {
+          setAllOrders((prev) => mergeUniqueRecordsById<SavedOrder>(prev, cached.orders));
+        }
+        if (cached.receivables.length > 0) {
+          setReceivables((prev) => mergeUniqueRecordsById<ReceivableItem>(prev, cached.receivables));
+        }
+      }
+      const uniqueIds = new Set([...cached.orders.map((o) => o.id), ...cached.receivables.map((r) => r.id)]);
+      return {
+        foundCount: uniqueIds.size,
+        addedCount: uniqueIds.size,
+        truncated: cached.truncated,
+        message:
+          uniqueIds.size > 0
+            ? `Ditemukan ${uniqueIds.size} nota dari riwayat${cached.truncated ? ` (dibatasi ${limit} teratas)` : ''}.`
+            : 'Tidak ditemukan nota yang cocok di seluruh riwayat database.',
+      };
+    }
+
+    const [ordersRes, receivablesRes] = await Promise.all([
+      runBranchScopedLimitedQuery<SavedOrder>(
+        'orders',
+        effectiveBranchId,
+        (q) => {
+          let next = q;
+          if (cleanQuery) {
+            next = next.or(`id.ilike.%${cleanQuery}%,customer.ilike.%${cleanQuery}%`);
+          }
+          if (customerFilter) {
+            next = next.eq('customer', customerFilter);
+          }
+          if (startDate) {
+            next = next.gte('orderDate', startDate);
+          }
+          if (endDate) {
+            next = next.lte('orderDate', endDate);
+          }
+          return next.order('orderDate', { ascending: false }).order('id', { ascending: false });
+        },
+        limit
+      ),
+      runBranchScopedLimitedQuery<ReceivableItem>(
+        'receivables',
+        effectiveBranchId,
+        (q) => {
+          let next = q;
+          if (cleanQuery) {
+            next = next.or(`id.ilike.%${cleanQuery}%,customer.ilike.%${cleanQuery}%`);
+          }
+          if (customerFilter) {
+            next = next.eq('customer', customerFilter);
+          }
+          if (statusFilter) {
+            next = next.eq('paymentStatus', statusFilter);
+          }
+          if (startDate) {
+            next = next.gte('due', startDate);
+          }
+          if (endDate) {
+            next = next.lte('due', endDate);
+          }
+          return next.order('due', { ascending: false }).order('id', { ascending: false });
+        },
+        limit
+      ),
+    ]);
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: '' };
+    }
+
+    const baseOrders = ordersRes.data;
+    const baseReceivables = receivablesRes.data;
+    const orderIdSet = new Set(baseOrders.map((o) => o.id));
+    const recIdSet = new Set(baseReceivables.map((r) => r.id));
+
+    const missingOrderIds = baseReceivables.map((r) => r.id).filter((id) => Boolean(id) && !orderIdSet.has(id));
+    const missingRecIds = baseOrders.map((o) => o.id).filter((id) => Boolean(id) && !recIdSet.has(id));
+
+    const [extraOrdersRes, extraRecsRes] = await Promise.all([
+      missingOrderIds.length > 0
+        ? fetchRowsByIdsChunked<SavedOrder>(supabase, 'orders', missingOrderIds, { branchId: effectiveBranchId })
+        : Promise.resolve({ data: [] as SavedOrder[], error: null }),
+      missingRecIds.length > 0
+        ? fetchRowsByIdsChunked<ReceivableItem>(supabase, 'receivables', missingRecIds, { branchId: effectiveBranchId })
+        : Promise.resolve({ data: [] as ReceivableItem[], error: null }),
+    ]);
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: '' };
+    }
+
+    const mergedOrders = mergeUniqueRecordsById<SavedOrder>(baseOrders, extraOrdersRes.data);
+    const mergedReceivables = mergeUniqueRecordsById<ReceivableItem>(baseReceivables, extraRecsRes.data);
+    const truncated = ordersRes.truncated || receivablesRes.truncated;
+
+    if (mergedOrders.length > 0) {
+      setAllOrders((prev) => mergeUniqueRecordsById<SavedOrder>(prev, mergedOrders));
+    }
+    if (mergedReceivables.length > 0) {
+      setReceivables((prev) => mergeUniqueRecordsById<ReceivableItem>(prev, mergedReceivables));
+    }
+
+    setWorkspaceSessionCache(
+      cacheKey,
+      { orders: mergedOrders, receivables: mergedReceivables, truncated },
+      { ttlMs: 2 * 60 * 1000, approxRows: mergedOrders.length + mergedReceivables.length }
+    );
+
+    const uniqueIds = new Set([...mergedOrders.map((o) => o.id), ...mergedReceivables.map((r) => r.id)]);
+    return {
+      foundCount: uniqueIds.size,
+      addedCount: uniqueIds.size,
+      truncated,
+      message:
+        uniqueIds.size > 0
+          ? `Ditemukan ${uniqueIds.size} nota dari seluruh riwayat database${truncated ? ` (dibatasi ${limit} hasil teratas — persempit kata kunci/tanggal jika perlu)` : ''}.`
+          : 'Tidak ditemukan nota yang cocok di seluruh riwayat database.',
+    };
+  }, [isDemoMode]);
+
+  const handleSearchExpensesHistory = useCallback(async (params: {
+    query?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }): Promise<HistorySearchSummary> => {
+    if (isDemoMode) {
+      return {
+        foundCount: 0,
+        addedCount: 0,
+        truncated: false,
+        message: 'Mode Demo sudah memuat seluruh data pengeluaran simulasi secara lokal.',
+      };
+    }
+
+    const effectiveBranchId = activeBranchIdRef.current ?? null;
+    const requestEpoch = fetchEpochRef.current;
+    const cleanQuery = sanitizePostgrestSearchTerm(params.query || '');
+    const startDate = (params.startDate || '').trim();
+    const endDate = (params.endDate || '').trim();
+    const limit = Math.max(20, Math.min(300, params.limit ?? 300));
+
+    if (!cleanQuery && !startDate && !endDate) {
+      return {
+        foundCount: 0,
+        addedCount: 0,
+        truncated: false,
+        message: 'Masukkan kata kunci atau rentang tanggal untuk mencari data pengeluaran di riwayat.',
+      };
+    }
+
+    const cacheKey = buildWorkspaceCacheKey(
+      tenantIdRef.current,
+      effectiveBranchId,
+      'search_expenses_history',
+      JSON.stringify({ cleanQuery, startDate, endDate, limit })
+    );
+
+    const cached = getWorkspaceSessionCache<{ expenses: ExpenseItem[]; truncated: boolean }>(cacheKey);
+    if (cached) {
+      if (requestEpoch === fetchEpochRef.current && cached.expenses.length > 0) {
+        setExpenses((prev) => mergeUniqueRecordsById<ExpenseItem>(prev, cached.expenses));
+      }
+      return {
+        foundCount: cached.expenses.length,
+        addedCount: cached.expenses.length,
+        truncated: cached.truncated,
+        message:
+          cached.expenses.length > 0
+            ? `Ditemukan ${cached.expenses.length} data pengeluaran dari riwayat${cached.truncated ? ` (dibatasi ${limit} teratas)` : ''}.`
+            : 'Tidak ditemukan data pengeluaran yang cocok di seluruh riwayat database.',
+      };
+    }
+
+    const expRes = await runBranchScopedLimitedQuery<ExpenseItem>(
+      'expenses',
+      effectiveBranchId,
+      (q) => {
+        let next = q;
+        if (cleanQuery) {
+          next = next.or(`name.ilike.%${cleanQuery}%,category.ilike.%${cleanQuery}%`);
+        }
+        if (startDate) {
+          next = next.gte('date', startDate);
+        }
+        if (endDate) {
+          next = next.lte('date', endDate);
+        }
+        return next.order('date', { ascending: false }).order('id', { ascending: false });
+      },
+      limit
+    );
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: '' };
+    }
+
+    const foundExpenses = expRes.data;
+    if (foundExpenses.length > 0) {
+      setExpenses((prev) => mergeUniqueRecordsById<ExpenseItem>(prev, foundExpenses));
+      // Sinkronkan metadata sumber dana untuk pengeluaran yang baru ditemukan
+      const foundIds = foundExpenses.map((e) => e.id).filter((id) => Number.isFinite(id));
+      if (foundIds.length > 0) {
+        let metaQuery: any = supabase.from('expense_metadata').select('*').in('expenseId', foundIds.slice(0, 300));
+        if (effectiveBranchId) metaQuery = metaQuery.eq('branch_id', effectiveBranchId);
+        const { data: metaRows } = await metaQuery;
+        if (requestEpoch === fetchEpochRef.current && Array.isArray(metaRows) && metaRows.length > 0) {
+          setExpenseMetadata((prev) => {
+            const next = { ...prev };
+            metaRows.forEach((row: any) => {
+              const eid = Number(row.expenseId);
+              if (!Number.isFinite(eid)) return;
+              next[eid] = {
+                fundingSource: (row.fundingSource || 'Kas Laci') as ExpenseFundingSource,
+                ...(row.fundingAccountId ? { fundingAccountId: row.fundingAccountId } : {}),
+                ...(row.fundingAccountName ? { fundingAccountName: row.fundingAccountName } : {}),
+                ...(row.purchaseId ? { purchaseId: row.purchaseId } : {}),
+                ...(row.ownerTxId ? { ownerTxId: row.ownerTxId } : {}),
+                ...(row.notes ? { notes: row.notes } : {}),
+                ...(row.createdBy ? { createdBy: row.createdBy } : {}),
+              };
+            });
+            return next;
+          });
+        }
+      }
+    }
+
+    setWorkspaceSessionCache(
+      cacheKey,
+      { expenses: foundExpenses, truncated: expRes.truncated },
+      { ttlMs: 2 * 60 * 1000, approxRows: foundExpenses.length }
+    );
+
+    return {
+      foundCount: foundExpenses.length,
+      addedCount: foundExpenses.length,
+      truncated: expRes.truncated,
+      message:
+        foundExpenses.length > 0
+          ? `Ditemukan ${foundExpenses.length} data pengeluaran dari riwayat database${expRes.truncated ? ` (dibatasi ${limit} hasil teratas — persempit tanggal/kata kunci)` : ''}.`
+          : 'Tidak ditemukan data pengeluaran yang cocok di seluruh riwayat database.',
+    };
+  }, [isDemoMode]);
+
+  const handleSearchProductionDeliveredHistory = useCallback(async (params: {
+    query?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }): Promise<HistorySearchSummary> => {
+    if (isDemoMode) {
+      return {
+        foundCount: 0,
+        addedCount: 0,
+        truncated: false,
+        message: 'Mode Demo sudah memuat seluruh data produksi simulasi secara lokal.',
+      };
+    }
+
+    const effectiveBranchId = activeBranchIdRef.current ?? null;
+    const requestEpoch = fetchEpochRef.current;
+    const cleanQuery = sanitizePostgrestSearchTerm(params.query || '');
+    const startDate = (params.startDate || '').trim();
+    const endDate = (params.endDate || '').trim();
+    const limit = Math.max(20, Math.min(250, params.limit ?? 200));
+
+    const cacheKey = buildWorkspaceCacheKey(
+      tenantIdRef.current,
+      effectiveBranchId,
+      'search_delivered_history',
+      JSON.stringify({ cleanQuery, startDate, endDate, limit })
+    );
+
+    const cached = getWorkspaceSessionCache<{ orders: SavedOrder[]; receivables: ReceivableItem[]; truncated: boolean }>(cacheKey);
+    if (cached) {
+      if (requestEpoch === fetchEpochRef.current) {
+        if (cached.receivables.length > 0) {
+          setReceivables((prev) => mergeUniqueRecordsById<ReceivableItem>(prev, cached.receivables));
+        }
+        if (cached.orders.length > 0) {
+          setAllOrders((prev) => mergeUniqueRecordsById<SavedOrder>(prev, cached.orders));
+        }
+      }
+      return {
+        foundCount: cached.receivables.length,
+        addedCount: cached.receivables.length,
+        truncated: cached.truncated,
+        message:
+          cached.receivables.length > 0
+            ? `Ditemukan ${cached.receivables.length} nota terkirim dari riwayat${cached.truncated ? ` (dibatasi ${limit} teratas)` : ''}.`
+            : 'Tidak ditemukan riwayat penyerahan pada filter tersebut.',
+      };
+    }
+
+    const recRes = await runBranchScopedLimitedQuery<ReceivableItem>(
+      'receivables',
+      effectiveBranchId,
+      (q) => {
+        let next = q.eq('productionStatus', 'Telah Dikirim');
+        if (cleanQuery) {
+          next = next.or(`id.ilike.%${cleanQuery}%,customer.ilike.%${cleanQuery}%`);
+        }
+        if (startDate) {
+          next = next.gte('deliveryDate', startDate);
+        }
+        if (endDate) {
+          next = next.lte('deliveryDate', endDate);
+        }
+        return next.order('deliveryDate', { ascending: false }).order('id', { ascending: false });
+      },
+      limit
+    );
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: '' };
+    }
+
+    const foundRecs = recRes.data;
+    let parentOrders: SavedOrder[] = [];
+    if (foundRecs.length > 0) {
+      const parentRes = await fetchRowsByIdsChunked<SavedOrder>(
+        supabase,
+        'orders',
+        foundRecs.map((r) => r.id),
+        { branchId: effectiveBranchId }
+      );
+      if (!parentRes.error && Array.isArray(parentRes.data)) {
+        parentOrders = parentRes.data;
+      }
+    }
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: '' };
+    }
+
+    if (foundRecs.length > 0) {
+      setReceivables((prev) => mergeUniqueRecordsById<ReceivableItem>(prev, foundRecs));
+    }
+    if (parentOrders.length > 0) {
+      setAllOrders((prev) => mergeUniqueRecordsById<SavedOrder>(prev, parentOrders));
+    }
+
+    setWorkspaceSessionCache(
+      cacheKey,
+      { orders: parentOrders, receivables: foundRecs, truncated: recRes.truncated },
+      { ttlMs: 2 * 60 * 1000, approxRows: foundRecs.length + parentOrders.length }
+    );
+
+    return {
+      foundCount: foundRecs.length,
+      addedCount: foundRecs.length,
+      truncated: recRes.truncated,
+      message:
+        foundRecs.length > 0
+          ? `Ditemukan ${foundRecs.length} nota terkirim dari riwayat database${recRes.truncated ? ` (dibatasi ${limit} teratas)` : ''}.`
+          : 'Tidak ditemukan nota terkirim pada periode/kata kunci tersebut.',
+    };
+  }, [isDemoMode]);
+
+  const handleSearchMasterData = useCallback(async (params: {
+    tab: string;
+    query: string;
+    limit?: number;
+  }): Promise<HistorySearchSummary> => {
+    const cleanQuery = sanitizePostgrestSearchTerm(params.query || '');
+    if (!cleanQuery) {
+      return {
+        foundCount: 0,
+        addedCount: 0,
+        truncated: false,
+        message: 'Masukkan kata kunci untuk mencari data.',
+      };
+    }
+
+    if (isDemoMode) {
+      return {
+        foundCount: 0,
+        addedCount: 0,
+        truncated: false,
+        message: 'Pencarian lokal Mode Demo selesai.',
+      };
+    }
+
+    const effectiveBranchId = activeBranchIdRef.current ?? null;
+    const requestEpoch = fetchEpochRef.current;
+    const limit = Math.max(20, Math.min(250, params.limit ?? 200));
+
+    const tabConfig: Record<string, { table: string; filterExpr: string; label: string }> = {
+      products: { table: 'products', filterExpr: `name.ilike.%${cleanQuery}%,category.ilike.%${cleanQuery}%`, label: 'produk' },
+      categories: { table: 'categories', filterExpr: `name.ilike.%${cleanQuery}%`, label: 'kategori' },
+      finishings: { table: 'finishings', filterExpr: `name.ilike.%${cleanQuery}%`, label: 'finishing' },
+      customers: { table: 'customers', filterExpr: `name.ilike.%${cleanQuery}%,contact.ilike.%${cleanQuery}%`, label: 'pelanggan' },
+      suppliers: { table: 'suppliers', filterExpr: `name.ilike.%${cleanQuery}%,contactPerson.ilike.%${cleanQuery}%`, label: 'pemasok' },
+      karyawan: { table: 'employees', filterExpr: `name.ilike.%${cleanQuery}%,contact.ilike.%${cleanQuery}%`, label: 'karyawan' },
+    };
+
+    const cfg = tabConfig[params.tab];
+    if (!cfg) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: '' };
+    }
+
+    const res = await runBranchScopedLimitedQuery<any>(
+      cfg.table,
+      effectiveBranchId,
+      (q) => q.or(cfg.filterExpr).order('name', { ascending: true }),
+      limit
+    );
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: '' };
+    }
+
+    const rows = res.data;
+    if (rows.length > 0) {
+      if (params.tab === 'products') setProducts((prev) => mergeUniqueRecordsById<ProductData>(prev, rows));
+      else if (params.tab === 'categories') setCategories((prev) => mergeUniqueRecordsById<CategoryData>(prev, rows));
+      else if (params.tab === 'finishings') setFinishings((prev) => mergeUniqueRecordsById<FinishingData>(prev, rows));
+      else if (params.tab === 'customers') setCustomers((prev) => mergeUniqueRecordsById<CustomerData>(prev, rows));
+      else if (params.tab === 'suppliers') setSuppliers((prev) => mergeUniqueRecordsById<SupplierData>(prev, rows));
+      else if (params.tab === 'karyawan') setEmployees((prev) => mergeUniqueRecordsById<EmployeeData>(prev, rows));
+    }
+
+    return {
+      foundCount: rows.length,
+      addedCount: rows.length,
+      truncated: res.truncated,
+      message:
+        rows.length > 0
+          ? `Ditemukan ${rows.length} data ${cfg.label} di database${res.truncated ? ` (dibatasi ${limit} teratas)` : ''}.`
+          : `Tidak ditemukan data ${cfg.label} dengan kata kunci "${cleanQuery}".`,
+    };
+  }, [isDemoMode]);
+
+  const handleSearchGlobalArchive = useCallback(async (query: string): Promise<HistorySearchSummary> => {
+    const trimmed = (query || '').trim();
+    if (!trimmed) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: '' };
+    }
+    if (isDemoMode) {
+      return { foundCount: 0, addedCount: 0, truncated: false, message: 'Semua data simulasi demo sudah dimuat.' };
+    }
+    const [recSum, expSum] = await Promise.all([
+      handleSearchReceivablesHistory({ query: trimmed, limit: 60 }),
+      handleSearchExpensesHistory({ query: trimmed, limit: 60 }),
+    ]);
+    const totalFound = recSum.foundCount + expSum.foundCount;
+    return {
+      foundCount: totalFound,
+      addedCount: totalFound,
+      truncated: recSum.truncated || expSum.truncated,
+      message:
+        totalFound > 0
+          ? `Ditemukan ${recSum.foundCount} nota & ${expSum.foundCount} pengeluaran dari riwayat lama.`
+          : `Tidak ditemukan nota atau pengeluaran "${trimmed}" di seluruh riwayat database.`,
+    };
+  }, [handleSearchExpensesHistory, handleSearchReceivablesHistory, isDemoMode]);
+
+  const handleSelectOrderFromGlobalSearch = useCallback((orderId: string) => {
+    setReceivablesSearchPreset({ query: orderId, nonce: Date.now() });
+    setShowSuspendedExport(false);
+    setActiveMenu('receivables');
+  }, []);
+
+  // --- Fase 3: Pemuatan On-Demand Per Periode untuk Menu Berat (Arus Kas, Pembelian, Absensi & Gaji, Laporan, Manajemen Data) ---
+  const handleLoadHistoryPeriod = useCallback(async (params: {
+    startDate: string;
+    endDate: string;
+    includeOrders?: boolean;
+    includeReceivables?: boolean;
+    includeExpenses?: boolean;
+    includeExpenseMeta?: boolean;
+  }): Promise<PeriodLoadSummary> => {
+    if (isDemoMode) {
+      return {
+        loadedCount: 0,
+        addedCount: 0,
+        fromCache: true,
+        message: 'Mode Demo sudah memuat seluruh data simulasi secara lokal.',
+      };
+    }
+
+    const startDate = (params.startDate || '').trim();
+    const endDate = (params.endDate || '').trim();
+    if (!isValidYmd(startDate) || !isValidYmd(endDate)) {
+      return {
+        loadedCount: 0,
+        addedCount: 0,
+        fromCache: false,
+        message: 'Rentang tanggal tidak valid. Pilih Dari Tanggal dan Sampai Tanggal terlebih dahulu.',
+      };
+    }
+
+    const normStart = startDate <= endDate ? startDate : endDate;
+    const normEnd = startDate <= endDate ? endDate : startDate;
+    const includeOrders = params.includeOrders !== false;
+    const includeReceivables = params.includeReceivables !== false;
+    const includeExpenses = params.includeExpenses !== false;
+    const includeExpenseMeta = params.includeExpenseMeta !== false;
+
+    const effectiveBranchId = activeBranchIdRef.current ?? null;
+    const requestEpoch = fetchEpochRef.current;
+
+    const cacheKey = buildWorkspaceCacheKey(
+      tenantIdRef.current,
+      effectiveBranchId,
+      'period_history',
+      `${normStart}_${normEnd}_${includeOrders ? 1 : 0}${includeReceivables ? 1 : 0}${includeExpenses ? 1 : 0}`
+    );
+
+    const cached = getWorkspaceSessionCache<{
+      orders: SavedOrder[];
+      receivables: ReceivableItem[];
+      expenses: ExpenseItem[];
+      supplierBills: SupplierBill[];
+      expenseMeta: Record<number, ExpenseMetadata>;
+    }>(cacheKey);
+
+    if (cached) {
+      if (cached.orders.length > 0) {
+        setAllOrders((prev) => mergeUniqueRecordsById<SavedOrder>(prev, cached.orders));
+      }
+      if (cached.receivables.length > 0) {
+        setReceivables((prev) => mergeUniqueRecordsById<ReceivableItem>(prev, cached.receivables));
+      }
+      if (cached.expenses.length > 0) {
+        setExpenses((prev) => mergeUniqueRecordsById<ExpenseItem>(prev, cached.expenses));
+      }
+      if (cached.supplierBills.length > 0) {
+        setSupplierBills((prev) => mergeUniqueRecordsById<SupplierBill>(prev, cached.supplierBills));
+      }
+      if (Object.keys(cached.expenseMeta).length > 0) {
+        setExpenseMetadata((prev) => ({ ...cached.expenseMeta, ...prev }));
+      }
+      setLoadedHistoryRanges((prev) => {
+        if (prev.some((r) => r.startDate <= normStart && r.endDate >= normEnd)) return prev;
+        return [...prev, { startDate: normStart, endDate: normEnd }];
+      });
+      const total = cached.orders.length + cached.receivables.length + cached.expenses.length;
+      return {
+        loadedCount: total,
+        addedCount: total,
+        fromCache: true,
+        message: `Periode ${normStart} s/d ${normEnd} siap dari cache sesi (${cached.orders.length} order, ${cached.receivables.length} piutang, ${cached.expenses.length} pengeluaran).`,
+      };
+    }
+
+    const [ordersRes, recDeliveryRes, recDueRes, expensesRes, billsRes] = await Promise.all([
+      includeOrders
+        ? fetchAllWithPagination('orders', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            applyFilters: (q) => q.gte('orderDate', normStart).lte('orderDate', normEnd),
+          })
+        : Promise.resolve({ data: [], error: null }),
+      includeReceivables
+        ? fetchAllWithPagination('receivables', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            applyFilters: (q) => q.gte('deliveryDate', normStart).lte('deliveryDate', normEnd),
+          })
+        : Promise.resolve({ data: [], error: null }),
+      includeReceivables
+        ? fetchAllWithPagination('receivables', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            applyFilters: (q) => q.gte('due', normStart).lte('due', normEnd),
+          })
+        : Promise.resolve({ data: [], error: null }),
+      includeExpenses
+        ? fetchAllWithPagination('expenses', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            applyFilters: (q) => q.gte('date', normStart).lte('date', normEnd),
+          })
+        : Promise.resolve({ data: [], error: null }),
+      includeExpenses
+        ? fetchAllWithPagination('supplier_bills', {
+            branchId: effectiveBranchId,
+            mode: 'branch',
+            applyFilters: (q) => q.gte('date', normStart).lte('date', normEnd),
+          })
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+    }
+
+    let periodOrders: SavedOrder[] = Array.isArray(ordersRes.data) ? (ordersRes.data as SavedOrder[]) : [];
+    let periodReceivables: ReceivableItem[] = mergeUniqueRecordsById<ReceivableItem>(
+      Array.isArray(recDeliveryRes.data) ? (recDeliveryRes.data as ReceivableItem[]) : [],
+      Array.isArray(recDueRes.data) ? (recDueRes.data as ReceivableItem[]) : []
+    );
+    const periodExpenses: ExpenseItem[] = Array.isArray(expensesRes.data) ? (expensesRes.data as ExpenseItem[]) : [];
+    const periodBills: SupplierBill[] = Array.isArray(billsRes.data)
+      ? (billsRes.data as any[]).map((b) => ({ ...b, payments: Array.isArray(b.payments) ? b.payments : [] }))
+      : [];
+
+    // Hydrate receivables matching orders in this period & parent orders matching receivables in this period
+    if (includeReceivables && periodOrders.length > 0) {
+      const existingRecIds = new Set(periodReceivables.map((r) => r.id));
+      const missingRecIds = periodOrders.map((o) => o.id).filter((id) => Boolean(id) && !existingRecIds.has(id));
+      if (missingRecIds.length > 0) {
+        const extraRecRes = await fetchRowsByIdsChunked<ReceivableItem>(
+          supabase,
+          'receivables',
+          missingRecIds,
+          { branchId: effectiveBranchId }
+        );
+        if (requestEpoch !== fetchEpochRef.current) {
+          return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+        }
+        if (!extraRecRes.error && Array.isArray(extraRecRes.data) && extraRecRes.data.length > 0) {
+          periodReceivables = mergeUniqueRecordsById<ReceivableItem>(periodReceivables, extraRecRes.data);
+        }
+      }
+    }
+
+    if (includeOrders && periodReceivables.length > 0) {
+      const existingOrdIds = new Set(periodOrders.map((o) => o.id));
+      const missingOrdIds = periodReceivables.map((r) => r.id).filter((id) => Boolean(id) && !existingOrdIds.has(id));
+      if (missingOrdIds.length > 0) {
+        const extraOrdRes = await fetchRowsByIdsChunked<SavedOrder>(
+          supabase,
+          'orders',
+          missingOrdIds,
+          { branchId: effectiveBranchId }
+        );
+        if (requestEpoch !== fetchEpochRef.current) {
+          return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+        }
+        if (!extraOrdRes.error && Array.isArray(extraOrdRes.data) && extraOrdRes.data.length > 0) {
+          periodOrders = mergeUniqueRecordsById<SavedOrder>(periodOrders, extraOrdRes.data);
+        }
+      }
+    }
+
+    const hydratedExpenseMeta: Record<number, ExpenseMetadata> = {};
+    if (includeExpenses && includeExpenseMeta && periodExpenses.length > 0) {
+      const expenseIds = periodExpenses.map((e) => e.id).filter((id) => Number.isFinite(id));
+      for (let i = 0; i < expenseIds.length; i += 200) {
+        const slice = expenseIds.slice(i, i + 200);
+        let metaQuery: any = supabase.from('expense_metadata').select('*').in('expenseId', slice);
+        if (effectiveBranchId) metaQuery = metaQuery.eq('branch_id', effectiveBranchId);
+        const { data: metaRows } = await metaQuery;
+        if (Array.isArray(metaRows)) {
+          metaRows.forEach((row: any) => {
+            const eid = Number(row.expenseId);
+            if (!Number.isFinite(eid)) return;
+            hydratedExpenseMeta[eid] = {
+              fundingSource: (row.fundingSource || 'Kas Laci') as ExpenseFundingSource,
+              ...(row.fundingAccountId ? { fundingAccountId: row.fundingAccountId } : {}),
+              ...(row.fundingAccountName ? { fundingAccountName: row.fundingAccountName } : {}),
+              ...(row.purchaseId ? { purchaseId: row.purchaseId } : {}),
+              ...(row.ownerTxId ? { ownerTxId: row.ownerTxId } : {}),
+              ...(row.notes ? { notes: row.notes } : {}),
+              ...(row.createdBy ? { createdBy: row.createdBy } : {}),
+            };
+          });
+        }
+      }
+    }
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+    }
+
+    if (periodOrders.length > 0) {
+      setAllOrders((prev) => mergeUniqueRecordsById<SavedOrder>(prev, periodOrders));
+    }
+    if (periodReceivables.length > 0) {
+      setReceivables((prev) => mergeUniqueRecordsById<ReceivableItem>(prev, periodReceivables));
+    }
+    if (periodExpenses.length > 0) {
+      setExpenses((prev) => mergeUniqueRecordsById<ExpenseItem>(prev, periodExpenses));
+    }
+    if (periodBills.length > 0) {
+      setSupplierBills((prev) => mergeUniqueRecordsById<SupplierBill>(prev, periodBills));
+    }
+    if (Object.keys(hydratedExpenseMeta).length > 0) {
+      setExpenseMetadata((prev) => ({ ...hydratedExpenseMeta, ...prev }));
+    }
+
+    setLoadedHistoryRanges((prev) => {
+      if (prev.some((r) => r.startDate <= normStart && r.endDate >= normEnd)) return prev;
+      return [...prev, { startDate: normStart, endDate: normEnd }];
+    });
+
+    setWorkspaceSessionCache(
+      cacheKey,
+      {
+        orders: periodOrders,
+        receivables: periodReceivables,
+        expenses: periodExpenses,
+        supplierBills: periodBills,
+        expenseMeta: hydratedExpenseMeta,
+      },
+      {
+        ttlMs: 3 * 60 * 1000,
+        approxRows: periodOrders.length + periodReceivables.length + periodExpenses.length + periodBills.length,
+      }
+    );
+
+    const total = periodOrders.length + periodReceivables.length + periodExpenses.length;
+    return {
+      loadedCount: total,
+      addedCount: total,
+      fromCache: false,
+      message:
+        total > 0
+          ? `Periode ${normStart} s/d ${normEnd} dimuat (${periodOrders.length} order, ${periodReceivables.length} piutang, ${periodExpenses.length} pengeluaran).`
+          : `Tidak ada data tambahan pada periode ${normStart} s/d ${normEnd}.`,
+    };
+  }, [isDemoMode]);
+
+  const handleLoadFullHistoryOnDemand = useCallback(async (): Promise<PeriodLoadSummary> => {
+    if (isDemoMode || loadedLazyModulesRef.current.has('fullHistory')) {
+      return {
+        loadedCount: 0,
+        addedCount: 0,
+        fromCache: true,
+        message: 'Seluruh riwayat transaksi sudah dimuat di sesi ini.',
+      };
+    }
+    await loadLazyModules(['fullHistory']);
+    return {
+      loadedCount: 1,
+      addedCount: 1,
+      fromCache: false,
+      message: 'Seluruh riwayat transaksi berhasil dimuat.',
+    };
+  }, [isDemoMode, loadLazyModules]);
+
+  const handleLoadPurchasesPeriod = useCallback(async (params: {
+    month?: string;
+    startDate?: string;
+    endDate?: string;
+    query?: string;
+    loadAll?: boolean;
+  }): Promise<PeriodLoadSummary> => {
+    if (isDemoMode) {
+      return {
+        loadedCount: 0,
+        addedCount: 0,
+        fromCache: true,
+        message: 'Mode Demo sudah memuat seluruh riwayat pembelian secara lokal.',
+      };
+    }
+
+    const effectiveBranchId = activeBranchIdRef.current ?? null;
+    const requestEpoch = fetchEpochRef.current;
+    const cleanQuery = sanitizePostgrestSearchTerm(params.query || '');
+    const monthRange = params.month ? getMonthRangeYmd(params.month) : null;
+    const startDate = monthRange?.startDate || (isValidYmd(params.startDate) ? params.startDate.trim() : '');
+    const endDate = monthRange?.endDate || (isValidYmd(params.endDate) ? params.endDate.trim() : '');
+
+    if (params.loadAll) {
+      const res = await fetchAllWithPagination('purchases', { branchId: effectiveBranchId, mode: 'branch' });
+      if (requestEpoch !== fetchEpochRef.current) {
+        return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+      }
+      const rows: PurchaseRecord[] = Array.isArray(res.data)
+        ? (res.data as any[]).map((p) => ({ ...p, items: Array.isArray(p.items) ? p.items : [] }))
+        : [];
+      setPurchases((prev) =>
+        mergeUniqueRecordsById<PurchaseRecord>(prev, rows).sort(
+          (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '')
+        )
+      );
+      setIsFullPurchasesLoaded(true);
+      return {
+        loadedCount: rows.length,
+        addedCount: rows.length,
+        fromCache: false,
+        message: `Seluruh riwayat pembelian (${rows.length} faktur) berhasil dimuat.`,
+      };
+    }
+
+    const cacheKey = buildWorkspaceCacheKey(
+      tenantIdRef.current,
+      effectiveBranchId,
+      'purchases_period',
+      `${startDate}_${endDate}_${cleanQuery.toLowerCase()}`
+    );
+    const cached = getWorkspaceSessionCache<{ rows: PurchaseRecord[]; truncated: boolean }>(cacheKey);
+    if (cached) {
+      if (cached.rows.length > 0) {
+        setPurchases((prev) =>
+          mergeUniqueRecordsById<PurchaseRecord>(prev, cached.rows).sort(
+            (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '')
+          )
+        );
+      }
+      if (startDate && endDate && !cleanQuery) {
+        setLoadedPurchaseRanges((prev) =>
+          prev.some((r) => r.startDate <= startDate && r.endDate >= endDate)
+            ? prev
+            : [...prev, { startDate, endDate }]
+        );
+      }
+      return {
+        loadedCount: cached.rows.length,
+        addedCount: cached.rows.length,
+        fromCache: true,
+        truncated: cached.truncated,
+        message: `Ditemukan ${cached.rows.length} faktur pembelian dari cache sesi.`,
+      };
+    }
+
+    let rows: PurchaseRecord[] = [];
+    let truncated = false;
+
+    if (cleanQuery) {
+      const res = await runBranchScopedLimitedQuery<PurchaseRecord>(
+        'purchases',
+        effectiveBranchId,
+        (q) => {
+          let next = q.or(`invoiceNumber.ilike.%${cleanQuery}%,supplierName.ilike.%${cleanQuery}%`);
+          if (startDate) next = next.gte('date', startDate);
+          if (endDate) next = next.lte('date', endDate);
+          return next.order('date', { ascending: false });
+        },
+        250
+      );
+      if (requestEpoch !== fetchEpochRef.current) {
+        return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+      }
+      rows = res.data.map((p: any) => ({ ...p, items: Array.isArray(p.items) ? p.items : [] }));
+      truncated = res.truncated;
+    } else if (startDate && endDate) {
+      const res = await fetchAllWithPagination('purchases', {
+        branchId: effectiveBranchId,
+        mode: 'branch',
+        applyFilters: (q) => q.gte('date', startDate).lte('date', endDate),
+      });
+      if (requestEpoch !== fetchEpochRef.current) {
+        return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+      }
+      rows = Array.isArray(res.data)
+        ? (res.data as any[]).map((p) => ({ ...p, items: Array.isArray(p.items) ? p.items : [] }))
+        : [];
+    }
+
+    if (rows.length > 0) {
+      setPurchases((prev) =>
+        mergeUniqueRecordsById<PurchaseRecord>(prev, rows).sort(
+          (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '')
+        )
+      );
+    }
+
+    if (startDate && endDate && !cleanQuery) {
+      setLoadedPurchaseRanges((prev) =>
+        prev.some((r) => r.startDate <= startDate && r.endDate >= endDate)
+          ? prev
+          : [...prev, { startDate, endDate }]
+      );
+    }
+
+    setWorkspaceSessionCache(cacheKey, { rows, truncated }, { ttlMs: 3 * 60 * 1000, approxRows: rows.length });
+
+    return {
+      loadedCount: rows.length,
+      addedCount: rows.length,
+      fromCache: false,
+      truncated,
+      message:
+        rows.length > 0
+          ? `Dimuat ${rows.length} faktur pembelian${params.month ? ` untuk bulan ${params.month}` : cleanQuery ? ` cocok dengan "${cleanQuery}"` : ''}${truncated ? ' (dibatasi 250 teratas)' : ''}.`
+          : `Tidak ditemukan faktur pembelian${params.month ? ` pada bulan ${params.month}` : cleanQuery ? ` untuk "${cleanQuery}"` : ''}.`,
+    };
+  }, [isDemoMode]);
+
+  const handleLoadPayrollPeriod = useCallback(async (params: {
+    startDate?: string;
+    endDate?: string;
+    loadAll?: boolean;
+  }): Promise<PeriodLoadSummary> => {
+    if (isDemoMode) {
+      return {
+        loadedCount: 0,
+        addedCount: 0,
+        fromCache: true,
+        message: 'Mode Demo sudah memuat seluruh riwayat absensi & gaji secara lokal.',
+      };
+    }
+
+    const effectiveBranchId = activeBranchIdRef.current ?? null;
+    const requestEpoch = fetchEpochRef.current;
+
+    if (params.loadAll) {
+      const [attRes, payRes] = await Promise.all([
+        fetchAllWithPagination('attendance', { branchId: effectiveBranchId, mode: 'branch' }),
+        fetchAllWithPagination('payroll_records', { branchId: effectiveBranchId, mode: 'branch' }),
+      ]);
+      if (requestEpoch !== fetchEpochRef.current) {
+        return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+      }
+      const attRows = Array.isArray(attRes.data) ? (attRes.data as AttendanceData[]) : [];
+      const payRows = Array.isArray(payRes.data) ? (payRes.data as PayrollRecord[]) : [];
+      setAttendance((prev) => mergeUniqueRecordsById<AttendanceData>(prev, attRows));
+      setPayrollRecords((prev) => mergeUniqueRecordsById<PayrollRecord>(prev, payRows));
+      setIsFullPayrollLoaded(true);
+      return {
+        loadedCount: attRows.length + payRows.length,
+        addedCount: attRows.length + payRows.length,
+        fromCache: false,
+        message: `Seluruh riwayat SDM berhasil dimuat (${attRows.length} absensi, ${payRows.length} ringkasan gaji).`,
+      };
+    }
+
+    const startDate = isValidYmd(params.startDate) ? params.startDate.trim() : '';
+    const endDate = isValidYmd(params.endDate) ? params.endDate.trim() : new Date().toISOString().substring(0, 10);
+    if (!startDate) {
+      return {
+        loadedCount: 0,
+        addedCount: 0,
+        fromCache: false,
+        message: 'Pilih tanggal mulai periode terlebih dahulu.',
+      };
+    }
+
+    const normStart = startDate <= endDate ? startDate : endDate;
+    const normEnd = startDate <= endDate ? endDate : startDate;
+
+    const cacheKey = buildWorkspaceCacheKey(
+      tenantIdRef.current,
+      effectiveBranchId,
+      'payroll_period',
+      `${normStart}_${normEnd}`
+    );
+    const cached = getWorkspaceSessionCache<{ attendance: AttendanceData[]; payrollRecords: PayrollRecord[] }>(cacheKey);
+    if (cached) {
+      if (cached.attendance.length > 0) {
+        setAttendance((prev) => mergeUniqueRecordsById<AttendanceData>(prev, cached.attendance));
+      }
+      if (cached.payrollRecords.length > 0) {
+        setPayrollRecords((prev) => mergeUniqueRecordsById<PayrollRecord>(prev, cached.payrollRecords));
+      }
+      setLoadedPayrollRanges((prev) =>
+        prev.some((r) => r.startDate <= normStart && r.endDate >= normEnd)
+          ? prev
+          : [...prev, { startDate: normStart, endDate: normEnd }]
+      );
+      const total = cached.attendance.length + cached.payrollRecords.length;
+      return {
+        loadedCount: total,
+        addedCount: total,
+        fromCache: true,
+        message: `Periode ${normStart} s/d ${normEnd} siap dari cache sesi (${cached.attendance.length} absensi, ${cached.payrollRecords.length} gaji).`,
+      };
+    }
+
+    const [attRes, payRes] = await Promise.all([
+      fetchAllWithPagination('attendance', {
+        branchId: effectiveBranchId,
+        mode: 'branch',
+        applyFilters: (q) => q.gte('date', normStart).lte('date', normEnd),
+      }),
+      fetchAllWithPagination('payroll_records', {
+        branchId: effectiveBranchId,
+        mode: 'branch',
+        applyFilters: (q) => q.gte('endDate', normStart).lte('startDate', normEnd),
+      }),
+    ]);
+
+    if (requestEpoch !== fetchEpochRef.current) {
+      return { loadedCount: 0, addedCount: 0, fromCache: false, message: '' };
+    }
+
+    const attRows = Array.isArray(attRes.data) ? (attRes.data as AttendanceData[]) : [];
+    const payRows = Array.isArray(payRes.data) ? (payRes.data as PayrollRecord[]) : [];
+
+    if (attRows.length > 0) {
+      setAttendance((prev) => mergeUniqueRecordsById<AttendanceData>(prev, attRows));
+    }
+    if (payRows.length > 0) {
+      setPayrollRecords((prev) => mergeUniqueRecordsById<PayrollRecord>(prev, payRows));
+    }
+    setLoadedPayrollRanges((prev) =>
+      prev.some((r) => r.startDate <= normStart && r.endDate >= normEnd)
+        ? prev
+        : [...prev, { startDate: normStart, endDate: normEnd }]
+    );
+
+    setWorkspaceSessionCache(
+      cacheKey,
+      { attendance: attRows, payrollRecords: payRows },
+      { ttlMs: 3 * 60 * 1000, approxRows: attRows.length + payRows.length }
+    );
+
+    const total = attRows.length + payRows.length;
+    return {
+      loadedCount: total,
+      addedCount: total,
+      fromCache: false,
+      message:
+        total > 0
+          ? `Periode ${normStart} s/d ${normEnd} dimuat (${attRows.length} absensi, ${payRows.length} ringkasan gaji).`
+          : `Tidak ditemukan absensi atau gaji tambahan pada periode ${normStart} s/d ${normEnd}.`,
+    };
+  }, [isDemoMode]);
+
   const isGlobalSearchDataLoading = GLOBAL_SEARCH_LAZY_MODULES.some((group) =>
     loadingLazyModules.includes(group)
   );
@@ -1481,9 +2942,11 @@ const App: React.FC = () => {
     const activeLazyGroups = MENU_LAZY_MODULES[nextMenu] || [];
 
     setIsSwitchingBranch(true);
+    // Bersihkan cache sesi saat pindah cabang untuk mencegah data lintas cabang & tekanan memori
+    clearWorkspaceSessionCache();
     setWorkspaceLoadProgress({
       title: `Memuat data ${targetBranch.name}...`,
-      subtitle: 'Data inti transaksi, piutang, produk, dan kas sedang disinkronkan untuk cabang ini.',
+      subtitle: 'Data inti 30 hari terakhir, piutang aktif, produk, dan kas sedang disinkronkan untuk cabang ini.',
       completedModules: 0,
       totalModules: CORE_STARTUP_MODULE_COUNT,
       loadedRecords: 0,
@@ -1501,7 +2964,8 @@ const App: React.FC = () => {
       }
       await fetchCoreData(nextBranchId, {
         title: `Memuat data ${targetBranch.name}...`,
-        subtitle: 'Menyiapkan data inti transaksi, piutang aktif, produk, dan pengaturan cabang terpilih.',
+        subtitle: 'Menyiapkan data inti 30 hari terakhir, piutang aktif, produk, dan pengaturan cabang terpilih.',
+        forceFresh: true,
       });
       if (activeLazyGroups.length > 0) {
         await loadLazyModules(activeLazyGroups, { branchIdOverride: nextBranchId, forceReload: true });
@@ -1521,9 +2985,10 @@ const App: React.FC = () => {
       : (MENU_LAZY_MODULES[activeMenuRef.current] || []);
 
     setIsSyncingWorkspace(true);
+    clearWorkspaceSessionCache();
     setWorkspaceLoadProgress({
       title: customTitle || 'Menyinkronkan ulang data toko...',
-      subtitle: 'Memperbarui riwayat transaksi inti, piutang aktif, produk, dan modul yang sedang dibuka.',
+      subtitle: 'Memperbarui transaksi inti 30 hari terakhir, piutang aktif, produk, dan modul yang sedang dibuka.',
       completedModules: 0,
       totalModules: CORE_STARTUP_MODULE_COUNT,
       loadedRecords: 0,
@@ -1531,7 +2996,8 @@ const App: React.FC = () => {
     try {
       await fetchCoreData(activeBranchIdRef.current, {
         title: customTitle || 'Menyinkronkan ulang data toko...',
-        subtitle: 'Memperbarui riwayat transaksi inti, piutang aktif, produk, dan modul yang sedang dibuka.',
+        subtitle: 'Memperbarui transaksi inti 30 hari terakhir, piutang aktif, produk, dan modul yang sedang dibuka.',
+        forceFresh: true,
       });
       if (activeLazyGroups.length > 0) {
         await loadLazyModules(activeLazyGroups, { branchIdOverride: activeBranchIdRef.current, forceReload: true });
@@ -2050,23 +3516,35 @@ const App: React.FC = () => {
   useEffect(() => {
     if (isLoading) return; // Don't run on initial empty arrays
 
-    const processedReceivables = receivables.filter(r => r.productionStatus !== 'Dalam Antrian');
-    const processedOrderIds = new Set(processedReceivables.map(r => r.id));
+    const processedOrderIds = new Set<string>();
+    for (let i = 0; i < receivables.length; i += 1) {
+      const r = receivables[i];
+      if (r.productionStatus !== 'Dalam Antrian') {
+        processedOrderIds.add(r.id);
+      }
+    }
     setUnprocessedOrders(allOrders.filter(o => !processedOrderIds.has(o.id)));
 
+    // Gunakan Map O(1) sebagai pengganti allOrders.find() O(N*M) agar tidak membekukan browser pada data besar
+    const ordersById = new Map<string, SavedOrder>();
+    for (let i = 0; i < allOrders.length; i += 1) {
+      ordersById.set(allOrders[i].id, allOrders[i]);
+    }
+
     const newBoardData: KanbanData = { queue: [], printing: [], warehouse: [], delivered: [] };
-    receivables.forEach(r => {
-        const order = allOrders.find(o => o.id === r.id);
-        if (order) {
-            const cardData: CardData = { id: order.id, customer: order.customer, details: order.details };
-            switch (r.productionStatus) {
-                case 'Dalam Antrian': newBoardData.queue.push(cardData); break;
-                case 'Proses Cetak': newBoardData.printing.push(cardData); break;
-                case 'Siap Ambil': newBoardData.warehouse.push(cardData); break;
-                case 'Telah Dikirim': newBoardData.delivered.push(cardData); break;
-            }
+    for (let i = 0; i < receivables.length; i += 1) {
+      const r = receivables[i];
+      const order = ordersById.get(r.id);
+      if (order) {
+        const cardData: CardData = { id: order.id, customer: order.customer, details: order.details };
+        switch (r.productionStatus) {
+          case 'Dalam Antrian': newBoardData.queue.push(cardData); break;
+          case 'Proses Cetak': newBoardData.printing.push(cardData); break;
+          case 'Siap Ambil': newBoardData.warehouse.push(cardData); break;
+          case 'Telah Dikirim': newBoardData.delivered.push(cardData); break;
         }
-    });
+      }
+    }
     setBoardData(newBoardData);
   }, [allOrders, receivables, isLoading]);
 
@@ -2093,6 +3571,9 @@ const App: React.FC = () => {
             } else if (recordBranchId && recordBranchId !== currentBranch) {
                 return;
             }
+        }
+        if (!isDemoMode) {
+            invalidateWorkspaceBranchCache(activeTenantId, currentBranch);
         }
         console.log('Real-time change received!', payload);
         
@@ -5695,6 +7176,11 @@ const App: React.FC = () => {
         ...relatedPayrollAttendanceIds,
       ]));
 
+      if (relatedSalaryIds.length > 0) {
+        const { error: attBySalaryErr } = await supabase.from('attendance').delete().in('salaryId', relatedSalaryIds);
+        if (attBySalaryErr) return { ok: false, error: `Gagal menghapus absensi terkait: ${attBySalaryErr.message}` };
+      }
+
       if (relatedAttendanceIds.length > 0) {
         const { error: attErr } = await supabase.from('attendance').delete().in('id', relatedAttendanceIds);
         if (attErr) return { ok: false, error: `Gagal menghapus absensi terkait: ${attErr.message}` };
@@ -5850,6 +7336,7 @@ const App: React.FC = () => {
     setActiveMenu(menu);
   };
   const handleLogout = async () => {
+    clearWorkspaceSessionCache();
     if (isDemoMode) {
       handleExitDemoMode();
       return;
@@ -5858,6 +7345,7 @@ const App: React.FC = () => {
       // @FIX: Corrected method call for compatibility.
       await prodSupabase.auth.signOut();
     } finally {
+      clearWorkspaceSessionCache();
       setWorkspaceLoadError(null);
       setHasLoadedInitialData(false);
       setIsInitializingWorkspace(false);
@@ -6016,19 +7504,19 @@ const App: React.FC = () => {
 
     switch (activeMenu) {
       case 'dashboard': return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
-      case 'cashFlow': return <CashFlow receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} />;
+      case 'cashFlow': return <CashFlow receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
       case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} />;
-      case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} />;
-      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} plan={tenantInfo?.plan} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
-      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} />;
+      case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} />;
+      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
+      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
       case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
-      case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} />;
+      case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
-      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} />;
-      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
-      case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} />;
-      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
+      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
+      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
+      case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
+      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
       case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
       default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
     }
@@ -6500,6 +7988,8 @@ const App: React.FC = () => {
           suppliers={suppliers}
           inventory={inventory}
           onEnsureSearchDataLoaded={handleEnsureGlobalSearchDataLoaded}
+          onSearchGlobalArchive={handleSearchGlobalArchive}
+          onSelectOrderFromSearch={handleSelectOrderFromGlobalSearch}
           isSearchDataLoading={isGlobalSearchDataLoading}
           menuPermissions={
             profile

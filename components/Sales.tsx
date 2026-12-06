@@ -212,6 +212,14 @@ const OrderListModal: React.FC<{
   onPrintSPK: (order: SavedOrder) => void;
   onDelete: (orderId: string) => void;
 }> = ({ title, orders, allOrders, onClose, onEdit, onCopy, onPrintSPK, onDelete }) => {
+  const ordersMap = useMemo(() => {
+    const map = new Map<string, SavedOrder>();
+    for (let i = 0; i < allOrders.length; i += 1) {
+      map.set(allOrders[i].id, allOrders[i]);
+    }
+    return map;
+  }, [allOrders]);
+
   return (
     <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex justify-center items-center p-4" onClick={onClose}>
       <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-2xl max-h-[80vh] flex flex-col" onClick={e => e.stopPropagation()}>
@@ -222,7 +230,7 @@ const OrderListModal: React.FC<{
         <div className="overflow-y-auto space-y-3 pr-2">
           {orders.length > 0 ? (
             orders.map(orderCard => {
-              const fullOrder = allOrders.find(o => o.id === orderCard.id);
+              const fullOrder = ordersMap.get(orderCard.id);
               if (!fullOrder) return null;
 
               return (
@@ -366,49 +374,20 @@ const Sales: React.FC<SalesProps> = ({
   const [modalData, setModalData] = useState<{ title: string; orders: CardData[] } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [isNotaSettingsOpen, setIsNotaSettingsOpen] = useState(false);
-  const [mode, setMode] = useState<'order' | 'simulation' | 'markup' | 'legacy' | 'prompt'>('order');
+  const [mode, setMode] = useState<'order' | 'simulation' | 'markup' | 'legacy'>('order');
   const [simulationResult, setSimulationResult] = useState<SavedOrder | null>(null);
 
   const productsMap = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
   const categoriesMap = useMemo(() => new Map(categories.map(c => [c.name, c])), [categories]);
   const customersMap = useMemo(() => new Map(customers.map(c => [c.name, c])), [customers]);
   const finishingsMap = useMemo(() => new Map(finishings.map(f => [f.name, f])), [finishings]);
-
-  // State for prompt generator
-  const [promptData, setPromptData] = useState({
-    mainTitle: '',
-    tagline: '',
-    additionalDetail: '',
-    cta: '',
-    businessType: '',
-    dominantColor: '',
-    backgroundDetail: '',
-    dimensions: '',
-    mediaType: '',
-    designStyle: ''
-  });
-  const [generatedPrompt, setGeneratedPrompt] = useState('');
-
-  const handleGeneratePrompt = () => {
-    const prompt = `Create a professional ${promptData.mediaType || 'advertising'} design for ${promptData.businessType || 'a business'}. 
-Main Title: "${promptData.mainTitle}"
-Tagline: "${promptData.tagline}"
-Content Details: ${promptData.additionalDetail}
-Call to Action: ${promptData.cta}
-Dominant Colors: ${promptData.dominantColor}
-Background Details: ${promptData.backgroundDetail}
-Design Style: ${promptData.designStyle}
-Size/Dimensions: ${promptData.dimensions} mm.
-The layout should be eye-catching, clear, and specifically tailored for ${promptData.mediaType || 'outdoor advertising'}.`;
-    
-    setGeneratedPrompt(prompt);
-  };
-
-  const handleCopyPrompt = () => {
-    navigator.clipboard.writeText(generatedPrompt)
-      .then(() => alert('Prompt berhasil disalin!'))
-      .catch(() => alert('Gagal menyalin prompt.'));
-  };
+  const ordersMap = useMemo(() => {
+    const map = new Map<string, SavedOrder>();
+    for (let i = 0; i < allOrders.length; i += 1) {
+      map.set(allOrders[i].id, allOrders[i]);
+    }
+    return map;
+  }, [allOrders]);
 
   // State for customer combobox
   const [customerInputValue, setCustomerInputValue] = useState('');
@@ -418,20 +397,25 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
   
   const getItemsCount = (cards: CardData[]): number => {
       return cards.reduce((sum, card) => {
-          const order = allOrders.find(o => o.id === card.id);
+          const order = ordersMap.get(card.id);
           return sum + (order?.orderItems.length || 0);
       }, 0);
   };
 
-  const totalOrdersToday = allOrders
+  const totalOrdersToday = useMemo(() => allOrders
     .filter(o => o.orderDate === today)
-    .reduce((sum, order) => sum + order.orderItems.length, 0);
+    .reduce((sum, order) => sum + order.orderItems.length, 0), [allOrders, today]);
     
   const needsProcessingCount = useMemo(() => {
     return unprocessedOrders.reduce((sum, order) => sum + order.orderItems.length, 0);
   }, [unprocessedOrders]);
 
-  const finishedInWarehouseCount = getItemsCount(boardData.warehouse);
+  const warehouseCardsToday = useMemo(() => {
+    const todayOrderIds = new Set(allOrders.filter(o => o.orderDate === today).map(o => o.id));
+    return boardData.warehouse.filter(card => todayOrderIds.has(card.id));
+  }, [boardData.warehouse, allOrders, today]);
+
+  const finishedInWarehouseTodayCount = useMemo(() => getItemsCount(warehouseCardsToday), [warehouseCardsToday, ordersMap]);
   
   const deliveredTodayCount = useMemo(() => {
     const deliveredTodayIds = new Set(
@@ -692,7 +676,7 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
     setTouchedCostItemIds([]);
   }, []);
 
-  const handleModeChange = (newMode: 'order' | 'simulation' | 'markup' | 'legacy' | 'prompt') => {
+  const handleModeChange = (newMode: 'order' | 'simulation' | 'markup' | 'legacy') => {
     if (mode === newMode) return;
 
     if (editingOrderId) {
@@ -706,7 +690,7 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
             setCustomer(SIMULATION_CUSTOMERS[0]);
             setCustomerInputValue(SIMULATION_CUSTOMERS[0]);
         }
-    } else { // 'order' or 'legacy' or 'markup' or 'prompt'
+    } else { // 'order' or 'legacy' or 'markup'
         if (SIMULATION_CUSTOMERS.includes(customer)) {
             setCustomer('');
             setCustomerInputValue('');
@@ -1025,7 +1009,6 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
     mode === 'simulation' ? 'Simulasi Harga Cetak' :
     mode === 'markup' ? 'Nota Markup Khusus Reseller' :
     mode === 'legacy' ? 'Masukan Piutang Lama' :
-    mode === 'prompt' ? 'AI Prompt Generator Desain' :
     editingOrderId ? `Edit Order ${editingOrderId}` : 'Tambah Order Baru';
 
   return (
@@ -1087,9 +1070,9 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
           />
           <StatCard 
             icon={<CubeIcon />} 
-            title="Item Selesai" 
-            value={`${finishedInWarehouseCount}`}
-            onClick={() => setModalData({ title: "Daftar Order Selesai (di Gudang)", orders: boardData.warehouse })}
+            title="Item Selesai Hari Ini" 
+            value={`${finishedInWarehouseTodayCount}`}
+            onClick={() => setModalData({ title: "Daftar Order Selesai Hari Ini (di Gudang)", orders: warehouseCardsToday })}
             gradient="bg-gradient-to-br from-teal-500 to-cyan-500"
           />
           <StatCard 
@@ -1132,131 +1115,17 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
                     Piutang Lama
                 </button>
               )}
-              <button type="button" onClick={() => handleModeChange('prompt')} className={`flex-1 min-w-[130px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'prompt' ? 'bg-white text-purple-600 shadow' : 'text-gray-600'}`}>
+              <button
+                type="button"
+                onClick={() => window.open('https://nalamedia.com/', '_blank', 'noopener,noreferrer')}
+                title="Buka Prompt Generator di nalamedia.com (tab baru)"
+                className="flex-1 min-w-[130px] py-2 text-sm font-semibold rounded-md transition-all duration-300 text-gray-600 hover:bg-white hover:text-purple-600 hover:shadow"
+              >
                   Prompt Generator
               </button>
           </div>
 
-          {mode === 'prompt' ? (
-            <div className="space-y-6">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-sm font-medium">Judul Utama</label>
-                  <input 
-                    type="text" 
-                    value={promptData.mainTitle} 
-                    onChange={(e) => setPromptData({...promptData, mainTitle: e.target.value})} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., ES TEH JUMBO SEGAR"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium">Sub Judul / Tagline</label>
-                  <input 
-                    type="text" 
-                    value={promptData.tagline} 
-                    onChange={(e) => setPromptData({...promptData, tagline: e.target.value})} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., Manisnya Pas, Segarnya Bikin Nagih"
-                  />
-                </div>
-                <div className="md:col-span-2">
-                  <label className="block text-sm font-medium">Detail Tambahan (Text)</label>
-                  <textarea 
-                    value={promptData.additionalDetail} 
-                    onChange={(e) => setPromptData({...promptData, additionalDetail: e.target.value})} 
-                    rows={2} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., Original / Lemon / Lychee / Jumbo Cup / Harga Mulai 3rb"
-                  ></textarea>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium">Call to Action</label>
-                  <input 
-                    type="text" 
-                    value={promptData.cta} 
-                    onChange={(e) => setPromptData({...promptData, cta: e.target.value})} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., Buruan Coba Sekarang!"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium">Jenis Usaha</label>
-                  <input 
-                    type="text" 
-                    value={promptData.businessType} 
-                    onChange={(e) => setPromptData({...promptData, businessType: e.target.value})} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., Minuman UMKM"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium">Warna Dominan</label>
-                  <input 
-                    type="text" 
-                    value={promptData.dominantColor} 
-                    onChange={(e) => setPromptData({...promptData, dominantColor: e.target.value})} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., Hijau daun + kuning lemon + putih"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium">Background Detail</label>
-                  <input 
-                    type="text" 
-                    value={promptData.backgroundDetail} 
-                    onChange={(e) => setPromptData({...promptData, backgroundDetail: e.target.value})} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., splash teh, es batu crystal, lemon slice"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium">Dimensi / Ukuran (mm)</label>
-                  <input 
-                    type="text" 
-                    value={promptData.dimensions} 
-                    onChange={(e) => setPromptData({...promptData, dimensions: e.target.value})} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., 2000 x 1000"
-                  />
-                </div>
-                <div>
-                  <label className="block text-sm font-medium">Tipe Media</label>
-                  <select 
-                    value={promptData.mediaType} 
-                    onChange={(e) => setPromptData({...promptData, mediaType: e.target.value})} 
-                    className="mt-1 w-full p-2 border bg-white rounded-md"
-                  >
-                    <option value="">Pilih Tipe</option>
-                    <option value="Spanduk">Spanduk</option>
-                    <option value="Banner">Banner</option>
-                    <option value="Poster">Poster</option>
-                    <option value="X-Banner">X-Banner</option>
-                    <option value="Baliho">Baliho</option>
-                  </select>
-                </div>
-                <div className="md:col-span-2">
-                  <label className="block text-sm font-medium">Gaya Desain / Style</label>
-                  <input 
-                    type="text" 
-                    value={promptData.designStyle} 
-                    onChange={(e) => setPromptData({...promptData, designStyle: e.target.value})} 
-                    className="mt-1 w-full p-2 border rounded-md" 
-                    placeholder="e.g., modern premium street beverage advertising"
-                  />
-                </div>
-              </div>
-              <div className="border-t pt-6 text-right">
-                <button 
-                  type="button" 
-                  onClick={handleGeneratePrompt}
-                  className="bg-purple-600 hover:bg-purple-700 text-white py-3 px-8 rounded-lg font-bold transition-colors"
-                >
-                  Generate Prompt
-                </button>
-              </div>
-            </div>
-          ) : mode === 'markup' ? (
+          {mode === 'markup' ? (
             <MarkupInvoice
               allOrders={allOrders}
               unprocessedOrders={unprocessedOrders}
@@ -1481,31 +1350,6 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
                 )}
               </div>
             </>
-          ) : mode === 'prompt' ? (
-              <div className="flex flex-col h-full">
-                <h2 className="text-xl font-bold mb-4 border-b pb-4">Hasil Generate Prompt</h2>
-                <div className="flex-1 bg-purple-50 rounded-lg p-6 border-2 border-dashed border-purple-200">
-                  {generatedPrompt ? (
-                    <div className="space-y-4">
-                      <div className="bg-white p-4 rounded-lg shadow-sm border border-purple-100 min-h-[15rem] whitespace-pre-wrap text-sm text-gray-700 font-mono">
-                        {generatedPrompt}
-                      </div>
-                      <button 
-                        onClick={handleCopyPrompt}
-                        className="w-full flex items-center justify-center bg-purple-600 text-white py-3 rounded-lg font-bold hover:bg-purple-700 transition-colors shadow-md"
-                      >
-                        <ClipboardIcon className="h-5 w-5 mr-2" />
-                        Copy Prompt Text
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col items-center justify-center h-full text-center text-gray-400 py-12">
-                      <WrenchScrewdriverIcon className="h-16 w-16 mb-4 opacity-50" />
-                      <p>Silakan isi data di sebelah kiri dan klik tombol "Generate Prompt" untuk melihat hasilnya di sini.</p>
-                    </div>
-                  )}
-                </div>
-              </div>
           ) : mode === 'markup' ? (
               <div className="flex flex-col h-full space-y-4">
                 <div className="border-b pb-3 flex items-center justify-between">

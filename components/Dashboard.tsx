@@ -77,6 +77,22 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
   // --- Kalkulasi untuk Dasbor Penjualan ---
     const today = new Date().toISOString().substring(0, 10);
 
+    const ordersMap = useMemo(() => {
+        const map = new Map<string, SavedOrder>();
+        for (let i = 0; i < allOrders.length; i += 1) {
+            map.set(allOrders[i].id, allOrders[i]);
+        }
+        return map;
+    }, [allOrders]);
+
+    const receivablesMap = useMemo(() => {
+        const map = new Map<string, ReceivableItem>();
+        for (let i = 0; i < receivables.length; i += 1) {
+            map.set(receivables[i].id, receivables[i]);
+        }
+        return map;
+    }, [receivables]);
+
     const incomeToday = useMemo(() => {
         return receivables.reduce((total, receivable) => {
             const paymentsToday = receivable.payments?.filter(p => p.date === today) || [];
@@ -87,19 +103,20 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
 
     const transactionsToday = useMemo(() => allOrders.filter(o => o.orderDate === today).length, [allOrders, today]);
 
-    const activeReceivablesAmount = useMemo(() => {
-        const newSystemUnpaid = receivables
-            .filter(r => r.paymentStatus === 'Belum Lunas')
-            .reduce((sum, r) => {
-                const totalPaid = r.payments?.reduce((pSum, p) => pSum + p.amount, 0) || 0;
-                const remaining = r.amount - (r.discount || 0) - totalPaid;
-                return sum + (remaining > 0 ? remaining : 0);
+    const activeReceivablesTodayAmount = useMemo(() => {
+        return allOrders
+            .filter(o => o.orderDate === today)
+            .reduce((sum, order) => {
+                const receivable = receivablesMap.get(order.id);
+                if (receivable) {
+                    if (receivable.paymentStatus !== 'Belum Lunas') return sum;
+                    const totalPaid = receivable.payments?.reduce((pSum, p) => pSum + p.amount, 0) || 0;
+                    const remaining = receivable.amount - (receivable.discount || 0) - totalPaid;
+                    return sum + (remaining > 0 ? remaining : 0);
+                }
+                return sum + (order.totalPrice > 0 ? order.totalPrice : 0);
             }, 0);
-
-        const legacySystemUnpaid = legacyReceivables.reduce((sum, r) => sum + r.amount, 0);
-
-        return newSystemUnpaid + legacySystemUnpaid;
-    }, [receivables, legacyReceivables]);
+    }, [allOrders, receivablesMap, today]);
 
     const expensesToday = useMemo(() => {
         return expenses
@@ -117,7 +134,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
         const receivablesToday = allOrders
             .filter(o => o.orderDate === today)
             .reduce((sum, order) => {
-                const receivable = receivables.find(r => r.id === order.id);
+                const receivable = receivablesMap.get(order.id);
                 if (receivable) { // It has been processed for payment
                     const totalPaid = receivable.payments?.reduce((pSum, p) => pSum + p.amount, 0) || 0;
                     const remaining = receivable.amount - (receivable.discount || 0) - totalPaid;
@@ -133,7 +150,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
           { name: 'Piutang', value: receivablesToday },
           { name: 'Pengeluaran', value: expensesToday },
         ].filter(item => item.value > 0);
-    }, [allOrders, receivables, incomeToday, expensesToday, today]);
+    }, [allOrders, receivablesMap, incomeToday, expensesToday, today]);
 
     const PIE_COLORS_FINANCE = ['#3b82f6', '#22c55e', '#f97316', '#ef4444']; // Blue, Green, Orange, Red
     
@@ -143,7 +160,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
             if (receivable.payments) {
                 receivable.payments.forEach(payment => {
                     if (payment.date === today) {
-                        const order = allOrders.find(o => o.id === receivable.id);
+                        const order = ordersMap.get(receivable.id);
                         paymentsToday.push({
                             date: payment.date,
                             orderId: receivable.id,
@@ -157,7 +174,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
             }
         });
         return paymentsToday.sort((a, b) => b.orderId.localeCompare(a.orderId)).slice(0, 10);
-    }, [receivables, allOrders, today]);
+    }, [receivables, ordersMap, today]);
 
     // --- Kalkulasi untuk Grafik ---
     const salesChartData = useMemo(() => {
@@ -216,18 +233,26 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
   // --- Kalkulasi untuk Dasbor Produksi ---
   const getItemsCount = (cards: CardData[]): number => {
       return cards.reduce((sum, card) => {
-          const order = allOrders.find(o => o.id === card.id);
+          const order = ordersMap.get(card.id);
           return sum + (order?.orderItems.length || 0);
       }, 0);
   };
 
-  const totalItemsToday = allOrders
+  const totalItemsToday = useMemo(() => allOrders
       .filter(o => o.orderDate === today)
-      .reduce((sum, order) => sum + order.orderItems.length, 0);
+      .reduce((sum, order) => sum + order.orderItems.length, 0), [allOrders, today]);
 
-  const itemsToProcess = getItemsCount(boardData.queue);
-  const itemsInPrinting = getItemsCount(boardData.printing);
-  const itemsFinished = getItemsCount(boardData.warehouse);
+  const itemsToProcess = useMemo(() => getItemsCount(boardData.queue), [boardData.queue, ordersMap]);
+  const itemsInPrinting = useMemo(() => getItemsCount(boardData.printing), [boardData.printing, ordersMap]);
+  const itemsFinished = useMemo(() => getItemsCount(boardData.warehouse), [boardData.warehouse, ordersMap]);
+
+  const itemsFinishedToday = useMemo(() => {
+    return boardData.warehouse.reduce((sum, card) => {
+        const order = ordersMap.get(card.id);
+        if (!order || order.orderDate !== today) return sum;
+        return sum + (order.orderItems.length || 0);
+    }, 0);
+  }, [boardData.warehouse, ordersMap, today]);
 
   const itemsDeliveredToday = useMemo(() => {
     const deliveredTodayIds = new Set(
@@ -254,7 +279,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
     const activity: any[] = [];
 
     todayOrders.forEach(order => {
-      const receivable = receivables.find(r => r.id === order.id);
+      const receivable = receivablesMap.get(order.id);
       order.orderItems.forEach(item => {
         activity.push({
           orderId: order.id,
@@ -270,7 +295,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
     });
     
     return activity.sort((a, b) => b.orderId.localeCompare(a.orderId)).slice(0, 10);
-  }, [allOrders, receivables, today]);
+  }, [allOrders, receivablesMap, today]);
 
   const getProductionStatusColor = (status: ProductionStatusDisplay | 'Belum Diproses') => {
     switch (status) {
@@ -308,7 +333,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
             <StatCard icon={<CurrencyDollarIcon />} title="Pemasukan Hari Ini" value={formatCurrency(incomeToday)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-cyan-500 to-blue-500" />
             <StatCard icon={<ShoppingCartIcon />} title="Jumlah Transaksi" value={`${transactionsToday}`} onClick={() => onNavigate('sales')} gradient="bg-gradient-to-br from-violet-500 to-purple-500" />
-            <StatCard icon={<UsersIcon />} title="Piutang Aktif" value={formatCurrency(activeReceivablesAmount)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-amber-500 to-orange-500" />
+            <StatCard icon={<UsersIcon />} title="Piutang Aktif Hari Ini" value={formatCurrency(activeReceivablesTodayAmount)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-amber-500 to-orange-500" />
             <StatCard icon={<ReceiptTaxIcon />} title="Pengeluaran Hari Ini" value={formatCurrency(expensesToday)} onClick={() => onNavigate('expenses')} gradient="bg-gradient-to-br from-rose-500 to-red-500" />
           </div>
 
@@ -409,7 +434,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
             <StatCard icon={<ShoppingCartIcon />} title="Order Hari Ini" value={`${totalItemsToday} Item`} onClick={() => onNavigate('sales')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" />
             <StatCard icon={<WrenchScrewdriverIcon />} title="Order Perlu Proses" value={`${itemsToProcess} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" />
-            <StatCard icon={<CubeIcon />} title="Item Selesai" value={`${itemsFinished} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" />
+            <StatCard icon={<CubeIcon />} title="Item Bisa Diambil Hari Ini" value={`${itemsFinishedToday} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" />
             <StatCard icon={<HomeIcon />} title="Order Delivered Hari Ini" value={`${itemsDeliveredToday} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" />
           </div>
 

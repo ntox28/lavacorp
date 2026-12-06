@@ -3,6 +3,7 @@ import { ArrowPathIcon, BellIcon, BuildingStorefrontIcon, MagnifyingGlassIcon, U
 import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem, type NotificationItem, type StoreInfo } from '../types';
 import CommandPalette from './CommandPalette';
 import { resolveStoreBranding } from './storeBrandingUtils';
+import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 
 // --- Notification Pop-up Component ---
 // This component renders the notification list when the bell icon is clicked.
@@ -93,6 +94,8 @@ interface HeaderProps {
   suppliers?: SupplierData[];
   inventory?: InventoryItem[];
   onEnsureSearchDataLoaded?: () => Promise<void>;
+  onSearchGlobalArchive?: (query: string) => Promise<HistorySearchSummary>;
+  onSelectOrderFromSearch?: (orderId: string) => void;
   isSearchDataLoading?: boolean;
   menuPermissions: string[];
   notifications: NotificationItem[];
@@ -120,7 +123,7 @@ const getInitials = (text: string, fallback = 'TC'): string => {
 const Header: React.FC<HeaderProps> = ({ 
     title, onToggleSidebar, currentUser, onLogout, onNavigateToSettings, 
     onNavigateToPage, allOrders, customers, products, expenses, employees, suppliers = [], inventory = [],
-    onEnsureSearchDataLoaded, isSearchDataLoading = false, menuPermissions,
+    onEnsureSearchDataLoaded, onSearchGlobalArchive, onSelectOrderFromSearch, isSearchDataLoading = false, menuPermissions,
     notifications, onDismissNotification, storeInfo, resolvedLogoUrl,
     branches = [], activeBranch = null, isTenantOwner = false, isSwitchingBranch = false,
     isSyncingWorkspace = false, onSwitchBranch, onSyncWorkspace, isDemoMode = false
@@ -371,7 +374,10 @@ const Header: React.FC<HeaderProps> = ({
         inventory={inventory}
         menuPermissions={menuPermissions}
         onEnsureSearchDataLoaded={onEnsureSearchDataLoaded}
+        onSearchGlobalArchive={onSearchGlobalArchive}
+        onSelectOrderFromSearch={onSelectOrderFromSearch}
         isSearchDataLoading={isSearchDataLoading}
+        isDemoMode={isDemoMode}
       />
     </>
   );

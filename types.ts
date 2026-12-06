@@ -840,6 +840,19 @@ export interface CashFlowProps {
   onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<void>;
   onDeleteCashTransfer: (id: string) => Promise<void>;
   onSaveAccountBalanceMeta: (methodId: string, meta: AccountBalanceMeta) => Promise<void>;
+  isDemoMode?: boolean;
+  isFullHistoryLoaded?: boolean;
+  loadedCutoffYmd?: string;
+  loadedHistoryRanges?: Array<{ startDate: string; endDate: string }>;
+  onLoadHistoryPeriod?: (params: {
+    startDate: string;
+    endDate: string;
+    includeOrders?: boolean;
+    includeReceivables?: boolean;
+    includeExpenses?: boolean;
+    includeExpenseMeta?: boolean;
+  }) => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
+  onLoadFullHistory?: () => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
 }
 
 // --- Keuangan Owner (Paket 1+) ---
@@ -1051,6 +1064,18 @@ export interface ReportsProps {
   onDeleteLegacyReceivable: (id: number) => void;
   isDemoMode?: boolean;
   plan?: string | null;
+  isFullHistoryLoaded?: boolean;
+  loadedCutoffYmd?: string;
+  loadedHistoryRanges?: Array<{ startDate: string; endDate: string }>;
+  onLoadHistoryPeriod?: (params: {
+    startDate: string;
+    endDate: string;
+    includeOrders?: boolean;
+    includeReceivables?: boolean;
+    includeExpenses?: boolean;
+    includeExpenseMeta?: boolean;
+  }) => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
+  onLoadFullHistory?: () => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
 }
 
 // --- Print Layout Template Generator Types ---

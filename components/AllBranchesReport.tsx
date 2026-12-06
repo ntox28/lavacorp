@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowPathIcon,
   BuildingStorefrontIcon,
@@ -65,6 +65,11 @@ interface ConsolidatedReportResponse {
   };
   branches: BranchSummaryRow[];
   recentOrders: RecentCrossBranchOrder[];
+  meta?: {
+    engine?: 'rpc' | 'fallback';
+    cached?: boolean;
+    truncated?: boolean;
+  };
 }
 
 interface AllBranchesReportProps {
@@ -113,17 +118,24 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
   const [report, setReport] = useState<ConsolidatedReportResponse | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const loadReport = useCallback(
-    async (nextStart: string, nextEnd: string) => {
+    async (nextStart: string, nextEnd: string, options?: { forceRefresh?: boolean }) => {
       if (isDemoMode) {
         setError('Laporan gabungan lintas cabang hanya tersedia pada akun produksi multi-cabang.');
         return;
       }
+
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
       setLoading(true);
       setError('');
       try {
         const token = await getAccessToken();
+        if (controller.signal.aborted) return;
         if (!token) {
           setError('Sesi login tidak ditemukan. Silakan masuk ulang.');
           return;
@@ -131,20 +143,28 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
         const params = new URLSearchParams();
         if (nextStart) params.set('startDate', nextStart);
         if (nextEnd) params.set('endDate', nextEnd);
+        if (options?.forceRefresh) params.set('refresh', '1');
         const query = params.toString() ? `?${params.toString()}` : '';
         const res = await fetch(`/api/owner/consolidated-report${query}`, {
           headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
         });
         const body = await res.json().catch(() => ({}));
+        if (controller.signal.aborted) return;
         if (!res.ok) {
           setError(body?.error || 'Gagal memuat laporan semua cabang.');
           return;
         }
         setReport(body as ConsolidatedReportResponse);
       } catch (err: unknown) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
         setError(err instanceof Error ? err.message : 'Gagal terhubung ke server laporan.');
       } finally {
-        setLoading(false);
+        if (abortControllerRef.current === controller) {
+          setLoading(false);
+        }
       }
     },
     [getAccessToken, isDemoMode]
@@ -156,6 +176,9 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
     } else {
       void loadReport(startDate, endDate);
     }
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [periodMode, startDate, endDate, loadReport]);
 
   const handleSelectPreset = (preset: 'month' | 'year' | 'all') => {
@@ -200,9 +223,8 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={loading}
               onClick={() => handleSelectPreset('month')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                 periodMode === 'month'
                   ? 'bg-pink-600 text-white border-pink-600'
                   : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
@@ -212,9 +234,8 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             </button>
             <button
               type="button"
-              disabled={loading}
               onClick={() => handleSelectPreset('year')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                 periodMode === 'year'
                   ? 'bg-pink-600 text-white border-pink-600'
                   : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
@@ -224,9 +245,8 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             </button>
             <button
               type="button"
-              disabled={loading}
               onClick={() => handleSelectPreset('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                 periodMode === 'all'
                   ? 'bg-pink-600 text-white border-pink-600'
                   : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
@@ -236,7 +256,13 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => void loadReport(periodMode === 'all' ? '' : startDate, periodMode === 'all' ? '' : endDate)}
+              onClick={() =>
+                void loadReport(
+                  periodMode === 'all' ? '' : startDate,
+                  periodMode === 'all' ? '' : endDate,
+                  { forceRefresh: true }
+                )
+              }
               disabled={loading}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-800 border border-gray-300 disabled:opacity-50"
             >
@@ -252,26 +278,24 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             <label className="block text-xs font-medium text-gray-600 mb-1">Dari Tanggal</label>
             <input
               type="date"
-              disabled={loading}
               value={startDate}
               onChange={(e) => {
                 setPeriodMode('custom');
                 setStartDate(e.target.value);
               }}
-              className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500 disabled:opacity-60"
+              className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
             />
           </div>
           <div>
             <label className="block text-xs font-medium text-gray-600 mb-1">Sampai Tanggal</label>
             <input
               type="date"
-              disabled={loading}
               value={endDate}
               onChange={(e) => {
                 setPeriodMode('custom');
                 setEndDate(e.target.value);
               }}
-              className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500 disabled:opacity-60"
+              className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
             />
           </div>
         </div>
@@ -311,6 +335,15 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
         >
           <ArrowPathIcon className="h-4 w-4 animate-spin text-pink-600 flex-shrink-0" />
           <span>Memperbarui rekap gabungan cabang untuk periode terpilih...</span>
+        </div>
+      )}
+
+      {!loading && report?.meta?.truncated && (
+        <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm text-amber-800">
+          <ExclamationTriangleIcon className="h-5 w-5 flex-shrink-0 mt-0.5 text-amber-600" />
+          <span>
+            Periode ini melebihi batas mode cadangan (50.000 data). Persempit rentang tanggal atau jalankan skrip optimasi laporan konsolidasi di Supabase SQL Editor agar perhitungan skala penuh selalu akurat tanpa batas baris.
+          </span>
         </div>
       )}
 

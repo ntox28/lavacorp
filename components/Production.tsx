@@ -4,6 +4,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { type KanbanData, type CardData, type ProductionStatus, type SavedOrder, type ProductData, type CategoryData, type ReceivableItem } from '../types';
 import { ShoppingCartIcon, WrenchScrewdriverIcon, CubeIcon, HomeIcon, MagnifyingGlassIcon } from './Icons';
 import Pagination from './Pagination';
+import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 10;
 
@@ -141,6 +142,14 @@ interface ProductionProps {
   onProductionMove: (orderId: string, from: ProductionStatus, to: ProductionStatus) => Promise<void> | void;
   onDeliverOrder: (orderId: string, deliveryNote: string) => Promise<void> | void;
   onCancelQueue: (orderId: string) => Promise<void> | void;
+  isDemoMode?: boolean;
+  isFullHistoryLoaded?: boolean;
+  onSearchDeliveredHistory?: (params: {
+    query?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }) => Promise<HistorySearchSummary>;
 }
 
 const TABS: { key: ProductionStatus; label: string }[] = [
@@ -150,7 +159,20 @@ const TABS: { key: ProductionStatus; label: string }[] = [
   { key: 'delivered', label: 'Delivered (Telah Dikirim)' },
 ];
 
-const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocessedOrders, receivables, products, categories, onProductionMove, onDeliverOrder, onCancelQueue }) => {
+const Production: React.FC<ProductionProps> = ({
+  boardData,
+  allOrders,
+  unprocessedOrders,
+  receivables,
+  products,
+  categories,
+  onProductionMove,
+  onDeliverOrder,
+  onCancelQueue,
+  isDemoMode = false,
+  isFullHistoryLoaded = false,
+  onSearchDeliveredHistory,
+}) => {
   const [activeTab, setActiveTab] = useState<ProductionStatus>('queue');
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
@@ -158,6 +180,11 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
   const [detailsModal, setDetailsModal] = useState<{ isOpen: boolean; receivable?: ReceivableItem }>({ isOpen: false });
   const [detailModalOrder, setDetailModalOrder] = useState<SavedOrder | null>(null);
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
+  const [isSearchingDelivered, setIsSearchingDelivered] = useState(false);
+  const [deliveredSearchStatus, setDeliveredSearchStatus] = useState<{
+    tone: 'info' | 'success' | 'empty' | 'error';
+    message: string;
+  } | null>(null);
 
   // Filters for Delivered tab
   const today = new Date().toISOString().substring(0, 10);
@@ -167,16 +194,70 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
   useEffect(() => {
     setCurrentPage(1);
     setSearchQuery('');
+    setDeliveredSearchStatus(null);
   }, [activeTab]);
   
   useEffect(() => {
     setCurrentPage(1);
   }, [searchQuery, filterStartDate, filterEndDate]);
 
+  const handleSearchDeliveredAcrossHistory = async () => {
+    if (isDemoMode || !onSearchDeliveredHistory) {
+      setDeliveredSearchStatus({
+        tone: 'info',
+        message: 'Mode Demo sudah memuat seluruh data produksi simulasi secara lokal.',
+      });
+      return;
+    }
+    const trimmed = searchQuery.trim();
+    setIsSearchingDelivered(true);
+    setDeliveredSearchStatus({
+      tone: 'info',
+      message: trimmed
+        ? `Mencari nota terkirim "${trimmed}" di seluruh riwayat database...`
+        : 'Memuat riwayat nota terkirim untuk rentang tanggal terpilih...',
+    });
+    try {
+      const res = await onSearchDeliveredHistory({
+        query: trimmed || undefined,
+        startDate: trimmed ? undefined : (filterStartDate || undefined),
+        endDate: trimmed ? undefined : (filterEndDate || undefined),
+        limit: 200,
+      });
+      if (trimmed) {
+        setFilterStartDate('');
+        setFilterEndDate('');
+      }
+      setDeliveredSearchStatus({
+        tone: res.foundCount > 0 ? 'success' : 'empty',
+        message: res.message,
+      });
+    } catch (err) {
+      console.error('Error searching delivered production history:', err);
+      setDeliveredSearchStatus({
+        tone: 'error',
+        message: 'Gagal memuat riwayat penyerahan dari database. Silakan coba lagi.',
+      });
+    } finally {
+      setIsSearchingDelivered(false);
+    }
+  };
+
+
+  const ordersMap = useMemo(() => {
+    const map = new Map<string, SavedOrder>();
+    for (let i = 0; i < allOrders.length; i += 1) {
+      map.set(allOrders[i].id, allOrders[i]);
+    }
+    return map;
+  }, [allOrders]);
+
+  const productsMap = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
+  const categoriesMap = useMemo(() => new Map(categories.map(c => [c.name, c])), [categories]);
 
   const getItemsCount = (cards: CardData[]): number => {
     return cards.reduce((sum, card) => {
-        const order = allOrders.find(o => o.id === card.id);
+        const order = ordersMap.get(card.id);
         return sum + (order?.orderItems.length || 0);
     }, 0);
   };
@@ -184,6 +265,21 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
   const unprocessedItemsCount = useMemo(() => {
     return unprocessedOrders.reduce((sum, order) => sum + (order.orderItems.length || 0), 0);
   }, [unprocessedOrders]);
+
+  const printingItemsCount = useMemo(() => getItemsCount(boardData.printing), [boardData.printing, ordersMap]);
+
+  const readyForPickupTodayCount = useMemo(() => {
+    return boardData.warehouse.reduce((sum, card) => {
+      const order = ordersMap.get(card.id);
+      if (!order || order.orderDate !== today) return sum;
+      return sum + (order.orderItems.length || 0);
+    }, 0);
+  }, [boardData.warehouse, ordersMap, today]);
+
+  const deliveredTodayCount = useMemo(
+    () => receivables.filter(r => r.deliveryDate === today).length,
+    [receivables, today]
+  );
 
   const handleConfirmDelivery = async (orderId: string, note: string) => {
     await onDeliverOrder(orderId, note);
@@ -206,7 +302,7 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
 
     switch(activeTab) {
         case 'queue':
-            data = unprocessedOrders.sort((a,b) => b.id.localeCompare(a.id));
+            data = [...unprocessedOrders].sort((a,b) => b.id.localeCompare(a.id));
             break;
         case 'printing':
             data = boardData.printing;
@@ -217,7 +313,9 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
         case 'delivered':
             data = receivables.filter(r => 
                 r.productionStatus === 'Telah Dikirim' && 
-                r.deliveryDate && r.deliveryDate >= filterStartDate && r.deliveryDate <= filterEndDate
+                Boolean(r.deliveryDate) &&
+                (!filterStartDate || r.deliveryDate! >= filterStartDate) &&
+                (!filterEndDate || r.deliveryDate! <= filterEndDate)
             ).sort((a,b) => new Date(b.deliveryDate!).getTime() - new Date(a.deliveryDate!).getTime());
             break;
     }
@@ -280,15 +378,15 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
           <DeliveryNoteModal order={deliveryModal.order} onClose={() => setDeliveryModal({ isOpen: false })} onConfirm={handleConfirmDelivery} />
       )}
       {detailsModal.isOpen && detailsModal.receivable && (
-          <DeliveredDetailsModal receivable={detailsModal.receivable} fullOrder={allOrders.find(o => o.id === detailsModal.receivable?.id)} onClose={() => setDetailsModal({ isOpen: false })} />
+          <DeliveredDetailsModal receivable={detailsModal.receivable} fullOrder={ordersMap.get(detailsModal.receivable.id)} onClose={() => setDetailsModal({ isOpen: false })} />
       )}
       {detailModalOrder && <OrderDetailModal order={detailModalOrder} onClose={() => setDetailModalOrder(null)} />}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
            <StatCard icon={<ShoppingCartIcon />} title="Antrian Cetak" value={`${unprocessedItemsCount} Item`} onClick={() => setActiveTab('queue')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" />
-           <StatCard icon={<WrenchScrewdriverIcon />} title="Proses Cetak" value={`${getItemsCount(boardData.printing)} Item`} onClick={() => setActiveTab('printing')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" />
-           <StatCard icon={<CubeIcon />} title="Siap Ambil" value={`${getItemsCount(boardData.warehouse)} Item`} onClick={() => setActiveTab('warehouse')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" />
-           <StatCard icon={<HomeIcon />} title="Terkirim Hari Ini" value={`${receivables.filter(r => r.deliveryDate === today).length} Nota`} onClick={() => setActiveTab('delivered')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" />
+           <StatCard icon={<WrenchScrewdriverIcon />} title="Proses Cetak" value={`${printingItemsCount} Item`} onClick={() => setActiveTab('printing')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" />
+           <StatCard icon={<CubeIcon />} title="Siap Ambil Hari Ini" value={`${readyForPickupTodayCount} Item`} onClick={() => setActiveTab('warehouse')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" />
+           <StatCard icon={<HomeIcon />} title="Terkirim Hari Ini" value={`${deliveredTodayCount} Nota`} onClick={() => setActiveTab('delivered')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" />
       </div>
       <div className="bg-white p-6 rounded-xl shadow-md">
         <h2 className="text-xl font-bold mb-4">Status Produksi / Order</h2>
@@ -296,23 +394,87 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
         <div className="border-b border-gray-200"><nav className="-mb-px flex space-x-6" aria-label="Tabs">{TABS.map(tab => (<button key={tab.key} onClick={() => setActiveTab(tab.key)} className={`${ activeTab === tab.key ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors`}>{tab.label}</button>))} </nav></div>
 
         <div className="mt-6">
-          <div className="flex justify-between items-center mb-4">
-              <div className="relative"><div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"><MagnifyingGlassIcon className="h-5 w-5 text-gray-400" /></div><input type="text" placeholder="Cari order..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="w-full md:w-80 pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500" /></div>
+          <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
+              <div className="relative flex-1 min-w-[220px] max-w-md">
+                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"><MagnifyingGlassIcon className="h-5 w-5 text-gray-400" /></div>
+                <input
+                  type="text"
+                  placeholder={activeTab === 'delivered' ? 'Cari No. Nota (mis. INV-1234) / pelanggan...' : 'Cari order...'}
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && activeTab === 'delivered' && !isDemoMode && onSearchDeliveredHistory) {
+                      e.preventDefault();
+                      void handleSearchDeliveredAcrossHistory();
+                    }
+                  }}
+                  className="w-full pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500"
+                />
+              </div>
               {activeTab === 'delivered' && (
-                  <div className="flex items-center space-x-2 text-sm">
+                  <div className="flex flex-wrap items-center gap-2 text-sm">
                       <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="p-2 border rounded-md text-gray-600"/>
                       <span>-</span>
                       <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="p-2 border rounded-md text-gray-600"/>
+                      {!isDemoMode && onSearchDeliveredHistory && (
+                        <button
+                          type="button"
+                          onClick={() => void handleSearchDeliveredAcrossHistory()}
+                          disabled={isSearchingDelivered}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+                        >
+                          {isSearchingDelivered ? (
+                            <span className="h-3.5 w-3.5 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />
+                          ) : (
+                            <MagnifyingGlassIcon className="h-3.5 w-3.5" />
+                          )}
+                          <span>{isSearchingDelivered ? 'Mencari...' : 'Cari Riwayat Terkirim'}</span>
+                        </button>
+                      )}
                   </div>
               )}
           </div>
+          {activeTab === 'delivered' && deliveredSearchStatus && (
+            <div
+              className={`mb-4 px-3 py-2 rounded-lg text-xs flex flex-wrap items-center justify-between gap-2 border ${
+                deliveredSearchStatus.tone === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : deliveredSearchStatus.tone === 'error'
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : deliveredSearchStatus.tone === 'empty'
+                      ? 'bg-amber-50 border-amber-200 text-amber-800'
+                      : 'bg-blue-50 border-blue-200 text-blue-800'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {isSearchingDelivered && (
+                  <span className="h-3.5 w-3.5 rounded-full border-2 border-blue-300 border-t-blue-700 animate-spin shrink-0" aria-hidden="true" />
+                )}
+                <span>{deliveredSearchStatus.message}</span>
+              </div>
+              {!isSearchingDelivered && (
+                <button
+                  type="button"
+                  onClick={() => setDeliveredSearchStatus(null)}
+                  className="font-semibold underline opacity-80 hover:opacity-100"
+                >
+                  Tutup
+                </button>
+              )}
+            </div>
+          )}
+          {activeTab === 'delivered' && !isDemoMode && !isFullHistoryLoaded && !deliveredSearchStatus && (
+            <p className="text-xs text-gray-500 mb-3">
+              Untuk nota terkirim lebih dari 30 hari lalu, ketik No. Nota / pilih tanggal lalu klik <b>Cari Riwayat Terkirim</b>.
+            </p>
+          )}
           <div className="overflow-x-auto">
             {activeTab === 'queue' ? (
                  <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Jumlah Item</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Status</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? (paginatedData as SavedOrder[]).map(order => (<tr key={order.id} className="hover:bg-gray-50"><td className="py-4 px-4 text-sm">{order.customer}</td><td className="py-4 px-4 text-sm font-medium">{order.id}</td><td className="py-4 px-4 text-sm">{order.orderItems.length} Item</td><td className="py-4 px-4 text-sm"><span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-fuchsia-100 text-fuchsia-800">Dalam Antrian</span></td><td className="py-4 px-4 text-sm"><button onClick={() => setDetailModalOrder(order)} className="text-blue-600 hover:underline">Lihat Detail</button></td></tr>)) : (<tr><td colSpan={5} className="text-center py-16 text-gray-500">Tidak ada order di antrian.</td></tr>)}</tbody></table>
             ) : activeTab !== 'delivered' ? (
-                <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Deskripsi</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Ukuran</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Qty</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Finishing</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? (paginatedData.flatMap(data => { const fullOrder = allOrders.find(o => o.id === data.id); if (!fullOrder) return []; return fullOrder.orderItems.map((item, index) => { const product = products.find(p => p.id === item.productId); const category = categories.find(c => c.name === product?.category); const isAreaBased = category?.unitType === 'Per Luas'; const isFirstItem = index === 0; return (<tr key={`${fullOrder.id}-${item.id}`} className="hover:bg-gray-50">{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm font-medium text-gray-900 align-top border-r">{fullOrder.id}</td>)}{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm text-gray-600 align-top border-r">{fullOrder.customer}</td>)}<td className="py-4 px-4 text-sm text-gray-700 max-w-xs">{item.description ? (<><p className="font-semibold">{item.description}</p><p className="text-xs text-gray-500">{product?.name || 'N/A'}</p></>) : (<p className="font-semibold">{product?.name || 'N/A'}</p>)}</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{isAreaBased ? `${item.length} x ${item.width} m` : '-'}</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{item.qty} Pcs</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{item.finishing}</td>{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm align-top border-l">{renderActionButtons(data as CardData, activeTab)}</td>)}</tr>);});})) : (<tr><td colSpan={7} className="text-center py-16 text-gray-500">Tidak ada pesanan dalam status ini.</td></tr>)}</tbody></table>
+                <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Deskripsi</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Ukuran</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Qty</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Finishing</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? (paginatedData.flatMap(data => { const fullOrder = ordersMap.get(data.id); if (!fullOrder) return []; return fullOrder.orderItems.map((item, index) => { const product = productsMap.get(item.productId); const category = product ? categoriesMap.get(product.category) : undefined; const isAreaBased = category?.unitType === 'Per Luas'; const isFirstItem = index === 0; return (<tr key={`${fullOrder.id}-${item.id}`} className="hover:bg-gray-50">{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm font-medium text-gray-900 align-top border-r">{fullOrder.id}</td>)}{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm text-gray-600 align-top border-r">{fullOrder.customer}</td>)}<td className="py-4 px-4 text-sm text-gray-700 max-w-xs">{item.description ? (<><p className="font-semibold">{item.description}</p><p className="text-xs text-gray-500">{product?.name || 'N/A'}</p></>) : (<p className="font-semibold">{product?.name || 'N/A'}</p>)}</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{isAreaBased ? `${item.length} x ${item.width} m` : '-'}</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{item.qty} Pcs</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{item.finishing}</td>{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm align-top border-l">{renderActionButtons(data as CardData, activeTab)}</td>)}</tr>);});})) : (<tr><td colSpan={7} className="text-center py-16 text-gray-500">Tidak ada pesanan dalam status ini.</td></tr>)}</tbody></table>
             ) : (
-                <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Jumlah Item</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Tanggal Diserahkan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? ((paginatedData as ReceivableItem[]).map(receivable => { const fullOrder = allOrders.find(o => o.id === receivable.id); return (<tr key={receivable.id} className="hover:bg-gray-50"><td className="py-4 px-4 text-sm">{receivable.customer}</td><td className="py-4 px-4 text-sm font-medium">{receivable.id}</td><td className="py-4 px-4 text-sm">{fullOrder?.orderItems.length || 0} Item</td><td className="py-4 px-4 text-sm">{new Date(receivable.deliveryDate!).toLocaleDateString('id-ID')}</td><td className="py-4 px-4 text-sm"><button onClick={() => setDetailsModal({ isOpen: true, receivable })} className="text-blue-600 hover:underline">Lihat Detail</button></td></tr>);})) : (<tr><td colSpan={5} className="text-center py-16 text-gray-500">Tidak ada data penyerahan pada periode ini.</td></tr>)}</tbody></table>
+                <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Jumlah Item</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Tanggal Diserahkan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? ((paginatedData as ReceivableItem[]).map(receivable => { const fullOrder = ordersMap.get(receivable.id); return (<tr key={receivable.id} className="hover:bg-gray-50"><td className="py-4 px-4 text-sm">{receivable.customer}</td><td className="py-4 px-4 text-sm font-medium">{receivable.id}</td><td className="py-4 px-4 text-sm">{fullOrder?.orderItems.length || 0} Item</td><td className="py-4 px-4 text-sm">{new Date(receivable.deliveryDate!).toLocaleDateString('id-ID')}</td><td className="py-4 px-4 text-sm"><button onClick={() => setDetailsModal({ isOpen: true, receivable })} className="text-blue-600 hover:underline">Lihat Detail</button></td></tr>);})) : (<tr><td colSpan={5} className="text-center py-16 text-gray-500">Tidak ada data penyerahan pada periode ini.</td></tr>)}</tbody></table>
             )}
           </div>
            <Pagination

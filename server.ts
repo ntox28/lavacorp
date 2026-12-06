@@ -5868,6 +5868,10 @@ export function createApiApp(): express.Express {
   // ============================================================================
   // LAPORAN SEMUA CABANG (READ-ONLY, KHUSUS OWNER UTAMA)
   // ============================================================================
+  const ownerConsolidatedCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+  const OWNER_CONSOLIDATED_CACHE_TTL_MS = 45 * 1000;
+  const OWNER_CONSOLIDATED_CACHE_MAX_ENTRIES = 100;
+
   app.get('/api/owner/consolidated-report', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true, requireOwner: true });
@@ -5875,80 +5879,52 @@ export function createApiApp(): express.Express {
       const { adminClient, callerProfile, tenant } = ctx;
       const tenantId = callerProfile.tenant_id as string;
 
-      const startDate = typeof req.query?.startDate === 'string' ? req.query.startDate.trim() : '';
-      const endDate = typeof req.query?.endDate === 'string' ? req.query.endDate.trim() : '';
-      const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
-      const hasStart = dateRegex.test(startDate);
-      const hasEnd = dateRegex.test(endDate);
-
-      const fetchTenantRows = async <T,>(table: string, selectCols: string): Promise<T[]> => {
-        const rows: T[] = [];
-        const pageSize = 1000;
-        let from = 0;
-        while (from < 20000) {
-          const { data, error } = await adminClient
-            .from(table)
-            .select(selectCols)
-            .eq('tenant_id', tenantId)
-            .range(from, from + pageSize - 1);
-          if (error || !Array.isArray(data) || data.length === 0) break;
-          rows.push(...(data as T[]));
-          if (data.length < pageSize) break;
-          from += pageSize;
+      const rawStart = typeof req.query?.startDate === 'string' ? req.query.startDate.trim() : '';
+      const rawEnd = typeof req.query?.endDate === 'string' ? req.query.endDate.trim() : '';
+      const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+      const normalizeCalendarDate = (raw: string): string => {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return '';
+        const parsed = new Date(`${raw}T00:00:00.000Z`);
+        if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== raw) {
+          return '';
         }
-        return rows;
+        return raw;
       };
+      let startDate = normalizeCalendarDate(rawStart);
+      let endDate = normalizeCalendarDate(rawEnd);
+      if (startDate && endDate && startDate > endDate) {
+        const tmp = startDate;
+        startDate = endDate;
+        endDate = tmp;
+      }
+      const hasStart = Boolean(startDate);
+      const hasEnd = Boolean(endDate);
 
-      const [branchesRes, orders, receivables, expenses, customers, products, profiles] = await Promise.all([
-        adminClient
-          .from('branches')
-          .select('id, name, code, address, phone, is_default, is_active')
-          .eq('tenant_id', tenantId)
-          .order('is_default', { ascending: false })
-          .order('created_at', { ascending: true }),
-        fetchTenantRows<{
-          id: string;
-          branch_id?: string | null;
-          customer?: string | null;
-          orderDate?: string | null;
-          totalPrice?: number | null;
-          details?: string | null;
-        }>('orders', 'id, branch_id, customer, "orderDate", "totalPrice", details'),
-        fetchTenantRows<{
-          id: string;
-          branch_id?: string | null;
-          amount?: number | null;
-          paid?: number | null;
-          paymentStatus?: string | null;
-          productionStatus?: string | null;
-        }>('receivables', 'id, branch_id, amount, paid, "paymentStatus", "productionStatus"'),
-        fetchTenantRows<{
-          id: number;
-          branch_id?: string | null;
-          date?: string | null;
-          amount?: number | null;
-          category?: string | null;
-        }>('expenses', 'id, branch_id, date, amount, category'),
-        fetchTenantRows<{ id: number; branch_id?: string | null }>('customers', 'id, branch_id'),
-        fetchTenantRows<{ id: number; branch_id?: string | null }>('products', 'id, branch_id'),
-        fetchTenantRows<{ id: number; branch_id?: string | null }>('profiles', 'id, branch_id'),
-      ]);
+      // Hitung batas atas eksklusif (endDate + 1 hari) agar filter ISO string sargable pada indeks B-Tree
+      const endExclusive = (() => {
+        if (!hasEnd) return '';
+        const d = new Date(`${endDate}T00:00:00.000Z`);
+        if (Number.isNaN(d.getTime())) return '';
+        d.setUTCDate(d.getUTCDate() + 1);
+        return d.toISOString().slice(0, 10);
+      })();
 
-      const branchList = branchesRes.data || [];
-      const defaultBranchId = branchList.find((b) => b.is_default)?.id || branchList[0]?.id || 'default';
-
-      const inRange = (rawDate?: string | null): boolean => {
-        if (!hasStart && !hasEnd) return true;
-        const ymd = String(rawDate || '').slice(0, 10);
-        if (!dateRegex.test(ymd)) return false;
-        if (hasStart && ymd < startDate) return false;
-        if (hasEnd && ymd > endDate) return false;
-        return true;
-      };
-
-      const receivableById = new Map<string, (typeof receivables)[number]>();
-      for (const r of receivables) {
-        receivableById.set(r.id, r);
+      const cacheKey = `${tenantId}::${startDate || 'ALL'}::${endDate || 'ALL'}`;
+      const nowMs = Date.now();
+      if (!forceRefresh) {
+        const cached = ownerConsolidatedCache.get(cacheKey);
+        if (cached && cached.expiresAt > nowMs) {
+          return res.json({
+            ...cached.payload,
+            meta: {
+              ...((cached.payload.meta as Record<string, unknown>) || {}),
+              cached: true,
+            },
+          });
+        }
+        if (cached) {
+          ownerConsolidatedCache.delete(cacheKey);
+        }
       }
 
       type BranchAgg = {
@@ -5972,6 +5948,203 @@ export function createApiApp(): express.Express {
         inProductionCount: number;
         completedCount: number;
       };
+
+      type RecentOrderItem = {
+        id: string;
+        branchId: string;
+        branchName: string;
+        customer: string;
+        orderDate: string;
+        totalPrice: number;
+        paymentStatus: string;
+        productionStatus: string;
+      };
+
+      const computeGrandTotals = (branchesSummary: BranchAgg[]) =>
+        branchesSummary.reduce(
+          (acc, b) => ({
+            totalBranches: acc.totalBranches + 1,
+            activeBranches: acc.activeBranches + (b.isActive ? 1 : 0),
+            teamCount: acc.teamCount + b.teamCount,
+            customerCount: acc.customerCount + b.customerCount,
+            productCount: acc.productCount + b.productCount,
+            totalOrders: acc.totalOrders + b.totalOrders,
+            totalSales: acc.totalSales + b.totalSales,
+            totalPaid: acc.totalPaid + b.totalPaid,
+            totalReceivables: acc.totalReceivables + b.totalReceivables,
+            totalExpenses: acc.totalExpenses + b.totalExpenses,
+            netProfit: acc.netProfit + b.netProfit,
+            unprocessedCount: acc.unprocessedCount + b.unprocessedCount,
+            inProductionCount: acc.inProductionCount + b.inProductionCount,
+            completedCount: acc.completedCount + b.completedCount,
+          }),
+          {
+            totalBranches: 0,
+            activeBranches: 0,
+            teamCount: 0,
+            customerCount: 0,
+            productCount: 0,
+            totalOrders: 0,
+            totalSales: 0,
+            totalPaid: 0,
+            totalReceivables: 0,
+            totalExpenses: 0,
+            netProfit: 0,
+            unprocessedCount: 0,
+            inProductionCount: 0,
+            completedCount: 0,
+          }
+        );
+
+      const storeInCache = (payload: Record<string, unknown>) => {
+        if (ownerConsolidatedCache.size >= OWNER_CONSOLIDATED_CACHE_MAX_ENTRIES) {
+          const oldestKey = ownerConsolidatedCache.keys().next().value;
+          if (oldestKey !== undefined) ownerConsolidatedCache.delete(oldestKey);
+        }
+        ownerConsolidatedCache.set(cacheKey, {
+          expiresAt: Date.now() + OWNER_CONSOLIDATED_CACHE_TTL_MS,
+          payload,
+        });
+      };
+
+      // Jalur Utama (Fase 4): 1 round-trip agregasi SQL langsung di PostgreSQL (tanpa batas 20.000 baris)
+      const rpcRes = await adminClient.rpc('get_owner_consolidated_report', {
+        p_tenant_id: tenantId,
+        p_start_date: hasStart ? startDate : null,
+        p_end_date: hasEnd ? endDate : null,
+      });
+
+      if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+        const rpcData = rpcRes.data as { branches?: unknown[]; recentOrders?: unknown[] };
+        const branchesSummary: BranchAgg[] = Array.isArray(rpcData.branches)
+          ? rpcData.branches.map((raw: any) => {
+              const totalSales = Number(raw?.totalSales || 0) || 0;
+              const totalExpenses = Number(raw?.totalExpenses || 0) || 0;
+              return {
+                branchId: String(raw?.branchId || ''),
+                name: String(raw?.name || ''),
+                code: String(raw?.code || ''),
+                address: String(raw?.address || ''),
+                phone: String(raw?.phone || ''),
+                isDefault: Boolean(raw?.isDefault),
+                isActive: Boolean(raw?.isActive),
+                teamCount: Number(raw?.teamCount || 0) || 0,
+                customerCount: Number(raw?.customerCount || 0) || 0,
+                productCount: Number(raw?.productCount || 0) || 0,
+                totalOrders: Number(raw?.totalOrders || 0) || 0,
+                totalSales,
+                totalPaid: Number(raw?.totalPaid || 0) || 0,
+                totalReceivables: Number(raw?.totalReceivables || 0) || 0,
+                totalExpenses,
+                netProfit: totalSales - totalExpenses,
+                unprocessedCount: Number(raw?.unprocessedCount || 0) || 0,
+                inProductionCount: Number(raw?.inProductionCount || 0) || 0,
+                completedCount: Number(raw?.completedCount || 0) || 0,
+              };
+            })
+          : [];
+
+        const recentOrders: RecentOrderItem[] = Array.isArray(rpcData.recentOrders)
+          ? rpcData.recentOrders.slice(0, 20).map((raw: any) => ({
+              id: String(raw?.id || ''),
+              branchId: String(raw?.branchId || ''),
+              branchName: String(raw?.branchName || 'Cabang Utama'),
+              customer: String(raw?.customer || 'Pelanggan'),
+              orderDate: String(raw?.orderDate || ''),
+              totalPrice: Number(raw?.totalPrice || 0) || 0,
+              paymentStatus: String(raw?.paymentStatus || 'Belum Diproses'),
+              productionStatus: String(raw?.productionStatus || 'Belum Diproses'),
+            }))
+          : [];
+
+        const payload = {
+          ok: true,
+          tenantName: tenant.name,
+          period: {
+            startDate: hasStart ? startDate : null,
+            endDate: hasEnd ? endDate : null,
+          },
+          grandTotals: computeGrandTotals(branchesSummary),
+          branches: branchesSummary,
+          recentOrders,
+          meta: {
+            engine: 'rpc',
+            cached: false,
+            truncated: false,
+          },
+        };
+        storeInCache(payload);
+        return res.json(payload);
+      }
+
+      // Jalur Fallback Teroptimasi (bila SQL Migrasi 11 belum dijalankan di Supabase):
+      // Mendorong filter tanggal langsung ke PostgreSQL, count head-only untuk master data,
+      // dan hidrasi receivables berdasar order ID secara bertahap (chunk 200).
+      const MAX_FALLBACK_ROWS = 50000;
+      let isFallbackTruncated = false;
+
+      const fetchFilteredTenantRows = async <T,>(
+        table: string,
+        selectCols: string,
+        applyFilter?: (q: any) => any
+      ): Promise<T[]> => {
+        const rows: T[] = [];
+        const pageSize = 1000;
+        let from = 0;
+        while (from < MAX_FALLBACK_ROWS) {
+          let query: any = adminClient
+            .from(table)
+            .select(selectCols)
+            .eq('tenant_id', tenantId);
+          if (applyFilter) {
+            query = applyFilter(query);
+          }
+          const { data, error } = await query.range(from, from + pageSize - 1);
+          if (error || !Array.isArray(data) || data.length === 0) break;
+          rows.push(...(data as T[]));
+          if (data.length < pageSize) break;
+          from += pageSize;
+          if (from >= MAX_FALLBACK_ROWS) {
+            isFallbackTruncated = true;
+          }
+        }
+        return rows;
+      };
+
+      const [branchesRes, orders, expenses] = await Promise.all([
+        adminClient
+          .from('branches')
+          .select('id, name, code, address, phone, is_default, is_active')
+          .eq('tenant_id', tenantId)
+          .order('is_default', { ascending: false })
+          .order('created_at', { ascending: true }),
+        fetchFilteredTenantRows<{
+          id: string;
+          branch_id?: string | null;
+          customer?: string | null;
+          orderDate?: string | null;
+          totalPrice?: number | null;
+        }>('orders', 'id, branch_id, customer, "orderDate", "totalPrice"', (q) => {
+          let next = q;
+          if (hasStart) next = next.gte('orderDate', startDate);
+          if (endExclusive) next = next.lt('orderDate', endExclusive);
+          return next.order('orderDate', { ascending: false });
+        }),
+        fetchFilteredTenantRows<{
+          id: number;
+          branch_id?: string | null;
+          date?: string | null;
+          amount?: number | null;
+        }>('expenses', 'id, branch_id, date, amount', (q) => {
+          let next = q;
+          if (hasStart) next = next.gte('date', startDate);
+          if (endExclusive) next = next.lt('date', endExclusive);
+          return next;
+        }),
+      ]);
+
+      const branchList = branchesRes.data || [];
+      const defaultBranchId = branchList.find((b) => b.is_default)?.id || branchList[0]?.id || 'default';
 
       const aggMap = new Map<string, BranchAgg>();
       for (const b of branchList) {
@@ -6003,32 +6176,86 @@ export function createApiApp(): express.Express {
         return aggMap.get(defaultBranchId);
       };
 
-      for (const p of profiles) {
-        const a = resolveAgg(p.branch_id);
-        if (a) a.teamCount += 1;
-      }
-      for (const c of customers) {
-        const a = resolveAgg(c.branch_id);
-        if (a) a.customerCount += 1;
-      }
-      for (const pr of products) {
-        const a = resolveAgg(pr.branch_id);
-        if (a) a.productCount += 1;
-      }
+      // Hitung jumlah tim, pelanggan, dan produk per cabang dengan count head-only (tanpa transfer payload baris)
+      const countPerBranch = async (
+        table: 'profiles' | 'customers' | 'products',
+        targetField: 'teamCount' | 'customerCount' | 'productCount'
+      ) => {
+        const [perBranchCounts, nullBranchRes] = await Promise.all([
+          Promise.all(
+            branchList.map(async (b) => {
+              const { count } = await adminClient
+                .from(table)
+                .select('id', { count: 'exact', head: true })
+                .eq('tenant_id', tenantId)
+                .eq('branch_id', b.id);
+              return { branchId: b.id, count: count || 0 };
+            })
+          ),
+          adminClient
+            .from(table)
+            .select('id', { count: 'exact', head: true })
+            .eq('tenant_id', tenantId)
+            .is('branch_id', null),
+        ]);
+        for (const item of perBranchCounts) {
+          const agg = aggMap.get(item.branchId);
+          if (agg) agg[targetField] += item.count;
+        }
+        const defaultAgg = aggMap.get(defaultBranchId);
+        if (defaultAgg && (nullBranchRes.count || 0) > 0) {
+          defaultAgg[targetField] += nullBranchRes.count || 0;
+        }
+      };
 
-      const recentOrdersRaw: Array<{
+      // Hidrasi receivables hanya untuk order ID pada periode terpilih secara bertahap (chunk 200)
+      type FallbackReceivable = {
         id: string;
-        branchId: string;
-        branchName: string;
-        customer: string;
-        orderDate: string;
-        totalPrice: number;
-        paymentStatus: string;
-        productionStatus: string;
-      }> = [];
+        amount?: number | null;
+        paid?: number | null;
+        paymentStatus?: string | null;
+        productionStatus?: string | null;
+      };
+      const receivableById = new Map<string, FallbackReceivable>();
+      const orderIds = Array.from(new Set(orders.map((o) => o.id).filter(Boolean)));
+      const hydrateReceivables = async () => {
+        const chunkSize = 200;
+        const concurrency = 4;
+        const chunks: string[][] = [];
+        for (let i = 0; i < orderIds.length; i += chunkSize) {
+          chunks.push(orderIds.slice(i, i + chunkSize));
+        }
+        for (let i = 0; i < chunks.length; i += concurrency) {
+          const sliceGroup = chunks.slice(i, i + concurrency);
+          const results = await Promise.all(
+            sliceGroup.map((ids) =>
+              adminClient
+                .from('receivables')
+                .select('id, amount, paid, "paymentStatus", "productionStatus"')
+                .eq('tenant_id', tenantId)
+                .in('id', ids)
+            )
+          );
+          for (const r of results) {
+            if (!r.error && Array.isArray(r.data)) {
+              for (const row of r.data as FallbackReceivable[]) {
+                receivableById.set(row.id, row);
+              }
+            }
+          }
+        }
+      };
+
+      await Promise.all([
+        countPerBranch('profiles', 'teamCount'),
+        countPerBranch('customers', 'customerCount'),
+        countPerBranch('products', 'productCount'),
+        hydrateReceivables(),
+      ]);
+
+      const recentOrders: RecentOrderItem[] = [];
 
       for (const o of orders) {
-        if (!inRange(o.orderDate)) continue;
         const agg = resolveAgg(o.branch_id);
         if (!agg) continue;
 
@@ -6054,20 +6281,21 @@ export function createApiApp(): express.Express {
           agg.inProductionCount += 1;
         }
 
-        recentOrdersRaw.push({
-          id: o.id,
-          branchId: agg.branchId,
-          branchName: agg.name,
-          customer: String(o.customer || 'Pelanggan'),
-          orderDate: String(o.orderDate || ''),
-          totalPrice: orderTotal,
-          paymentStatus: payStatus,
-          productionStatus: prodStatus,
-        });
+        if (recentOrders.length < 20) {
+          recentOrders.push({
+            id: o.id,
+            branchId: agg.branchId,
+            branchName: agg.name,
+            customer: String(o.customer || 'Pelanggan'),
+            orderDate: String(o.orderDate || ''),
+            totalPrice: orderTotal,
+            paymentStatus: payStatus,
+            productionStatus: prodStatus,
+          });
+        }
       }
 
       for (const ex of expenses) {
-        if (!inRange(ex.date)) continue;
         const agg = resolveAgg(ex.branch_id);
         if (!agg) continue;
         agg.totalExpenses += Number(ex.amount || 0) || 0;
@@ -6078,54 +6306,24 @@ export function createApiApp(): express.Express {
         netProfit: a.totalSales - a.totalExpenses,
       }));
 
-      const grandTotals = branchesSummary.reduce(
-        (acc, b) => ({
-          totalBranches: acc.totalBranches + 1,
-          activeBranches: acc.activeBranches + (b.isActive ? 1 : 0),
-          teamCount: acc.teamCount + b.teamCount,
-          customerCount: acc.customerCount + b.customerCount,
-          productCount: acc.productCount + b.productCount,
-          totalOrders: acc.totalOrders + b.totalOrders,
-          totalSales: acc.totalSales + b.totalSales,
-          totalPaid: acc.totalPaid + b.totalPaid,
-          totalReceivables: acc.totalReceivables + b.totalReceivables,
-          totalExpenses: acc.totalExpenses + b.totalExpenses,
-          netProfit: acc.netProfit + b.netProfit,
-          unprocessedCount: acc.unprocessedCount + b.unprocessedCount,
-          inProductionCount: acc.inProductionCount + b.inProductionCount,
-          completedCount: acc.completedCount + b.completedCount,
-        }),
-        {
-          totalBranches: 0,
-          activeBranches: 0,
-          teamCount: 0,
-          customerCount: 0,
-          productCount: 0,
-          totalOrders: 0,
-          totalSales: 0,
-          totalPaid: 0,
-          totalReceivables: 0,
-          totalExpenses: 0,
-          netProfit: 0,
-          unprocessedCount: 0,
-          inProductionCount: 0,
-          completedCount: 0,
-        }
-      );
-
-      recentOrdersRaw.sort((a, b) => (b.orderDate || '').localeCompare(a.orderDate || ''));
-
-      return res.json({
+      const payload = {
         ok: true,
         tenantName: tenant.name,
         period: {
           startDate: hasStart ? startDate : null,
           endDate: hasEnd ? endDate : null,
         },
-        grandTotals,
+        grandTotals: computeGrandTotals(branchesSummary),
         branches: branchesSummary,
-        recentOrders: recentOrdersRaw.slice(0, 20),
-      });
+        recentOrders,
+        meta: {
+          engine: 'fallback',
+          cached: false,
+          truncated: isFallbackTruncated,
+        },
+      };
+      storeInCache(payload);
+      return res.json(payload);
     } catch (err: unknown) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal memuat laporan gabungan semua cabang.',

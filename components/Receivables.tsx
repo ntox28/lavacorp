@@ -1,9 +1,10 @@
 
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type CardData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type StoreInfo } from '../types';
-import { ShoppingCartIcon, WrenchScrewdriverIcon, CubeIcon, HomeIcon, CurrencyDollarIcon, CreditCardIcon, ChartBarIcon, EllipsisVerticalIcon, FilterIcon, ReceiptTaxIcon, PencilIcon, CheckIcon, BellIcon, ExclamationTriangleIcon, ClipboardIcon, CalendarDaysIcon, ArrowUpTrayIcon, TrashIcon } from './Icons';
+import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type StoreInfo } from '../types';
+import { CurrencyDollarIcon, CreditCardIcon, ChartBarIcon, EllipsisVerticalIcon, FilterIcon, MagnifyingGlassIcon, ReceiptTaxIcon, PencilIcon, CheckIcon, BellIcon, ExclamationTriangleIcon, ClipboardIcon, CalendarDaysIcon, ArrowUpTrayIcon, TrashIcon } from './Icons';
 import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME } from './cashFlowUtils';
 import Pagination from './Pagination';
+import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 import {
   calculateCanonicalOrderItemPrice,
   calculateOrderTotalFromItems,
@@ -57,46 +58,6 @@ const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradie
   </div>
 );
 
-
-// Modal Component for listing orders
-const OrderListModal: React.FC<{
-  title: string;
-  orders: CardData[];
-  allOrders: SavedOrder[];
-  onClose: () => void;
-}> = ({ title, orders, allOrders, onClose }) => {
-  return (
-    <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex justify-center items-center p-4" onClick={onClose}>
-      <div className="bg-white rounded-lg shadow-xl p-6 w-full max-w-2xl max-h-[80vh] flex flex-col" onClick={e => e.stopPropagation()}>
-        <div className="flex justify-between items-center border-b pb-3 mb-4">
-          <h3 className="text-lg font-semibold text-gray-800">{title}</h3>
-          <button onClick={onClose} className="text-gray-500 hover:text-gray-800 text-2xl leading-none">&times;</button>
-        </div>
-        <div className="overflow-y-auto space-y-3 pr-2">
-          {orders.length > 0 ? (
-            orders.map(orderCard => {
-              return (
-                <div key={orderCard.id} className="bg-gray-50 p-3 rounded-md border">
-                  <div className="flex justify-between items-center mb-1">
-                    <p className="font-bold text-purple-700">{orderCard.customer}</p>
-                    <p className="text-xs font-semibold text-gray-500">{orderCard.id}</p>
-                  </div>
-                  <div className="text-sm text-gray-600">
-                    {orderCard.details.split('\n').map((detail, idx) => (
-                      <p key={idx} className="truncate">{detail}</p>
-                    ))}
-                  </div>
-                </div>
-              );
-            })
-          ) : (
-            <p className="text-center text-gray-500 py-8">Tidak ada order dalam kategori ini.</p>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-};
 
 
 // New Payment Modal
@@ -1975,6 +1936,17 @@ interface ReceivablesProps {
   notificationSettings: NotificationSettings;
   legacyReceivables: LegacyReceivable[];
   onPayLegacyReceivable: (legacyItem: LegacyReceivable, paymentDetails: Payment, newDiscount: number) => Promise<void> | void;
+  isDemoMode?: boolean;
+  isFullHistoryLoaded?: boolean;
+  externalSearchPreset?: { query: string; nonce: number } | null;
+  onSearchHistory?: (params: {
+    query?: string;
+    customer?: string;
+    status?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }) => Promise<HistorySearchSummary>;
 }
 
 const priceLevelMap: Record<CustomerData['level'], keyof ProductData['price']> = {
@@ -1989,7 +1961,8 @@ const priceLevelMap: Record<CustomerData['level'], keyof ProductData['price']> =
 const Receivables: React.FC<ReceivablesProps> = ({ 
     receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], currentUserName, paymentMethods, storeInfo,
     onProcessPayment, onPayUnprocessedOrder, onBulkProcessPayment, onUpdateInitialCash, onUpdateCashDrawerInitial, onSetorCash, onDeleteCashDrawerLog, onUpdateDueDate, onBulkUpdateDueDate, notificationSettings,
-    legacyReceivables, onPayLegacyReceivable
+    legacyReceivables, onPayLegacyReceivable,
+    isDemoMode = false, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory
 }) => {
   const storeBrand = resolveStoreBranding(storeInfo);
   const storeName = storeBrand.displayName;
@@ -2004,7 +1977,6 @@ const Receivables: React.FC<ReceivablesProps> = ({
     () => paymentMethods.filter(m => m.type !== 'Tunai'),
     [paymentMethods]
   );
-  const [modalData, setModalData] = useState<{ title: string; orders: CardData[] } | null>(null);
   const [selectedOrder, setSelectedOrder] = useState<DisplayReceivable | null>(null);
   const [actionsMenu, setActionsMenu] = useState<string | null>(null);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
@@ -2044,6 +2016,11 @@ const Receivables: React.FC<ReceivablesProps> = ({
   const [filterStatus, setFilterStatus] = useState<string>('Belum Lunas');
   const [filterStartDate, setFilterStartDate] = useState(defaultStartDate);
   const [filterEndDate, setFilterEndDate] = useState('');
+  const [isSearchingHistory, setIsSearchingHistory] = useState(false);
+  const [historySearchStatus, setHistorySearchStatus] = useState<{
+    tone: 'info' | 'success' | 'empty' | 'error';
+    message: string;
+  } | null>(null);
 
   useEffect(() => {
     setCustomerSearchText(filterCustomer);
@@ -2180,12 +2157,14 @@ const Receivables: React.FC<ReceivablesProps> = ({
     return filteredItems.filter(r => r.paymentStatus === 'Belum Lunas');
   }, [filteredItems]);
   
-  const handleResetFilters = () => {
+  // Tombol "Tampilkan Semua": menampilkan SEMUA status (Lunas & Belum Lunas) dalam 30 hari terakhir secara default agar tetap cepat & anti-freeze
+  const handleShowAllLast30Days = () => {
     setFilterSearch('');
     setFilterCustomer('');
     setFilterStatus('');
-    setFilterStartDate('');
+    setFilterStartDate(defaultStartDate);
     setFilterEndDate('');
+    setHistorySearchStatus(null);
   };
 
   const handleDefaultFilters = () => {
@@ -2194,7 +2173,77 @@ const Receivables: React.FC<ReceivablesProps> = ({
     setFilterStatus('Belum Lunas');
     setFilterStartDate(defaultStartDate);
     setFilterEndDate('');
+    setHistorySearchStatus(null);
   };
+
+  const handleSearchAcrossHistory = useCallback(async (overrideQuery?: string) => {
+    const activeQuery = (overrideQuery !== undefined ? overrideQuery : filterSearch).trim();
+    const activeCustomer = overrideQuery !== undefined ? '' : filterCustomer;
+    const isKeywordLookup = Boolean(activeQuery);
+
+    if (isKeywordLookup) {
+      // Saat mencari nota lama (mis. INV-1234), buka filter tanggal & status agar nota Lunas/lama langsung tampil
+      setFilterStatus('');
+      setFilterStartDate('');
+      setFilterEndDate('');
+      if (overrideQuery !== undefined) {
+        setFilterSearch(activeQuery);
+        setFilterCustomer('');
+      }
+    }
+
+    if (isDemoMode || !onSearchHistory) {
+      setHistorySearchStatus({
+        tone: 'info',
+        message: 'Mode Demo sudah memuat seluruh data simulasi di layar.',
+      });
+      return;
+    }
+
+    if (!activeQuery && !activeCustomer && !filterStartDate && !filterEndDate) {
+      setHistorySearchStatus({
+        tone: 'info',
+        message: 'Ketik No. Nota (mis. INV-1234), pilih pelanggan, atau tentukan rentang tanggal untuk mencari di riwayat lama.',
+      });
+      return;
+    }
+
+    setIsSearchingHistory(true);
+    setHistorySearchStatus({
+      tone: 'info',
+      message: isKeywordLookup
+        ? `Mencari "${activeQuery}" di seluruh riwayat database...`
+        : 'Memuat data sesuai filter dari riwayat database...',
+    });
+    try {
+      const res = await onSearchHistory({
+        query: activeQuery || undefined,
+        customer: activeCustomer || undefined,
+        status: isKeywordLookup ? undefined : (filterStatus || undefined),
+        startDate: isKeywordLookup ? undefined : (filterStartDate || undefined),
+        endDate: isKeywordLookup ? undefined : (filterEndDate || undefined),
+        limit: 200,
+      });
+      setHistorySearchStatus({
+        tone: res.foundCount > 0 ? 'success' : 'empty',
+        message: res.message || (res.foundCount > 0 ? `Ditemukan ${res.foundCount} nota.` : 'Tidak ditemukan data di riwayat.'),
+      });
+    } catch (err) {
+      console.error('Error searching receivables history:', err);
+      setHistorySearchStatus({
+        tone: 'error',
+        message: 'Gagal mencari data di riwayat database. Silakan coba lagi.',
+      });
+    } finally {
+      setIsSearchingHistory(false);
+    }
+  }, [filterSearch, filterCustomer, filterStatus, filterStartDate, filterEndDate, isDemoMode, onSearchHistory]);
+
+  useEffect(() => {
+    if (!externalSearchPreset?.query) return;
+    setIsFilterVisible(true);
+    void handleSearchAcrossHistory(externalSearchPreset.query);
+  }, [externalSearchPreset?.nonce]);
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -2440,36 +2489,6 @@ const Receivables: React.FC<ReceivablesProps> = ({
   }, [receivables, kasLaciOutflowsAll, cashTransfers, cashMethodIds, isCashPayment, periodStartDate, today, cashDrawerState, effectiveOpeningCash]);
 
   const finalCash = cashDrawerMetrics.finalCash;
-
-  const totalOrdersToday = allOrders
-      .filter(o => o.orderDate === today)
-      .reduce((sum, order) => sum + order.orderItems.length, 0);
-
-  const needsProcessingCount = useMemo(() => {
-    return unprocessedOrders.reduce((sum, order) => sum + order.orderItems.length, 0);
-  }, [unprocessedOrders]);
-  
-  const getItemsCount = (cards: CardData[]): number => {
-      return cards.reduce((sum, card) => {
-          const order = ordersMap.get(card.id);
-          return sum + (order?.orderItems.length || 0);
-      }, 0);
-  };
-  const finishedInWarehouseCount = getItemsCount(boardData.warehouse);
-
-  const deliveredTodayCount = useMemo(() => {
-    const deliveredTodayIds = new Set(
-        receivables
-            .filter(r => r.productionStatus === 'Telah Dikirim' && r.deliveryDate === today)
-            .map(r => r.id)
-    );
-    let count = 0;
-    deliveredTodayIds.forEach(id => {
-        const order = ordersMap.get(id);
-        if (order) count += order.orderItems.length;
-    });
-    return count;
-  }, [receivables, ordersMap, today]);
 
   const handleOpenPaymentModal = (order: DisplayReceivable) => {
     setSelectedOrder(order);
@@ -3503,65 +3522,6 @@ const Receivables: React.FC<ReceivablesProps> = ({
 
   return (
     <>
-      {modalData && (
-          <OrderListModal 
-              title={modalData.title} 
-              orders={modalData.orders} 
-              onClose={() => setModalData(null)}
-              allOrders={allOrders}
-          />
-      )}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
-          <StatCard 
-            icon={<ShoppingCartIcon />} 
-            title="Total Item Order Hari Ini" 
-            value={`${totalOrdersToday}`}
-            onClick={() => {
-                const ordersToday = allOrders
-                    .filter(o => o.orderDate === today)
-                    .map(o => ({ id: o.id, customer: o.customer, details: o.details }));
-                setModalData({ title: "Daftar Order Hari Ini", orders: ordersToday });
-            }}
-            gradient="bg-gradient-to-br from-blue-500 to-sky-500"
-          />
-          <StatCard 
-            icon={<WrenchScrewdriverIcon />} 
-            title="Item Perlu Proses" 
-            value={`${needsProcessingCount}`}
-            onClick={() => {
-                const unprocessedOrdersAsCards = unprocessedOrders
-                    .sort((a, b) => b.id.localeCompare(a.id))
-                    .map(o => ({ id: o.id, customer: o.customer, details: o.details }));
-                setModalData({ title: "Daftar Order Perlu Diproses", orders: unprocessedOrdersAsCards });
-            }}
-            gradient="bg-gradient-to-br from-amber-500 to-yellow-500"
-          />
-          <StatCard 
-            icon={<CubeIcon />} 
-            title="Item Selesai" 
-            value={`${finishedInWarehouseCount}`}
-            onClick={() => setModalData({ title: "Daftar Order Selesai (di Gudang)", orders: boardData.warehouse })}
-            gradient="bg-gradient-to-br from-teal-500 to-cyan-500"
-          />
-          <StatCard 
-            icon={<HomeIcon />} 
-            title="Item Terkirim Hari Ini" 
-            value={`${deliveredTodayCount}`}
-            onClick={() => {
-                const deliveredTodayIds = new Set(
-                    receivables
-                        .filter(r => r.productionStatus === 'Telah Dikirim' && r.deliveryDate === today)
-                        .map(r => r.id)
-                );
-                const deliveredTodayOrders = allOrders
-                    .filter(o => deliveredTodayIds.has(o.id))
-                    .map(o => ({ id: o.id, customer: o.customer, details: o.details }));
-                setModalData({ title: "Daftar Order Terkirim Hari Ini", orders: deliveredTodayOrders });
-            }}
-            gradient="bg-gradient-to-br from-pink-500 to-rose-500"
-          />
-      </div>
-      
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6 mb-8">
         <StatCard 
             icon={<CurrencyDollarIcon />} 
@@ -3644,8 +3604,38 @@ const Receivables: React.FC<ReceivablesProps> = ({
 
         {isFilterVisible && (
             <div className="bg-gray-50 p-4 rounded-lg mb-4 border">
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-4">
-                    <input type="text" placeholder="Cari nota atau pelanggan..." value={filterSearch} onChange={e => setFilterSearch(e.target.value)} className="p-2 border rounded-md text-sm md:col-span-1" />
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-3">
+                    <div className="flex gap-1.5 md:col-span-2">
+                        <input
+                            type="text"
+                            placeholder="Cari No. Nota (mis. INV-1234) / pelanggan..."
+                            value={filterSearch}
+                            onChange={e => setFilterSearch(e.target.value)}
+                            onKeyDown={e => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleSearchAcrossHistory();
+                                }
+                            }}
+                            className="w-full p-2 border rounded-md text-sm bg-white"
+                        />
+                        {!isDemoMode && onSearchHistory && (
+                            <button
+                                type="button"
+                                onClick={() => void handleSearchAcrossHistory()}
+                                disabled={isSearchingHistory}
+                                title="Cari nota lama atau rentang tanggal di seluruh riwayat database"
+                                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap shrink-0"
+                            >
+                                {isSearchingHistory ? (
+                                    <span className="h-3.5 w-3.5 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />
+                                ) : (
+                                    <MagnifyingGlassIcon className="h-3.5 w-3.5" />
+                                )}
+                                <span>{isSearchingHistory ? 'Mencari...' : 'Cari Riwayat'}</span>
+                            </button>
+                        )}
+                    </div>
                     <div className="relative">
                         <input
                             type="text"
@@ -3761,9 +3751,51 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         <option value="Lunas">Lunas</option>
                         <option value="Belum Lunas">Belum Lunas</option>
                     </select>
-                    <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500" />
-                    <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500" />
+                    <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500 bg-white" />
+                    <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500 bg-white" />
                 </div>
+                {historySearchStatus && (
+                    <div
+                        className={`mt-3 px-3 py-2 rounded-md text-xs flex flex-wrap items-center justify-between gap-2 border ${
+                            historySearchStatus.tone === 'success'
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : historySearchStatus.tone === 'error'
+                                  ? 'bg-red-50 border-red-200 text-red-700'
+                                  : historySearchStatus.tone === 'empty'
+                                    ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                    : 'bg-blue-50 border-blue-200 text-blue-800'
+                        }`}
+                    >
+                        <div className="flex items-center gap-2">
+                            {isSearchingHistory && (
+                                <span className="h-3.5 w-3.5 rounded-full border-2 border-blue-300 border-t-blue-700 animate-spin shrink-0" aria-hidden="true" />
+                            )}
+                            <span>{historySearchStatus.message}</span>
+                        </div>
+                        {!isSearchingHistory && (
+                            <button
+                                type="button"
+                                onClick={() => setHistorySearchStatus(null)}
+                                className="text-xs font-semibold underline opacity-80 hover:opacity-100"
+                            >
+                                Tutup
+                            </button>
+                        )}
+                    </div>
+                )}
+                {!isDemoMode && !isFullHistoryLoaded && !historySearchStatus && filterStartDate && filterStartDate < defaultStartDate && onSearchHistory && (
+                    <div className="mt-3 px-3 py-2 rounded-md text-xs bg-amber-50 border border-amber-200 text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                        <span>Rentang tanggal lebih lama dari 30 hari terakhir. Klik tombol di samping untuk memuat data riwayat pada periode tersebut.</span>
+                        <button
+                            type="button"
+                            onClick={() => void handleSearchAcrossHistory()}
+                            disabled={isSearchingHistory}
+                            className="px-2.5 py-1 rounded bg-amber-600 text-white font-semibold hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap"
+                        >
+                            Muat Periode Ini
+                        </button>
+                    </div>
+                )}
                 <div className="flex flex-wrap justify-between items-center mt-3 gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                          <button 
@@ -3816,7 +3848,13 @@ const Receivables: React.FC<ReceivablesProps> = ({
                     <div className="flex items-center space-x-3">
                         <button onClick={handleDefaultFilters} className="text-xs text-gray-700 hover:text-pink-600 font-medium bg-gray-100 hover:bg-gray-200 px-2.5 py-1 rounded border">Default (30 Hari Belum Lunas)</button>
                         <span className="text-gray-300">|</span>
-                        <button onClick={handleResetFilters} className="text-xs text-pink-600 hover:underline">Tampilkan Semua (Reset)</button>
+                        <button
+                            onClick={handleShowAllLast30Days}
+                            title="Menampilkan semua status (Lunas & Belum Lunas) selama 30 hari terakhir"
+                            className="text-xs text-pink-600 font-semibold hover:underline"
+                        >
+                            Tampilkan Semua (30 Hari)
+                        </button>
                     </div>
                 </div>
             </div>
@@ -3933,7 +3971,24 @@ const Receivables: React.FC<ReceivablesProps> = ({
                 );
               }) : (
                 <tr>
-                  <td colSpan={8} className="text-center py-10 text-gray-500">Tidak ada data piutang yang cocok dengan filter.</td>
+                  <td colSpan={8} className="text-center py-10 text-gray-500">
+                    <p>Tidak ada data piutang yang cocok dengan filter saat ini.</p>
+                    {!isDemoMode && !isFullHistoryLoaded && onSearchHistory && (filterSearch.trim() || filterCustomer || (filterStartDate && filterStartDate < defaultStartDate)) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleSearchAcrossHistory()}
+                        disabled={isSearchingHistory}
+                        className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300"
+                      >
+                        <MagnifyingGlassIcon className="h-3.5 w-3.5" />
+                        <span>
+                          {isSearchingHistory
+                            ? 'Mencari di riwayat database...'
+                            : `Cari "${filterSearch.trim() || filterCustomer || 'periode ini'}" di seluruh riwayat database`}
+                        </span>
+                      </button>
+                    )}
+                  </td>
                 </tr>
               )}
             </tbody>

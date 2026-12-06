@@ -6,6 +6,7 @@ import * as XLSX from 'xlsx';
 import { ArrowDownTrayIcon, ArrowUpTrayIcon, MagnifyingGlassIcon, PencilIcon, TrashIcon } from './Icons';
 import Pagination from './Pagination';
 import { resolveEffectiveProductCost } from './reportUtils';
+import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -55,6 +56,8 @@ interface MasterDataProps {
   onUpdateEmployee: (updatedEmployee: EmployeeData) => void;
   onDeleteEmployee: (id: number) => void;
   onDeleteEmployeesBatch?: (ids: number[], options?: { cleanupRelatedPayroll?: boolean }) => Promise<{ ok: boolean; error?: string }>;
+  isDemoMode?: boolean;
+  onSearchMasterData?: (params: { tab: string; query: string; limit?: number }) => Promise<HistorySearchSummary>;
 }
 
 
@@ -1063,6 +1066,7 @@ const ImportExportModal: React.FC<{
 
 const MasterData: React.FC<MasterDataProps> = ({ 
     products, productCostMetadata = {}, productCostGroups = [], categories, finishings, customers, suppliers, employees, salaries = [], attendance = [], payrollRecords = [], menuPermissions, userLevel, storeInfo,
+    isDemoMode = false, onSearchMasterData,
     onAddProduct, onUpdateProduct, onDeleteProduct,
     onSaveProductCostGroup, onDeleteProductCostGroup, onBulkUpdateProductCosts,
     onAddCategory, onUpdateCategory, onDeleteCategory,
@@ -1085,6 +1089,11 @@ const MasterData: React.FC<MasterDataProps> = ({
   const [cleanupRelatedPayroll, setCleanupRelatedPayroll] = useState(true);
   const [isDeletingEmployees, setIsDeletingEmployees] = useState(false);
   const [employeeDeleteNotice, setEmployeeDeleteNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [isSearchingServer, setIsSearchingServer] = useState(false);
+  const [masterSearchStatus, setMasterSearchStatus] = useState<{
+    tone: 'info' | 'success' | 'empty' | 'error';
+    message: string;
+  } | null>(null);
 
   const canEdit = userLevel === 'Admin' || userLevel === 'Office' || menuPermissions.some(p => p.startsWith('managementData/'));
   const canDelete = userLevel === 'Admin' || menuPermissions.some(p => p.startsWith('managementData/'));
@@ -1101,11 +1110,62 @@ const MasterData: React.FC<MasterDataProps> = ({
       setEditingItem(null);
       setIsModalOpen(false);
       setSelectedEmployeeIds([]);
+      setMasterSearchStatus(null);
   }, [activeTab]);
   
   useEffect(() => {
       setCurrentPage(1);
   }, [searchQuery]);
+
+  const getSearchButtonLabel = () => {
+    switch (activeTab) {
+      case 'products': return 'Cari Data Produk';
+      case 'categories': return 'Cari Kategori';
+      case 'finishings': return 'Cari Finishing';
+      case 'customers': return 'Cari Data Pelanggan';
+      case 'suppliers': return 'Cari Data Supplier';
+      case 'karyawan': return 'Cari Data Karyawan';
+      default: return 'Cari Data';
+    }
+  };
+
+  const handleRunMasterServerSearch = async () => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setMasterSearchStatus({
+        tone: 'info',
+        message: 'Ketik kata kunci terlebih dahulu untuk mencari data di database.',
+      });
+      return;
+    }
+    if (isDemoMode || !onSearchMasterData) {
+      setMasterSearchStatus({
+        tone: 'info',
+        message: `Menampilkan hasil pencarian lokal untuk "${trimmed}".`,
+      });
+      return;
+    }
+    setIsSearchingServer(true);
+    setMasterSearchStatus({
+      tone: 'info',
+      message: `Mencari "${trimmed}" di database...`,
+    });
+    try {
+      const res = await onSearchMasterData({ tab: activeTab, query: trimmed, limit: 200 });
+      setMasterSearchStatus({
+        tone: res.foundCount > 0 ? 'success' : 'empty',
+        message: res.message,
+      });
+    } catch (err) {
+      console.error('Error searching master data:', err);
+      setMasterSearchStatus({
+        tone: 'error',
+        message: 'Gagal mencari data dari database. Silakan coba lagi.',
+      });
+    } finally {
+      setIsSearchingServer(false);
+    }
+  };
 
   const handleOpenAddModal = () => {
     setEditingItem(null);
@@ -1698,18 +1758,65 @@ const MasterData: React.FC<MasterDataProps> = ({
         {accessibleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
       </div>
 
-      <div className="relative mb-4">
-        <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-            <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
+      <div className="flex flex-wrap items-center gap-2 mb-3">
+        <div className="relative flex-1 min-w-[220px] max-w-md">
+          <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+              <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
+          </div>
+          <input
+              type="text"
+              placeholder={getSearchPlaceholder()}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !isDemoMode && onSearchMasterData) {
+                  e.preventDefault();
+                  void handleRunMasterServerSearch();
+                }
+              }}
+              className="w-full pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500"
+          />
         </div>
-        <input
-            type="text"
-            placeholder={getSearchPlaceholder()}
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full md:w-1/2 pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500"
-        />
+        {!isDemoMode && onSearchMasterData && (
+          <button
+            type="button"
+            onClick={() => void handleRunMasterServerSearch()}
+            disabled={isSearchingServer}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+          >
+            {isSearchingServer ? (
+              <span className="h-4 w-4 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />
+            ) : (
+              <MagnifyingGlassIcon className="h-4 w-4" />
+            )}
+            <span>{isSearchingServer ? 'Mencari...' : getSearchButtonLabel()}</span>
+          </button>
+        )}
       </div>
+      {masterSearchStatus && (
+        <div
+          className={`mb-3 px-3 py-2 rounded-lg text-xs flex flex-wrap items-center justify-between gap-2 border ${
+            masterSearchStatus.tone === 'success'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+              : masterSearchStatus.tone === 'error'
+                ? 'bg-red-50 border-red-200 text-red-700'
+                : masterSearchStatus.tone === 'empty'
+                  ? 'bg-amber-50 border-amber-200 text-amber-800'
+                  : 'bg-blue-50 border-blue-200 text-blue-800'
+          }`}
+        >
+          <span>{masterSearchStatus.message}</span>
+          {!isSearchingServer && (
+            <button
+              type="button"
+              onClick={() => setMasterSearchStatus(null)}
+              className="font-semibold underline opacity-80 hover:opacity-100"
+            >
+              Tutup
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="p-1 sm:p-4 bg-gray-50 rounded-lg min-h-[20rem] flex-1">
         {renderContent()}

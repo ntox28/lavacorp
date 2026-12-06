@@ -33,6 +33,7 @@ import {
 } from './Icons';
 import { isTabAllowed, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 import Pagination from './Pagination';
+import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 import {
   computeSupplierBillPaymentLedger,
   buildSupplierBillStatementHtml,
@@ -207,6 +208,13 @@ interface ExpensesProps {
   onToggleReimbursePrivateExpense: (id: string) => Promise<void>;
   onDeletePrivateExpense: (id: string) => Promise<void>;
   isDemoMode?: boolean;
+  isFullHistoryLoaded?: boolean;
+  onSearchExpensesHistory?: (params: {
+    query?: string;
+    startDate?: string;
+    endDate?: string;
+    limit?: number;
+  }) => Promise<HistorySearchSummary>;
   plan?: string | null;
 }
 
@@ -243,6 +251,8 @@ const Expenses: React.FC<ExpensesProps> = ({
   onToggleReimbursePrivateExpense,
   onDeletePrivateExpense,
   isDemoMode = false,
+  isFullHistoryLoaded = false,
+  onSearchExpensesHistory,
   plan,
 }) => {
   const today = getLocalToday();
@@ -315,6 +325,54 @@ const Expenses: React.FC<ExpensesProps> = ({
   const [opStartDate, setOpStartDate] = useState('');
   const [opEndDate, setOpEndDate] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
+  const [isSearchingExpenseHistory, setIsSearchingExpenseHistory] = useState(false);
+  const [expenseHistoryStatus, setExpenseHistoryStatus] = useState<{
+    tone: 'info' | 'success' | 'empty' | 'error';
+    message: string;
+  } | null>(null);
+
+  const handleSearchOperationalHistory = async () => {
+    const trimmed = searchQuery.trim();
+    if (isDemoMode || !onSearchExpensesHistory) {
+      setExpenseHistoryStatus({
+        tone: 'info',
+        message: 'Mode Demo sudah memuat seluruh data pengeluaran secara lokal.',
+      });
+      return;
+    }
+    if (!trimmed && !opStartDate && !opEndDate) {
+      setExpenseHistoryStatus({
+        tone: 'info',
+        message: 'Masukkan nama/kategori pengeluaran atau pilih rentang tanggal untuk mencari di riwayat lama.',
+      });
+      return;
+    }
+    setIsSearchingExpenseHistory(true);
+    setExpenseHistoryStatus({
+      tone: 'info',
+      message: 'Mencari data pengeluaran di seluruh riwayat database...',
+    });
+    try {
+      const res = await onSearchExpensesHistory({
+        query: trimmed || undefined,
+        startDate: opStartDate || undefined,
+        endDate: opEndDate || undefined,
+        limit: 300,
+      });
+      setExpenseHistoryStatus({
+        tone: res.foundCount > 0 ? 'success' : 'empty',
+        message: res.message,
+      });
+    } catch (err) {
+      console.error('Error searching expenses history:', err);
+      setExpenseHistoryStatus({
+        tone: 'error',
+        message: 'Gagal mencari data pengeluaran dari riwayat database. Silakan coba lagi.',
+      });
+    } finally {
+      setIsSearchingExpenseHistory(false);
+    }
+  };
 
   // Edit Operational Expense Modal State
   const [editingOpExpense, setEditingOpExpense] = useState<ExpenseItem | null>(null);
@@ -1711,16 +1769,22 @@ const Expenses: React.FC<ExpensesProps> = ({
                 </button>
               </div>
             </div>
-            <div className="flex flex-wrap gap-2 mb-4">
+            <div className="flex flex-wrap gap-2 mb-3">
               <div className="relative flex-1 min-w-[180px]">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                   <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
                 </div>
                 <input
                   type="text"
-                  placeholder="Cari pengeluaran..."
+                  placeholder="Cari nama/kategori pengeluaran..."
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSearchOperationalHistory();
+                    }
+                  }}
                   className="w-full pl-10 pr-4 py-2 border rounded-lg text-sm focus:ring-pink-500 focus:border-pink-500"
                 />
               </div>
@@ -1738,12 +1802,29 @@ const Expenses: React.FC<ExpensesProps> = ({
                 title="Sampai Tanggal"
                 className="px-2.5 py-2 border rounded-lg text-xs text-gray-700"
               />
+              {!isDemoMode && onSearchExpensesHistory && (
+                <button
+                  type="button"
+                  onClick={() => void handleSearchOperationalHistory()}
+                  disabled={isSearchingExpenseHistory}
+                  title="Cari data pengeluaran hingga riwayat lama di database"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+                >
+                  {isSearchingExpenseHistory ? (
+                    <span className="h-3.5 w-3.5 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />
+                  ) : (
+                    <MagnifyingGlassIcon className="h-3.5 w-3.5" />
+                  )}
+                  <span>{isSearchingExpenseHistory ? 'Mencari...' : 'Cari Data Pengeluaran'}</span>
+                </button>
+              )}
               {(opStartDate || opEndDate) && (
                 <button
                   type="button"
                   onClick={() => {
                     setOpStartDate('');
                     setOpEndDate('');
+                    setExpenseHistoryStatus(null);
                   }}
                   className="px-2.5 py-2 text-xs font-semibold text-gray-600 bg-gray-100 rounded-lg hover:bg-gray-200"
                 >
@@ -1751,6 +1832,40 @@ const Expenses: React.FC<ExpensesProps> = ({
                 </button>
               )}
             </div>
+            {expenseHistoryStatus && (
+              <div
+                className={`mb-3 px-3 py-2 rounded-lg text-xs flex flex-wrap items-center justify-between gap-2 border ${
+                  expenseHistoryStatus.tone === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : expenseHistoryStatus.tone === 'error'
+                      ? 'bg-red-50 border-red-200 text-red-700'
+                      : expenseHistoryStatus.tone === 'empty'
+                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                        : 'bg-blue-50 border-blue-200 text-blue-800'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  {isSearchingExpenseHistory && (
+                    <span className="h-3.5 w-3.5 rounded-full border-2 border-blue-300 border-t-blue-700 animate-spin shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{expenseHistoryStatus.message}</span>
+                </div>
+                {!isSearchingExpenseHistory && (
+                  <button
+                    type="button"
+                    onClick={() => setExpenseHistoryStatus(null)}
+                    className="font-semibold underline opacity-80 hover:opacity-100"
+                  >
+                    Tutup
+                  </button>
+                )}
+              </div>
+            )}
+            {!isDemoMode && !isFullHistoryLoaded && !expenseHistoryStatus && (
+              <p className="text-[11px] text-gray-500 mb-3">
+                Default menampilkan pengeluaran 30 hari terakhir. Ketik kata kunci / pilih tanggal lalu klik <b>Cari Data Pengeluaran</b> untuk mencari riwayat lebih lama.
+              </p>
+            )}
             <div className="overflow-x-auto flex-1">
               <table className="min-w-full bg-white text-sm">
                 <thead className="bg-gray-50">

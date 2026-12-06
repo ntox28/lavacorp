@@ -3,6 +3,11 @@ import { type SalaryData, type EmployeeData, type AttendanceData, type PayrollRe
 import { TrashIcon, PencilIcon, PrinterIcon, FilterIcon, CalendarDaysIcon, ArrowUturnLeftIcon } from './Icons';
 import Pagination from './Pagination';
 import { escapeHtml, resolveStoreBranding } from './storeBrandingUtils';
+import {
+    isDateRangeCovered,
+    type DateRangeWindow,
+    type PeriodLoadSummary,
+} from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -314,9 +319,35 @@ interface PayrollProps {
     onRevertPayroll: (payrollRecordId: number) => void;
     onDeletePayrollPermanently: (record: PayrollRecord) => void;
     onBulkDeletePayrollPermanently?: (records: PayrollRecord[]) => Promise<{ ok: boolean; error?: string }>;
+    isDemoMode?: boolean;
+    isFullPayrollLoaded?: boolean;
+    loadedCutoffYmd?: string;
+    loadedPayrollRanges?: DateRangeWindow[];
+    onLoadPayrollPeriod?: (params: { startDate?: string; endDate?: string; loadAll?: boolean }) => Promise<PeriodLoadSummary>;
 }
 
-const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payrollRecords, menuPermissions, storeInfo, onAddAttendance, onUpdateAttendance, onDeleteAttendance, onBulkDeleteAttendance, onProcessPayroll, onUpdatePayroll, onRevertPayroll, onDeletePayrollPermanently, onBulkDeletePayrollPermanently }) => {
+const Payroll: React.FC<PayrollProps> = ({
+    salaries,
+    employees,
+    attendance,
+    payrollRecords,
+    menuPermissions,
+    storeInfo,
+    onAddAttendance,
+    onUpdateAttendance,
+    onDeleteAttendance,
+    onBulkDeleteAttendance,
+    onProcessPayroll,
+    onUpdatePayroll,
+    onRevertPayroll,
+    onDeletePayrollPermanently,
+    onBulkDeletePayrollPermanently,
+    isDemoMode = false,
+    isFullPayrollLoaded = true,
+    loadedCutoffYmd = '',
+    loadedPayrollRanges = [],
+    onLoadPayrollPeriod,
+}) => {
     const accessibleTabs = useMemo(() => TABS.filter(tab => menuPermissions.includes(`payroll/${tab.key}`)), [menuPermissions]);
     const [activeTab, setActiveTab] = useState<string>(accessibleTabs.length > 0 ? accessibleTabs[0].key : '');
 
@@ -335,6 +366,53 @@ const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payr
     const [deleteConfirmRecords, setDeleteConfirmRecords] = useState<PayrollRecord[] | null>(null);
     const [isDeletingPayroll, setIsDeletingPayroll] = useState(false);
     const [payrollNotice, setPayrollNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+    const [isLoadingPeriod, setIsLoadingPeriod] = useState(false);
+    const [periodNotice, setPeriodNotice] = useState<string | null>(null);
+
+    const isFilterPeriodCovered = useMemo(() => {
+        if (isDemoMode || isFullPayrollLoaded) return true;
+        if (!filterStartDate) return true;
+        return isDateRangeCovered(filterStartDate, filterEndDate || undefined, loadedCutoffYmd, loadedPayrollRanges, isFullPayrollLoaded);
+    }, [isDemoMode, isFullPayrollLoaded, filterStartDate, filterEndDate, loadedCutoffYmd, loadedPayrollRanges]);
+
+    useEffect(() => {
+        if (isDemoMode || isFullPayrollLoaded || !onLoadPayrollPeriod) return;
+        if (!filterStartDate || isFilterPeriodCovered) return;
+        const effectiveEnd = filterEndDate || new Date().toISOString().substring(0, 10);
+        if (effectiveEnd < filterStartDate) return;
+
+        let cancelled = false;
+        const timer = window.setTimeout(async () => {
+            if (cancelled) return;
+            setIsLoadingPeriod(true);
+            setPeriodNotice(null);
+            try {
+                const res = await onLoadPayrollPeriod({ startDate: filterStartDate, endDate: effectiveEnd });
+                if (!cancelled && res.message) setPeriodNotice(res.message);
+            } finally {
+                if (!cancelled) setIsLoadingPeriod(false);
+            }
+        }, 300);
+
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+        };
+    }, [isDemoMode, isFullPayrollLoaded, filterStartDate, filterEndDate, isFilterPeriodCovered, onLoadPayrollPeriod]);
+
+    const handleLoadPayrollPeriodClick = async (loadAll = false) => {
+        if (isDemoMode || !onLoadPayrollPeriod) return;
+        setIsLoadingPeriod(true);
+        setPeriodNotice(null);
+        try {
+            const res = loadAll
+                ? await onLoadPayrollPeriod({ loadAll: true })
+                : await onLoadPayrollPeriod({ startDate: filterStartDate, endDate: filterEndDate || undefined });
+            if (res.message) setPeriodNotice(res.message);
+        } finally {
+            setIsLoadingPeriod(false);
+        }
+    };
 
     useEffect(() => {
         if (accessibleTabs.length > 0 && !accessibleTabs.some(t => t.key === activeTab)) {
@@ -773,7 +851,50 @@ const Payroll: React.FC<PayrollProps> = ({ salaries, employees, attendance, payr
                     })}
                 />
             )}
-            <h2 className="text-xl font-bold">Absensi dan Gaji</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-xl font-bold">Absensi dan Gaji</h2>
+                {!isDemoMode && !isFullPayrollLoaded && onLoadPayrollPeriod && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                        {!isFilterPeriodCovered && filterStartDate && (
+                            <button
+                                type="button"
+                                disabled={isLoadingPeriod}
+                                onClick={() => void handleLoadPayrollPeriodClick(false)}
+                                className="px-3 py-1.5 rounded-lg bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300"
+                            >
+                                {isLoadingPeriod ? 'Memuat...' : 'Muat Periode Filter'}
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            disabled={isLoadingPeriod}
+                            onClick={() => void handleLoadPayrollPeriodClick(true)}
+                            className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 font-semibold hover:bg-gray-50 disabled:opacity-50"
+                        >
+                            {isLoadingPeriod ? 'Memuat Riwayat...' : 'Muat Semua Riwayat SDM'}
+                        </button>
+                    </div>
+                )}
+            </div>
+            {!isDemoMode && (!isFullPayrollLoaded || isLoadingPeriod || periodNotice) && (
+                <div className="mt-3 px-3.5 py-2 rounded-lg bg-gray-50 border border-gray-200 text-xs text-gray-600 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                        {isLoadingPeriod && (
+                            <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block" aria-hidden="true" />
+                        )}
+                        <span>
+                            {isLoadingPeriod
+                                ? 'Memuat data absensi & ringkasan gaji dari database...'
+                                : periodNotice || `Mode cepat aktif: memuat absensi & ringkasan gaji sejak ${loadedCutoffYmd || '90 hari terakhir'}. Pilih tanggal periode lama untuk memuat otomatis atau klik "Muat Semua Riwayat SDM".`}
+                        </span>
+                    </div>
+                    {periodNotice && !isLoadingPeriod && (
+                        <button type="button" onClick={() => setPeriodNotice(null)} className="text-pink-600 font-semibold hover:underline">
+                            Tutup
+                        </button>
+                    )}
+                </div>
+            )}
             {accessibleTabs.length > 1 && (
                  <div className="border-b border-gray-200 mt-4">
                     <nav className="-mb-px flex space-x-6" aria-label="Tabs">

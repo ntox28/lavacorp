@@ -11,6 +11,12 @@ import {
 } from '../types';
 import { MagnifyingGlassIcon, PlusCircleIcon, TrashIcon, EyeIcon, TruckIcon } from './Icons';
 import Pagination from './Pagination';
+import {
+  getMonthRangeYmd,
+  isDateRangeCovered,
+  type DateRangeWindow,
+  type PeriodLoadSummary,
+} from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 15;
 
@@ -45,6 +51,17 @@ interface PurchasesProps {
   }) => Promise<boolean>;
   onDeletePurchase: (purchase: PurchaseRecord) => Promise<void>;
   onAddInventoryItem: (newItem: Omit<InventoryItem, 'id'>, meta?: Partial<InventoryItemMeta>) => Promise<void>;
+  isDemoMode?: boolean;
+  isFullPurchasesLoaded?: boolean;
+  loadedCutoffYmd?: string;
+  loadedPurchaseRanges?: DateRangeWindow[];
+  onLoadPurchasesPeriod?: (params: {
+    month?: string;
+    startDate?: string;
+    endDate?: string;
+    query?: string;
+    loadAll?: boolean;
+  }) => Promise<PeriodLoadSummary>;
 }
 
 const QuickInventoryModal: React.FC<{
@@ -283,6 +300,11 @@ const Purchases: React.FC<PurchasesProps> = ({
   onAddPurchase,
   onDeletePurchase,
   onAddInventoryItem,
+  isDemoMode = false,
+  isFullPurchasesLoaded = true,
+  loadedCutoffYmd = '',
+  loadedPurchaseRanges = [],
+  onLoadPurchasesPeriod,
 }) => {
   const today = getLocalToday();
   const nonCashAccounts = useMemo(
@@ -317,6 +339,61 @@ const Purchases: React.FC<PurchasesProps> = ({
   const [statusFilter, setStatusFilter] = useState<'Semua' | 'Lunas' | 'Kredit'>('Semua');
   const [monthFilter, setMonthFilter] = useState(today.slice(0, 7));
   const [currentPage, setCurrentPage] = useState(1);
+  const [isLoadingPeriod, setIsLoadingPeriod] = useState(false);
+  const [periodStatus, setPeriodStatus] = useState<string | null>(null);
+
+  const isSelectedMonthCovered = useMemo(() => {
+    if (isDemoMode || isFullPurchasesLoaded) return true;
+    if (!monthFilter) return false;
+    const range = getMonthRangeYmd(monthFilter);
+    if (!range) return true;
+    return isDateRangeCovered(range.startDate, range.endDate, loadedCutoffYmd, loadedPurchaseRanges, isFullPurchasesLoaded);
+  }, [isDemoMode, isFullPurchasesLoaded, monthFilter, loadedCutoffYmd, loadedPurchaseRanges]);
+
+  useEffect(() => {
+    if (isDemoMode || isFullPurchasesLoaded || !onLoadPurchasesPeriod) return;
+    if (!monthFilter || isSelectedMonthCovered) return;
+    let cancelled = false;
+    setIsLoadingPeriod(true);
+    setPeriodStatus(null);
+    onLoadPurchasesPeriod({ month: monthFilter })
+      .then((res) => {
+        if (!cancelled && res.message) setPeriodStatus(res.message);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingPeriod(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemoMode, isFullPurchasesLoaded, monthFilter, isSelectedMonthCovered, onLoadPurchasesPeriod]);
+
+  const handleSearchPurchasesServer = async () => {
+    if (isDemoMode || !onLoadPurchasesPeriod) return;
+    const q = searchQuery.trim();
+    if (!q && !monthFilter) return;
+    setIsLoadingPeriod(true);
+    setPeriodStatus(null);
+    try {
+      const res = await onLoadPurchasesPeriod(q ? { query: q } : { month: monthFilter });
+      if (q) setMonthFilter('');
+      if (res.message) setPeriodStatus(res.message);
+    } finally {
+      setIsLoadingPeriod(false);
+    }
+  };
+
+  const handleLoadAllPurchases = async () => {
+    if (isDemoMode || !onLoadPurchasesPeriod || isFullPurchasesLoaded) return;
+    setIsLoadingPeriod(true);
+    setPeriodStatus(null);
+    try {
+      const res = await onLoadPurchasesPeriod({ loadAll: true });
+      if (res.message) setPeriodStatus(res.message);
+    } finally {
+      setIsLoadingPeriod(false);
+    }
+  };
 
   useEffect(() => {
     if (!supplierId && suppliers.length > 0) {
@@ -828,18 +905,66 @@ const Purchases: React.FC<PurchasesProps> = ({
             </div>
           </div>
 
-          <div className="relative mb-4">
-            <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-              <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
+          <div className="flex flex-wrap gap-2 mb-3">
+            <div className="relative flex-1 min-w-[200px]">
+              <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
+              </div>
+              <input
+                type="text"
+                placeholder="Cari no. faktur, supplier, atau nama bahan..."
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !isDemoMode && onLoadPurchasesPeriod && searchQuery.trim()) {
+                    e.preventDefault();
+                    void handleSearchPurchasesServer();
+                  }
+                }}
+                className="w-full pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500 text-sm"
+              />
             </div>
-            <input
-              type="text"
-              placeholder="Cari no. faktur, supplier, atau nama bahan..."
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              className="w-full pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500 text-sm"
-            />
+            {!isDemoMode && onLoadPurchasesPeriod && (
+              <button
+                type="button"
+                disabled={isLoadingPeriod || !searchQuery.trim()}
+                onClick={() => void handleSearchPurchasesServer()}
+                className="px-3.5 py-2 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-gray-300 whitespace-nowrap"
+              >
+                {isLoadingPeriod ? 'Mencari...' : 'Cari Riwayat Pembelian'}
+              </button>
+            )}
+            {!isDemoMode && !isFullPurchasesLoaded && onLoadPurchasesPeriod && (
+              <button
+                type="button"
+                disabled={isLoadingPeriod}
+                onClick={() => void handleLoadAllPurchases()}
+                className="px-3 py-2 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-semibold hover:bg-gray-50 disabled:opacity-50 whitespace-nowrap"
+              >
+                Muat Semua Riwayat
+              </button>
+            )}
           </div>
+
+          {!isDemoMode && (isLoadingPeriod || periodStatus || (!isFullPurchasesLoaded && !monthFilter)) && (
+            <div className="mb-3 px-3 py-2 rounded-lg bg-gray-50 border border-gray-200 text-xs text-gray-700 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {isLoadingPeriod && (
+                  <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block" aria-hidden="true" />
+                )}
+                <span>
+                  {isLoadingPeriod
+                    ? 'Memuat data pembelian dari database...'
+                    : periodStatus || `Default memuat pembelian sejak ${loadedCutoffYmd || '60 hari terakhir'}. Pilih bulan untuk muat otomatis atau klik "Muat Semua Riwayat".`}
+                </span>
+              </div>
+              {periodStatus && !isLoadingPeriod && (
+                <button type="button" onClick={() => setPeriodStatus(null)} className="text-pink-600 font-semibold hover:underline">
+                  Tutup
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="overflow-x-auto flex-1">
             <table className="min-w-full bg-white text-sm">

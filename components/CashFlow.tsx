@@ -26,6 +26,7 @@ import {
     OWNER_HOLD_ACCOUNT_NAME,
 } from './cashFlowUtils';
 import Pagination from './Pagination';
+import { isDateRangeCovered } from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -522,6 +523,12 @@ const CashFlow: React.FC<CashFlowProps> = ({
     onAddCashTransfer,
     onDeleteCashTransfer,
     onSaveAccountBalanceMeta,
+    isDemoMode = false,
+    isFullHistoryLoaded = true,
+    loadedCutoffYmd = '',
+    loadedHistoryRanges = [],
+    onLoadHistoryPeriod,
+    onLoadFullHistory,
 }) => {
     const { firstDay, lastDay } = getUtcMonthDateRange();
 
@@ -533,6 +540,88 @@ const CashFlow: React.FC<CashFlowProps> = ({
     const [currentPage, setCurrentPage] = useState(1);
     const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
     const [reconcileAccount, setReconcileAccount] = useState<PaymentMethod | null>(null);
+    const [isLoadingPeriod, setIsLoadingPeriod] = useState(false);
+    const [isLoadingFullHistory, setIsLoadingFullHistory] = useState(false);
+    const [periodNotice, setPeriodNotice] = useState<string | null>(null);
+
+    const isCurrentPeriodCovered = useMemo(
+        () =>
+            isDemoMode ||
+            isDateRangeCovered(
+                cashFlowStartDate,
+                cashFlowEndDate,
+                loadedCutoffYmd,
+                loadedHistoryRanges,
+                isFullHistoryLoaded
+            ),
+        [isDemoMode, cashFlowStartDate, cashFlowEndDate, loadedCutoffYmd, loadedHistoryRanges, isFullHistoryLoaded]
+    );
+
+    const handleLoadSelectedPeriod = useCallback(async () => {
+        if (isDemoMode || !onLoadHistoryPeriod || !cashFlowStartDate || !cashFlowEndDate) return;
+        setIsLoadingPeriod(true);
+        setPeriodNotice(null);
+        try {
+            const res = await onLoadHistoryPeriod({
+                startDate: cashFlowStartDate,
+                endDate: cashFlowEndDate,
+                includeOrders: false,
+                includeReceivables: true,
+                includeExpenses: true,
+                includeExpenseMeta: true,
+            });
+            if (res.message) setPeriodNotice(res.message);
+        } finally {
+            setIsLoadingPeriod(false);
+        }
+    }, [isDemoMode, onLoadHistoryPeriod, cashFlowStartDate, cashFlowEndDate]);
+
+    const handleLoadFullHistoryClick = useCallback(async () => {
+        if (isDemoMode || !onLoadFullHistory || isFullHistoryLoaded) return;
+        setIsLoadingFullHistory(true);
+        setPeriodNotice(null);
+        try {
+            const res = await onLoadFullHistory();
+            if (res.message) setPeriodNotice(res.message);
+        } finally {
+            setIsLoadingFullHistory(false);
+        }
+    }, [isDemoMode, onLoadFullHistory, isFullHistoryLoaded]);
+
+    // Muat otomatis jika rentang aktif pendek (<= 62 hari) dan belum tercakup di jendela 30 hari
+    useEffect(() => {
+        if (isDemoMode || isFullHistoryLoaded || !onLoadHistoryPeriod) return;
+        if (!cashFlowStartDate || !cashFlowEndDate || isCurrentPeriodCovered) return;
+        const startMs = Date.parse(cashFlowStartDate);
+        const endMs = Date.parse(cashFlowEndDate);
+        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) return;
+        const spanDays = Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24)) + 1;
+        if (spanDays > 62) return;
+
+        let cancelled = false;
+        const timer = window.setTimeout(async () => {
+            if (cancelled) return;
+            setIsLoadingPeriod(true);
+            try {
+                const res = await onLoadHistoryPeriod({
+                    startDate: cashFlowStartDate,
+                    endDate: cashFlowEndDate,
+                    includeOrders: false,
+                    includeReceivables: true,
+                    includeExpenses: true,
+                    includeExpenseMeta: true,
+                });
+                if (!cancelled && res.message) setPeriodNotice(res.message);
+            } finally {
+                if (!cancelled) setIsLoadingPeriod(false);
+            }
+        }, 250);
+
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+        };
+    }, [isDemoMode, isFullHistoryLoaded, onLoadHistoryPeriod, cashFlowStartDate, cashFlowEndDate, isCurrentPeriodCovered]);
 
     const effectivePaymentMethods = useMemo<PaymentMethod[]>(() => {
         return paymentMethods.length > 0
@@ -1868,6 +1957,49 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             <input type="text" value={cashFlowSearch} onChange={e => setCashFlowSearch(e.target.value)} placeholder="Pelanggan, nota, bank, pemasok..." className="mt-1 w-full p-2 border rounded-md text-sm bg-white" />
                         </div>
                     </div>
+
+                    {!isDemoMode && (!isFullHistoryLoaded || isLoadingPeriod || isLoadingFullHistory || periodNotice) && (
+                        <div className="pt-2 border-t border-gray-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex items-center gap-2 text-gray-600">
+                                {(isLoadingPeriod || isLoadingFullHistory) && (
+                                    <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block" aria-hidden="true" />
+                                )}
+                                <span>
+                                    {isLoadingFullHistory
+                                        ? 'Memuat seluruh riwayat transaksi untuk saldo akumulatif penuh...'
+                                        : isLoadingPeriod
+                                            ? `Memuat data arus kas periode ${cashFlowStartDate} s/d ${cashFlowEndDate}...`
+                                            : periodNotice
+                                                ? periodNotice
+                                                : !isCurrentPeriodCovered
+                                                    ? `Periode ${cashFlowStartDate} s/d ${cashFlowEndDate} melampaui jendela default (${loadedCutoffYmd || '30 hari terakhir'}).`
+                                                    : `Mode hemat aktif (memuat sejak ${loadedCutoffYmd || '30 hari terakhir'} + periode pilihan). Saldo global akumulatif dapat dimuat penuh bila perlu.`}
+                                </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                {!isCurrentPeriodCovered && onLoadHistoryPeriod && (
+                                    <button
+                                        type="button"
+                                        disabled={isLoadingPeriod || isLoadingFullHistory}
+                                        onClick={() => void handleLoadSelectedPeriod()}
+                                        className="px-3 py-1.5 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300"
+                                    >
+                                        {isLoadingPeriod ? 'Memuat...' : 'Muat Periode Ini'}
+                                    </button>
+                                )}
+                                {!isFullHistoryLoaded && onLoadFullHistory && (
+                                    <button
+                                        type="button"
+                                        disabled={isLoadingPeriod || isLoadingFullHistory}
+                                        onClick={() => void handleLoadFullHistoryClick()}
+                                        className="px-3 py-1.5 rounded-md bg-white border border-gray-300 text-gray-700 font-semibold hover:bg-gray-100 disabled:opacity-50"
+                                    >
+                                        {isLoadingFullHistory ? 'Memuat Riwayat...' : 'Muat Seluruh Riwayat'}
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    )}
                 </div>
 
                 {/* Rekap Saldo Akhir Kas (Estimasi) Sinkron Final Rekapitulasi */}

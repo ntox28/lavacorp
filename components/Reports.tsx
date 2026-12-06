@@ -9,6 +9,7 @@ import * as XLSX from 'xlsx';
 import Pagination from './Pagination';
 import { resolveStoreBranding } from './storeBrandingUtils';
 import { isTabAllowed, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
+import { isDateRangeCovered } from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -921,6 +922,11 @@ const Reports: React.FC<ReportsProps> = (props) => {
     onAddLegacyMonthlyExpense, onUpdateLegacyMonthlyExpense, onDeleteLegacyMonthlyExpense,
     onAddLegacyReceivable, onUpdateLegacyReceivable, onDeleteLegacyReceivable,
     isDemoMode = false, plan,
+    isFullHistoryLoaded = true,
+    loadedCutoffYmd = '',
+    loadedHistoryRanges = [],
+    onLoadHistoryPeriod,
+    onLoadFullHistory,
     } = props;
 
     const [printPreviewDoc, setPrintPreviewDoc] = useState<{ title: string; html: string; canExportExcel?: boolean } | null>(null);
@@ -1179,7 +1185,155 @@ const Reports: React.FC<ReportsProps> = (props) => {
         const { startDate, endDate } = getMonthStartEnd(pnlSelectedMonth);
         return { pnlStartDate: startDate, pnlEndDate: endDate };
     }, [pnlFilterType, pnlSelectedMonth, pnlSelectedYear]);
-    
+
+    const [isLoadingReportPeriod, setIsLoadingReportPeriod] = useState(false);
+    const [isLoadingFullReportHistory, setIsLoadingFullReportHistory] = useState(false);
+    const [reportPeriodNotice, setReportPeriodNotice] = useState<string | null>(null);
+
+    const activeReportPeriod = useMemo(() => {
+        if (activeTab === 'profitAndLoss' && pnlStartDate && pnlEndDate) {
+            return {
+                startDate: pnlStartDate,
+                endDate: pnlEndDate,
+                includeOrders: true,
+                includeReceivables: true,
+                includeExpenses: true,
+                label: pnlFilterType === 'year' ? `Tahun ${pnlSelectedYear}` : formatMonthLabel(pnlSelectedMonth),
+                autoLoad: pnlFilterType === 'month',
+            };
+        }
+        if (activeTab === 'sales' && salesMonth) {
+            const { startDate, endDate } = getMonthStartEnd(salesMonth);
+            if (startDate && endDate) {
+                return {
+                    startDate,
+                    endDate,
+                    includeOrders: true,
+                    includeReceivables: true,
+                    includeExpenses: false,
+                    label: formatMonthLabel(salesMonth),
+                    autoLoad: true,
+                };
+            }
+        }
+        if (activeTab === 'categorySales' && categoryReportStartDate && categoryReportEndDate) {
+            const startMs = Date.parse(categoryReportStartDate);
+            const endMs = Date.parse(categoryReportEndDate);
+            const spanDays =
+                Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs
+                    ? Math.ceil((endMs - startMs) / (1000 * 60 * 60 * 24)) + 1
+                    : 999;
+            return {
+                startDate: categoryReportStartDate,
+                endDate: categoryReportEndDate,
+                includeOrders: true,
+                includeReceivables: false,
+                includeExpenses: false,
+                label: `${categoryReportStartDate} s/d ${categoryReportEndDate}`,
+                autoLoad: spanDays <= 62,
+            };
+        }
+        if (activeTab === 'finalRecap' && selectedYear) {
+            return {
+                startDate: `${selectedYear}-01-01`,
+                endDate: `${selectedYear}-12-31`,
+                includeOrders: true,
+                includeReceivables: true,
+                includeExpenses: true,
+                label: `Tahun ${selectedYear}`,
+                autoLoad: false,
+            };
+        }
+        return null;
+    }, [
+        activeTab,
+        pnlStartDate,
+        pnlEndDate,
+        pnlFilterType,
+        pnlSelectedMonth,
+        pnlSelectedYear,
+        salesMonth,
+        categoryReportStartDate,
+        categoryReportEndDate,
+        selectedYear,
+    ]);
+
+    const isActiveReportPeriodCovered = useMemo(() => {
+        if (isDemoMode || isFullHistoryLoaded) return true;
+        if (!activeReportPeriod) return true;
+        return isDateRangeCovered(
+            activeReportPeriod.startDate,
+            activeReportPeriod.endDate,
+            loadedCutoffYmd,
+            loadedHistoryRanges,
+            isFullHistoryLoaded
+        );
+    }, [isDemoMode, isFullHistoryLoaded, activeReportPeriod, loadedCutoffYmd, loadedHistoryRanges]);
+
+    useEffect(() => {
+        setReportPeriodNotice(null);
+    }, [activeTab]);
+
+    useEffect(() => {
+        if (isDemoMode || isFullHistoryLoaded || !onLoadHistoryPeriod) return;
+        if (!activeReportPeriod || !activeReportPeriod.autoLoad || isActiveReportPeriodCovered) return;
+
+        let cancelled = false;
+        const timer = window.setTimeout(async () => {
+            if (cancelled) return;
+            setIsLoadingReportPeriod(true);
+            try {
+                const res = await onLoadHistoryPeriod({
+                    startDate: activeReportPeriod.startDate,
+                    endDate: activeReportPeriod.endDate,
+                    includeOrders: activeReportPeriod.includeOrders,
+                    includeReceivables: activeReportPeriod.includeReceivables,
+                    includeExpenses: activeReportPeriod.includeExpenses,
+                    includeExpenseMeta: activeReportPeriod.includeExpenses,
+                });
+                if (!cancelled && res.message) setReportPeriodNotice(res.message);
+            } finally {
+                if (!cancelled) setIsLoadingReportPeriod(false);
+            }
+        }, 250);
+
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+        };
+    }, [isDemoMode, isFullHistoryLoaded, onLoadHistoryPeriod, activeReportPeriod, isActiveReportPeriodCovered]);
+
+    const handleLoadActiveReportPeriod = useCallback(async () => {
+        if (isDemoMode || !onLoadHistoryPeriod || !activeReportPeriod) return;
+        setIsLoadingReportPeriod(true);
+        setReportPeriodNotice(null);
+        try {
+            const res = await onLoadHistoryPeriod({
+                startDate: activeReportPeriod.startDate,
+                endDate: activeReportPeriod.endDate,
+                includeOrders: activeReportPeriod.includeOrders,
+                includeReceivables: activeReportPeriod.includeReceivables,
+                includeExpenses: activeReportPeriod.includeExpenses,
+                includeExpenseMeta: activeReportPeriod.includeExpenses,
+            });
+            if (res.message) setReportPeriodNotice(res.message);
+        } finally {
+            setIsLoadingReportPeriod(false);
+        }
+    }, [isDemoMode, onLoadHistoryPeriod, activeReportPeriod]);
+
+    const handleLoadFullReportHistory = useCallback(async () => {
+        if (isDemoMode || !onLoadFullHistory || isFullHistoryLoaded) return;
+        setIsLoadingFullReportHistory(true);
+        setReportPeriodNotice(null);
+        try {
+            const res = await onLoadFullHistory();
+            if (res.message) setReportPeriodNotice(res.message);
+        } finally {
+            setIsLoadingFullReportHistory(false);
+        }
+    }, [isDemoMode, onLoadFullHistory, isFullHistoryLoaded]);
+
     const pnlFilteredReceivables = useMemo(() => receivables.filter(r => r.payments && r.payments.some(p => p.date >= pnlStartDate && p.date <= pnlEndDate)), [receivables, pnlStartDate, pnlEndDate]);
     const pnlFilteredExpenses = useMemo(() => expenses.filter(e => e.date >= pnlStartDate && e.date <= pnlEndDate), [expenses, pnlStartDate, pnlEndDate]);
     const pnlFilteredLegacyIncomes = useMemo(() => legacyMonthlyIncomes.filter(i => i.month_date >= pnlStartDate && i.month_date <= pnlEndDate), [legacyMonthlyIncomes, pnlStartDate, pnlEndDate]);
@@ -4186,10 +4340,55 @@ const Reports: React.FC<ReportsProps> = (props) => {
         <div className="bg-white p-6 rounded-xl shadow-md flex flex-col h-full">
             <h2 className="text-xl font-bold mb-4">Laporan</h2>
             {roleTabs.length > 1 && (
-                <div className="border-b border-gray-200 mb-6">
+                <div className="border-b border-gray-200 mb-4">
                     <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
                         {roleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
                     </nav>
+                </div>
+            )}
+
+            {!isDemoMode &&
+                (!isFullHistoryLoaded || isLoadingReportPeriod || isLoadingFullReportHistory || reportPeriodNotice) &&
+                ['finalRecap', 'profitAndLoss', 'sales', 'categorySales', 'assetsDebts'].includes(activeTab) && (
+                <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 text-slate-700">
+                        {(isLoadingReportPeriod || isLoadingFullReportHistory) && (
+                            <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block" aria-hidden="true" />
+                        )}
+                        <span>
+                            {isLoadingFullReportHistory
+                                ? 'Memuat seluruh riwayat transaksi untuk rekapitulasi penuh...'
+                                : isLoadingReportPeriod
+                                    ? `Memuat data laporan periode ${activeReportPeriod?.label || ''}...`
+                                    : reportPeriodNotice
+                                        ? reportPeriodNotice
+                                        : activeReportPeriod && !isActiveReportPeriodCovered
+                                            ? `Periode ${activeReportPeriod.label} berada di luar jendela cepat (${loadedCutoffYmd || '30 hari terakhir'}). Klik "Muat Periode Ini" agar angka periode lengkap.`
+                                            : `Mode cepat aktif (memuat sejak ${loadedCutoffYmd || '30 hari terakhir'} + periode pilihan). Klik "Muat Seluruh Riwayat" jika membutuhkan rekap lintas tahun.`}
+                        </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        {activeReportPeriod && !isActiveReportPeriodCovered && onLoadHistoryPeriod && (
+                            <button
+                                type="button"
+                                disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
+                                onClick={() => void handleLoadActiveReportPeriod()}
+                                className="px-3 py-1.5 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300"
+                            >
+                                {isLoadingReportPeriod ? 'Memuat...' : `Muat Periode (${activeReportPeriod.label})`}
+                            </button>
+                        )}
+                        {!isFullHistoryLoaded && onLoadFullHistory && (
+                            <button
+                                type="button"
+                                disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
+                                onClick={() => void handleLoadFullReportHistory()}
+                                className="px-3 py-1.5 rounded-md bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-50"
+                            >
+                                {isLoadingFullReportHistory ? 'Memuat Riwayat...' : 'Muat Seluruh Riwayat'}
+                            </button>
+                        )}
+                    </div>
                 </div>
             )}
 
