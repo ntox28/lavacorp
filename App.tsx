@@ -42,6 +42,12 @@ import SuspendedDataExportPanel from './components/SuspendedDataExportPanel';
 import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME } from './components/cashFlowUtils';
 import { computeBankInstallmentSchedule } from './components/bankInstallmentUtils';
 import { DEFAULT_FINISHING_SPACE_RULES } from './components/printLayoutUtils';
+import {
+  type CustomerBulkImportProgress,
+  type CustomerBulkImportResult,
+  type CustomerBulkInsertInput,
+  type CustomerBulkUpdateInput,
+} from './components/customerImportExportUtils';
 import { supabase as prodSupabase, isSupabaseConfigured } from './supabaseClient';
 import { demoSupabase, resetDemoDatabase } from './src/demo/demoSupabaseAdapter';
 import {
@@ -7067,6 +7073,205 @@ const App: React.FC = () => {
   const handleDeleteFinishing = (id: number) => genericDeleteHandler('finishings', id);
   const handleUpdateCustomer = (c: CustomerData) => genericUpdateHandler('customers', c);
   const handleDeleteCustomer = (id: number) => genericDeleteHandler('customers', id);
+  const handleBulkImportCustomers = useCallback(async (
+    payload: {
+      updates: CustomerBulkUpdateInput[];
+      inserts: CustomerBulkInsertInput[];
+    },
+    options?: {
+      batchSize?: number;
+      onProgress?: (progress: CustomerBulkImportProgress) => void;
+    }
+  ): Promise<CustomerBulkImportResult> => {
+    const updates = Array.isArray(payload.updates) ? payload.updates : [];
+    const inserts = Array.isArray(payload.inserts) ? payload.inserts : [];
+    const total = updates.length + inserts.length;
+    if (total === 0) {
+      return { insertedCount: 0, updatedCount: 0, failedUpdates: [], failedInserts: [] };
+    }
+
+    const batchSize = Math.max(10, Math.min(50, Math.floor(options?.batchSize ?? 30)));
+    const effectiveBranchId = isDemoMode ? null : (activeBranchIdRef.current ?? null);
+    const activeTenantId = isDemoMode ? null : (tenantIdRef.current ?? null);
+    const totalUpdateBatches = Math.ceil(updates.length / batchSize);
+    const totalInsertBatches = Math.ceil(inserts.length / batchSize);
+    const totalBatches = Math.max(1, totalUpdateBatches + totalInsertBatches);
+
+    const updatedRows: CustomerData[] = [];
+    const insertedRows: CustomerData[] = [];
+    const failedUpdates: Array<{ id: number; name: string; reason: string }> = [];
+    const failedInserts: Array<{ name: string; reason: string }> = [];
+
+    let processed = 0;
+    let completedBatches = 0;
+    const pauseMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+    const updateSingleCustomer = async (item: CustomerBulkUpdateInput) => {
+      // Hanya kirim kolom name, contact, level — tidak menyentuh id, joinDate, tenant_id, branch_id
+      const patch = {
+        name: item.name,
+        contact: item.contact,
+        level: item.level,
+      };
+      const runUpdate = async (withBranchFilter: boolean) => {
+        let query: any = supabase.from('customers').update(patch).eq('id', item.id);
+        if (withBranchFilter && effectiveBranchId) {
+          query = query.eq('branch_id', effectiveBranchId);
+        }
+        if (!isDemoMode && activeTenantId) {
+          query = query.eq('tenant_id', activeTenantId);
+        }
+        return await query.select();
+      };
+
+      let res = await runUpdate(!isDemoMode && Boolean(effectiveBranchId));
+      if (
+        res.error &&
+        !isDemoMode &&
+        effectiveBranchId &&
+        String(res.error.message || '').toLowerCase().includes('branch_id')
+      ) {
+        res = await runUpdate(false);
+      }
+
+      if (res.error) {
+        failedUpdates.push({
+          id: item.id,
+          name: item.name,
+          reason: res.error.message || 'Gagal memperbarui data pelanggan.',
+        });
+        return;
+      }
+
+      const matchedRows = Array.isArray(res.data) ? res.data : res.data ? [res.data] : [];
+      if (matchedRows.length === 0) {
+        failedUpdates.push({
+          id: item.id,
+          name: item.name,
+          reason: 'ID tidak ditemukan di cakupan cabang/tenant aktif (dilewati).',
+        });
+        return;
+      }
+
+      updatedRows.push(matchedRows[0] as CustomerData);
+    };
+
+    // Fase 1: Eksekusi pembaruan pelanggan secara bertahap (micro-chunk paralel agar aman dari rate-limit)
+    const UPDATE_CONCURRENCY = 5;
+    for (let i = 0; i < updates.length; i += batchSize) {
+      const wave = updates.slice(i, i + batchSize);
+      completedBatches += 1;
+      options?.onProgress?.({
+        processed,
+        total,
+        phase: 'update',
+        batchIndex: completedBatches,
+        totalBatches,
+      });
+
+      for (let j = 0; j < wave.length; j += UPDATE_CONCURRENCY) {
+        const slice = wave.slice(j, j + UPDATE_CONCURRENCY);
+        await Promise.all(slice.map((item) => updateSingleCustomer(item)));
+        processed += slice.length;
+        options?.onProgress?.({
+          processed,
+          total,
+          phase: 'update',
+          batchIndex: completedBatches,
+          totalBatches,
+        });
+      }
+
+      await yieldToMainThread();
+      if (!isDemoMode && i + batchSize < updates.length) {
+        await pauseMs(60);
+      }
+    }
+
+    // Fase 2: Eksekusi penambahan pelanggan baru per batch (tanpa id; branch_id disuntik otomatis oleh proxy di mode produksi)
+    for (let i = 0; i < inserts.length; i += batchSize) {
+      const wave = inserts.slice(i, i + batchSize);
+      completedBatches += 1;
+      options?.onProgress?.({
+        processed,
+        total,
+        phase: 'insert',
+        batchIndex: completedBatches,
+        totalBatches,
+      });
+
+      const nowIso = new Date().toISOString();
+      const rowsToInsert = wave.map((item) => ({
+        name: item.name,
+        contact: item.contact,
+        level: item.level,
+        joinDate: nowIso,
+      }));
+
+      const { data, error } = await supabase.from('customers').insert(rowsToInsert).select();
+      if (!error && Array.isArray(data)) {
+        data.forEach((row: any) => insertedRows.push(row as CustomerData));
+      } else {
+        // Fallback per baris jika 1 batch gagal agar baris valid tetap tersimpan dan baris bermasalah tercatat jelas
+        for (const item of wave) {
+          const singleRes = await supabase
+            .from('customers')
+            .insert({
+              name: item.name,
+              contact: item.contact,
+              level: item.level,
+              joinDate: nowIso,
+            })
+            .select()
+            .single();
+          if (singleRes.error || !singleRes.data) {
+            failedInserts.push({
+              name: item.name,
+              reason: singleRes.error?.message || error?.message || 'Gagal menambah pelanggan baru.',
+            });
+          } else {
+            insertedRows.push(singleRes.data as CustomerData);
+          }
+        }
+      }
+
+      processed += wave.length;
+      options?.onProgress?.({
+        processed,
+        total,
+        phase: 'insert',
+        batchIndex: completedBatches,
+        totalBatches,
+      });
+
+      await yieldToMainThread();
+      if (!isDemoMode && i + batchSize < inserts.length) {
+        await pauseMs(60);
+      }
+    }
+
+    if (updatedRows.length > 0 || insertedRows.length > 0) {
+      setCustomers((prev) => mergeUniqueRecordsById<CustomerData>(prev, updatedRows, insertedRows));
+      if (!isDemoMode) {
+        invalidateWorkspaceBranchCache(activeTenantId, effectiveBranchId);
+      }
+    }
+
+    options?.onProgress?.({
+      processed: total,
+      total,
+      phase: 'done',
+      batchIndex: totalBatches,
+      totalBatches,
+    });
+
+    return {
+      insertedCount: insertedRows.length,
+      updatedCount: updatedRows.length,
+      failedUpdates,
+      failedInserts,
+    };
+  }, [isDemoMode]);
   const handleUpdateSupplier = (s: SupplierData) => genericUpdateHandler('suppliers', s);
   const handleDeleteSupplier = (id: number) => genericDeleteHandler('suppliers', id);
   const handleUpdateExpense = useCallback(async (e: ExpenseItem, metadata?: ExpenseMetadata) => {
@@ -7514,7 +7719,7 @@ const App: React.FC = () => {
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
       case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
-      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
+      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
       case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
       case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;

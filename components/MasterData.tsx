@@ -7,6 +7,17 @@ import { ArrowDownTrayIcon, ArrowUpTrayIcon, MagnifyingGlassIcon, PencilIcon, Tr
 import Pagination from './Pagination';
 import { resolveEffectiveProductCost } from './reportUtils';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
+import {
+  buildCustomerExportWorksheet,
+  buildCustomerImportPreview,
+  buildCustomerTemplateWorksheet,
+  type CustomerBulkImportProgress,
+  type CustomerBulkImportResult,
+  type CustomerBulkInsertInput,
+  type CustomerBulkUpdateInput,
+  type CustomerImportMode,
+  type CustomerImportPlanItem,
+} from './customerImportExportUtils';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -49,6 +60,16 @@ interface MasterDataProps {
   onAddCustomer: (newCustomer: Omit<CustomerData, 'id' | 'joinDate'>) => void;
   onUpdateCustomer: (updatedCustomer: CustomerData) => void;
   onDeleteCustomer: (id: number) => void;
+  onBulkImportCustomers?: (
+    payload: {
+      updates: CustomerBulkUpdateInput[];
+      inserts: CustomerBulkInsertInput[];
+    },
+    options?: {
+      batchSize?: number;
+      onProgress?: (progress: CustomerBulkImportProgress) => void;
+    }
+  ) => Promise<CustomerBulkImportResult>;
   onAddSupplier: (newSupplier: Omit<SupplierData, 'id'>) => void;
   onUpdateSupplier: (updatedSupplier: SupplierData) => void;
   onDeleteSupplier: (id: number) => void;
@@ -836,230 +857,1052 @@ const ImportExportModal: React.FC<{
   customers: CustomerData[];
   suppliers: SupplierData[];
   employees: EmployeeData[];
+  canEdit: boolean;
+  isDemoMode?: boolean;
   onAddProduct: (newProduct: Omit<ProductData, 'id'>, costPrice?: number, costGroupId?: string) => void;
   onAddCategory: (newCategory: Omit<CategoryData, 'id'>) => void;
   onAddFinishing: (newFinishing: Omit<FinishingData, 'id'>) => void;
   onAddCustomer: (newCustomer: Omit<CustomerData, 'id' | 'joinDate'>) => void;
+  onBulkImportCustomers?: (
+    payload: {
+      updates: CustomerBulkUpdateInput[];
+      inserts: CustomerBulkInsertInput[];
+    },
+    options?: {
+      batchSize?: number;
+      onProgress?: (progress: CustomerBulkImportProgress) => void;
+    }
+  ) => Promise<CustomerBulkImportResult>;
   onAddSupplier: (newSupplier: Omit<SupplierData, 'id'>) => void;
   onAddEmployee: (newEmployee: Omit<EmployeeData, 'id' | 'joinDate'>) => void;
   storeInfo?: StoreInfo;
-}> = ({ show, onClose, products, productCostMetadata = {}, productCostGroups = [], categories, finishings, customers, suppliers, employees, onAddProduct, onAddCategory, onAddFinishing, onAddCustomer, onAddSupplier, onAddEmployee, storeInfo }) => {
-    
+}> = ({
+  show,
+  onClose,
+  products,
+  productCostMetadata = {},
+  productCostGroups = [],
+  categories,
+  finishings,
+  customers,
+  suppliers,
+  employees,
+  canEdit,
+  isDemoMode = false,
+  onAddProduct,
+  onAddCategory,
+  onAddFinishing,
+  onAddCustomer,
+  onBulkImportCustomers,
+  onAddSupplier,
+  onAddEmployee,
+  storeInfo,
+}) => {
     const [uploadedFile, setUploadedFile] = useState<File | null>(null);
-    const [isLoading, setIsLoading] = useState(false);
+    const [parsedWorkbook, setParsedWorkbook] = useState<XLSX.WorkBook | null>(null);
+    const [parseError, setParseError] = useState<string | null>(null);
+    const [customerMode, setCustomerMode] = useState<CustomerImportMode>('add_only');
+    const [previewFilter, setPreviewFilter] = useState<'all' | 'changes' | 'name_changed' | 'issues'>('all');
+    const [isExecuting, setIsExecuting] = useState(false);
+    const [progress, setProgress] = useState<CustomerBulkImportProgress | null>(null);
+    const [runSummary, setRunSummary] = useState<{
+      tone: 'success' | 'warning' | 'error';
+      title: string;
+      details: string[];
+    } | null>(null);
+
+    useEffect(() => {
+      if (!show) {
+        setUploadedFile(null);
+        setParsedWorkbook(null);
+        setParseError(null);
+        setCustomerMode('add_only');
+        setPreviewFilter('all');
+        setIsExecuting(false);
+        setProgress(null);
+        setRunSummary(null);
+      }
+    }, [show]);
+
+    useEffect(() => {
+      if (!canEdit && customerMode === 'upsert') {
+        setCustomerMode('add_only');
+      }
+    }, [canEdit, customerMode]);
 
     const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-        if (event.target.files) {
-            setUploadedFile(event.target.files[0]);
+      const file = event.target.files?.[0] || null;
+      setUploadedFile(file);
+      setParsedWorkbook(null);
+      setParseError(null);
+      setRunSummary(null);
+      setProgress(null);
+      setPreviewFilter('all');
+
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const data = e.target?.result;
+          const wb = XLSX.read(data, { type: 'array' });
+          setParsedWorkbook(wb);
+        } catch (err) {
+          console.error('Error reading excel file:', err);
+          setParseError('Gagal membaca file Excel. Pastikan file berformat .xlsx / .xls yang valid.');
         }
+      };
+      reader.onerror = () => {
+        setParseError('Gagal membuka file yang dipilih.');
+      };
+      reader.readAsArrayBuffer(file);
     };
-    
+
+    const customerPreview = useMemo(() => {
+      if (!parsedWorkbook) return null;
+      return buildCustomerImportPreview(parsedWorkbook, customers, customerMode);
+    }, [parsedWorkbook, customers, customerMode]);
+
+    const otherSheetsSummary = useMemo(() => {
+      if (!parsedWorkbook) {
+        return {
+          categories: [] as Omit<CategoryData, 'id'>[],
+          finishings: [] as Omit<FinishingData, 'id'>[],
+          suppliers: [] as Omit<SupplierData, 'id'>[],
+          employees: [] as Omit<EmployeeData, 'id' | 'joinDate'>[],
+          products: [] as { data: Omit<ProductData, 'id'>; costPrice?: number }[],
+          failedProducts: [] as string[],
+          totalNewCount: 0,
+        };
+      }
+
+      const newItems = {
+        categories: [] as Omit<CategoryData, 'id'>[],
+        finishings: [] as Omit<FinishingData, 'id'>[],
+        suppliers: [] as Omit<SupplierData, 'id'>[],
+        employees: [] as Omit<EmployeeData, 'id' | 'joinDate'>[],
+        products: [] as { data: Omit<ProductData, 'id'>; costPrice?: number }[],
+      };
+      const failedProducts: string[] = [];
+
+      const extractFromSheet = <T, U>(
+        sheetName: string,
+        existingData: T[],
+        targetArray: U[],
+        transform: (row: any) => U | null,
+        nameKey: keyof U,
+        importNameKey: string
+      ) => {
+        const ws = parsedWorkbook.Sheets[sheetName];
+        if (!ws) return;
+        const importedData: any[] = XLSX.utils.sheet_to_json(ws);
+        importedData.forEach((row) => {
+          const rowName = row[importNameKey];
+          if (!rowName) return;
+
+          const nameStr = String(rowName).trim().toLowerCase();
+          const existsInOriginal = existingData.some(
+            (item) => String((item as any)[nameKey] ?? '').trim().toLowerCase() === nameStr
+          );
+          const existsInNew = targetArray.some(
+            (item) => String((item as any)[nameKey] ?? '').trim().toLowerCase() === nameStr
+          );
+
+          if (!existsInOriginal && !existsInNew) {
+            const newItem = transform(row);
+            if (newItem) targetArray.push(newItem);
+          }
+        });
+      };
+
+      extractFromSheet(
+        'Kategori',
+        categories,
+        newItems.categories,
+        (row) => ({
+          name: String(row.nama).trim(),
+          unitType: row.tipe_satuan === 'Per Luas' || row.tipe_satuan === 'Per Buah' ? row.tipe_satuan : 'Per Buah',
+        }),
+        'name',
+        'nama'
+      );
+      extractFromSheet(
+        'Finishing',
+        finishings,
+        newItems.finishings,
+        (row) => ({ name: String(row.nama).trim(), price: Number(row.harga) || 0 }),
+        'name',
+        'nama'
+      );
+      extractFromSheet(
+        'Supplier',
+        suppliers,
+        newItems.suppliers,
+        (row) => ({
+          name: String(row.nama).trim(),
+          contactPerson: String(row.kontak_person ?? '').trim(),
+          phone: String(row.telepon ?? '').trim(),
+          specialty: String(row.spesialisasi ?? '').trim(),
+        }),
+        'name',
+        'nama'
+      );
+      extractFromSheet(
+        'Karyawan',
+        employees,
+        newItems.employees,
+        (row) => ({
+          name: String(row.nama).trim(),
+          contact: String(row.kontak ?? '').trim(),
+          division:
+            row.divisi === 'Kasir' || row.divisi === 'Office' || row.divisi === 'Produksi'
+              ? row.divisi
+              : 'Produksi',
+        }),
+        'name',
+        'nama'
+      );
+
+      const allAvailableCategories = [...categories, ...newItems.categories];
+      const wsProducts = parsedWorkbook.Sheets['Produk & Layanan'];
+      if (wsProducts) {
+        const importedProducts: any[] = XLSX.utils.sheet_to_json(wsProducts);
+        importedProducts.forEach((row) => {
+          const rowName = row.nama;
+          if (!rowName || !row.kategori) return;
+
+          const nameStr = String(rowName).trim().toLowerCase();
+          const productExists =
+            products.some((p) => p.name.trim().toLowerCase() === nameStr) ||
+            newItems.products.some((p) => p.data.name.trim().toLowerCase() === nameStr);
+
+          if (!productExists) {
+            const categoryStr = String(row.kategori).trim().toLowerCase();
+            const categoryExists = allAvailableCategories.some(
+              (c) => c.name.trim().toLowerCase() === categoryStr
+            );
+
+            if (categoryExists) {
+              newItems.products.push({
+                data: {
+                  name: String(row.nama).trim(),
+                  category: String(row.kategori).trim(),
+                  price: {
+                    endCustomer: Number(row.harga_end_customer) || 0,
+                    retail: Number(row.harga_retail) || 0,
+                    grosir: Number(row.harga_grosir) || 0,
+                    reseller: Number(row.harga_reseller) || 0,
+                    corporate: Number(row.harga_corporate) || 0,
+                  },
+                },
+                costPrice: Math.max(0, Number(row.hpp_modal) || 0),
+              });
+            } else {
+              failedProducts.push(String(row.nama));
+            }
+          }
+        });
+      }
+
+      const totalNewCount =
+        newItems.categories.length +
+        newItems.finishings.length +
+        newItems.suppliers.length +
+        newItems.employees.length +
+        newItems.products.length;
+
+      return { ...newItems, failedProducts, totalNewCount };
+    }, [parsedWorkbook, categories, finishings, suppliers, employees, products]);
+
+    const actionableCustomerItems = useMemo(() => {
+      if (!customerPreview) return [] as CustomerImportPlanItem[];
+      return customerPreview.items.filter((item) => item.status === 'update' || item.status === 'insert');
+    }, [customerPreview]);
+
+    const sample5Items = useMemo(
+      () => actionableCustomerItems.slice(0, 5),
+      [actionableCustomerItems]
+    );
+
+    const filteredPreviewItems = useMemo(() => {
+      if (!customerPreview) return [] as CustomerImportPlanItem[];
+      return customerPreview.items.filter((item) => {
+        if (previewFilter === 'changes') return item.status === 'update' || item.status === 'insert';
+        if (previewFilter === 'name_changed') return item.nameChanged;
+        if (previewFilter === 'issues') return item.status === 'error' || item.warnings.length > 0;
+        return true;
+      });
+    }, [customerPreview, previewFilter]);
+
     const handleDownloadTemplate = () => {
-        const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([{ nama: "Contoh Produk", kategori: "Cetak Kertas", harga_end_customer: 50000, harga_retail: 45000, harga_grosir: 42000, harga_reseller: 40000, harga_corporate: 38000, hpp_modal: 25000 }]), "Produk & Layanan");
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([{ nama: "Cetak Kertas", tipe_satuan: "Per Buah" }]), "Kategori");
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([{ nama: "Laminasi Doff", harga: 5000 }]), "Finishing");
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([{ nama: "Pelanggan Baru", kontak: "08123456789", level: "End Customer" }]), "Pelanggan");
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([{ nama: "Supplier Kertas", kontak_person: "Bapak Budi", telepon: "021-555-123", spesialisasi: "Kertas" }]), "Supplier");
-        XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([{ nama: "Andi", kontak: "08987654321", divisi: "Produksi" }]), "Karyawan");
-        XLSX.writeFile(wb, "Template_Import_Data_Master.xlsx");
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet([
+          {
+            nama: 'Contoh Produk',
+            kategori: 'Cetak Kertas',
+            harga_end_customer: 50000,
+            harga_retail: 45000,
+            harga_grosir: 42000,
+            harga_reseller: 40000,
+            harga_corporate: 38000,
+            hpp_modal: 25000,
+          },
+        ]),
+        'Produk & Layanan'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet([{ nama: 'Cetak Kertas', tipe_satuan: 'Per Buah' }]),
+        'Kategori'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet([{ nama: 'Laminasi Doff', harga: 5000 }]),
+        'Finishing'
+      );
+      XLSX.utils.book_append_sheet(wb, buildCustomerTemplateWorksheet(), 'Pelanggan');
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet([
+          { nama: 'Supplier Kertas', kontak_person: 'Bapak Budi', telepon: '021-555-123', spesialisasi: 'Kertas' },
+        ]),
+        'Supplier'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.json_to_sheet([{ nama: 'Andi', kontak: '08987654321', divisi: 'Produksi' }]),
+        'Karyawan'
+      );
+      XLSX.writeFile(wb, 'Template_Import_Data_Master.xlsx');
     };
 
     const handleExportData = () => {
-        try {
-            const wb = XLSX.utils.book_new();
-            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(products.map(p => {
-                const eff = resolveEffectiveProductCost(p.id, productCostMetadata, productCostGroups);
-                return { nama: p.name, kategori: p.category, harga_end_customer: p.price.endCustomer, harga_retail: p.price.retail, harga_grosir: p.price.grosir, harga_reseller: p.price.reseller, harga_corporate: p.price.corporate, hpp_modal: eff.costPrice || 0, grup_hpp: eff.group?.name || '' };
-            })), "Produk & Layanan");
-            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(categories.map(c => ({ nama: c.name, tipe_satuan: c.unitType }))), "Kategori");
-            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(finishings.map(f => ({ nama: f.name, harga: f.price }))), "Finishing");
-            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(customers.map(c => ({ nama: c.name, kontak: c.contact, level: c.level }))), "Pelanggan");
-            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(suppliers.map(s => ({ nama: s.name, kontak_person: s.contactPerson, telepon: s.phone, spesialisasi: s.specialty }))), "Supplier");
-            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(employees.map(e => ({ nama: e.name, kontak: e.contact, divisi: e.division }))), "Karyawan");
-            const slug = (storeInfo?.shortTitle || storeInfo?.name || 'Toko')
-                .replace(/[^a-zA-Z0-9_-]+/g, '_')
-                .replace(/^_+|_+$/g, '') || 'Toko';
-            XLSX.writeFile(wb, `Data_Master_${slug}.xlsx`);
-        } catch (error) {
-            console.error("Error exporting data:", error);
-            alert("Terjadi kesalahan saat mengekspor data.");
-        }
+      try {
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(
+          wb,
+          XLSX.utils.json_to_sheet(
+            products.map((p) => {
+              const eff = resolveEffectiveProductCost(p.id, productCostMetadata, productCostGroups);
+              return {
+                nama: p.name,
+                kategori: p.category,
+                harga_end_customer: p.price.endCustomer,
+                harga_retail: p.price.retail,
+                harga_grosir: p.price.grosir,
+                harga_reseller: p.price.reseller,
+                harga_corporate: p.price.corporate,
+                hpp_modal: eff.costPrice || 0,
+                grup_hpp: eff.group?.name || '',
+              };
+            })
+          ),
+          'Produk & Layanan'
+        );
+        XLSX.utils.book_append_sheet(
+          wb,
+          XLSX.utils.json_to_sheet(categories.map((c) => ({ nama: c.name, tipe_satuan: c.unitType }))),
+          'Kategori'
+        );
+        XLSX.utils.book_append_sheet(
+          wb,
+          XLSX.utils.json_to_sheet(finishings.map((f) => ({ nama: f.name, harga: f.price }))),
+          'Finishing'
+        );
+        // Sheet Pelanggan: menyertakan kolom `id` di kolom pertama dan memaksa kolom `kontak` berformat Teks (@)
+        XLSX.utils.book_append_sheet(wb, buildCustomerExportWorksheet(customers), 'Pelanggan');
+        XLSX.utils.book_append_sheet(
+          wb,
+          XLSX.utils.json_to_sheet(
+            suppliers.map((s) => ({
+              nama: s.name,
+              kontak_person: s.contactPerson,
+              telepon: s.phone,
+              spesialisasi: s.specialty,
+            }))
+          ),
+          'Supplier'
+        );
+        XLSX.utils.book_append_sheet(
+          wb,
+          XLSX.utils.json_to_sheet(
+            employees.map((e) => ({ nama: e.name, kontak: e.contact, divisi: e.division }))
+          ),
+          'Karyawan'
+        );
+        const slug =
+          (storeInfo?.shortTitle || storeInfo?.name || 'Toko')
+            .replace(/[^a-zA-Z0-9_-]+/g, '_')
+            .replace(/^_+|_+$/g, '') || 'Toko';
+        XLSX.writeFile(wb, `Data_Master_${slug}.xlsx`);
+      } catch (error) {
+        console.error('Error exporting data:', error);
+        setRunSummary({
+          tone: 'error',
+          title: 'Ekspor Gagal',
+          details: ['Terjadi kesalahan saat mengekspor data ke Excel.'],
+        });
+      }
     };
-    
-    const handleImportData = () => {
-        if (!uploadedFile) return;
-        setIsLoading(true);
-        const reader = new FileReader();
-        reader.onload = (e) => {
-            try {
-                const data = e.target?.result;
-                const wb = XLSX.read(data, { type: 'array' });
-                let summaryParts: string[] = [];
-                
-                const newItems: {
-                    categories: Omit<CategoryData, 'id'>[],
-                    finishings: Omit<FinishingData, 'id'>[],
-                    customers: Omit<CustomerData, 'id'|'joinDate'>[],
-                    suppliers: Omit<SupplierData, 'id'>[],
-                    employees: Omit<EmployeeData, 'id'|'joinDate'>[],
-                    products: { data: Omit<ProductData, 'id'>; costPrice?: number }[]
-                } = { categories: [], finishings: [], customers: [], suppliers: [], employees: [], products: [] };
 
-                const failedProducts: string[] = [];
+    const executeCustomerPlan = async (targetItems: CustomerImportPlanItem[], isSampleTest: boolean) => {
+      if (!parsedWorkbook) return;
+      const updates: CustomerBulkUpdateInput[] = [];
+      const inserts: CustomerBulkInsertInput[] = [];
 
-                const extractFromSheet = <T, U>(sheetName: string, existingData: T[], targetArray: U[], transform: (row: any) => U | null, nameKey: keyof U, importNameKey: string) => {
-                    const ws = wb.Sheets[sheetName];
-                    if (!ws) return;
-                    const importedData: any[] = XLSX.utils.sheet_to_json(ws);
-                    importedData.forEach(row => {
-                        const rowName = row[importNameKey];
-                        if (!rowName) return;
+      targetItems.forEach((item) => {
+        if (item.status === 'update' && item.matchedId !== undefined) {
+          updates.push({
+            id: item.matchedId,
+            name: item.name,
+            contact: item.contact,
+            level: item.level,
+          });
+        } else if (item.status === 'insert') {
+          inserts.push({
+            name: item.name,
+            contact: item.contact,
+            level: item.level,
+          });
+        }
+      });
 
-                        const nameStr = (rowName as any).toString().trim().toLowerCase();
-                        const existsInOriginal = existingData.some(item => ((item as any)[nameKey] as string).trim().toLowerCase() === nameStr);
-                        const existsInNew = targetArray.some(item => ((item as any)[nameKey] as string).trim().toLowerCase() === nameStr);
+      const shouldRunOtherSheets = !isSampleTest && otherSheetsSummary.totalNewCount > 0;
+      if (updates.length === 0 && inserts.length === 0 && !shouldRunOtherSheets) {
+        setRunSummary({
+          tone: 'warning',
+          title: 'Tidak Ada Perubahan untuk Dijalankan',
+          details: ['Semua baris sudah sama, diabaikan, atau memiliki error validasi.'],
+        });
+        return;
+      }
 
-                        if (!existsInOriginal && !existsInNew) {
-                            const newItem = transform(row);
-                            if (newItem) targetArray.push(newItem);
-                        }
-                    });
-                };
-
-                // --- Stage 1: Extract all data into local arrays, maintaining dependency order ---
-                extractFromSheet("Kategori", categories, newItems.categories, row => ({ name: row.nama, unitType: (row.tipe_satuan === 'Per Luas' || row.tipe_satuan === 'Per Buah') ? row.tipe_satuan : 'Per Buah' }), 'name', 'nama' );
-                extractFromSheet("Finishing", finishings, newItems.finishings, row => ({ name: row.nama, price: Number(row.harga) || 0 }), 'name', 'nama' );
-                extractFromSheet("Pelanggan", customers, newItems.customers, row => ({ name: row.nama, contact: String(row.kontak), level: row.level || 'End Customer' }), 'name', 'nama' );
-                extractFromSheet("Supplier", suppliers, newItems.suppliers, row => ({ name: row.nama, contactPerson: row.kontak_person, phone: String(row.telepon), specialty: row.spesialisasi }), 'name', 'nama' );
-                extractFromSheet("Karyawan", employees, newItems.employees, row => ({ name: row.nama, contact: String(row.kontak), division: row.divisi || 'Produksi' }), 'name', 'nama' );
-
-                // Special handling for products to check against existing AND newly added categories
-                const allAvailableCategories = [...categories, ...newItems.categories];
-                const allProducts = [...products];
-                const wsProducts = wb.Sheets["Produk & Layanan"];
-                if (wsProducts) {
-                    const importedProducts: any[] = XLSX.utils.sheet_to_json(wsProducts);
-                    importedProducts.forEach(row => {
-                        const rowName = row.nama;
-                        if (!rowName || !row.kategori) return;
-
-                        const nameStr = rowName.toString().trim().toLowerCase();
-                        const productExists =
-                            allProducts.some(p => p.name.trim().toLowerCase() === nameStr) ||
-                            newItems.products.some(p => p.data.name.trim().toLowerCase() === nameStr);
-                        
-                        if (!productExists) {
-                            const categoryStr = row.kategori.toString().trim().toLowerCase();
-                            const categoryExists = allAvailableCategories.some(c => c.name.trim().toLowerCase() === categoryStr);
-                            
-                            if (categoryExists) {
-                                newItems.products.push({
-                                    data: {
-                                        name: row.nama, category: row.kategori,
-                                        price: { 
-                                            endCustomer: Number(row.harga_end_customer) || 0, retail: Number(row.harga_retail) || 0,
-                                            grosir: Number(row.harga_grosir) || 0, reseller: Number(row.harga_reseller) || 0,
-                                            corporate: Number(row.harga_corporate) || 0
-                                        }
-                                    },
-                                    costPrice: Math.max(0, Number(row.hpp_modal) || 0),
-                                });
-                            } else {
-                                failedProducts.push(row.nama);
-                            }
-                        }
-                    });
-                }
-                
-                // --- Stage 2: Call onAdd props in dependency order ---
-                if (newItems.categories.length > 0) { newItems.categories.forEach(onAddCategory); summaryParts.push(`${newItems.categories.length} kategori baru`); }
-                if (newItems.finishings.length > 0) { newItems.finishings.forEach(onAddFinishing); summaryParts.push(`${newItems.finishings.length} finishing baru`); }
-                if (newItems.customers.length > 0) { newItems.customers.forEach(onAddCustomer); summaryParts.push(`${newItems.customers.length} pelanggan baru`); }
-                if (newItems.suppliers.length > 0) { newItems.suppliers.forEach(onAddSupplier); summaryParts.push(`${newItems.suppliers.length} supplier baru`); }
-                if (newItems.employees.length > 0) { newItems.employees.forEach(onAddEmployee); summaryParts.push(`${newItems.employees.length} karyawan baru`); }
-                if (newItems.products.length > 0) { newItems.products.forEach(item => onAddProduct(item.data, item.costPrice)); summaryParts.push(`${newItems.products.length} produk baru`); }
-
-                let alertMessage = `Impor Selesai!\nRingkasan: ${summaryParts.join(', ') || "Tidak ada data baru yang ditambahkan."}`;
-                if (failedProducts.length > 0) {
-                    alertMessage += `\n\nProduk berikut gagal diimpor karena kategorinya tidak ditemukan: ${failedProducts.join(', ')}`;
-                }
-                alert(alertMessage);
-                onClose();
-
-            } catch (error) {
-                console.error("Error importing data:", error);
-                alert("Gagal mengimpor file. Pastikan format dan nama sheet (misal: 'Produk & Layanan') sudah benar sesuai template.");
-            } finally {
-                setIsLoading(false);
+      setIsExecuting(true);
+      setRunSummary(null);
+      setProgress(
+        updates.length + inserts.length > 0
+          ? {
+              processed: 0,
+              total: updates.length + inserts.length,
+              phase: updates.length > 0 ? 'update' : 'insert',
+              batchIndex: 1,
+              totalBatches: Math.max(1, Math.ceil(updates.length / 30) + Math.ceil(inserts.length / 30)),
             }
-        };
-        reader.readAsArrayBuffer(uploadedFile);
+          : null
+      );
+
+      try {
+        const detailLines: string[] = [];
+        let hasFailure = false;
+
+        if (updates.length > 0 || inserts.length > 0) {
+          if (onBulkImportCustomers) {
+            const res = await onBulkImportCustomers(
+              { updates, inserts },
+              {
+                batchSize: 30,
+                onProgress: (p) => setProgress(p),
+              }
+            );
+            if (res.updatedCount > 0) detailLines.push(`${res.updatedCount} pelanggan berhasil diperbarui.`);
+            if (res.insertedCount > 0) detailLines.push(`${res.insertedCount} pelanggan baru berhasil ditambahkan.`);
+            if (res.failedUpdates.length > 0) {
+              hasFailure = true;
+              detailLines.push(
+                `${res.failedUpdates.length} update pelanggan gagal: ${res.failedUpdates
+                  .slice(0, 3)
+                  .map((f) => `ID ${f.id} (${f.reason})`)
+                  .join('; ')}${res.failedUpdates.length > 3 ? ' ...' : ''}`
+              );
+            }
+            if (res.failedInserts.length > 0) {
+              hasFailure = true;
+              detailLines.push(
+                `${res.failedInserts.length} tambah pelanggan gagal: ${res.failedInserts
+                  .slice(0, 3)
+                  .map((f) => `${f.name} (${f.reason})`)
+                  .join('; ')}${res.failedInserts.length > 3 ? ' ...' : ''}`
+              );
+            }
+          } else {
+            // Fallback aman bila prop batch tidak tersedia (hanya tambah baru)
+            inserts.forEach((c) => onAddCustomer(c));
+            if (inserts.length > 0) detailLines.push(`${inserts.length} pelanggan baru dikirim.`);
+          }
+        }
+
+        if (shouldRunOtherSheets) {
+          if (otherSheetsSummary.categories.length > 0) {
+            otherSheetsSummary.categories.forEach(onAddCategory);
+            detailLines.push(`${otherSheetsSummary.categories.length} kategori baru ditambahkan.`);
+          }
+          if (otherSheetsSummary.finishings.length > 0) {
+            otherSheetsSummary.finishings.forEach(onAddFinishing);
+            detailLines.push(`${otherSheetsSummary.finishings.length} finishing baru ditambahkan.`);
+          }
+          if (otherSheetsSummary.suppliers.length > 0) {
+            otherSheetsSummary.suppliers.forEach(onAddSupplier);
+            detailLines.push(`${otherSheetsSummary.suppliers.length} supplier baru ditambahkan.`);
+          }
+          if (otherSheetsSummary.employees.length > 0) {
+            otherSheetsSummary.employees.forEach(onAddEmployee);
+            detailLines.push(`${otherSheetsSummary.employees.length} karyawan baru ditambahkan.`);
+          }
+          if (otherSheetsSummary.products.length > 0) {
+            otherSheetsSummary.products.forEach((item) => onAddProduct(item.data, item.costPrice));
+            detailLines.push(`${otherSheetsSummary.products.length} produk baru ditambahkan.`);
+          }
+          if (otherSheetsSummary.failedProducts.length > 0) {
+            hasFailure = true;
+            detailLines.push(
+              `Produk gagal diimpor (kategori tidak ditemukan): ${otherSheetsSummary.failedProducts.slice(0, 5).join(', ')}`
+            );
+          }
+        }
+
+        if (isSampleTest) {
+          detailLines.push(
+            'Preview otomatis diperbarui. Periksa hasilnya di tabel Pelanggan; jika sudah sesuai, klik "Jalankan Impor Massal" untuk memproses sisa baris.'
+          );
+        }
+
+        setRunSummary({
+          tone: hasFailure ? 'warning' : 'success',
+          title: isSampleTest
+            ? 'Uji Coba 5 Baris Pertama Selesai'
+            : hasFailure
+              ? 'Impor Selesai dengan Beberapa Catatan'
+              : 'Impor Master Data Berhasil',
+          details: detailLines.length > 0 ? detailLines : ['Tidak ada perubahan baru yang diterapkan.'],
+        });
+      } catch (err) {
+        console.error('Error executing import:', err);
+        setRunSummary({
+          tone: 'error',
+          title: 'Terjadi Kesalahan Saat Impor',
+          details: [err instanceof Error ? err.message : 'Gagal menjalankan proses impor.'],
+        });
+      } finally {
+        setIsExecuting(false);
+      }
     };
 
     if (!show) return null;
 
+    const progressPercent =
+      progress && progress.total > 0 ? Math.min(100, Math.round((progress.processed / progress.total) * 100)) : 0;
+
     return (
-        <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4" onClick={onClose}>
-            <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-2xl" onClick={e => e.stopPropagation()}>
-                <div className="flex justify-between items-center border-b pb-3 mb-5">
-                    <h3 className="text-xl font-bold text-gray-800">Impor dan Ekspor Data Master</h3>
-                    <button onClick={onClose} className="text-gray-500 hover:text-gray-800 text-2xl leading-none">&times;</button>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                    {/* Impor Section */}
-                    <div className="space-y-4 p-4 border rounded-lg">
-                        <h4 className="font-bold text-lg text-gray-700">Impor dari Excel</h4>
-                        <p className="text-sm text-gray-600">Tambah data baru secara massal. Data dengan nama yang sama persis akan diabaikan.</p>
-                        
-                        <div className="flex items-start space-x-3">
-                            <div className="flex-shrink-0 h-6 w-6 rounded-full bg-pink-600 text-white flex items-center justify-center font-bold text-sm">1</div>
-                            <div>
-                                <h5 className="font-semibold">Unduh Template</h5>
-                                <p className="text-xs text-gray-500 mb-2">Dapatkan file Excel dengan format kolom yang benar.</p>
-                                <button onClick={handleDownloadTemplate} className="flex items-center text-sm bg-gray-200 text-gray-700 px-3 py-1.5 rounded-md hover:bg-gray-300">
-                                    <ArrowDownTrayIcon className="h-4 w-4 mr-2" />
-                                    Unduh Template
-                                </button>
-                            </div>
-                        </div>
-
-                        <div className="flex items-start space-x-3">
-                            <div className="flex-shrink-0 h-6 w-6 rounded-full bg-pink-600 text-white flex items-center justify-center font-bold text-sm">2</div>
-                            <div>
-                                <h5 className="font-semibold">Isi & Unggah File</h5>
-                                <p className="text-xs text-gray-500 mb-2">Salin data Anda ke template, simpan, lalu unggah di sini.</p>
-                                <input type="file" accept=".xlsx, .xls" onChange={handleFileChange} className="text-sm file:mr-4 file:py-1 file:px-2 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-pink-50 file:text-pink-700 hover:file:bg-pink-100" />
-                                {uploadedFile && <p className="text-xs text-green-600 mt-1">File dipilih: {uploadedFile.name}</p>}
-                            </div>
-                        </div>
-
-                        <div className="flex items-start space-x-3">
-                            <div className="flex-shrink-0 h-6 w-6 rounded-full bg-pink-600 text-white flex items-center justify-center font-bold text-sm">3</div>
-                            <div>
-                                <h5 className="font-semibold">Impor Data</h5>
-                                <p className="text-xs text-gray-500 mb-2">Klik untuk memulai proses penambahan data baru ke sistem.</p>
-                                <button onClick={handleImportData} disabled={!uploadedFile || isLoading} className="flex items-center text-sm bg-pink-600 text-white px-4 py-2 rounded-md hover:bg-pink-700 disabled:bg-pink-300">
-                                    <ArrowUpTrayIcon className="h-4 w-4 mr-2" />
-                                    {isLoading ? 'Memproses...' : 'Impor Data'}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                    
-                    {/* Ekspor Section */}
-                    <div className="space-y-4 p-4 border rounded-lg bg-gray-50">
-                        <h4 className="font-bold text-lg text-gray-700">Ekspor ke Excel</h4>
-                        <p className="text-sm text-gray-600">Unduh semua data master yang ada saat ini ke dalam satu file Excel. File ini bisa digunakan sebagai backup atau sebagai template untuk impor selanjutnya.</p>
-                        <button onClick={handleExportData} className="flex items-center text-sm bg-cyan-600 text-white px-4 py-2 rounded-md hover:bg-cyan-700">
-                           <ArrowDownTrayIcon className="h-4 w-4 mr-2" />
-                            Unduh Master Data (Excel)
-                        </button>
-                    </div>
-                </div>
+      <div
+        className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4"
+        onClick={() => {
+          if (!isExecuting) onClose();
+        }}
+      >
+        <div
+          className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-4xl max-h-[92vh] flex flex-col"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex justify-between items-center border-b pb-3 mb-4">
+            <div>
+              <h3 className="text-xl font-bold text-gray-800">Impor dan Ekspor Data Master</h3>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Ekspor menyertakan kolom <code className="bg-gray-100 px-1 rounded">id</code> &amp; format Teks pada kontak pelanggan agar aman saat diedit dan diimpor ulang.
+                {isDemoMode && ' (Mode Demo: hanya memengaruhi data simulasi lokal)'}
+              </p>
             </div>
+            <button
+              type="button"
+              disabled={isExecuting}
+              onClick={onClose}
+              className="text-gray-500 hover:text-gray-800 text-2xl leading-none disabled:opacity-40"
+            >
+              &times;
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto space-y-5 pr-1">
+            {/* Baris Atas: Ekspor & Unggah File */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Ekspor Section */}
+              <div className="space-y-3 p-4 border rounded-lg bg-gray-50">
+                <h4 className="font-bold text-base text-gray-800">1. Ekspor / Unduh Template</h4>
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  Unduh Master Data cabang aktif ke Excel. Sheet <strong>Pelanggan</strong> kini menyertakan kolom{' '}
+                  <code className="bg-white px-1 border rounded">id</code> (sebagai kunci pembaruan) dan kolom{' '}
+                  <code className="bg-white px-1 border rounded">kontak</code> berformat sel Teks agar angka{' '}
+                  <code className="bg-white px-1 border rounded">0</code> di depan tidak hilang.
+                </p>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={isExecuting}
+                    onClick={handleExportData}
+                    className="flex items-center text-xs font-semibold bg-cyan-600 text-white px-3.5 py-2 rounded-md hover:bg-cyan-700 disabled:opacity-50"
+                  >
+                    <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" />
+                    Unduh Master Data (Excel)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isExecuting}
+                    onClick={handleDownloadTemplate}
+                    className="flex items-center text-xs font-semibold bg-gray-200 text-gray-700 px-3.5 py-2 rounded-md hover:bg-gray-300 disabled:opacity-50"
+                  >
+                    <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" />
+                    Unduh Template Kosong
+                  </button>
+                </div>
+              </div>
+
+              {/* Impor Upload & Mode Section */}
+              <div className="space-y-3 p-4 border rounded-lg">
+                <h4 className="font-bold text-base text-gray-800">2. Pilih Mode &amp; Unggah File Excel</h4>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1.5">
+                    Mode Impor Sheet Pelanggan
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={isExecuting}
+                      onClick={() => {
+                        setCustomerMode('add_only');
+                        setRunSummary(null);
+                      }}
+                      className={`text-left px-3 py-2 rounded-lg border text-xs transition-colors ${
+                        customerMode === 'add_only'
+                          ? 'bg-pink-50 border-pink-500 text-pink-900 font-semibold'
+                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                      }`}
+                    >
+                      <div>Tambah Baru Saja</div>
+                      <div className="text-[11px] font-normal text-gray-500 mt-0.5">
+                        Abaikan pelanggan yang sudah ada
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isExecuting || !canEdit}
+                      onClick={() => {
+                        if (!canEdit) return;
+                        setCustomerMode('upsert');
+                        setRunSummary(null);
+                      }}
+                      className={`text-left px-3 py-2 rounded-lg border text-xs transition-colors ${
+                        customerMode === 'upsert'
+                          ? 'bg-pink-50 border-pink-500 text-pink-900 font-semibold'
+                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                      } ${!canEdit ? 'opacity-50 cursor-not-allowed' : ''}`}
+                      title={!canEdit ? 'Hanya Admin/Office yang dapat memperbarui data pelanggan eksisting' : undefined}
+                    >
+                      <div>Update &amp; Tambah Massal</div>
+                      <div className="text-[11px] font-normal text-gray-500 mt-0.5">
+                        {canEdit ? 'Cocokkan lewat ID (atau nama unik)' : 'Butuh izin edit Master Data'}
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <input
+                    type="file"
+                    accept=".xlsx, .xls"
+                    disabled={isExecuting}
+                    onChange={handleFileChange}
+                    className="w-full text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-pink-50 file:text-pink-700 hover:file:bg-pink-100"
+                  />
+                  {uploadedFile && (
+                    <p className="text-xs text-emerald-700 mt-1 font-medium">
+                      File siap dipratinjau: {uploadedFile.name}
+                    </p>
+                  )}
+                  {parseError && (
+                    <p className="text-xs text-red-600 mt-1 font-medium">{parseError}</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Ringkasan & Preview Diff Sheet Pelanggan */}
+            {customerPreview && customerPreview.hasSheet && (
+              <div className="border rounded-lg p-4 space-y-3 bg-white">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="font-bold text-sm text-gray-800">
+                      3. Preview Diff Sheet &ldquo;Pelanggan&rdquo; ({customerPreview.totalRows} baris terbaca)
+                    </h4>
+                    <p className="text-[11px] text-gray-500">
+                      {customerMode === 'upsert'
+                        ? customerPreview.hasIdColumn
+                          ? 'Kolom id terdeteksi: pencocokan memprioritaskan id (hanya memperbarui nama, kontak, level; id & tanggal bergabung tetap utuh).'
+                          : 'File belum memiliki kolom id: fallback mencocokkan berdasarkan nama persis yang unik di cabang aktif.'
+                        : 'Mode Tambah Baru Saja: pelanggan yang sudah terdaftar diabaikan.'}
+                    </p>
+                  </div>
+                  <span className="text-[11px] px-2 py-0.5 rounded bg-gray-100 text-gray-700 font-medium">
+                    Pelanggan aktif saat ini: {customers.length}
+                  </span>
+                </div>
+
+                {/* Kartu Ringkasan Angka */}
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+                  <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200">
+                    <div className="text-lg font-bold text-blue-800">{customerPreview.counts.update}</div>
+                    <div className="text-[11px] font-medium text-blue-700">Diperbarui</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200">
+                    <div className="text-lg font-bold text-emerald-800">{customerPreview.counts.insert}</div>
+                    <div className="text-[11px] font-medium text-emerald-700">Ditambah Baru</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-gray-50 border border-gray-200">
+                    <div className="text-lg font-bold text-gray-700">
+                      {customerPreview.counts.unchanged + customerPreview.counts.skipped}
+                    </div>
+                    <div className="text-[11px] font-medium text-gray-600">Tidak Berubah / Skip</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200">
+                    <div className="text-lg font-bold text-amber-800">{customerPreview.counts.warnings}</div>
+                    <div className="text-[11px] font-medium text-amber-700">Peringatan</div>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200">
+                    <div className="text-lg font-bold text-red-700">{customerPreview.counts.error}</div>
+                    <div className="text-[11px] font-medium text-red-700">Error (Ditolak)</div>
+                  </div>
+                </div>
+
+                {/* Peringatan Khusus Perubahan Nama Pelanggan */}
+                {customerPreview.counts.nameChanged > 0 && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-1">
+                    <p className="font-bold">
+                      Perhatian: {customerPreview.counts.nameChanged} pelanggan mengalami perubahan nama!
+                    </p>
+                    <p>
+                      Perubahan nama hanya diterapkan pada tabel Master Pelanggan (tidak mengubah nama pada nota lama).
+                      Transaksi/piutang lama, laporan pelanggan, dan verifikasi 4 digit HP pada{' '}
+                      <strong>Lacak Pesanan Publik</strong> masih mencocokkan berdasarkan nama pelanggan pada nota lama.
+                    </p>
+                  </div>
+                )}
+
+                {/* Peringatan Error Validasi */}
+                {customerPreview.counts.error > 0 && (
+                  <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+                    <strong>{customerPreview.counts.error} baris ditolak</strong> (misal kontak notasi ilmiah{' '}
+                    <code>E+</code>, level tidak valid, nama ganda tanpa ID, atau ID di luar cabang aktif). Baris error
+                    tidak akan diproses; hanya baris valid yang dijalankan.
+                  </div>
+                )}
+
+                {/* Filter Baris Preview */}
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewFilter('all')}
+                    className={`px-2.5 py-1 rounded-md border font-medium ${
+                      previewFilter === 'all'
+                        ? 'bg-gray-800 text-white border-gray-800'
+                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    Semua ({customerPreview.totalRows})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewFilter('changes')}
+                    className={`px-2.5 py-1 rounded-md border font-medium ${
+                      previewFilter === 'changes'
+                        ? 'bg-pink-600 text-white border-pink-600'
+                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    Akan Diproses ({actionableCustomerItems.length})
+                  </button>
+                  {customerPreview.counts.nameChanged > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewFilter('name_changed')}
+                      className={`px-2.5 py-1 rounded-md border font-medium ${
+                        previewFilter === 'name_changed'
+                          ? 'bg-amber-600 text-white border-amber-600'
+                          : 'bg-white text-amber-800 border-amber-300 hover:bg-amber-50'
+                      }`}
+                    >
+                      Ubah Nama ({customerPreview.counts.nameChanged})
+                    </button>
+                  )}
+                  {(customerPreview.counts.error > 0 || customerPreview.counts.warnings > 0) && (
+                    <button
+                      type="button"
+                      onClick={() => setPreviewFilter('issues')}
+                      className={`px-2.5 py-1 rounded-md border font-medium ${
+                        previewFilter === 'issues'
+                          ? 'bg-red-600 text-white border-red-600'
+                          : 'bg-white text-red-700 border-red-200 hover:bg-red-50'
+                      }`}
+                    >
+                      Error &amp; Peringatan ({customerPreview.counts.error + customerPreview.counts.warnings})
+                    </button>
+                  )}
+                </div>
+
+                {/* Tabel Preview Diff (maks 200 baris ditampilkan agar tetap ringan) */}
+                <div className="border rounded-lg overflow-hidden">
+                  <div className="max-h-60 overflow-y-auto">
+                    <table className="min-w-full text-xs">
+                      <thead className="bg-gray-100 sticky top-0 z-10">
+                        <tr>
+                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Baris</th>
+                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Status</th>
+                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Kunci</th>
+                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Perubahan / Data</th>
+                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Catatan</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-200 bg-white">
+                        {filteredPreviewItems.slice(0, 200).map((item) => (
+                          <tr
+                            key={`${item.rowNumber}-${item.rawId}-${item.name}`}
+                            className={
+                              item.status === 'error'
+                                ? 'bg-red-50/60'
+                                : item.nameChanged
+                                  ? 'bg-amber-50/60'
+                                  : item.status === 'update'
+                                    ? 'bg-blue-50/30'
+                                    : item.status === 'insert'
+                                      ? 'bg-emerald-50/30'
+                                      : ''
+                            }
+                          >
+                            <td className="py-2 px-2.5 text-gray-500 font-mono">#{item.rowNumber}</td>
+                            <td className="py-2 px-2.5 whitespace-nowrap">
+                              {item.status === 'update' && (
+                                <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-semibold">
+                                  Update
+                                </span>
+                              )}
+                              {item.status === 'insert' && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                                  Baru
+                                </span>
+                              )}
+                              {item.status === 'unchanged' && (
+                                <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">Sama</span>
+                              )}
+                              {item.status === 'skipped' && (
+                                <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">Skip</span>
+                              )}
+                              {item.status === 'error' && (
+                                <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-semibold">
+                                  Error
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2.5 whitespace-nowrap text-gray-600">
+                              {item.matchedId !== undefined ? (
+                                <span>
+                                  ID {item.matchedId}
+                                  <span className="block text-[10px] text-gray-400">
+                                    via {item.matchedBy === 'id' ? 'ID' : 'Nama Unik'}
+                                  </span>
+                                </span>
+                              ) : item.rawId ? (
+                                <span className="text-red-600">ID {item.rawId}</span>
+                              ) : (
+                                <span className="text-gray-400">Baru</span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2.5 text-gray-800 space-y-0.5">
+                              <div className="font-medium">
+                                {item.nameChanged && item.previous ? (
+                                  <>
+                                    <span className="line-through text-gray-400">{item.previous.name}</span>{' '}
+                                    <span className="text-amber-800 font-bold">&rarr; {item.name}</span>
+                                  </>
+                                ) : (
+                                  item.name || <span className="italic text-gray-400">(kosong)</span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-gray-600">
+                                Kontak:{' '}
+                                {item.contactChanged && item.previous ? (
+                                  <>
+                                    <span className="line-through text-gray-400">{item.previous.contact}</span>{' '}
+                                    <span className="text-blue-700 font-semibold">&rarr; {item.contact}</span>
+                                  </>
+                                ) : (
+                                  <span>{item.contact || '(kosong)'}</span>
+                                )}
+                                {' · '}
+                                Level:{' '}
+                                {item.levelChanged && item.previous ? (
+                                  <>
+                                    <span className="line-through text-gray-400">{item.previous.level}</span>{' '}
+                                    <span className="text-blue-700 font-semibold">&rarr; {item.level}</span>
+                                  </>
+                                ) : (
+                                  <span>{item.rawLevel || item.level}</span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2 px-2.5 text-[11px] max-w-xs">
+                              {item.error && <p className="text-red-700 font-medium">{item.error}</p>}
+                              {item.warnings.map((w, idx) => (
+                                <p key={idx} className="text-amber-800">
+                                  {w}
+                                </p>
+                              ))}
+                              {!item.error && item.warnings.length === 0 && item.status === 'skipped' && (
+                                <p className="text-gray-500">Sudah terdaftar (mode Tambah Baru Saja).</p>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {filteredPreviewItems.length === 0 && (
+                          <tr>
+                            <td colSpan={5} className="py-6 text-center text-gray-500">
+                              Tidak ada baris pada filter ini.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                  {filteredPreviewItems.length > 200 && (
+                    <div className="px-3 py-1.5 bg-gray-50 border-t text-[11px] text-gray-500">
+                      Menampilkan 200 dari {filteredPreviewItems.length} baris. Seluruh baris valid tetap akan diproses saat eksekusi.
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Info Sheet Lain (Produk, Kategori, Finishing, Supplier, Karyawan) */}
+            {parsedWorkbook && otherSheetsSummary.totalNewCount > 0 && (
+              <div className="p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-900">
+                <p className="font-semibold">Sheet Master Data Lain Terdeteksi (Mode Tambah Baru Saja):</p>
+                <p className="mt-0.5">
+                  {[
+                    otherSheetsSummary.categories.length > 0 && `${otherSheetsSummary.categories.length} kategori baru`,
+                    otherSheetsSummary.finishings.length > 0 && `${otherSheetsSummary.finishings.length} finishing baru`,
+                    otherSheetsSummary.products.length > 0 && `${otherSheetsSummary.products.length} produk baru`,
+                    otherSheetsSummary.suppliers.length > 0 && `${otherSheetsSummary.suppliers.length} supplier baru`,
+                    otherSheetsSummary.employees.length > 0 && `${otherSheetsSummary.employees.length} karyawan baru`,
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}
+                  . (Tidak dijalankan saat Uji Coba 5 Baris Pelanggan; ikut diproses saat klik Jalankan Impor Massal.)
+                </p>
+              </div>
+            )}
+
+            {parsedWorkbook && (!customerPreview || !customerPreview.hasSheet) && otherSheetsSummary.totalNewCount === 0 && (
+              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                Sheet <strong>Pelanggan</strong> tidak ditemukan dan tidak ada data baru pada sheet Master Data lainnya.
+                Pastikan nama sheet sesuai template.
+              </div>
+            )}
+
+            {/* Progress Bar Eksekusi Batch */}
+            {isExecuting && progress && (
+              <div className="p-3.5 rounded-lg bg-pink-50 border border-pink-200 space-y-2">
+                <div className="flex items-center justify-between text-xs font-semibold text-pink-900">
+                  <span>
+                    {progress.phase === 'update'
+                      ? 'Memperbarui pelanggan...'
+                      : progress.phase === 'insert'
+                        ? 'Menambahkan pelanggan baru...'
+                        : 'Menyelesaikan sinkronisasi...'}
+                    {' '}
+                    (Gelombang {progress.batchIndex}/{progress.totalBatches})
+                  </span>
+                  <span>
+                    {progress.processed} / {progress.total} ({progressPercent}%)
+                  </span>
+                </div>
+                <div className="w-full h-2.5 bg-pink-100 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-pink-600 transition-all duration-200"
+                    style={{ width: `${progressPercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Hasil Eksekusi */}
+            {runSummary && (
+              <div
+                className={`p-3.5 rounded-lg border text-xs space-y-1 ${
+                  runSummary.tone === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : runSummary.tone === 'warning'
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-red-50 border-red-200 text-red-800'
+                }`}
+              >
+                <p className="font-bold">{runSummary.title}</p>
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {runSummary.details.map((line, idx) => (
+                    <li key={idx}>{line}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+
+          {/* Footer Tombol Aksi */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-4 mt-4 border-t">
+            <button
+              type="button"
+              disabled={isExecuting}
+              onClick={onClose}
+              className="px-4 py-2 rounded-lg text-sm font-medium bg-gray-100 text-gray-700 hover:bg-gray-200 disabled:opacity-50"
+            >
+              Tutup
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {sample5Items.length > 0 && actionableCustomerItems.length > 5 && (
+                <button
+                  type="button"
+                  disabled={isExecuting || !parsedWorkbook}
+                  onClick={() => void executeCustomerPlan(sample5Items, true)}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold border border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+                >
+                  Uji Coba 5 Baris Pertama ({sample5Items.filter((i) => i.status === 'update').length} update,{' '}
+                  {sample5Items.filter((i) => i.status === 'insert').length} baru)
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={
+                  isExecuting ||
+                  !parsedWorkbook ||
+                  (actionableCustomerItems.length === 0 && otherSheetsSummary.totalNewCount === 0)
+                }
+                onClick={() => void executeCustomerPlan(actionableCustomerItems, false)}
+                className="inline-flex items-center px-4 py-2 rounded-lg text-sm font-bold bg-pink-600 text-white hover:bg-pink-700 disabled:bg-pink-300"
+              >
+                <ArrowUpTrayIcon className="h-4 w-4 mr-2" />
+                {isExecuting
+                  ? 'Memproses Batch...'
+                  : actionableCustomerItems.length > 0
+                    ? `Jalankan Impor (${actionableCustomerItems.length} Pelanggan${
+                        otherSheetsSummary.totalNewCount > 0 ? ` + ${otherSheetsSummary.totalNewCount} Lainnya` : ''
+                      })`
+                    : otherSheetsSummary.totalNewCount > 0
+                      ? `Impor ${otherSheetsSummary.totalNewCount} Data Master`
+                      : 'Jalankan Impor'}
+              </button>
+            </div>
+          </div>
         </div>
+      </div>
     );
 };
 
@@ -1071,7 +1914,7 @@ const MasterData: React.FC<MasterDataProps> = ({
     onSaveProductCostGroup, onDeleteProductCostGroup, onBulkUpdateProductCosts,
     onAddCategory, onUpdateCategory, onDeleteCategory,
     onAddFinishing, onUpdateFinishing, onDeleteFinishing,
-    onAddCustomer, onUpdateCustomer, onDeleteCustomer,
+    onAddCustomer, onUpdateCustomer, onDeleteCustomer, onBulkImportCustomers,
     onAddSupplier, onUpdateSupplier, onDeleteSupplier,
     onAddEmployee, onUpdateEmployee, onDeleteEmployee, onDeleteEmployeesBatch
 }) => {
@@ -1938,10 +2781,13 @@ const MasterData: React.FC<MasterDataProps> = ({
         customers={customers}
         suppliers={suppliers}
         employees={employees}
+        canEdit={canEdit}
+        isDemoMode={isDemoMode}
         onAddProduct={onAddProduct}
         onAddCategory={onAddCategory}
         onAddFinishing={onAddFinishing}
         onAddCustomer={onAddCustomer}
+        onBulkImportCustomers={onBulkImportCustomers}
         onAddSupplier={onAddSupplier}
         onAddEmployee={onAddEmployee}
         storeInfo={storeInfo}
