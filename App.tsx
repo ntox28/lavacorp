@@ -23,6 +23,7 @@ import PrintLayout from './components/PrintLayout';
 import AllBranchesReport from './components/AllBranchesReport';
 import {
   INITIAL_WORKSPACE_PROGRESS,
+  ModuleLazyLoadingCard,
   WorkspaceInitOverlay,
   WorkspaceSyncCard,
   type WorkspaceLoadProgress,
@@ -355,6 +356,51 @@ const fetchAllWithPagination = async (
     return primary;
 };
 
+const CORE_STARTUP_MODULE_COUNT = 10;
+
+type LazyModuleGroup =
+  | 'hrPayroll'
+  | 'procurement'
+  | 'financeDetail'
+  | 'inventoryMeta'
+  | 'archiveAssets';
+
+const ALL_LAZY_MODULE_GROUPS: LazyModuleGroup[] = [
+  'hrPayroll',
+  'procurement',
+  'financeDetail',
+  'inventoryMeta',
+  'archiveAssets',
+];
+
+const LAZY_GROUP_LABELS: Record<LazyModuleGroup, string> = {
+  hrPayroll: 'SDM, Absensi & Penggajian',
+  procurement: 'Pemasok, Pembelian & Tagihan Supplier',
+  financeDetail: 'Kas Detail & Keuangan Owner',
+  inventoryMeta: 'Stok Inventori & Metadata Biaya',
+  archiveAssets: 'Arsip Lama, Aset & Utang',
+};
+
+const MENU_LAZY_MODULES: Partial<Record<MenuKey, LazyModuleGroup[]>> = {
+  sales: ['inventoryMeta'],
+  receivables: ['financeDetail', 'procurement', 'inventoryMeta', 'archiveAssets'],
+  expenses: ['procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
+  purchases: ['procurement', 'inventoryMeta'],
+  inventory: ['inventoryMeta', 'procurement'],
+  cashFlow: ['financeDetail', 'procurement', 'inventoryMeta', 'archiveAssets'],
+  ownerFinance: ['hrPayroll', 'procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
+  payroll: ['hrPayroll'],
+  masterData: ['hrPayroll', 'procurement', 'inventoryMeta'],
+  managementData: ['hrPayroll', 'procurement', 'inventoryMeta'],
+  reports: ['procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
+};
+
+const GLOBAL_SEARCH_LAZY_MODULES: LazyModuleGroup[] = [
+  'hrPayroll',
+  'procurement',
+  'inventoryMeta',
+];
+
 
 const App: React.FC = () => {
   console.log("Render: Component is rendering.");
@@ -364,8 +410,15 @@ const App: React.FC = () => {
   const [isSyncingWorkspace, setIsSyncingWorkspace] = useState(false);
   const [workspaceLoadProgress, setWorkspaceLoadProgress] = useState<WorkspaceLoadProgress>(INITIAL_WORKSPACE_PROGRESS);
   const [workspaceLoadError, setWorkspaceLoadError] = useState<string | null>(null);
+  const [loadedLazyModules, setLoadedLazyModules] = useState<LazyModuleGroup[]>([]);
+  const [loadingLazyModules, setLoadingLazyModules] = useState<LazyModuleGroup[]>([]);
+  const [lazyModuleError, setLazyModuleError] = useState<string | null>(null);
   const isLoading = isInitializingWorkspace || isLoadingInitialData;
   const sessionInitRunIdRef = React.useRef<number>(0);
+  const fetchEpochRef = React.useRef<number>(0);
+  const loadedLazyModulesRef = React.useRef<Set<LazyModuleGroup>>(new Set());
+  const inFlightLazyModulesRef = React.useRef<Map<LazyModuleGroup, Promise<void>>>(new Map());
+  const appSettingsFallbacksRef = React.useRef<Record<string, any>>({});
   const hasLoadedInitialDataRef = React.useRef<boolean>(false);
   useEffect(() => {
     hasLoadedInitialDataRef.current = hasLoadedInitialData;
@@ -374,6 +427,10 @@ const App: React.FC = () => {
   const [session, setSession] = useState<any | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [activeMenu, setActiveMenu] = useState<MenuKey>('dashboard');
+  const activeMenuRef = React.useRef<MenuKey>('dashboard');
+  useEffect(() => {
+    activeMenuRef.current = activeMenu;
+  }, [activeMenu]);
   const [isSidebarOpen, setSidebarOpen] = useState(true);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   
@@ -710,8 +767,41 @@ const App: React.FC = () => {
     tid ? `saas_finishing_space_rules_${tid}` : null;
 
 
+  const resetLazyModulesState = useCallback(() => {
+    fetchEpochRef.current += 1;
+    loadedLazyModulesRef.current = new Set();
+    inFlightLazyModulesRef.current = new Map();
+    setLoadedLazyModules([]);
+    setLoadingLazyModules([]);
+    setLazyModuleError(null);
+    // Reset seluruh state modul lazy ke fallback aman agar tidak ada undefined/NaN atau data cabang lama
+    setEmployees([]);
+    setSalaries([]);
+    setAttendance([]);
+    setPayrollRecords([]);
+    setSuppliers([]);
+    setPurchases([]);
+    setSupplierBills([]);
+    setOwnerTransactions([]);
+    setCashDrawerLogs([]);
+    setCashTransfers([]);
+    setPrivateExpenses([]);
+    setInventory([]);
+    setInventoryMetadata({});
+    productCostMetadataRef.current = {};
+    setProductCostMetadata({});
+    setExpenseMetadata({});
+    setLegacyMonthlyIncomes([]);
+    setLegacyMonthlyExpenses([]);
+    setLegacyReceivables([]);
+    setAssets([]);
+    setDebts([]);
+  }, []);
+
   const clearAllData = useCallback(() => {
     console.log("Clearing all application data.");
+    appSettingsFallbacksRef.current = {};
+    resetLazyModulesState();
     setProfile(null);
     setAllOrders([]);
     setUnprocessedOrders([]);
@@ -722,12 +812,6 @@ const App: React.FC = () => {
     setCategories([]);
     setFinishings([]);
     setCustomers([]);
-    setSuppliers([]);
-    setEmployees([]);
-    setSalaries([]);
-    setAttendance([]);
-    setPayrollRecords([]);
-    setInventory([]);
     setUsers([]);
     setMenuPermissions(DEFAULT_MENU_PERMISSIONS);
     setNotificationSettings(DEFAULT_NOTIFICATION_SETTINGS);
@@ -741,38 +825,23 @@ const App: React.FC = () => {
     setUnprovisionedNotice('');
     setIsExpiryBannerDismissed(false);
     setPaymentMethods(DEFAULT_PAYMENT_METHODS);
-    setExpenseMetadata({});
-    setInventoryMetadata({});
     setInventoryCheckStatus({});
-    setProductCostMetadata({});
     setProductCostGroups([]);
-    setPurchases([]);
-    setSupplierBills([]);
     setBankInstallments([]);
-    setPrivateExpenses([]);
-    setLegacyMonthlyIncomes([]);
-    setLegacyMonthlyExpenses([]);
-    setLegacyReceivables([]);
-    setAssets([]);
-    setDebts([]);
     setNoteCounter(1);
     setNotePrefix('INV-');
     setInitialCash(0);
     setCashDrawerState(createDefaultCashDrawerState(0));
-    setCashDrawerLogs([]);
-    setCashTransfers([]);
     setAccountBalancesMeta({});
     setOwnerFinanceConfig(DEFAULT_OWNER_FINANCE_CONFIG);
-    setOwnerTransactions([]);
     setOwnerMonthlyClosings([]);
     setFinishingSpaceRules(DEFAULT_FINISHING_SPACE_RULES);
     setNotifications([]);
-    setBranches([]);
     setActiveBranchId(null);
     activeBranchIdRef.current = null;
     activeBranchIdGlobal = null;
     setIsOwnerFlag(false);
-  }, []);
+  }, [resetLazyModulesState]);
 
   const getAccessToken = useCallback(async (): Promise<string | null> => {
     if (isDemoMode || !prodSupabase) return null;
@@ -833,30 +902,33 @@ const App: React.FC = () => {
     }
   }, [isDemoMode]);
 
-  const fetchAllData = useCallback(async (
+  const fetchCoreData = useCallback(async (
     branchIdOverride?: string | null,
     progressOptions?: { title?: string; subtitle?: string }
   ) => {
     const effectiveBranchId = isDemoMode ? null : (branchIdOverride ?? activeBranchIdRef.current ?? null);
-    console.log("Fetching all data from Supabase for branch:", effectiveBranchId || 'default');
+    console.log("Fetching core workspace data from Supabase for branch:", effectiveBranchId || 'default');
+
+    // Reset cache modul lazy setiap kali muat ulang data inti / pindah cabang / sinkronisasi
+    resetLazyModulesState();
+    const requestEpoch = fetchEpochRef.current;
 
     const baseTitle = progressOptions?.title || (
       isDemoMode
         ? 'Menyiapkan ruang simulasi demo...'
-        : 'Memuat data toko & riwayat transaksi...'
+        : 'Memuat data inti toko & riwayat transaksi...'
     );
-    const totalModules = 30;
+    const totalModules = CORE_STARTUP_MODULE_COUNT;
     let completedModules = 0;
     let loadedRecords = 0;
     let lastReportAt = 0;
 
     const getDynamicSubtitle = (done: number) => {
-      if (progressOptions?.subtitle && done < 4) return progressOptions.subtitle;
+      if (progressOptions?.subtitle && done < 2) return progressOptions.subtitle;
       const ratio = done / totalModules;
-      if (ratio < 0.35) return 'Mengambil riwayat order, pelanggan, dan katalog produk toko...';
-      if (ratio < 0.7) return 'Menyinkronkan pembayaran, produksi, pengeluaran, dan stok bahan...';
-      if (ratio < 0.98) return 'Menyiapkan ringkasan operasional, arus kas, dan laporan...';
-      return 'Menyelesaikan penyiapan tampilan workspace toko...';
+      if (ratio < 0.45) return 'Mengambil order, piutang aktif penuh, pelanggan, dan katalog produk...';
+      if (ratio < 0.85) return 'Menyinkronkan pengeluaran operasional, profil tim, dan pengaturan toko...';
+      return 'Menyelesaikan penyiapan dashboard & workspace utama...';
     };
 
     const reportProgress = (force = false) => {
@@ -899,100 +971,71 @@ const App: React.FC = () => {
       return await supabase.from('app_sequences').select('current_value, prefix').eq('name', 'order_nota').maybeSingle();
     };
 
-    const tableFetchPromises = {
-        orders: trackModule(fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        receivables: trackModule(fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        products: trackModule(fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        categories: trackModule(fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        finishings: trackModule(fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        customers: trackModule(fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        suppliers: trackModule(fetchAllWithPagination('suppliers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        employees: trackModule(fetchAllWithPagination('employees', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        salaries: trackModule(fetchAllWithPagination('salaries', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        attendance: trackModule(fetchAllWithPagination('attendance', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        payroll_records: trackModule(fetchAllWithPagination('payroll_records', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        inventory: trackModule(fetchAllWithPagination('inventory', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        expenses: trackModule(fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        profiles: trackModule(fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        legacy_data: trackModule(fetchAllWithPagination('legacy_data', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        legacy_expense: trackModule(fetchAllWithPagination('legacy_expense', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        legacy_receivables: trackModule(fetchAllWithPagination('legacy_receivables', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        assets: trackModule(fetchAllWithPagination('assets', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        debts: trackModule(fetchAllWithPagination('debts', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        purchases: trackModule(fetchAllWithPagination('purchases', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        supplier_bills: trackModule(fetchAllWithPagination('supplier_bills', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        product_cost_metadata: trackModule(fetchAllWithPagination('product_cost_metadata', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        inventory_metadata: trackModule(fetchAllWithPagination('inventory_metadata', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        expense_metadata: trackModule(fetchAllWithPagination('expense_metadata', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        owner_transactions: trackModule(fetchAllWithPagination('owner_transactions', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        cash_drawer_logs: trackModule(fetchAllWithPagination('cash_drawer_logs', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        cash_transfers: trackModule(fetchAllWithPagination('cash_transfers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        private_expenses: trackModule(fetchAllWithPagination('private_expenses', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
-        app_settings: trackModule(fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings', onBatchLoaded: trackBatch })),
-        app_sequences: trackModule(fetchSequenceForBranch()),
+    // Fase 1 — 10 modul inti wajib di awal (tanpa memotong receivables agar Piutang Aktif 100% akurat)
+    const coreFetchPromises = {
+      orders: trackModule(fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+      receivables: trackModule(fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+      products: trackModule(fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+      categories: trackModule(fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+      finishings: trackModule(fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+      customers: trackModule(fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+      expenses: trackModule(fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+      profiles: trackModule(fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+      app_settings: trackModule(fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings', onBatchLoaded: trackBatch })),
+      app_sequences: trackModule(fetchSequenceForBranch()),
     };
 
-    const results = await Promise.all(Object.values(tableFetchPromises));
+    const results = await Promise.all(Object.values(coreFetchPromises));
+    if (requestEpoch !== fetchEpochRef.current) return;
+
     const dataMap: { [key: string]: any } = {};
-    Object.keys(tableFetchPromises).forEach((key, index) => {
-        const { data, error } = results[index];
-        if (error) console.error(`Error fetching ${key}:`, error.message);
-        dataMap[key] = data || (Array.isArray(data) ? [] : null);
+    Object.keys(coreFetchPromises).forEach((key, index) => {
+      const { data, error } = results[index];
+      if (error) console.error(`Error fetching ${key}:`, error.message);
+      dataMap[key] = data || (key === 'app_sequences' ? null : []);
     });
     reportProgress(true);
-    
-    setAllOrders(dataMap.orders);
-    setReceivables(dataMap.receivables);
-    setProducts(dataMap.products);
-    setCategories(dataMap.categories);
-    setFinishings(dataMap.finishings);
-    setCustomers(dataMap.customers);
-    setSuppliers(dataMap.suppliers);
-    setEmployees(dataMap.employees);
-    setSalaries(dataMap.salaries);
-    setAttendance(dataMap.attendance);
-    setPayrollRecords(dataMap.payroll_records);
-    setInventory(dataMap.inventory);
-    setExpenses(dataMap.expenses);
-    
+
+    setAllOrders(Array.isArray(dataMap.orders) ? dataMap.orders : []);
+    setReceivables(Array.isArray(dataMap.receivables) ? dataMap.receivables : []);
+    setProducts(Array.isArray(dataMap.products) ? dataMap.products : []);
+    setCategories(Array.isArray(dataMap.categories) ? dataMap.categories : []);
+    setFinishings(Array.isArray(dataMap.finishings) ? dataMap.finishings : []);
+    setCustomers(Array.isArray(dataMap.customers) ? dataMap.customers : []);
+    setExpenses(Array.isArray(dataMap.expenses) ? dataMap.expenses : []);
+
     if (dataMap.app_sequences) {
-        setNoteCounter(dataMap.app_sequences.current_value);
-        setNotePrefix(dataMap.app_sequences.prefix || 'INV-');
+      setNoteCounter(dataMap.app_sequences.current_value);
+      setNotePrefix(dataMap.app_sequences.prefix || 'INV-');
     } else {
-        setNoteCounter(1);
-        setNotePrefix('INV-');
+      setNoteCounter(1);
+      setNotePrefix('INV-');
     }
-    
+
     const profilesFromDB = (Array.isArray(dataMap.profiles) ? dataMap.profiles : []) as { id: number, uuid: string | null, tenant_id?: string | null, branch_id?: string | null, name: string, level: UserLevel, position?: string | null, email?: string | null }[];
     const mappedProfiles: Profile[] = profilesFromDB.map(p => ({
-        id: p.uuid || `temp-id-${p.id}`,
-        name: p.name,
-        level: p.level,
-        ...(p.position ? { position: p.position } : {}),
-        ...(p.email ? { email: p.email } : {}),
-        ...(p.tenant_id ? { tenantId: p.tenant_id } : {}),
-        ...(p.branch_id ? { branchId: p.branch_id } : {}),
+      id: p.uuid || `temp-id-${p.id}`,
+      name: p.name,
+      level: p.level,
+      ...(p.position ? { position: p.position } : {}),
+      ...(p.email ? { email: p.email } : {}),
+      ...(p.tenant_id ? { tenantId: p.tenant_id } : {}),
+      ...(p.branch_id ? { branchId: p.branch_id } : {}),
     }));
     setUsers(mappedProfiles);
 
-    setLegacyMonthlyIncomes(dataMap.legacy_data);
-    setLegacyMonthlyExpenses(dataMap.legacy_expense);
-    setLegacyReceivables(dataMap.legacy_receivables);
-    setAssets(dataMap.assets);
-    setDebts(dataMap.debts);
-    
     // Process settings (prioritaskan baris cabang aktif untuk key operasional, dan baris global untuk branding/tema/akses)
     const settings = Array.isArray(dataMap.app_settings) ? dataMap.app_settings : [];
     const pickSetting = (key: string) => {
-        const matches = settings.filter((s: any) => s.key === key);
-        if (matches.length === 0) return undefined;
-        if (GLOBAL_APP_SETTINGS_KEYS.has(key)) {
-            return matches.find((s: any) => !s.branch_id) || matches[0];
-        }
-        if (effectiveBranchId) {
-            return matches.find((s: any) => s.branch_id === effectiveBranchId) || undefined;
-        }
-        return matches[0];
+      const matches = settings.filter((s: any) => s.key === key);
+      if (matches.length === 0) return undefined;
+      if (GLOBAL_APP_SETTINGS_KEYS.has(key)) {
+        return matches.find((s: any) => !s.branch_id) || matches[0];
+      }
+      if (effectiveBranchId) {
+        return matches.find((s: any) => s.branch_id === effectiveBranchId) || undefined;
+      }
+      return matches[0];
     };
 
     const menuPermsSetting = pickSetting('menuPermissions');
@@ -1002,214 +1045,341 @@ const App: React.FC = () => {
     const initialCashSetting = pickSetting('initialCash');
     const paymentMethodsSetting = pickSetting('paymentMethods');
     const finishingSpaceRulesSetting = pickSetting('finishingSpaceRules');
-    const expenseMetadataSetting = pickSetting('expenseMetadata');
-    const inventoryMetadataSetting = pickSetting('inventoryMetadata');
     const inventoryCheckStatusSetting = pickSetting('inventoryCheckStatus');
-    const productCostMetadataSetting = pickSetting('productCostMetadata');
     const productCostGroupsSetting = pickSetting('productCostGroups');
-    const purchasesSetting = pickSetting('purchases');
-    const supplierBillsSetting = pickSetting('supplierBills');
     const bankInstallmentsSetting = pickSetting('bankInstallments');
-    const privateExpensesSetting = pickSetting('privateExpenses');
-
     const cashDrawerStateSetting = pickSetting('cashDrawerState');
-    const cashDrawerLogsSetting = pickSetting('cashDrawerLogs');
-    const cashTransfersSetting = pickSetting('cashTransfers');
     const accountBalancesMetaSetting = pickSetting('accountBalancesMeta');
     const ownerFinanceConfigSetting = pickSetting('ownerFinanceConfig');
-    const ownerTransactionsSetting = pickSetting('ownerTransactions');
     const ownerMonthlyClosingsSetting = pickSetting('ownerMonthlyClosings');
 
+    // Simpan fallback lama berbasis app_settings untuk modul lazy (kompatibilitas skema terdahulu)
+    appSettingsFallbacksRef.current = {
+      expenseMetadata: pickSetting('expenseMetadata')?.value,
+      inventoryMetadata: pickSetting('inventoryMetadata')?.value,
+      productCostMetadata: pickSetting('productCostMetadata')?.value,
+      purchases: pickSetting('purchases')?.value,
+      supplierBills: pickSetting('supplierBills')?.value,
+      privateExpenses: pickSetting('privateExpenses')?.value,
+      cashDrawerLogs: pickSetting('cashDrawerLogs')?.value,
+      cashTransfers: pickSetting('cashTransfers')?.value,
+      ownerTransactions: pickSetting('ownerTransactions')?.value,
+    };
+
     if (menuPermsSetting && menuPermsSetting.value) {
-        setMenuPermissions(normalizeMenuPermissions(menuPermsSetting.value as MenuPermissions));
+      setMenuPermissions(normalizeMenuPermissions(menuPermsSetting.value as MenuPermissions));
     }
     if (notifSetting && notifSetting.value) {
-        setNotificationSettings({ ...DEFAULT_NOTIFICATION_SETTINGS, ...notifSetting.value });
+      setNotificationSettings({ ...DEFAULT_NOTIFICATION_SETTINGS, ...notifSetting.value });
     }
     if (storeInfoSetting && storeInfoSetting.value) {
-        setStoreInfo({ ...DEFAULT_STORE_INFO, ...(storeInfoSetting.value as Partial<StoreInfo>) });
+      setStoreInfo({ ...DEFAULT_STORE_INFO, ...(storeInfoSetting.value as Partial<StoreInfo>) });
     }
     if (themeSetting && themeSetting.value) {
-        setThemeSettings({ ...DEFAULT_THEME_SETTINGS, ...(themeSetting.value as Partial<ThemeSettings>) });
+      setThemeSettings({ ...DEFAULT_THEME_SETTINGS, ...(themeSetting.value as Partial<ThemeSettings>) });
     }
     if (paymentMethodsSetting && Array.isArray(paymentMethodsSetting.value)) {
-        setPaymentMethods(paymentMethodsSetting.value);
+      setPaymentMethods(paymentMethodsSetting.value);
     } else {
-        setPaymentMethods(DEFAULT_PAYMENT_METHODS);
-    }
-    if (Array.isArray(dataMap.expense_metadata)) {
-        const expMetaMap: Record<number, ExpenseMetadata> = {};
-        dataMap.expense_metadata.forEach((row: any) => {
-            const eid = Number(row.expenseId);
-            if (!Number.isFinite(eid)) return;
-            expMetaMap[eid] = {
-                fundingSource: (row.fundingSource || 'Kas Laci') as ExpenseFundingSource,
-                ...(row.fundingAccountId ? { fundingAccountId: row.fundingAccountId } : {}),
-                ...(row.fundingAccountName ? { fundingAccountName: row.fundingAccountName } : {}),
-                ...(row.purchaseId ? { purchaseId: row.purchaseId } : {}),
-                ...(row.ownerTxId ? { ownerTxId: row.ownerTxId } : {}),
-                ...(row.notes ? { notes: row.notes } : {}),
-                ...(row.createdBy ? { createdBy: row.createdBy } : {}),
-            };
-        });
-        setExpenseMetadata(expMetaMap);
-    } else if (expenseMetadataSetting && expenseMetadataSetting.value && typeof expenseMetadataSetting.value === 'object') {
-        setExpenseMetadata(expenseMetadataSetting.value);
-    } else {
-        setExpenseMetadata({});
-    }
-    if (Array.isArray(dataMap.inventory_metadata)) {
-        const invMetaMap: Record<number, InventoryItemMeta> = {};
-        dataMap.inventory_metadata.forEach((row: any) => {
-            const iid = Number(row.inventoryId);
-            if (!Number.isFinite(iid)) return;
-            invMetaMap[iid] = {
-                category: (row.category || 'Bahan Baku') as InventoryCategory,
-                ...(row.condition ? { condition: row.condition as InventoryCondition } : {}),
-                ...(row.notes ? { notes: row.notes } : {}),
-                ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
-                ...(row.updatedBy ? { updatedBy: row.updatedBy } : {}),
-            };
-        });
-        setInventoryMetadata(invMetaMap);
-    } else if (inventoryMetadataSetting && inventoryMetadataSetting.value && typeof inventoryMetadataSetting.value === 'object') {
-        setInventoryMetadata(inventoryMetadataSetting.value);
-    } else {
-        setInventoryMetadata({});
+      setPaymentMethods(DEFAULT_PAYMENT_METHODS);
     }
     if (inventoryCheckStatusSetting && inventoryCheckStatusSetting.value && typeof inventoryCheckStatusSetting.value === 'object') {
-        setInventoryCheckStatus(inventoryCheckStatusSetting.value);
+      setInventoryCheckStatus(inventoryCheckStatusSetting.value);
     } else {
-        setInventoryCheckStatus({});
-    }
-    if (Array.isArray(dataMap.product_cost_metadata)) {
-        const costMap: Record<number, ProductCostMeta> = {};
-        dataMap.product_cost_metadata.forEach((row: any) => {
-            const pid = Number(row.productId);
-            if (!Number.isFinite(pid)) return;
-            costMap[pid] = {
-                costPrice: Number(row.costPrice || 0),
-                ...(row.costGroupId ? { costGroupId: row.costGroupId } : {}),
-                ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
-                ...(row.updatedBy ? { updatedBy: row.updatedBy } : {}),
-            };
-        });
-        productCostMetadataRef.current = costMap;
-        setProductCostMetadata(costMap);
-    } else if (productCostMetadataSetting && productCostMetadataSetting.value && typeof productCostMetadataSetting.value === 'object') {
-        productCostMetadataRef.current = productCostMetadataSetting.value;
-        setProductCostMetadata(productCostMetadataSetting.value);
-    } else {
-        productCostMetadataRef.current = {};
-        setProductCostMetadata({});
+      setInventoryCheckStatus({});
     }
     if (productCostGroupsSetting && Array.isArray(productCostGroupsSetting.value)) {
-        setProductCostGroups(productCostGroupsSetting.value);
+      setProductCostGroups(productCostGroupsSetting.value);
     } else {
-        setProductCostGroups([]);
-    }
-    if (Array.isArray(dataMap.purchases)) {
-        const normalizedPurchases: PurchaseRecord[] = [...dataMap.purchases]
-            .map((p: any) => ({ ...p, items: Array.isArray(p.items) ? p.items : [] }))
-            .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
-        setPurchases(normalizedPurchases);
-    } else if (purchasesSetting && Array.isArray(purchasesSetting.value)) {
-        setPurchases(purchasesSetting.value);
-    } else {
-        setPurchases([]);
-    }
-    if (Array.isArray(dataMap.supplier_bills)) {
-        const normalizedBills: SupplierBill[] = [...dataMap.supplier_bills]
-            .map((b: any) => ({ ...b, payments: Array.isArray(b.payments) ? b.payments : [] }))
-            .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.id || '').localeCompare(a.id || ''));
-        setSupplierBills(normalizedBills);
-    } else if (supplierBillsSetting && Array.isArray(supplierBillsSetting.value)) {
-        setSupplierBills(supplierBillsSetting.value);
-    } else {
-        setSupplierBills([]);
+      setProductCostGroups([]);
     }
     if (bankInstallmentsSetting && Array.isArray(bankInstallmentsSetting.value)) {
-        setBankInstallments(bankInstallmentsSetting.value);
+      setBankInstallments(bankInstallmentsSetting.value);
     } else {
-        setBankInstallments([]);
-    }
-    if (Array.isArray(dataMap.private_expenses)) {
-        const sortedPrivate = ([...dataMap.private_expenses] as PrivateExpenseItem[]).sort(
-            (a, b) => (b.date || '').localeCompare(a.date || '') || (b.id || '').localeCompare(a.id || '')
-        );
-        setPrivateExpenses(sortedPrivate);
-    } else if (privateExpensesSetting && Array.isArray(privateExpensesSetting.value)) {
-        setPrivateExpenses(privateExpensesSetting.value);
-    } else {
-        setPrivateExpenses([]);
+      setBankInstallments([]);
     }
     if (finishingSpaceRulesSetting && Array.isArray(finishingSpaceRulesSetting.value)) {
-        setFinishingSpaceRules(finishingSpaceRulesSetting.value);
-        try {
-            const storageKey = getFinishingRulesStorageKey(effectiveBranchId || tenantIdRef.current);
-            if (storageKey) {
-                localStorage.setItem(storageKey, JSON.stringify(finishingSpaceRulesSetting.value));
-            }
-        } catch {
-            // Ignore storage error
+      setFinishingSpaceRules(finishingSpaceRulesSetting.value);
+      try {
+        const storageKey = getFinishingRulesStorageKey(effectiveBranchId || tenantIdRef.current);
+        if (storageKey) {
+          localStorage.setItem(storageKey, JSON.stringify(finishingSpaceRulesSetting.value));
         }
+      } catch {
+        // Ignore storage error
+      }
     } else {
-        setFinishingSpaceRules(DEFAULT_FINISHING_SPACE_RULES);
+      setFinishingSpaceRules(DEFAULT_FINISHING_SPACE_RULES);
     }
     const parsedInitialCash = (initialCashSetting && typeof initialCashSetting.value === 'number') ? initialCashSetting.value : 0;
     setInitialCash(parsedInitialCash);
     if (cashDrawerStateSetting && cashDrawerStateSetting.value && typeof cashDrawerStateSetting.value === 'object') {
-        setCashDrawerState(cashDrawerStateSetting.value as CashDrawerState);
+      setCashDrawerState(cashDrawerStateSetting.value as CashDrawerState);
     } else {
-        setCashDrawerState(createDefaultCashDrawerState(parsedInitialCash));
-    }
-    if (Array.isArray(dataMap.cash_drawer_logs)) {
-        const sortedLogs = ([...dataMap.cash_drawer_logs] as CashDrawerLog[]).sort(
-            (a, b) => (b.timestamp || '').localeCompare(a.timestamp || '')
-        );
-        setCashDrawerLogs(sortedLogs);
-    } else if (cashDrawerLogsSetting && Array.isArray(cashDrawerLogsSetting.value)) {
-        setCashDrawerLogs(cashDrawerLogsSetting.value);
-    } else {
-        setCashDrawerLogs([]);
-    }
-    if (Array.isArray(dataMap.cash_transfers)) {
-        const sortedTransfers = ([...dataMap.cash_transfers] as CashTransferRecord[]).sort(
-            (a, b) => (b.date || '').localeCompare(a.date || '') || (b.timestamp || '').localeCompare(a.timestamp || '')
-        );
-        setCashTransfers(sortedTransfers);
-    } else if (cashTransfersSetting && Array.isArray(cashTransfersSetting.value)) {
-        setCashTransfers(cashTransfersSetting.value);
-    } else {
-        setCashTransfers([]);
+      setCashDrawerState(createDefaultCashDrawerState(parsedInitialCash));
     }
     if (accountBalancesMetaSetting && accountBalancesMetaSetting.value && typeof accountBalancesMetaSetting.value === 'object') {
-        setAccountBalancesMeta(accountBalancesMetaSetting.value);
+      setAccountBalancesMeta(accountBalancesMetaSetting.value);
     } else {
-        setAccountBalancesMeta({});
+      setAccountBalancesMeta({});
     }
     if (ownerFinanceConfigSetting && ownerFinanceConfigSetting.value && typeof ownerFinanceConfigSetting.value === 'object') {
-        setOwnerFinanceConfig({ ...DEFAULT_OWNER_FINANCE_CONFIG, ...ownerFinanceConfigSetting.value });
+      setOwnerFinanceConfig({ ...DEFAULT_OWNER_FINANCE_CONFIG, ...ownerFinanceConfigSetting.value });
     } else {
-        setOwnerFinanceConfig(DEFAULT_OWNER_FINANCE_CONFIG);
-    }
-    if (Array.isArray(dataMap.owner_transactions)) {
-        const sortedOwnerTxs = ([...dataMap.owner_transactions] as OwnerTransaction[]).sort(
-            (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '')
-        );
-        setOwnerTransactions(sortedOwnerTxs);
-    } else if (ownerTransactionsSetting && Array.isArray(ownerTransactionsSetting.value)) {
-        setOwnerTransactions(ownerTransactionsSetting.value);
-    } else {
-        setOwnerTransactions([]);
+      setOwnerFinanceConfig(DEFAULT_OWNER_FINANCE_CONFIG);
     }
     if (ownerMonthlyClosingsSetting && Array.isArray(ownerMonthlyClosingsSetting.value)) {
-        setOwnerMonthlyClosings(ownerMonthlyClosingsSetting.value);
+      setOwnerMonthlyClosings(ownerMonthlyClosingsSetting.value);
     } else {
-        setOwnerMonthlyClosings([]);
+      setOwnerMonthlyClosings([]);
     }
-    console.log("All data fetched and processed.");
+    console.log("Core startup data fetched and processed.");
+  }, [isDemoMode, resetLazyModulesState]);
+
+  const loadLazyModules = useCallback(async (
+    groups: LazyModuleGroup[],
+    options?: { branchIdOverride?: string | null; forceReload?: boolean }
+  ) => {
+    const uniqueGroups = Array.from(new Set(groups));
+    if (uniqueGroups.length === 0) return;
+
+    const effectiveBranchId = isDemoMode ? null : (options?.branchIdOverride ?? activeBranchIdRef.current ?? null);
+    const requestEpoch = fetchEpochRef.current;
+
+    const tasks = uniqueGroups.map((group) => {
+      if (!options?.forceReload && loadedLazyModulesRef.current.has(group)) {
+        return Promise.resolve();
+      }
+      const existingInFlight = inFlightLazyModulesRef.current.get(group);
+      if (existingInFlight && !options?.forceReload) {
+        return existingInFlight;
+      }
+
+      const task = (async () => {
+        setLazyModuleError(null);
+        setLoadingLazyModules((prev) => (prev.includes(group) ? prev : [...prev, group]));
+        try {
+          const fallbacks = appSettingsFallbacksRef.current;
+
+          if (group === 'hrPayroll') {
+            const [empRes, salRes, attRes, payRes] = await Promise.all([
+              fetchAllWithPagination('employees', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('salaries', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('attendance', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('payroll_records', { branchId: effectiveBranchId, mode: 'branch' }),
+            ]);
+            if (requestEpoch !== fetchEpochRef.current) return;
+            setEmployees(Array.isArray(empRes.data) ? empRes.data : []);
+            setSalaries(Array.isArray(salRes.data) ? salRes.data : []);
+            setAttendance(Array.isArray(attRes.data) ? attRes.data : []);
+            setPayrollRecords(Array.isArray(payRes.data) ? payRes.data : []);
+          } else if (group === 'procurement') {
+            const [supRes, purRes, billRes] = await Promise.all([
+              fetchAllWithPagination('suppliers', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('purchases', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('supplier_bills', { branchId: effectiveBranchId, mode: 'branch' }),
+            ]);
+            if (requestEpoch !== fetchEpochRef.current) return;
+            setSuppliers(Array.isArray(supRes.data) ? supRes.data : []);
+            if (Array.isArray(purRes.data)) {
+              const normalizedPurchases: PurchaseRecord[] = [...purRes.data]
+                .map((p: any) => ({ ...p, items: Array.isArray(p.items) ? p.items : [] }))
+                .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
+              setPurchases(normalizedPurchases);
+            } else if (Array.isArray(fallbacks.purchases)) {
+              setPurchases(fallbacks.purchases);
+            } else {
+              setPurchases([]);
+            }
+            if (Array.isArray(billRes.data)) {
+              const normalizedBills: SupplierBill[] = [...billRes.data]
+                .map((b: any) => ({ ...b, payments: Array.isArray(b.payments) ? b.payments : [] }))
+                .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.id || '').localeCompare(a.id || ''));
+              setSupplierBills(normalizedBills);
+            } else if (Array.isArray(fallbacks.supplierBills)) {
+              setSupplierBills(fallbacks.supplierBills);
+            } else {
+              setSupplierBills([]);
+            }
+          } else if (group === 'financeDetail') {
+            const [ownerTxRes, logsRes, transfersRes, privateExpRes] = await Promise.all([
+              fetchAllWithPagination('owner_transactions', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('cash_drawer_logs', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('cash_transfers', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('private_expenses', { branchId: effectiveBranchId, mode: 'branch' }),
+            ]);
+            if (requestEpoch !== fetchEpochRef.current) return;
+            if (Array.isArray(ownerTxRes.data)) {
+              const sortedOwnerTxs = ([...ownerTxRes.data] as OwnerTransaction[]).sort(
+                (a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '')
+              );
+              setOwnerTransactions(sortedOwnerTxs);
+            } else if (Array.isArray(fallbacks.ownerTransactions)) {
+              setOwnerTransactions(fallbacks.ownerTransactions);
+            } else {
+              setOwnerTransactions([]);
+            }
+            if (Array.isArray(logsRes.data)) {
+              const sortedLogs = ([...logsRes.data] as CashDrawerLog[]).sort(
+                (a, b) => (b.timestamp || '').localeCompare(a.timestamp || '')
+              );
+              setCashDrawerLogs(sortedLogs);
+            } else if (Array.isArray(fallbacks.cashDrawerLogs)) {
+              setCashDrawerLogs(fallbacks.cashDrawerLogs);
+            } else {
+              setCashDrawerLogs([]);
+            }
+            if (Array.isArray(transfersRes.data)) {
+              const sortedTransfers = ([...transfersRes.data] as CashTransferRecord[]).sort(
+                (a, b) => (b.date || '').localeCompare(a.date || '') || (b.timestamp || '').localeCompare(a.timestamp || '')
+              );
+              setCashTransfers(sortedTransfers);
+            } else if (Array.isArray(fallbacks.cashTransfers)) {
+              setCashTransfers(fallbacks.cashTransfers);
+            } else {
+              setCashTransfers([]);
+            }
+            if (Array.isArray(privateExpRes.data)) {
+              const sortedPrivate = ([...privateExpRes.data] as PrivateExpenseItem[]).sort(
+                (a, b) => (b.date || '').localeCompare(a.date || '') || (b.id || '').localeCompare(a.id || '')
+              );
+              setPrivateExpenses(sortedPrivate);
+            } else if (Array.isArray(fallbacks.privateExpenses)) {
+              setPrivateExpenses(fallbacks.privateExpenses);
+            } else {
+              setPrivateExpenses([]);
+            }
+          } else if (group === 'inventoryMeta') {
+            const [invRes, invMetaRes, costMetaRes, expMetaRes] = await Promise.all([
+              fetchAllWithPagination('inventory', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('inventory_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('product_cost_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('expense_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
+            ]);
+            if (requestEpoch !== fetchEpochRef.current) return;
+            setInventory(Array.isArray(invRes.data) ? invRes.data : []);
+            if (Array.isArray(invMetaRes.data)) {
+              const invMetaMap: Record<number, InventoryItemMeta> = {};
+              invMetaRes.data.forEach((row: any) => {
+                const iid = Number(row.inventoryId);
+                if (!Number.isFinite(iid)) return;
+                invMetaMap[iid] = {
+                  category: (row.category || 'Bahan Baku') as InventoryCategory,
+                  ...(row.condition ? { condition: row.condition as InventoryCondition } : {}),
+                  ...(row.notes ? { notes: row.notes } : {}),
+                  ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+                  ...(row.updatedBy ? { updatedBy: row.updatedBy } : {}),
+                };
+              });
+              setInventoryMetadata(invMetaMap);
+            } else if (fallbacks.inventoryMetadata && typeof fallbacks.inventoryMetadata === 'object') {
+              setInventoryMetadata(fallbacks.inventoryMetadata);
+            } else {
+              setInventoryMetadata({});
+            }
+            if (Array.isArray(costMetaRes.data)) {
+              const costMap: Record<number, ProductCostMeta> = {};
+              costMetaRes.data.forEach((row: any) => {
+                const pid = Number(row.productId);
+                if (!Number.isFinite(pid)) return;
+                costMap[pid] = {
+                  costPrice: Number(row.costPrice || 0),
+                  ...(row.costGroupId ? { costGroupId: row.costGroupId } : {}),
+                  ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+                  ...(row.updatedBy ? { updatedBy: row.updatedBy } : {}),
+                };
+              });
+              productCostMetadataRef.current = costMap;
+              setProductCostMetadata(costMap);
+            } else if (fallbacks.productCostMetadata && typeof fallbacks.productCostMetadata === 'object') {
+              productCostMetadataRef.current = fallbacks.productCostMetadata;
+              setProductCostMetadata(fallbacks.productCostMetadata);
+            } else {
+              productCostMetadataRef.current = {};
+              setProductCostMetadata({});
+            }
+            if (Array.isArray(expMetaRes.data)) {
+              const expMetaMap: Record<number, ExpenseMetadata> = {};
+              expMetaRes.data.forEach((row: any) => {
+                const eid = Number(row.expenseId);
+                if (!Number.isFinite(eid)) return;
+                expMetaMap[eid] = {
+                  fundingSource: (row.fundingSource || 'Kas Laci') as ExpenseFundingSource,
+                  ...(row.fundingAccountId ? { fundingAccountId: row.fundingAccountId } : {}),
+                  ...(row.fundingAccountName ? { fundingAccountName: row.fundingAccountName } : {}),
+                  ...(row.purchaseId ? { purchaseId: row.purchaseId } : {}),
+                  ...(row.ownerTxId ? { ownerTxId: row.ownerTxId } : {}),
+                  ...(row.notes ? { notes: row.notes } : {}),
+                  ...(row.createdBy ? { createdBy: row.createdBy } : {}),
+                };
+              });
+              setExpenseMetadata(expMetaMap);
+            } else if (fallbacks.expenseMetadata && typeof fallbacks.expenseMetadata === 'object') {
+              setExpenseMetadata(fallbacks.expenseMetadata);
+            } else {
+              setExpenseMetadata({});
+            }
+          } else if (group === 'archiveAssets') {
+            const [legacyIncRes, legacyExpRes, legacyRecRes, assetsRes, debtsRes] = await Promise.all([
+              fetchAllWithPagination('legacy_data', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('legacy_expense', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('legacy_receivables', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('assets', { branchId: effectiveBranchId, mode: 'branch' }),
+              fetchAllWithPagination('debts', { branchId: effectiveBranchId, mode: 'branch' }),
+            ]);
+            if (requestEpoch !== fetchEpochRef.current) return;
+            setLegacyMonthlyIncomes(Array.isArray(legacyIncRes.data) ? legacyIncRes.data : []);
+            setLegacyMonthlyExpenses(Array.isArray(legacyExpRes.data) ? legacyExpRes.data : []);
+            setLegacyReceivables(Array.isArray(legacyRecRes.data) ? legacyRecRes.data : []);
+            setAssets(Array.isArray(assetsRes.data) ? assetsRes.data : []);
+            setDebts(Array.isArray(debtsRes.data) ? debtsRes.data : []);
+          }
+
+          if (requestEpoch === fetchEpochRef.current) {
+            loadedLazyModulesRef.current.add(group);
+            setLoadedLazyModules((prev) => (prev.includes(group) ? prev : [...prev, group]));
+          }
+        } catch (err) {
+          console.error(`Error loading lazy module group "${group}":`, err);
+          if (requestEpoch === fetchEpochRef.current) {
+            setLazyModuleError('Koneksi sempat terganggu saat mengambil data modul. Silakan coba muat ulang.');
+          }
+        } finally {
+          if (requestEpoch === fetchEpochRef.current) {
+            inFlightLazyModulesRef.current.delete(group);
+            setLoadingLazyModules((prev) => prev.filter((item) => item !== group));
+          }
+        }
+      })();
+
+      inFlightLazyModulesRef.current.set(group, task);
+      return task;
+    });
+
+    await Promise.all(tasks);
   }, [isDemoMode]);
+
+  const handleEnsureGlobalSearchDataLoaded = useCallback(async () => {
+    if (!hasLoadedInitialDataRef.current) return;
+    await loadLazyModules(GLOBAL_SEARCH_LAZY_MODULES);
+  }, [loadLazyModules]);
+
+  const isGlobalSearchDataLoading = GLOBAL_SEARCH_LAZY_MODULES.some((group) =>
+    loadingLazyModules.includes(group)
+  );
+
+  useEffect(() => {
+    if (!hasLoadedInitialData || !profile || isSwitchingBranch || isSyncingWorkspace) return;
+    const neededGroups = MENU_LAZY_MODULES[activeMenu] || [];
+    if (neededGroups.length > 0) {
+      void loadLazyModules(neededGroups);
+    }
+  }, [activeMenu, hasLoadedInitialData, profile, isSwitchingBranch, isSyncingWorkspace, loadLazyModules]);
+
+  useEffect(() => {
+    if (!hasLoadedInitialData || !showSuspendedExport || isSwitchingBranch || isSyncingWorkspace) return;
+    void loadLazyModules(ALL_LAZY_MODULE_GROUPS);
+  }, [hasLoadedInitialData, showSuspendedExport, isSwitchingBranch, isSyncingWorkspace, loadLazyModules]);
 
   const handleSwitchBranch = useCallback(async (nextBranchId: string) => {
     if (isDemoMode || !nextBranchId || nextBranchId === activeBranchIdRef.current) return;
@@ -1217,12 +1387,15 @@ const App: React.FC = () => {
     const targetBranch = branches.find((b) => b.id === nextBranchId);
     if (!targetBranch) return;
 
+    const nextMenu: MenuKey = activeMenuRef.current === 'allBranchesReport' ? 'dashboard' : activeMenuRef.current;
+    const activeLazyGroups = MENU_LAZY_MODULES[nextMenu] || [];
+
     setIsSwitchingBranch(true);
     setWorkspaceLoadProgress({
       title: `Memuat data ${targetBranch.name}...`,
-      subtitle: 'Seluruh order, pembayaran, stok, dan laporan sedang disinkronkan untuk cabang ini.',
+      subtitle: 'Data inti transaksi, piutang, produk, dan kas sedang disinkronkan untuk cabang ini.',
       completedModules: 0,
-      totalModules: 30,
+      totalModules: CORE_STARTUP_MODULE_COUNT,
       loadedRecords: 0,
     });
     try {
@@ -1236,39 +1409,49 @@ const App: React.FC = () => {
       } catch {
         // Ignore storage error
       }
-      await fetchAllData(nextBranchId, {
+      await fetchCoreData(nextBranchId, {
         title: `Memuat data ${targetBranch.name}...`,
-        subtitle: 'Menyiapkan seluruh transaksi, stok, dan ringkasan operasional cabang terpilih.',
+        subtitle: 'Menyiapkan data inti transaksi, piutang aktif, produk, dan pengaturan cabang terpilih.',
       });
-      setActiveMenu((prev) => (prev === 'allBranchesReport' ? 'dashboard' : prev));
+      if (activeLazyGroups.length > 0) {
+        await loadLazyModules(activeLazyGroups, { branchIdOverride: nextBranchId, forceReload: true });
+      }
+      setActiveMenu(nextMenu);
     } catch (err) {
       console.error('Error switching branch:', err);
     } finally {
       setIsSwitchingBranch(false);
     }
-  }, [branches, fetchAllData, isDemoMode, isOwnerFlag, isSwitchingBranch, isSyncingWorkspace]);
+  }, [branches, fetchCoreData, isDemoMode, isOwnerFlag, isSwitchingBranch, isSyncingWorkspace, loadLazyModules]);
 
   const handleManualSyncWorkspace = useCallback(async (customTitle?: string) => {
     if (isSyncingWorkspace || isSwitchingBranch || isLoadingInitialData || isInitializingWorkspace) return;
+    const activeLazyGroups = showSuspendedExport
+      ? ALL_LAZY_MODULE_GROUPS
+      : (MENU_LAZY_MODULES[activeMenuRef.current] || []);
+
     setIsSyncingWorkspace(true);
     setWorkspaceLoadProgress({
       title: customTitle || 'Menyinkronkan ulang data toko...',
-      subtitle: 'Memperbarui riwayat transaksi, ringkasan kas, stok, dan laporan terbaru.',
+      subtitle: 'Memperbarui riwayat transaksi inti, piutang aktif, produk, dan modul yang sedang dibuka.',
       completedModules: 0,
-      totalModules: 30,
+      totalModules: CORE_STARTUP_MODULE_COUNT,
       loadedRecords: 0,
     });
     try {
-      await fetchAllData(activeBranchIdRef.current, {
+      await fetchCoreData(activeBranchIdRef.current, {
         title: customTitle || 'Menyinkronkan ulang data toko...',
-        subtitle: 'Memperbarui riwayat transaksi, ringkasan kas, stok, dan laporan terbaru.',
+        subtitle: 'Memperbarui riwayat transaksi inti, piutang aktif, produk, dan modul yang sedang dibuka.',
       });
+      if (activeLazyGroups.length > 0) {
+        await loadLazyModules(activeLazyGroups, { branchIdOverride: activeBranchIdRef.current, forceReload: true });
+      }
     } catch (err) {
       console.error('Error syncing workspace data:', err);
     } finally {
       setIsSyncingWorkspace(false);
     }
-  }, [fetchAllData, isInitializingWorkspace, isLoadingInitialData, isSwitchingBranch, isSyncingWorkspace]);
+  }, [fetchCoreData, isInitializingWorkspace, isLoadingInitialData, isSwitchingBranch, isSyncingWorkspace, loadLazyModules, showSuspendedExport]);
 
   const handleEnterDemoMode = useCallback(() => {
     let demoRec = getDemoSession();
@@ -1456,9 +1639,9 @@ const App: React.FC = () => {
           });
           setBranches([]);
 
-          await fetchAllData(null, {
+          await fetchCoreData(null, {
             title: 'Menyiapkan ruang simulasi demo...',
-            subtitle: 'Memuat data simulasi operasional toko percetakan.',
+            subtitle: 'Memuat data inti simulasi operasional toko percetakan.',
           });
           if (!cancelled) {
             setMenuPermissions(DEMO_MENU_PERMISSIONS);
@@ -1664,9 +1847,9 @@ const App: React.FC = () => {
             activeBranchIdGlobal = initialBranchId;
             setActiveBranchId(initialBranchId);
 
-            await fetchAllData(initialBranchId, {
-              title: 'Memuat data toko & riwayat transaksi...',
-              subtitle: 'Menyiapkan ringkasan operasional, kas, produksi, dan laporan toko.',
+            await fetchCoreData(initialBranchId, {
+              title: 'Memuat data inti toko & riwayat transaksi...',
+              subtitle: 'Menyiapkan dashboard utama, piutang aktif, katalog, dan operasional toko.',
             });
             if (runId !== sessionInitRunIdRef.current) return;
 
@@ -1753,7 +1936,7 @@ const App: React.FC = () => {
       initializeSessionRef.current = null;
       subscription.unsubscribe();
     };
-  }, [fetchAllData, fetchBranches, clearAllData, handleExitDemoMode, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute, isDemoMode]);
+  }, [fetchCoreData, fetchBranches, clearAllData, handleExitDemoMode, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute, isDemoMode]);
 
   // Countdown timer tepat 1 jam untuk mode Uji Cepat Demo
   useEffect(() => {
@@ -5722,6 +5905,25 @@ const App: React.FC = () => {
         if (firstAccessible && firstAccessible.key !== activeMenu) setActiveMenu(firstAccessible.key);
         return <div>Mengalihkan...</div>;
     }
+    const requiredLazyGroups = MENU_LAZY_MODULES[activeMenu] || [];
+    const pendingLazyGroups = requiredLazyGroups.filter((group) => !loadedLazyModules.includes(group));
+    if (pendingLazyGroups.length > 0) {
+      const currentMenuLabel =
+        MENU_ITEMS.find((item) => item.key === activeMenu)?.label || 'Modul';
+      const pendingDetails = `Menyiapkan ${pendingLazyGroups.map((group) => LAZY_GROUP_LABELS[group]).join(', ')}.`;
+      return (
+        <ModuleLazyLoadingCard
+          moduleName={currentMenuLabel}
+          details={pendingDetails}
+          errorMessage={lazyModuleError}
+          onRetry={() => {
+            setLazyModuleError(null);
+            void loadLazyModules(pendingLazyGroups, { forceReload: true });
+          }}
+        />
+      );
+    }
+
     switch (activeMenu) {
       case 'dashboard': return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
       case 'cashFlow': return <CashFlow receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} />;
@@ -6205,6 +6407,10 @@ const App: React.FC = () => {
           products={products}
           expenses={expenses}
           employees={employees}
+          suppliers={suppliers}
+          inventory={inventory}
+          onEnsureSearchDataLoaded={handleEnsureGlobalSearchDataLoaded}
+          isSearchDataLoading={isGlobalSearchDataLoading}
           menuPermissions={
             profile
               ? (menuPermissions[profile.level] || []).filter(perm =>
@@ -6275,34 +6481,46 @@ const App: React.FC = () => {
             />
           ) : tenantInfo?.status === 'suspended' && activeMenu !== 'settings' ? (
             showSuspendedExport ? (
-              <SuspendedDataExportPanel
-                storeInfo={displayStoreInfo}
-                allOrders={allOrders}
-                receivables={receivables}
-                expenses={expenses}
-                purchases={purchases}
-                supplierBills={supplierBills}
-                bankInstallments={bankInstallments}
-                privateExpenses={privateExpenses}
-                customers={customers}
-                suppliers={suppliers}
-                products={products}
-                categories={categories}
-                finishings={finishings}
-                inventory={inventory}
-                employees={employees}
-                payrollRecords={payrollRecords}
-                assets={assets}
-                debts={debts}
-                legacyMonthlyIncomes={legacyMonthlyIncomes}
-                legacyMonthlyExpenses={legacyMonthlyExpenses}
-                legacyReceivables={legacyReceivables}
-                onOpenBilling={() => {
-                  setShowSuspendedExport(false);
-                  setSettingsInitialTab('subscription');
-                  setActiveMenu('settings');
-                }}
-              />
+              ALL_LAZY_MODULE_GROUPS.some((group) => !loadedLazyModules.includes(group)) ? (
+                <ModuleLazyLoadingCard
+                  moduleName="Ekspor Seluruh Data Toko"
+                  details="Menyiapkan seluruh modul riwayat, stok, SDM, dan keuangan sebelum ekspor."
+                  errorMessage={lazyModuleError}
+                  onRetry={() => {
+                    setLazyModuleError(null);
+                    void loadLazyModules(ALL_LAZY_MODULE_GROUPS, { forceReload: true });
+                  }}
+                />
+              ) : (
+                <SuspendedDataExportPanel
+                  storeInfo={displayStoreInfo}
+                  allOrders={allOrders}
+                  receivables={receivables}
+                  expenses={expenses}
+                  purchases={purchases}
+                  supplierBills={supplierBills}
+                  bankInstallments={bankInstallments}
+                  privateExpenses={privateExpenses}
+                  customers={customers}
+                  suppliers={suppliers}
+                  products={products}
+                  categories={categories}
+                  finishings={finishings}
+                  inventory={inventory}
+                  employees={employees}
+                  payrollRecords={payrollRecords}
+                  assets={assets}
+                  debts={debts}
+                  legacyMonthlyIncomes={legacyMonthlyIncomes}
+                  legacyMonthlyExpenses={legacyMonthlyExpenses}
+                  legacyReceivables={legacyReceivables}
+                  onOpenBilling={() => {
+                    setShowSuspendedExport(false);
+                    setSettingsInitialTab('subscription');
+                    setActiveMenu('settings');
+                  }}
+                />
+              )
             ) : (
               <div className="max-w-xl mx-auto mt-10 bg-white rounded-xl shadow-md border border-red-200 p-6 sm:p-8 text-center space-y-4">
                 <div className="w-12 h-12 rounded-full bg-red-100 text-red-600 flex items-center justify-center mx-auto">

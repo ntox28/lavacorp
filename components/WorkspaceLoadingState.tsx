@@ -263,3 +263,70 @@ export const WorkspaceSyncCard: React.FC<WorkspaceSyncCardProps> = ({
     </div>
   );
 };
+
+interface ModuleLazyLoadingCardProps {
+  moduleName: string;
+  details?: string;
+  errorMessage?: string | null;
+  onRetry?: () => void;
+}
+
+export const ModuleLazyLoadingCard: React.FC<ModuleLazyLoadingCardProps> = ({
+  moduleName,
+  details,
+  errorMessage,
+  onRetry,
+}) => {
+  if (errorMessage) {
+    return (
+      <div
+        role="alert"
+        className="max-w-lg mx-auto mt-6 sm:mt-10 bg-white rounded-2xl shadow-sm border border-amber-200 p-6 text-center space-y-4"
+      >
+        <div className="w-11 h-11 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mx-auto">
+          <ExclamationTriangleIcon className="h-5 w-5" />
+        </div>
+        <div className="space-y-1">
+          <p className="text-base font-bold text-gray-900">Gagal memuat data {moduleName}</p>
+          <p className="text-xs sm:text-sm text-gray-500 leading-relaxed">{errorMessage}</p>
+        </div>
+        {onRetry && (
+          <button
+            type="button"
+            onClick={onRetry}
+            className="inline-flex items-center justify-center gap-2 py-2 px-4 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold shadow-sm transition-colors"
+          >
+            <ArrowPathIcon className="h-4 w-4" />
+            <span>Coba Muat Ulang</span>
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-5" role="status" aria-live="polite" aria-busy="true">
+      <div className="max-w-md mx-auto mt-6 sm:mt-10 bg-white rounded-2xl shadow-sm border border-gray-200 p-6 text-center space-y-3">
+        <div className="w-9 h-9 rounded-full border-2 border-gray-200 border-t-pink-600 animate-spin mx-auto" />
+        <div className="space-y-1">
+          <p className="text-sm sm:text-base font-bold text-gray-900">
+            Memuat data {moduleName}...
+          </p>
+          {details && (
+            <p className="text-xs text-gray-500 leading-relaxed">{details}</p>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 opacity-60 pointer-events-none select-none" aria-hidden="true">
+        {[0, 1, 2].map((i) => (
+          <div key={i} className="bg-white rounded-xl border border-gray-200 p-4 space-y-2.5 shadow-sm">
+            <div className="h-3.5 w-28 bg-gray-200 rounded animate-pulse" />
+            <div className="h-6 w-36 bg-gray-200 rounded animate-pulse" />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+

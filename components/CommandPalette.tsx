@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData } from '../types';
-import { ShoppingCartIcon, UserIcon, CubeIcon, ReceiptTaxIcon, ChartBarIcon, WrenchScrewdriverIcon, CreditCardIcon, HomeIcon, CalendarDaysIcon, CircleStackIcon } from './Icons';
+import { type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem } from '../types';
+import { ShoppingCartIcon, UserIcon, CubeIcon, ReceiptTaxIcon, CircleStackIcon, UsersIcon } from './Icons';
 import { ALL_MENU_ITEMS } from '../constants';
 
 const useDebounce = <T,>(value: T, delay: number): T => {
@@ -15,6 +15,8 @@ const useDebounce = <T,>(value: T, delay: number): T => {
     }, [value, delay]);
     return debouncedValue;
 };
+
+const escapeRegex = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 interface SearchResultItem {
     id: string;
@@ -39,11 +41,27 @@ interface CommandPaletteProps {
     products: ProductData[];
     expenses: ExpenseItem[];
     employees: EmployeeData[];
+    suppliers?: SupplierData[];
+    inventory?: InventoryItem[];
     menuPermissions: string[];
+    onEnsureSearchDataLoaded?: () => Promise<void>;
+    isSearchDataLoading?: boolean;
 }
 
 const CommandPalette: React.FC<CommandPaletteProps> = ({
-    isOpen, onClose, onNavigate, currentUser, allOrders, customers, products, expenses, employees, menuPermissions
+    isOpen,
+    onClose,
+    onNavigate,
+    allOrders = [],
+    customers = [],
+    products = [],
+    expenses = [],
+    employees = [],
+    suppliers = [],
+    inventory = [],
+    menuPermissions,
+    onEnsureSearchDataLoaded,
+    isSearchDataLoading = false,
 }) => {
     const [query, setQuery] = useState('');
     const [results, setResults] = useState<SearchResult[]>([]);
@@ -55,20 +73,27 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     const flatResults = useMemo(() => results.flatMap(group => group.items), [results]);
 
+    useEffect(() => {
+        if (isOpen && debouncedQuery.trim().length > 0 && onEnsureSearchDataLoaded) {
+            void onEnsureSearchDataLoaded();
+        }
+    }, [isOpen, debouncedQuery, onEnsureSearchDataLoaded]);
+
     const performSearch = useCallback((currentQuery: string) => {
-        if (!currentQuery) {
+        const trimmed = currentQuery.trim();
+        if (!trimmed) {
             setResults([]);
             return;
         }
 
-        const lowerQuery = currentQuery.toLowerCase();
+        const lowerQuery = trimmed.toLowerCase();
         const searchResults: SearchResult[] = [];
 
         // --- Data Search ---
         const orderResults: SearchResultItem[] = [];
         if (menuPermissions.includes('sales') || menuPermissions.includes('receivables')) {
              allOrders.forEach(order => {
-                if (order.id.toLowerCase().includes(lowerQuery) || order.customer.toLowerCase().includes(lowerQuery)) {
+                if ((order.id || '').toLowerCase().includes(lowerQuery) || (order.customer || '').toLowerCase().includes(lowerQuery)) {
                     orderResults.push({
                         id: `order-${order.id}`,
                         icon: <ShoppingCartIcon className="h-5 w-5 text-gray-500"/>,
@@ -78,13 +103,13 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                     });
                 }
             });
-            if(orderResults.length > 0) searchResults.push({ category: 'Order', items: orderResults.slice(0, 5) });
+            if (orderResults.length > 0) searchResults.push({ category: 'Order', items: orderResults.slice(0, 5) });
         }
         
         const customerResults: SearchResultItem[] = [];
-        if (menuPermissions.includes('masterData/customers')) {
+        if (menuPermissions.includes('masterData/customers') || menuPermissions.includes('masterData')) {
              customers.forEach(customer => {
-                if (customer.name.toLowerCase().includes(lowerQuery) || customer.contact.includes(lowerQuery)) {
+                if ((customer.name || '').toLowerCase().includes(lowerQuery) || (customer.contact || '').toLowerCase().includes(lowerQuery)) {
                     customerResults.push({
                         id: `customer-${customer.id}`,
                         icon: <UserIcon className="h-5 w-5 text-gray-500"/>,
@@ -94,10 +119,88 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                     });
                 }
             });
-            if(customerResults.length > 0) searchResults.push({ category: 'Pelanggan', items: customerResults.slice(0, 5) });
+            if (customerResults.length > 0) searchResults.push({ category: 'Pelanggan', items: customerResults.slice(0, 5) });
         }
 
-        // Add more data searches here based on permissions (products, expenses, etc.)
+        const productResults: SearchResultItem[] = [];
+        if (menuPermissions.includes('masterData/products') || menuPermissions.includes('masterData') || menuPermissions.includes('sales')) {
+            products.forEach(product => {
+                if ((product.name || '').toLowerCase().includes(lowerQuery) || (product.category || '').toLowerCase().includes(lowerQuery)) {
+                    productResults.push({
+                        id: `product-${product.id}`,
+                        icon: <CubeIcon className="h-5 w-5 text-gray-500" />,
+                        label: product.name,
+                        description: `Kategori: ${product.category || '-'}`,
+                        action: () => onNavigate('masterData'),
+                    });
+                }
+            });
+            if (productResults.length > 0) searchResults.push({ category: 'Produk', items: productResults.slice(0, 5) });
+        }
+
+        const expenseResults: SearchResultItem[] = [];
+        if (menuPermissions.includes('expenses')) {
+            expenses.forEach(exp => {
+                if ((exp.description || '').toLowerCase().includes(lowerQuery) || (exp.type || '').toLowerCase().includes(lowerQuery)) {
+                    expenseResults.push({
+                        id: `expense-${exp.id}`,
+                        icon: <ReceiptTaxIcon className="h-5 w-5 text-gray-500" />,
+                        label: exp.description || exp.type,
+                        description: `${exp.type} · ${exp.date}`,
+                        action: () => onNavigate('expenses'),
+                    });
+                }
+            });
+            if (expenseResults.length > 0) searchResults.push({ category: 'Pengeluaran', items: expenseResults.slice(0, 5) });
+        }
+
+        const employeeResults: SearchResultItem[] = [];
+        if (menuPermissions.includes('payroll') || menuPermissions.includes('masterData/karyawan') || menuPermissions.includes('masterData')) {
+            employees.forEach(emp => {
+                if ((emp.name || '').toLowerCase().includes(lowerQuery) || (emp.position || '').toLowerCase().includes(lowerQuery)) {
+                    employeeResults.push({
+                        id: `employee-${emp.id}`,
+                        icon: <UsersIcon className="h-5 w-5 text-gray-500" />,
+                        label: emp.name,
+                        description: emp.position || emp.contact || 'Karyawan',
+                        action: () => onNavigate(menuPermissions.includes('payroll') ? 'payroll' : 'masterData'),
+                    });
+                }
+            });
+            if (employeeResults.length > 0) searchResults.push({ category: 'Karyawan', items: employeeResults.slice(0, 5) });
+        }
+
+        const supplierResults: SearchResultItem[] = [];
+        if (menuPermissions.includes('masterData/suppliers') || menuPermissions.includes('purchases') || menuPermissions.includes('expenses')) {
+            suppliers.forEach(sup => {
+                if ((sup.name || '').toLowerCase().includes(lowerQuery) || (sup.contact || '').toLowerCase().includes(lowerQuery) || (sup.specialty || '').toLowerCase().includes(lowerQuery)) {
+                    supplierResults.push({
+                        id: `supplier-${sup.id}`,
+                        icon: <UserIcon className="h-5 w-5 text-gray-500" />,
+                        label: sup.name,
+                        description: sup.specialty || sup.contact || 'Pemasok',
+                        action: () => onNavigate(menuPermissions.includes('purchases') ? 'purchases' : 'masterData'),
+                    });
+                }
+            });
+            if (supplierResults.length > 0) searchResults.push({ category: 'Pemasok', items: supplierResults.slice(0, 5) });
+        }
+
+        const inventoryResults: SearchResultItem[] = [];
+        if (menuPermissions.includes('inventory')) {
+            inventory.forEach(item => {
+                if ((item.name || '').toLowerCase().includes(lowerQuery)) {
+                    inventoryResults.push({
+                        id: `inventory-${item.id}`,
+                        icon: <CircleStackIcon className="h-5 w-5 text-gray-500" />,
+                        label: item.name,
+                        description: `Stok: ${item.stock} ${item.unit}`,
+                        action: () => onNavigate('inventory'),
+                    });
+                }
+            });
+            if (inventoryResults.length > 0) searchResults.push({ category: 'Stok Inventori', items: inventoryResults.slice(0, 5) });
+        }
 
         // --- Navigation & Actions Search ---
         const navActions: SearchResultItem[] = [];
@@ -113,10 +216,11 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                 });
             }
         });
-        if(navActions.length > 0) searchResults.push({ category: 'Navigasi', items: navActions });
+        if (navActions.length > 0) searchResults.push({ category: 'Navigasi', items: navActions });
 
         setResults(searchResults);
-    }, [allOrders, customers, products, expenses, employees, menuPermissions, onNavigate]);
+        setActiveIndex(0);
+    }, [allOrders, customers, products, expenses, employees, suppliers, inventory, menuPermissions, onNavigate]);
 
     useEffect(() => {
         if (isOpen) {
@@ -141,10 +245,14 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                 onClose();
             } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
-                setActiveIndex(prev => (prev + 1) % flatResults.length);
+                if (flatResults.length > 0) {
+                    setActiveIndex(prev => (prev + 1) % flatResults.length);
+                }
             } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
-                setActiveIndex(prev => (prev - 1 + flatResults.length) % flatResults.length);
+                if (flatResults.length > 0) {
+                    setActiveIndex(prev => (prev - 1 + flatResults.length) % flatResults.length);
+                }
             } else if (e.key === 'Enter') {
                 e.preventDefault();
                 if (flatResults[activeIndex]) {
@@ -164,9 +272,10 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     }, [activeIndex]);
 
     const Highlight: React.FC<{ text: string; query: string }> = ({ text, query }) => {
-        if (!query) return <>{text}</>;
-        const parts = text.split(new RegExp(`(${query})`, 'gi'));
-        return <>{parts.map((part, i) => part.toLowerCase() === query.toLowerCase() ? <strong key={i} className="text-pink-600">{part}</strong> : part)}</>;
+        const trimmed = query.trim();
+        if (!trimmed) return <>{text}</>;
+        const parts = text.split(new RegExp(`(${escapeRegex(trimmed)})`, 'gi'));
+        return <>{parts.map((part, i) => part.toLowerCase() === trimmed.toLowerCase() ? <strong key={i} className="text-pink-600">{part}</strong> : part)}</>;
     };
 
     if (!isOpen) return null;
@@ -175,16 +284,25 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
         <div className="fixed inset-0 z-50 flex justify-center items-start pt-20" onMouseDown={onClose}>
             <div className="relative bg-white w-full max-w-2xl rounded-xl shadow-2xl border" onMouseDown={e => e.stopPropagation()}>
                 <div className="flex items-center p-4 border-b">
-                     <svg className="h-5 w-5 text-gray-400 mr-3" fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clipRule="evenodd" /></svg>
+                     <svg className="h-5 w-5 text-gray-400 mr-3 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20"><path fillRule="evenodd" d="M8 4a4 4 0 100 8 4 4 0 000-8zM2 8a6 6 0 1110.89 3.476l4.817 4.817a1 1 0 01-1.414 1.414l-4.816-4.816A6 6 0 012 8z" clipRule="evenodd" /></svg>
                     <input
                         ref={inputRef}
                         type="text"
                         value={query}
                         onChange={e => setQuery(e.target.value)}
-                        placeholder="Cari nota, pelanggan, atau navigasi ke halaman..."
+                        placeholder="Cari nota, pelanggan, produk, karyawan, stok, atau navigasi..."
                         className="w-full text-lg bg-transparent focus:outline-none"
                     />
+                    {isSearchDataLoading && (
+                        <span className="ml-2 h-4 w-4 rounded-full border-2 border-gray-200 border-t-pink-600 animate-spin flex-shrink-0" aria-hidden="true" />
+                    )}
                 </div>
+                {isSearchDataLoading && debouncedQuery.trim() && (
+                    <div className="px-4 py-2 bg-pink-50 border-b border-pink-100 flex items-center gap-2 text-xs text-pink-700">
+                        <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-200 border-t-pink-600 animate-spin flex-shrink-0" aria-hidden="true" />
+                        <span>Memuat data modul tambahan (karyawan, pemasok, stok) untuk pencarian lengkap...</span>
+                    </div>
+                )}
                 <div ref={resultsRef} className="max-h-[60vh] overflow-y-auto">
                     {results.length > 0 ? (
                         results.map(group => (
@@ -212,13 +330,17 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                                 </ul>
                             </div>
                         ))
-                    ) : debouncedQuery ? (
+                    ) : debouncedQuery.trim() ? (
                         <div className="text-center text-gray-500 py-10">
-                            <p>Tidak ada hasil untuk "{debouncedQuery}".</p>
+                            {isSearchDataLoading ? (
+                                <p>Mencari "{debouncedQuery.trim()}" di seluruh modul...</p>
+                            ) : (
+                                <p>Tidak ada hasil untuk "{debouncedQuery.trim()}".</p>
+                            )}
                         </div>
                     ) : (
                          <div className="text-center text-gray-400 py-10">
-                            <p>Cari berdasarkan No. Nota, nama pelanggan, atau navigasi halaman.</p>
+                            <p>Cari berdasarkan No. Nota, pelanggan, produk, karyawan, stok, atau navigasi halaman.</p>
                         </div>
                     )}
                 </div>

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ArrowPathIcon, BellIcon, BuildingStorefrontIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
-import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type NotificationItem, type StoreInfo } from '../types';
+import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem, type NotificationItem, type StoreInfo } from '../types';
 import CommandPalette from './CommandPalette';
 import { resolveStoreBranding } from './storeBrandingUtils';
 
@@ -90,6 +90,10 @@ interface HeaderProps {
   products: ProductData[];
   expenses: ExpenseItem[];
   employees: EmployeeData[];
+  suppliers?: SupplierData[];
+  inventory?: InventoryItem[];
+  onEnsureSearchDataLoaded?: () => Promise<void>;
+  isSearchDataLoading?: boolean;
   menuPermissions: string[];
   notifications: NotificationItem[];
   onDismissNotification: (id: string) => void;
@@ -115,7 +119,8 @@ const getInitials = (text: string, fallback = 'TC'): string => {
 
 const Header: React.FC<HeaderProps> = ({ 
     title, onToggleSidebar, currentUser, onLogout, onNavigateToSettings, 
-    onNavigateToPage, allOrders, customers, products, expenses, employees, menuPermissions,
+    onNavigateToPage, allOrders, customers, products, expenses, employees, suppliers = [], inventory = [],
+    onEnsureSearchDataLoaded, isSearchDataLoading = false, menuPermissions,
     notifications, onDismissNotification, storeInfo, resolvedLogoUrl,
     branches = [], activeBranch = null, isTenantOwner = false, isSwitchingBranch = false,
     isSyncingWorkspace = false, onSwitchBranch, onSyncWorkspace, isDemoMode = false
@@ -362,7 +367,11 @@ const Header: React.FC<HeaderProps> = ({
         products={products}
         expenses={expenses}
         employees={employees}
+        suppliers={suppliers}
+        inventory={inventory}
         menuPermissions={menuPermissions}
+        onEnsureSearchDataLoaded={onEnsureSearchDataLoaded}
+        isSearchDataLoading={isSearchDataLoading}
       />
     </>
   );
