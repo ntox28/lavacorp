@@ -329,8 +329,8 @@ interface SalesProps {
   unprocessedOrders: SavedOrder[];
   onSaveOrder: (newOrder: SavedOrder) => Promise<{ ok: boolean; savedId?: string; error?: string }> | void;
   onUpdateOrder: (updatedOrder: SavedOrder) => Promise<void> | void;
-  onProcessOrder: (orderId: string) => void;
-  onDeleteOrder: (orderId: string) => void;
+  onProcessOrder: (orderId: string) => Promise<void> | void;
+  onDeleteOrder: (orderId: string) => Promise<void> | void;
   products: ProductData[];
   categories: CategoryData[];
   finishings: FinishingData[];
@@ -717,6 +717,8 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
   const handleNewOrder = () => { resetForm(); alert("Formulir dibersihkan."); };
 
   const [isSavingOrder, setIsSavingOrder] = useState(false);
+  const [processingOrderId, setProcessingOrderId] = useState<string | null>(null);
+  const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -839,9 +841,25 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
       setOrderItems(order.orderItems);
   };
 
-  const handleDelete = (orderId: string) => {
+  const handleDelete = async (orderId: string) => {
+      if (deletingOrderId || processingOrderId) return;
       if (window.confirm(`Apakah Anda yakin ingin menghapus order ${orderId}?`)) {
-          onDeleteOrder(orderId);
+          setDeletingOrderId(orderId);
+          try {
+              await onDeleteOrder(orderId);
+          } finally {
+              setDeletingOrderId(null);
+          }
+      }
+  };
+
+  const handleProcessOrderClick = async (orderId: string) => {
+      if (processingOrderId || deletingOrderId) return;
+      setProcessingOrderId(orderId);
+      try {
+          await onProcessOrder(orderId);
+      } finally {
+          setProcessingOrderId(null);
       }
   };
 
@@ -1443,13 +1461,17 @@ The layout should be eye-catching, clear, and specifically tailored for ${prompt
                       </div>
 
                       <div className="flex items-center justify-end space-x-2 mt-3 border-t pt-3">
-                          <button onClick={() => handleEdit(order)} className="p-2 text-gray-500 hover:text-blue-600" title="Edit"><PencilIcon className="h-4 w-4" /></button>
-                          <button onClick={() => handleCopy(order)} className="p-2 text-gray-500 hover:text-green-600" title="Salin Info"><ClipboardIcon className="h-4 w-4" /></button>
-                          <button onClick={() => handlePrintSPK(order)} className="p-2 text-gray-500 hover:text-gray-800" title="Cetak SPK"><PrinterIcon className="h-4 w-4" /></button>
-                          <button onClick={() => handleDelete(order.id)} className="p-2 text-gray-500 hover:text-red-600" title="Hapus"><TrashIcon className="h-4 w-4" /></button>
-                          <button onClick={() => onProcessOrder(order.id)} className="flex items-center bg-cyan-500 text-white px-3 py-1.5 rounded-md text-xs font-semibold hover:bg-cyan-600">
+                          <button onClick={() => handleEdit(order)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-blue-600 disabled:opacity-40" title="Edit"><PencilIcon className="h-4 w-4" /></button>
+                          <button onClick={() => handleCopy(order)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-green-600 disabled:opacity-40" title="Salin Info"><ClipboardIcon className="h-4 w-4" /></button>
+                          <button onClick={() => handlePrintSPK(order)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-gray-800 disabled:opacity-40" title="Cetak SPK"><PrinterIcon className="h-4 w-4" /></button>
+                          <button onClick={() => void handleDelete(order.id)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-red-600 disabled:opacity-40" title="Hapus"><TrashIcon className="h-4 w-4" /></button>
+                          <button
+                            onClick={() => void handleProcessOrderClick(order.id)}
+                            disabled={processingOrderId !== null || deletingOrderId === order.id}
+                            className="flex items-center bg-cyan-500 text-white px-3 py-1.5 rounded-md text-xs font-semibold hover:bg-cyan-600 disabled:bg-cyan-300"
+                          >
                             <PlayIcon className="h-4 w-4 mr-1" />
-                            Proses Pesanan
+                            {processingOrderId === order.id ? 'Memproses...' : 'Proses Pesanan'}
                           </button>
                       </div>
                     </div>

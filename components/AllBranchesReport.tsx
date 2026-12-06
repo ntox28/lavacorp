@@ -71,6 +71,7 @@ interface AllBranchesReportProps {
   getAccessToken: () => Promise<string | null>;
   activeBranchId: string | null;
   onSwitchBranch?: (branchId: string) => void;
+  isSwitchingBranch?: boolean;
   isDemoMode?: boolean;
 }
 
@@ -102,6 +103,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
   getAccessToken,
   activeBranchId,
   onSwitchBranch,
+  isSwitchingBranch = false,
   isDemoMode = false,
 }) => {
   const initialMonth = getMonthRange();
@@ -198,8 +200,9 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              disabled={loading}
               onClick={() => handleSelectPreset('month')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
                 periodMode === 'month'
                   ? 'bg-pink-600 text-white border-pink-600'
                   : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
@@ -209,8 +212,9 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             </button>
             <button
               type="button"
+              disabled={loading}
               onClick={() => handleSelectPreset('year')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
                 periodMode === 'year'
                   ? 'bg-pink-600 text-white border-pink-600'
                   : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
@@ -220,8 +224,9 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             </button>
             <button
               type="button"
+              disabled={loading}
               onClick={() => handleSelectPreset('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
                 periodMode === 'all'
                   ? 'bg-pink-600 text-white border-pink-600'
                   : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
@@ -236,7 +241,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-800 border border-gray-300 disabled:opacity-50"
             >
               <ArrowPathIcon className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
-              Muat Ulang
+              {loading ? 'Memuat...' : 'Muat Ulang'}
             </button>
           </div>
         </div>
@@ -247,24 +252,26 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             <label className="block text-xs font-medium text-gray-600 mb-1">Dari Tanggal</label>
             <input
               type="date"
+              disabled={loading}
               value={startDate}
               onChange={(e) => {
                 setPeriodMode('custom');
                 setStartDate(e.target.value);
               }}
-              className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+              className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500 disabled:opacity-60"
             />
           </div>
           <div>
             <label className="block text-xs font-medium text-gray-600 mb-1">Sampai Tanggal</label>
             <input
               type="date"
+              disabled={loading}
               value={endDate}
               onChange={(e) => {
                 setPeriodMode('custom');
                 setEndDate(e.target.value);
               }}
-              className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+              className="px-3 py-1.5 text-sm border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500 disabled:opacity-60"
             />
           </div>
         </div>
@@ -278,8 +285,32 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
       )}
 
       {loading && !report && (
-        <div className="bg-white rounded-xl border border-gray-200 p-10 text-center text-gray-500 text-sm">
-          Memuat rekap gabungan seluruh cabang...
+        <div className="space-y-4" role="status" aria-live="polite" aria-busy="true">
+          <div className="bg-white rounded-xl border border-gray-200 p-6 text-center space-y-2">
+            <div className="w-8 h-8 rounded-full border-2 border-gray-200 border-t-pink-600 animate-spin mx-auto" />
+            <p className="text-sm font-semibold text-gray-800">Memuat rekap gabungan seluruh cabang...</p>
+            <p className="text-xs text-gray-500">Menghitung ringkasan penjualan, pembayaran, dan pengeluaran lintas cabang.</p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4" aria-hidden="true">
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} className="bg-white rounded-xl border border-gray-200 p-4 space-y-2.5 shadow-sm">
+                <div className="h-3 w-28 bg-gray-200 rounded animate-pulse" />
+                <div className="h-6 w-36 bg-gray-200 rounded animate-pulse" />
+                <div className="h-2.5 w-24 bg-gray-100 rounded animate-pulse" />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {loading && report && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="bg-pink-50 border border-pink-200 rounded-xl px-4 py-2.5 flex items-center gap-2.5 text-xs sm:text-sm font-medium text-pink-800"
+        >
+          <ArrowPathIcon className="h-4 w-4 animate-spin text-pink-600 flex-shrink-0" />
+          <span>Memperbarui rekap gabungan cabang untuk periode terpilih...</span>
         </div>
       )}
 
@@ -426,14 +457,15 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
                           {onSwitchBranch && (
                             <button
                               type="button"
+                              disabled={isSwitchingBranch || isCurrent}
                               onClick={() => onSwitchBranch(branch.branchId)}
-                              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
                                 isCurrent
                                   ? 'bg-pink-600 text-white border-pink-600'
                                   : 'bg-white text-gray-700 border-gray-300 hover:bg-pink-50 hover:text-pink-700 hover:border-pink-300'
                               }`}
                             >
-                              {isCurrent ? 'Cabang Aktif' : 'Masuk Cabang'}
+                              {isCurrent ? 'Cabang Aktif' : isSwitchingBranch ? 'Memuat...' : 'Masuk Cabang'}
                             </button>
                           )}
                         </td>

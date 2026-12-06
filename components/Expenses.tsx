@@ -325,6 +325,7 @@ const Expenses: React.FC<ExpensesProps> = ({
   const [editOpFunding, setEditOpFunding] = useState<ExpenseFundingSource>('Kas Laci');
   const [editOpAccountId, setEditOpAccountId] = useState('');
   const [editOpNotes, setEditOpNotes] = useState('');
+  const [isSavingAction, setIsSavingAction] = useState(false);
 
   useEffect(() => {
     setCurrentPage(1);
@@ -332,30 +333,36 @@ const Expenses: React.FC<ExpensesProps> = ({
 
   const handleOpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingAction) return;
     if (!expenseName || !amount) {
       alert('Nama pengeluaran dan jumlah tidak boleh kosong.');
       return;
     }
     const accountName = opFundingSource === 'Transfer Bank' ? resolveAccountName(opAccountId) : undefined;
-    await onAddExpense(
-      {
-        name: expenseName,
-        category,
-        amount: Number(amount),
-        date,
-      },
-      {
-        fundingSource: opFundingSource,
-        fundingAccountId: opFundingSource === 'Transfer Bank' && opAccountId ? opAccountId : undefined,
-        fundingAccountName: accountName,
-        notes: opNotes.trim() || undefined,
-      }
-    );
-    setExpenseName('');
-    setCategory(OPERATIONAL_CATEGORIES[0]);
-    setAmount('');
-    setDate(today);
-    setOpNotes('');
+    setIsSavingAction(true);
+    try {
+      await onAddExpense(
+        {
+          name: expenseName,
+          category,
+          amount: Number(amount),
+          date,
+        },
+        {
+          fundingSource: opFundingSource,
+          fundingAccountId: opFundingSource === 'Transfer Bank' && opAccountId ? opAccountId : undefined,
+          fundingAccountName: accountName,
+          notes: opNotes.trim() || undefined,
+        }
+      );
+      setExpenseName('');
+      setCategory(OPERATIONAL_CATEGORIES[0]);
+      setAmount('');
+      setDate(today);
+      setOpNotes('');
+    } finally {
+      setIsSavingAction(false);
+    }
   };
 
   const handleOpenEditOpExpense = (exp: ExpenseItem) => {
@@ -1001,37 +1008,43 @@ const Expenses: React.FC<ExpensesProps> = ({
     if (allocations.length === 0) return;
 
     const accountName = multiPayFunding === 'Transfer Bank' ? resolveAccountName(multiPayAccountId) : undefined;
-    if (onBulkPaySupplierBills) {
-      await onBulkPaySupplierBills({
-        allocations,
-        date: multiPayDate,
-        fundingSource: multiPayFunding,
-        fundingAccountId: multiPayFunding === 'Transfer Bank' && multiPayAccountId ? multiPayAccountId : undefined,
-        fundingAccountName: accountName,
-        notes: multiPayNotes.trim() || undefined,
-      });
-    } else {
-      for (const a of allocations) {
-        await onPaySupplierBill(a.billId, {
+    if (isSavingAction) return;
+    setIsSavingAction(true);
+    try {
+      if (onBulkPaySupplierBills) {
+        await onBulkPaySupplierBills({
+          allocations,
           date: multiPayDate,
-          amount: a.amount,
           fundingSource: multiPayFunding,
           fundingAccountId: multiPayFunding === 'Transfer Bank' && multiPayAccountId ? multiPayAccountId : undefined,
           fundingAccountName: accountName,
           notes: multiPayNotes.trim() || undefined,
         });
+      } else {
+        for (const a of allocations) {
+          await onPaySupplierBill(a.billId, {
+            date: multiPayDate,
+            amount: a.amount,
+            fundingSource: multiPayFunding,
+            fundingAccountId: multiPayFunding === 'Transfer Bank' && multiPayAccountId ? multiPayAccountId : undefined,
+            fundingAccountName: accountName,
+            notes: multiPayNotes.trim() || undefined,
+          });
+        }
       }
-    }
 
-    // Clear checked IDs for paid bills
-    setSelectedBillIds(prev => {
-      const next = { ...prev };
-      multiPayCheckedIds.forEach(id => {
-        delete next[id];
+      // Clear checked IDs for paid bills
+      setSelectedBillIds(prev => {
+        const next = { ...prev };
+        multiPayCheckedIds.forEach(id => {
+          delete next[id];
+        });
+        return next;
       });
-      return next;
-    });
-    setMultiPaySupplier(null);
+      setMultiPaySupplier(null);
+    } finally {
+      setIsSavingAction(false);
+    }
   };
 
   const handleOpenPayBill = (bill: SupplierBill) => {
@@ -1118,15 +1131,21 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = billPayFunding === 'Transfer Bank' ? resolveAccountName(billPayAccountId) : undefined;
-    await onPaySupplierBill(payingBill.id, {
-      date: billPayDate,
-      amount: num,
-      fundingSource: billPayFunding,
-      fundingAccountId: billPayFunding === 'Transfer Bank' && billPayAccountId ? billPayAccountId : undefined,
-      fundingAccountName: accountName,
-      notes: billPayNotes.trim() || undefined,
-    });
-    setPayingBill(null);
+    if (isSavingAction) return;
+    setIsSavingAction(true);
+    try {
+      await onPaySupplierBill(payingBill.id, {
+        date: billPayDate,
+        amount: num,
+        fundingSource: billPayFunding,
+        fundingAccountId: billPayFunding === 'Transfer Bank' && billPayAccountId ? billPayAccountId : undefined,
+        fundingAccountName: accountName,
+        notes: billPayNotes.trim() || undefined,
+      });
+      setPayingBill(null);
+    } finally {
+      setIsSavingAction(false);
+    }
   };
 
   const handleOpenAddBank = (prefillDebt?: DebtItem) => {
@@ -1341,20 +1360,26 @@ const Expenses: React.FC<ExpensesProps> = ({
     }
     const interest = Math.max(0, total - principal);
     const accountName = bankPayFunding === 'Transfer Bank' ? resolveAccountName(bankPayAccountId) : undefined;
-    await onPayBankInstallment(payingBank.id, {
-      date: bankPayDate,
-      totalPaid: total,
-      principalPaid: principal,
-      interestPaid: interest,
-      fundingSource: bankPayFunding,
-      fundingAccountId: bankPayFunding === 'Transfer Bank' && bankPayAccountId ? bankPayAccountId : undefined,
-      fundingAccountName: accountName,
-      installmentPeriod: bankPayPeriod || undefined,
-      installmentNumber: bankPayNumber,
-      nextDueDate: bankPayNextDue || undefined,
-      notes: bankPayNotes.trim() || undefined,
-    });
-    setPayingBank(null);
+    if (isSavingAction) return;
+    setIsSavingAction(true);
+    try {
+      await onPayBankInstallment(payingBank.id, {
+        date: bankPayDate,
+        totalPaid: total,
+        principalPaid: principal,
+        interestPaid: interest,
+        fundingSource: bankPayFunding,
+        fundingAccountId: bankPayFunding === 'Transfer Bank' && bankPayAccountId ? bankPayAccountId : undefined,
+        fundingAccountName: accountName,
+        installmentPeriod: bankPayPeriod || undefined,
+        installmentNumber: bankPayNumber,
+        nextDueDate: bankPayNextDue || undefined,
+        notes: bankPayNotes.trim() || undefined,
+      });
+      setPayingBank(null);
+    } finally {
+      setIsSavingAction(false);
+    }
   };
 
   const handleOpenEditBankPayment = (installmentId: string, payment: BankInstallmentPayment) => {
@@ -1470,25 +1495,31 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = privFunding === 'Transfer Bank' ? resolveAccountName(privAccountId) : undefined;
-    await onAddPrivateExpense({
-      name: privName.trim(),
-      category: privCat,
-      amount: Number(privAmount),
-      date: privDate,
-      fundingSource: privFunding,
-      fundingAccountId: privFunding === 'Transfer Bank' && privAccountId ? privAccountId : undefined,
-      fundingAccountName: accountName,
-      guestOrEvent: privGuest.trim() || undefined,
-      needsReimburse: privFunding === 'Uang Pribadi Owner' ? privNeedsReimburse : false,
-      reimbursed: false,
-      notes: privNotes.trim() || undefined,
-    });
-    setPrivName('');
-    setPrivAmount('');
-    setPrivDate(today);
-    setPrivGuest('');
-    setPrivNeedsReimburse(false);
-    setPrivNotes('');
+    if (isSavingAction) return;
+    setIsSavingAction(true);
+    try {
+      await onAddPrivateExpense({
+        name: privName.trim(),
+        category: privCat,
+        amount: Number(privAmount),
+        date: privDate,
+        fundingSource: privFunding,
+        fundingAccountId: privFunding === 'Transfer Bank' && privAccountId ? privAccountId : undefined,
+        fundingAccountName: accountName,
+        guestOrEvent: privGuest.trim() || undefined,
+        needsReimburse: privFunding === 'Uang Pribadi Owner' ? privNeedsReimburse : false,
+        reimbursed: false,
+        notes: privNotes.trim() || undefined,
+      });
+      setPrivName('');
+      setPrivAmount('');
+      setPrivDate(today);
+      setPrivGuest('');
+      setPrivNeedsReimburse(false);
+      setPrivNotes('');
+    } finally {
+      setIsSavingAction(false);
+    }
   };
 
   const filteredPrivateExpenses = useMemo(() => {
@@ -1643,8 +1674,8 @@ const Expenses: React.FC<ExpensesProps> = ({
                 />
               </div>
               <div className="pt-2">
-                <button type="submit" className="w-full bg-pink-600 text-white py-2.5 rounded-lg font-bold hover:bg-pink-700 transition-colors">
-                  Simpan Pengeluaran Operasional
+                <button type="submit" disabled={isSavingAction} className="w-full bg-pink-600 text-white py-2.5 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300 transition-colors">
+                  {isSavingAction ? 'Menyimpan...' : 'Simpan Pengeluaran Operasional'}
                 </button>
               </div>
             </form>
@@ -2824,9 +2855,10 @@ const Expenses: React.FC<ExpensesProps> = ({
               </div>
               <button
                 type="submit"
-                className="w-full bg-pink-600 text-white py-2.5 rounded-lg font-bold hover:bg-pink-700 transition-colors"
+                disabled={isSavingAction}
+                className="w-full bg-pink-600 text-white py-2.5 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300 transition-colors"
               >
-                Simpan Pengeluaran Non-Operasional
+                {isSavingAction ? 'Menyimpan...' : 'Simpan Pengeluaran Non-Operasional'}
               </button>
             </form>
           </div>
@@ -3616,15 +3648,15 @@ const Expenses: React.FC<ExpensesProps> = ({
               )}
 
               <div className="flex justify-end space-x-2 pt-3 border-t">
-                <button type="button" onClick={() => setMultiPaySupplier(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">
+                <button type="button" disabled={isSavingAction} onClick={() => setMultiPaySupplier(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold disabled:opacity-60">
                   Batal
                 </button>
                 <button
                   type="submit"
-                  disabled={multiPayData.allocations.length === 0 || Number(multiPayAmount || 0) <= 0}
+                  disabled={isSavingAction || multiPayData.allocations.length === 0 || Number(multiPayAmount || 0) <= 0}
                   className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700 disabled:bg-gray-300"
                 >
-                  Simpan Pembayaran Multi-Nota
+                  {isSavingAction ? 'Memproses Pembayaran...' : 'Simpan Pembayaran Multi-Nota'}
                 </button>
               </div>
             </form>
@@ -3697,8 +3729,10 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <input type="text" value={billPayNotes} onChange={e => setBillPayNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" placeholder="Cicilan ke-1 / Pelunasan" />
               </div>
               <div className="flex justify-end space-x-2 pt-3 border-t">
-                <button type="button" onClick={() => setPayingBill(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">Batal</button>
-                <button type="submit" className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700">Simpan Pembayaran</button>
+                <button type="button" disabled={isSavingAction} onClick={() => setPayingBill(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold disabled:opacity-60">Batal</button>
+                <button type="submit" disabled={isSavingAction} className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700 disabled:bg-emerald-300">
+                  {isSavingAction ? 'Menyimpan...' : 'Simpan Pembayaran'}
+                </button>
               </div>
             </form>
           </div>
@@ -4267,8 +4301,10 @@ const Expenses: React.FC<ExpensesProps> = ({
                   <input type="text" value={bankPayNotes} onChange={e => setBankPayNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" placeholder="Angsuran ke-..." />
                 </div>
                 <div className="flex justify-end space-x-2 pt-3 border-t">
-                  <button type="button" onClick={() => setPayingBank(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">Batal</button>
-                  <button type="submit" className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700">Konfirmasi &amp; Bayar</button>
+                  <button type="button" disabled={isSavingAction} onClick={() => setPayingBank(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold disabled:opacity-60">Batal</button>
+                  <button type="submit" disabled={isSavingAction} className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700 disabled:bg-pink-300">
+                    {isSavingAction ? 'Menyimpan...' : 'Konfirmasi & Bayar'}
+                  </button>
                 </div>
               </form>
             </div>

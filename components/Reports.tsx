@@ -924,6 +924,8 @@ const Reports: React.FC<ReportsProps> = (props) => {
     } = props;
 
     const [printPreviewDoc, setPrintPreviewDoc] = useState<{ title: string; html: string; canExportExcel?: boolean } | null>(null);
+    const [isExportingExcel, setIsExportingExcel] = useState(false);
+    const [isPreparingPrint, setIsPreparingPrint] = useState(false);
     const printIframeRef = useRef<HTMLIFrameElement>(null);
 
     const storeCashSnapshot = useMemo(
@@ -1606,110 +1608,119 @@ const Reports: React.FC<ReportsProps> = (props) => {
         });
     }, [legacyReceivables, legacyFilterCustomer, legacyFilterStartDate, legacyFilterEndDate]);
 
-    const handleExport = () => {
-        let dateRange: { startDate: string, endDate: string };
-        if (activeTab === 'sales') {
-            const { startDate, endDate } = getSalesDateRange();
-            dateRange = { startDate, endDate };
-        } else if (activeTab === 'receivables') {
-            const { startDate, endDate } = getReceivablesDateRange();
-            dateRange = { startDate, endDate };
-        } else if (activeTab === 'categorySales') {
-            dateRange = { startDate: categoryReportStartDate, endDate: categoryReportEndDate };
-        } else {
-            dateRange = { startDate: '', endDate: '' };
-        }
-        
-        switch(activeTab) {
-            case 'sales':
-                exportToExcel(
-                    'sales', 
-                    { 
-                        transactions: filteredSalesData,
-                    },
-                    dateRange,
-                    {
-                        products,
-                        categories,
-                        customers,
-                        finishings,
-                        receivables
-                    }
-                );
-                break;
-            case 'categorySales':
-                exportToExcel(
-                    'categorySales',
-                    {
-                        categories: categorySalesReport.categories,
-                        topProducts: categorySalesReport.topProducts,
-                    },
-                    dateRange
-                );
-                break;
-            case 'receivables':
-                exportToExcel(
-                    'receivables',
-                    filteredReceivablesData.map(r => ({
-                        id: r.type === 'legacy' ? r.nota_id : r.id,
-                        nota_id: r.type === 'legacy' ? r.nota_id : undefined,
-                        customer: r.customer,
-                        amount: r.amount,
-                        discount: r.discount || 0,
-                        paid: r.paid,
-                        remaining: r.remaining,
-                        paymentStatus: r.paymentStatus,
-                        productionStatus: r.productionStatus,
-                        due: r.due,
-                        type: r.type,
-                        dueStatusLabel: r.dueStatusLabel,
-                    })),
-                    dateRange
-                );
-                break;
-            case 'inventory':
-                exportToExcel('inventory', filteredInventoryData, { startDate: '', endDate: '' }, {
-                    lowStockThreshold: notificationSettings.lowStockThreshold,
-                    inventoryMetadata,
-                });
-                break;
-            case 'profitAndLoss':
-                exportToExcel(
-                    'profitAndLoss',
-                    {
-                        periodLabel:
-                            pnlFilterType === 'month'
-                                ? formatMonthLabel(pnlSelectedMonth)
-                                : `Tahun ${pnlSelectedYear}`,
-                        cashSummary: pnlSummary,
-                        incomeRows: pnlIncomeTableData,
-                        expenseRows: pnlExpenseTableData,
-                        nonOperational: pnlNonOperational,
-                        accrual: pnlAccrualPerformance,
-                        chartData: pnlChartData,
-                    },
-                    { startDate: pnlStartDate, endDate: pnlEndDate }
-                );
-                break;
-            case 'assetsDebts':
-                exportToExcel('assetsDebts', assetsDebtsExportData, { startDate: '', endDate: '' });
-                break;
-            case 'dataPenjualanLama':
-                exportToExcel(
-                    'legacySales',
-                    { incomes: legacyMonthlyIncomes, expenses: legacyMonthlyExpenses },
-                    { startDate: '', endDate: '' }
-                );
-                break;
-            case 'dataPiutangLama':
-                exportToExcel(
-                    'legacyReceivables',
-                    filteredLegacyReceivables,
-                    { startDate: legacyFilterStartDate, endDate: legacyFilterEndDate }
-                );
-                break;
-            default:
-                alert('Ekspor tidak tersedia untuk laporan ini.');
+    const handleExport = async () => {
+        if (isExportingExcel) return;
+        setIsExportingExcel(true);
+        try {
+            // Beri satu jeda frame agar indikator memuat tampil sebelum generasi Excel skala besar
+            await new Promise((resolve) => window.setTimeout(resolve, 40));
+
+            let dateRange: { startDate: string, endDate: string };
+            if (activeTab === 'sales') {
+                const { startDate, endDate } = getSalesDateRange();
+                dateRange = { startDate, endDate };
+            } else if (activeTab === 'receivables') {
+                const { startDate, endDate } = getReceivablesDateRange();
+                dateRange = { startDate, endDate };
+            } else if (activeTab === 'categorySales') {
+                dateRange = { startDate: categoryReportStartDate, endDate: categoryReportEndDate };
+            } else {
+                dateRange = { startDate: '', endDate: '' };
+            }
+            
+            switch(activeTab) {
+                case 'sales':
+                    exportToExcel(
+                        'sales', 
+                        { 
+                            transactions: filteredSalesData,
+                        },
+                        dateRange,
+                        {
+                            products,
+                            categories,
+                            customers,
+                            finishings,
+                            receivables
+                        }
+                    );
+                    break;
+                case 'categorySales':
+                    exportToExcel(
+                        'categorySales',
+                        {
+                            categories: categorySalesReport.categories,
+                            topProducts: categorySalesReport.topProducts,
+                        },
+                        dateRange
+                    );
+                    break;
+                case 'receivables':
+                    exportToExcel(
+                        'receivables',
+                        filteredReceivablesData.map(r => ({
+                            id: r.type === 'legacy' ? r.nota_id : r.id,
+                            nota_id: r.type === 'legacy' ? r.nota_id : undefined,
+                            customer: r.customer,
+                            amount: r.amount,
+                            discount: r.discount || 0,
+                            paid: r.paid,
+                            remaining: r.remaining,
+                            paymentStatus: r.paymentStatus,
+                            productionStatus: r.productionStatus,
+                            due: r.due,
+                            type: r.type,
+                            dueStatusLabel: r.dueStatusLabel,
+                        })),
+                        dateRange
+                    );
+                    break;
+                case 'inventory':
+                    exportToExcel('inventory', filteredInventoryData, { startDate: '', endDate: '' }, {
+                        lowStockThreshold: notificationSettings.lowStockThreshold,
+                        inventoryMetadata,
+                    });
+                    break;
+                case 'profitAndLoss':
+                    exportToExcel(
+                        'profitAndLoss',
+                        {
+                            periodLabel:
+                                pnlFilterType === 'month'
+                                    ? formatMonthLabel(pnlSelectedMonth)
+                                    : `Tahun ${pnlSelectedYear}`,
+                            cashSummary: pnlSummary,
+                            incomeRows: pnlIncomeTableData,
+                            expenseRows: pnlExpenseTableData,
+                            nonOperational: pnlNonOperational,
+                            accrual: pnlAccrualPerformance,
+                            chartData: pnlChartData,
+                        },
+                        { startDate: pnlStartDate, endDate: pnlEndDate }
+                    );
+                    break;
+                case 'assetsDebts':
+                    exportToExcel('assetsDebts', assetsDebtsExportData, { startDate: '', endDate: '' });
+                    break;
+                case 'dataPenjualanLama':
+                    exportToExcel(
+                        'legacySales',
+                        { incomes: legacyMonthlyIncomes, expenses: legacyMonthlyExpenses },
+                        { startDate: '', endDate: '' }
+                    );
+                    break;
+                case 'dataPiutangLama':
+                    exportToExcel(
+                        'legacyReceivables',
+                        filteredLegacyReceivables,
+                        { startDate: legacyFilterStartDate, endDate: legacyFilterEndDate }
+                    );
+                    break;
+                default:
+                    alert('Ekspor tidak tersedia untuk laporan ini.');
+            }
+        } finally {
+            setIsExportingExcel(false);
         }
     };
 
@@ -4344,18 +4355,42 @@ const Reports: React.FC<ReportsProps> = (props) => {
             </div>
             
             {(activeTab === 'sales' || activeTab === 'categorySales' || activeTab === 'receivables' || activeTab === 'profitAndLoss' || activeTab === 'inventory' || activeTab === 'assetsDebts' || activeTab === 'dataPenjualanLama' || activeTab === 'dataPiutangLama') && (
-                <div className="fixed bottom-8 right-8 flex flex-col gap-3 z-10">
+                <div className="fixed bottom-8 right-8 flex flex-col items-end gap-2.5 z-10">
+                    {(isExportingExcel || isPreparingPrint) && (
+                        <div
+                            role="status"
+                            aria-live="polite"
+                            className="bg-slate-900 text-white text-xs font-semibold px-3.5 py-2 rounded-lg shadow-lg flex items-center gap-2"
+                        >
+                            <span className="h-3.5 w-3.5 rounded-full border-2 border-white/30 border-t-white animate-spin" aria-hidden="true" />
+                            <span>{isExportingExcel ? 'Menyiapkan file Excel...' : 'Menyiapkan pratinjau cetak...'}</span>
+                        </div>
+                    )}
                     <button 
-                        onClick={handlePrintReport} 
-                        className="bg-blue-600 text-white p-3 rounded-full shadow-lg hover:bg-blue-700 transition-transform hover:scale-110"
-                        title="Preview & Cetak Laporan"
+                        type="button"
+                        disabled={isPreparingPrint || isExportingExcel}
+                        onClick={() => {
+                            if (isPreparingPrint) return;
+                            setIsPreparingPrint(true);
+                            window.setTimeout(() => {
+                                try {
+                                    handlePrintReport();
+                                } finally {
+                                    setIsPreparingPrint(false);
+                                }
+                            }, 30);
+                        }}
+                        className="bg-blue-600 text-white p-3 rounded-full shadow-lg hover:bg-blue-700 transition-transform hover:scale-110 disabled:opacity-60 disabled:hover:scale-100"
+                        title={isPreparingPrint ? 'Menyiapkan pratinjau cetak...' : 'Preview & Cetak Laporan'}
                     >
                         <PrinterIcon className="h-6 w-6" />
                     </button>
                     <button 
-                        onClick={handleExport} 
-                        className="bg-green-600 text-white p-3 rounded-full shadow-lg hover:bg-green-700 transition-transform hover:scale-110"
-                        title="Ekspor Excel"
+                        type="button"
+                        disabled={isExportingExcel || isPreparingPrint}
+                        onClick={() => void handleExport()} 
+                        className="bg-green-600 text-white p-3 rounded-full shadow-lg hover:bg-green-700 transition-transform hover:scale-110 disabled:opacity-60 disabled:hover:scale-100"
+                        title={isExportingExcel ? 'Menyiapkan file Excel...' : 'Ekspor Excel'}
                     >
                         <ArrowDownTrayIcon className="h-6 w-6" />
                     </button>
@@ -4382,10 +4417,11 @@ const Reports: React.FC<ReportsProps> = (props) => {
                                 {printPreviewDoc.canExportExcel && (
                                     <button
                                         type="button"
-                                        onClick={handleExport}
-                                        className="inline-flex items-center px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
+                                        disabled={isExportingExcel}
+                                        onClick={() => void handleExport()}
+                                        className="inline-flex items-center px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:bg-emerald-300"
                                     >
-                                        <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> Download Excel
+                                        <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> {isExportingExcel ? 'Menyiapkan Excel...' : 'Download Excel'}
                                     </button>
                                 )}
                                 <button

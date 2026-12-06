@@ -32,6 +32,7 @@ const Login: React.FC<LoginProps> = ({
   const [showForgotInfo, setShowForgotInfo] = useState(false);
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitStage, setSubmitStage] = useState('Memeriksa akun...');
   const [logoLoadFailed, setLogoLoadFailed] = useState(false);
 
   useEffect(() => {
@@ -57,6 +58,7 @@ const Login: React.FC<LoginProps> = ({
     e.preventDefault();
     setError('');
     setIsSubmitting(true);
+    setSubmitStage('Memeriksa email & password...');
 
     const cleanEmail = email.trim();
 
@@ -71,6 +73,7 @@ const Login: React.FC<LoginProps> = ({
     }
 
     onSignInStart?.();
+    let didSucceed = false;
 
     try {
       const { data: authData, error: signInError } = await supabase.auth.signInWithPassword({
@@ -81,9 +84,10 @@ const Login: React.FC<LoginProps> = ({
       if (signInError || !authData?.user) {
         onSignInComplete?.(false);
         setError('Email atau password salah.');
-        setIsSubmitting(false);
         return;
       }
+
+      setSubmitStage(`Memverifikasi akses ke ${selectedTenant.name}...`);
 
       // Validasi keanggotaan user terhadap tenant_id yang dipilih
       const { data: userProfile, error: profileError } = await supabase
@@ -103,10 +107,11 @@ const Login: React.FC<LoginProps> = ({
         setError(
           `Akun Anda tidak terdaftar pada toko "${selectedTenant.name}". Pastikan Anda memilih toko percetakan yang benar.`
         );
-        setIsSubmitting(false);
         return;
       }
 
+      setSubmitStage('Membuka workspace toko...');
+      didSucceed = true;
       onSignInComplete?.(true, authData.session);
     } catch {
       try {
@@ -116,7 +121,10 @@ const Login: React.FC<LoginProps> = ({
       }
       onSignInComplete?.(false);
       setError('Terjadi gangguan koneksi. Silakan coba lagi.');
-      setIsSubmitting(false);
+    } finally {
+      if (!didSucceed) {
+        setIsSubmitting(false);
+      }
     }
   };
 
@@ -218,14 +226,22 @@ const Login: React.FC<LoginProps> = ({
               </div>
             )}
 
-            <div>
+            <div className="space-y-2">
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="w-full flex justify-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-pink-600 hover:bg-pink-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:bg-pink-300 transition-colors"
+                className="w-full flex justify-center items-center gap-2 py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-pink-600 hover:bg-pink-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:bg-pink-400 transition-colors"
               >
-                {isSubmitting ? 'Memproses...' : 'Masuk'}
+                {isSubmitting && (
+                  <span className="h-4 w-4 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />
+                )}
+                <span>{isSubmitting ? submitStage : 'Masuk'}</span>
               </button>
+              {isSubmitting && (
+                <p className="text-center text-xs text-gray-500">
+                  Mohon tunggu sebentar, kami sedang menyiapkan workspace toko Anda.
+                </p>
+              )}
             </div>
           </form>
         </div>

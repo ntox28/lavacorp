@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ALL_BRANCHES_REPORT_MENU_ITEM, MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
 import { type BranchItem, type MenuItem, type MenuKey, type MenuPermissions, type Profile, type StoreInfo } from '../types';
 import {
+  ArrowPathIcon,
   BuildingStorefrontIcon,
   CreditCardIcon,
   CurrencyDollarIcon,
@@ -32,7 +33,10 @@ interface MobileNavProps {
   isTenantOwner?: boolean;
   branches?: BranchItem[];
   activeBranch?: BranchItem | null;
+  isSwitchingBranch?: boolean;
+  isSyncingWorkspace?: boolean;
   onSwitchBranch?: (branchId: string) => void;
+  onSyncWorkspace?: () => void;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -79,7 +83,10 @@ const MobileNav: React.FC<MobileNavProps> = ({
   isTenantOwner = false,
   branches = [],
   activeBranch = null,
+  isSwitchingBranch = false,
+  isSyncingWorkspace = false,
   onSwitchBranch,
+  onSyncWorkspace,
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [menuSearch, setMenuSearch] = useState('');
@@ -251,14 +258,19 @@ const MobileNav: React.FC<MobileNavProps> = ({
             {/* Mobile Branch Switcher (Owner) / Static Branch Info (Non-Owner) */}
             {!isDemoMode && isTenantOwner && branches.length > 0 && onSwitchBranch ? (
               <div className="px-4 py-2.5 border-b border-pink-100 bg-pink-50/70 flex items-center gap-2.5 flex-shrink-0">
-                <BuildingStorefrontIcon className="h-5 w-5 text-pink-600 flex-shrink-0" />
+                {isSwitchingBranch ? (
+                  <ArrowPathIcon className="h-5 w-5 text-pink-600 flex-shrink-0 animate-spin" />
+                ) : (
+                  <BuildingStorefrontIcon className="h-5 w-5 text-pink-600 flex-shrink-0" />
+                )}
                 <div className="flex-1 min-w-0">
                   <label htmlFor="mobile-branch-switcher" className="block text-[10px] font-semibold uppercase tracking-wider text-pink-700">
-                    Cabang Aktif (Owner)
+                    {isSwitchingBranch ? 'Memuat Data Cabang...' : 'Cabang Aktif (Owner)'}
                   </label>
                   <select
                     id="mobile-branch-switcher"
                     value={activeBranch?.id || branches[0]?.id || ''}
+                    disabled={isSwitchingBranch || isSyncingWorkspace}
                     onChange={(e) => {
                       const nextId = e.target.value;
                       if (nextId && nextId !== activeBranch?.id) {
@@ -266,7 +278,7 @@ const MobileNav: React.FC<MobileNavProps> = ({
                         onSwitchBranch(nextId);
                       }
                     }}
-                    className="w-full mt-0.5 bg-white border border-pink-200 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-gray-900 focus:outline-none focus:ring-2 focus:ring-pink-500"
+                    className="w-full mt-0.5 bg-white border border-pink-200 rounded-lg px-2.5 py-1.5 text-sm font-semibold text-gray-900 focus:outline-none focus:ring-2 focus:ring-pink-500 disabled:opacity-60"
                   >
                     {branches
                       .filter((b) => b.isActive || b.id === activeBranch?.id)
@@ -279,10 +291,26 @@ const MobileNav: React.FC<MobileNavProps> = ({
                 </div>
               </div>
             ) : !isDemoMode && activeBranch ? (
-              <div className="px-4 py-2 border-b border-gray-100 bg-gray-50 flex items-center gap-2 text-xs text-gray-700 flex-shrink-0">
-                <BuildingStorefrontIcon className="h-4 w-4 text-pink-600 flex-shrink-0" />
-                <span className="text-gray-500">Cabang Anda:</span>
-                <span className="font-semibold text-gray-900 truncate">{activeBranch.name}</span>
+              <div className="px-4 py-2 border-b border-gray-100 bg-gray-50 flex items-center justify-between gap-2 text-xs text-gray-700 flex-shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <BuildingStorefrontIcon className="h-4 w-4 text-pink-600 flex-shrink-0" />
+                  <span className="text-gray-500">Cabang Anda:</span>
+                  <span className="font-semibold text-gray-900 truncate">{activeBranch.name}</span>
+                </div>
+                {onSyncWorkspace && (
+                  <button
+                    type="button"
+                    disabled={isSyncingWorkspace || isSwitchingBranch}
+                    onClick={() => {
+                      setIsDrawerOpen(false);
+                      onSyncWorkspace();
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-gray-200 bg-white text-gray-700 text-[11px] font-semibold disabled:opacity-60 flex-shrink-0"
+                  >
+                    <ArrowPathIcon className={`h-3.5 w-3.5 ${isSyncingWorkspace ? 'animate-spin text-pink-600' : ''}`} />
+                    <span>{isSyncingWorkspace ? 'Memuat...' : 'Sinkronkan'}</span>
+                  </button>
+                )}
               </div>
             ) : null}
 

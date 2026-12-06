@@ -43,21 +43,30 @@ const OrderDetailModal: React.FC<{ order: SavedOrder; onClose: () => void; }> = 
     </ReusableModal>
 );
 
-const DeliveryNoteModal: React.FC<{ order: CardData; onClose: () => void; onConfirm: (orderId: string, note: string) => void; }> = ({ order, onClose, onConfirm }) => {
+const DeliveryNoteModal: React.FC<{ order: CardData; onClose: () => void; onConfirm: (orderId: string, note: string) => Promise<void> | void; }> = ({ order, onClose, onConfirm }) => {
     const [note, setNote] = useState('');
-    const handleSubmit = (e: React.FormEvent) => {
+    const [isSubmitting, setIsSubmitting] = useState(false);
+    const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        onConfirm(order.id, note);
+        if (isSubmitting) return;
+        setIsSubmitting(true);
+        try {
+            await onConfirm(order.id, note);
+        } finally {
+            setIsSubmitting(false);
+        }
     };
     return (
-        <ReusableModal title={`Catatan Penyerahan: ${order.id}`} onClose={onClose}>
+        <ReusableModal title={`Catatan Penyerahan: ${order.id}`} onClose={isSubmitting ? () => {} : onClose}>
             <form onSubmit={handleSubmit} className="space-y-4">
                 <div>
                     <label className="block text-sm font-medium text-gray-700">Catatan</label>
-                    <textarea value={note} onChange={e => setNote(e.target.value)} rows={4} className="mt-1 w-full p-2 border rounded-md" placeholder="Contoh: Diambil oleh pelanggan / Dikirim oleh Adnan." required />
+                    <textarea value={note} disabled={isSubmitting} onChange={e => setNote(e.target.value)} rows={4} className="mt-1 w-full p-2 border rounded-md disabled:opacity-60" placeholder="Contoh: Diambil oleh pelanggan / Dikirim oleh Adnan." required />
                 </div>
                 <div className="border-t pt-4 flex justify-end">
-                    <button type="submit" className="bg-pink-600 text-white py-2 px-6 rounded-lg font-bold hover:bg-pink-700">Konfirmasi Penyerahan</button>
+                    <button type="submit" disabled={isSubmitting} className="bg-pink-600 text-white py-2 px-6 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300">
+                        {isSubmitting ? 'Menyimpan...' : 'Konfirmasi Penyerahan'}
+                    </button>
                 </div>
             </form>
         </ReusableModal>
@@ -129,9 +138,9 @@ interface ProductionProps {
   receivables: ReceivableItem[];
   products: ProductData[];
   categories: CategoryData[];
-  onProductionMove: (orderId: string, from: ProductionStatus, to: ProductionStatus) => void;
-  onDeliverOrder: (orderId: string, deliveryNote: string) => void;
-  onCancelQueue: (orderId: string) => void;
+  onProductionMove: (orderId: string, from: ProductionStatus, to: ProductionStatus) => Promise<void> | void;
+  onDeliverOrder: (orderId: string, deliveryNote: string) => Promise<void> | void;
+  onCancelQueue: (orderId: string) => Promise<void> | void;
 }
 
 const TABS: { key: ProductionStatus; label: string }[] = [
@@ -148,6 +157,7 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
   const [deliveryModal, setDeliveryModal] = useState<{ isOpen: boolean; order?: CardData }>({ isOpen: false });
   const [detailsModal, setDetailsModal] = useState<{ isOpen: boolean; receivable?: ReceivableItem }>({ isOpen: false });
   const [detailModalOrder, setDetailModalOrder] = useState<SavedOrder | null>(null);
+  const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
 
   // Filters for Delivered tab
   const today = new Date().toISOString().substring(0, 10);
@@ -175,9 +185,19 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
     return unprocessedOrders.reduce((sum, order) => sum + (order.orderItems.length || 0), 0);
   }, [unprocessedOrders]);
 
-  const handleConfirmDelivery = (orderId: string, note: string) => {
-    onDeliverOrder(orderId, note);
+  const handleConfirmDelivery = async (orderId: string, note: string) => {
+    await onDeliverOrder(orderId, note);
     setDeliveryModal({ isOpen: false });
+  };
+
+  const handleMoveClick = async (orderId: string, from: ProductionStatus, to: ProductionStatus) => {
+    if (busyOrderId) return;
+    setBusyOrderId(orderId);
+    try {
+      await onProductionMove(orderId, from, to);
+    } finally {
+      setBusyOrderId(null);
+    }
   };
 
   const filteredData = useMemo(() => {
@@ -218,16 +238,37 @@ const Production: React.FC<ProductionProps> = ({ boardData, allOrders, unprocess
 
 
   const renderActionButtons = (order: CardData, status: ProductionStatus) => {
+    const isBusy = busyOrderId === order.id;
     switch (status) {
       case 'printing':
         return (
           <div className="flex flex-col items-start space-y-2">
-            <button onClick={() => onProductionMove(order.id, 'printing', 'warehouse')} className="bg-cyan-600 text-white px-3 py-1 rounded-md text-xs font-semibold hover:bg-cyan-700 w-full text-center">Selesai</button>
-            <button onClick={() => onProductionMove(order.id, 'printing', 'queue')} className="bg-white text-gray-700 border border-gray-300 px-3 py-1 rounded-md text-xs font-semibold hover:bg-gray-100 w-full text-center">Batal Proses</button>
+            <button
+              onClick={() => void handleMoveClick(order.id, 'printing', 'warehouse')}
+              disabled={busyOrderId !== null}
+              className="bg-cyan-600 text-white px-3 py-1 rounded-md text-xs font-semibold hover:bg-cyan-700 disabled:bg-cyan-300 w-full text-center"
+            >
+              {isBusy ? 'Memproses...' : 'Selesai'}
+            </button>
+            <button
+              onClick={() => void handleMoveClick(order.id, 'printing', 'queue')}
+              disabled={busyOrderId !== null}
+              className="bg-white text-gray-700 border border-gray-300 px-3 py-1 rounded-md text-xs font-semibold hover:bg-gray-100 disabled:opacity-50 w-full text-center"
+            >
+              Batal Proses
+            </button>
           </div>
         );
       case 'warehouse':
-        return <button onClick={() => setDeliveryModal({ isOpen: true, order })} className="bg-teal-600 text-white px-3 py-1 rounded-md text-xs font-semibold hover:bg-teal-700 w-full text-center">Serahkan</button>;
+        return (
+          <button
+            onClick={() => setDeliveryModal({ isOpen: true, order })}
+            disabled={busyOrderId !== null}
+            className="bg-teal-600 text-white px-3 py-1 rounded-md text-xs font-semibold hover:bg-teal-700 disabled:bg-teal-300 w-full text-center"
+          >
+            Serahkan
+          </button>
+        );
       default:
         return null;
     }

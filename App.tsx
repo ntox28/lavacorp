@@ -22,6 +22,12 @@ import RegisterPage from './components/RegisterPage';
 import PrintLayout from './components/PrintLayout';
 import AllBranchesReport from './components/AllBranchesReport';
 import {
+  INITIAL_WORKSPACE_PROGRESS,
+  WorkspaceInitOverlay,
+  WorkspaceSyncCard,
+  type WorkspaceLoadProgress,
+} from './components/WorkspaceLoadingState';
+import {
   clearSelectedTenant,
   getStoredSelectedTenant,
   saveSelectedTenant,
@@ -297,7 +303,11 @@ const DEFAULT_OWNER_FINANCE_CONFIG: OwnerFinanceConfig = {
 // Helper function to fetch all data from a table with pagination & branch isolation
 const fetchAllWithPagination = async (
     tableName: string,
-    options?: { branchId?: string | null; mode?: 'branch' | 'app_settings' | 'none' }
+    options?: {
+        branchId?: string | null;
+        mode?: 'branch' | 'app_settings' | 'none';
+        onBatchLoaded?: (batchCount: number) => void;
+    }
 ) => {
     const BATCH_SIZE = 1000;
     const branchId = !demoModeClientFlag ? (options?.branchId || null) : null;
@@ -321,6 +331,9 @@ const fetchAllWithPagination = async (
             }
             if (data) {
                 allData = allData.concat(data);
+                if (data.length > 0) {
+                    options?.onBatchLoaded?.(data.length);
+                }
             }
             if (!data || data.length < BATCH_SIZE) {
                 break;
@@ -345,7 +358,18 @@ const fetchAllWithPagination = async (
 
 const App: React.FC = () => {
   console.log("Render: Component is rendering.");
-  const [isLoading, setIsLoading] = useState(true);
+  const [isInitializingWorkspace, setIsInitializingWorkspace] = useState(true);
+  const [isLoadingInitialData, setIsLoadingInitialData] = useState(false);
+  const [hasLoadedInitialData, setHasLoadedInitialData] = useState(false);
+  const [isSyncingWorkspace, setIsSyncingWorkspace] = useState(false);
+  const [workspaceLoadProgress, setWorkspaceLoadProgress] = useState<WorkspaceLoadProgress>(INITIAL_WORKSPACE_PROGRESS);
+  const [workspaceLoadError, setWorkspaceLoadError] = useState<string | null>(null);
+  const isLoading = isInitializingWorkspace || isLoadingInitialData;
+  const sessionInitRunIdRef = React.useRef<number>(0);
+  const hasLoadedInitialDataRef = React.useRef<boolean>(false);
+  useEffect(() => {
+    hasLoadedInitialDataRef.current = hasLoadedInitialData;
+  }, [hasLoadedInitialData]);
   // @FIX: Using `any` for session state because `Session` type is not exported in the assumed older Supabase library version.
   const [session, setSession] = useState<any | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
@@ -809,9 +833,57 @@ const App: React.FC = () => {
     }
   }, [isDemoMode]);
 
-  const fetchAllData = useCallback(async (branchIdOverride?: string | null) => {
+  const fetchAllData = useCallback(async (
+    branchIdOverride?: string | null,
+    progressOptions?: { title?: string; subtitle?: string }
+  ) => {
     const effectiveBranchId = isDemoMode ? null : (branchIdOverride ?? activeBranchIdRef.current ?? null);
     console.log("Fetching all data from Supabase for branch:", effectiveBranchId || 'default');
+
+    const baseTitle = progressOptions?.title || (
+      isDemoMode
+        ? 'Menyiapkan ruang simulasi demo...'
+        : 'Memuat data toko & riwayat transaksi...'
+    );
+    const totalModules = 30;
+    let completedModules = 0;
+    let loadedRecords = 0;
+    let lastReportAt = 0;
+
+    const getDynamicSubtitle = (done: number) => {
+      if (progressOptions?.subtitle && done < 4) return progressOptions.subtitle;
+      const ratio = done / totalModules;
+      if (ratio < 0.35) return 'Mengambil riwayat order, pelanggan, dan katalog produk toko...';
+      if (ratio < 0.7) return 'Menyinkronkan pembayaran, produksi, pengeluaran, dan stok bahan...';
+      if (ratio < 0.98) return 'Menyiapkan ringkasan operasional, arus kas, dan laporan...';
+      return 'Menyelesaikan penyiapan tampilan workspace toko...';
+    };
+
+    const reportProgress = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastReportAt < 120) return;
+      lastReportAt = now;
+      setWorkspaceLoadProgress({
+        title: baseTitle,
+        subtitle: getDynamicSubtitle(completedModules),
+        completedModules,
+        totalModules,
+        loadedRecords,
+      });
+    };
+
+    reportProgress(true);
+
+    const trackBatch = (batchCount: number) => {
+      loadedRecords += batchCount;
+      reportProgress(false);
+    };
+
+    const trackModule = <T,>(promise: Promise<T>): Promise<T> =>
+      promise.finally(() => {
+        completedModules += 1;
+        reportProgress(completedModules === totalModules);
+      });
 
     const fetchSequenceForBranch = async () => {
       if (effectiveBranchId) {
@@ -828,36 +900,36 @@ const App: React.FC = () => {
     };
 
     const tableFetchPromises = {
-        orders: fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch' }),
-        receivables: fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch' }),
-        products: fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch' }),
-        categories: fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch' }),
-        finishings: fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch' }),
-        customers: fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch' }),
-        suppliers: fetchAllWithPagination('suppliers', { branchId: effectiveBranchId, mode: 'branch' }),
-        employees: fetchAllWithPagination('employees', { branchId: effectiveBranchId, mode: 'branch' }),
-        salaries: fetchAllWithPagination('salaries', { branchId: effectiveBranchId, mode: 'branch' }),
-        attendance: fetchAllWithPagination('attendance', { branchId: effectiveBranchId, mode: 'branch' }),
-        payroll_records: fetchAllWithPagination('payroll_records', { branchId: effectiveBranchId, mode: 'branch' }),
-        inventory: fetchAllWithPagination('inventory', { branchId: effectiveBranchId, mode: 'branch' }),
-        expenses: fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch' }),
-        profiles: fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch' }),
-        legacy_data: fetchAllWithPagination('legacy_data', { branchId: effectiveBranchId, mode: 'branch' }),
-        legacy_expense: fetchAllWithPagination('legacy_expense', { branchId: effectiveBranchId, mode: 'branch' }),
-        legacy_receivables: fetchAllWithPagination('legacy_receivables', { branchId: effectiveBranchId, mode: 'branch' }),
-        assets: fetchAllWithPagination('assets', { branchId: effectiveBranchId, mode: 'branch' }),
-        debts: fetchAllWithPagination('debts', { branchId: effectiveBranchId, mode: 'branch' }),
-        purchases: fetchAllWithPagination('purchases', { branchId: effectiveBranchId, mode: 'branch' }),
-        supplier_bills: fetchAllWithPagination('supplier_bills', { branchId: effectiveBranchId, mode: 'branch' }),
-        product_cost_metadata: fetchAllWithPagination('product_cost_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
-        inventory_metadata: fetchAllWithPagination('inventory_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
-        expense_metadata: fetchAllWithPagination('expense_metadata', { branchId: effectiveBranchId, mode: 'branch' }),
-        owner_transactions: fetchAllWithPagination('owner_transactions', { branchId: effectiveBranchId, mode: 'branch' }),
-        cash_drawer_logs: fetchAllWithPagination('cash_drawer_logs', { branchId: effectiveBranchId, mode: 'branch' }),
-        cash_transfers: fetchAllWithPagination('cash_transfers', { branchId: effectiveBranchId, mode: 'branch' }),
-        private_expenses: fetchAllWithPagination('private_expenses', { branchId: effectiveBranchId, mode: 'branch' }),
-        app_settings: fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings' }),
-        app_sequences: fetchSequenceForBranch(),
+        orders: trackModule(fetchAllWithPagination('orders', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        receivables: trackModule(fetchAllWithPagination('receivables', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        products: trackModule(fetchAllWithPagination('products', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        categories: trackModule(fetchAllWithPagination('categories', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        finishings: trackModule(fetchAllWithPagination('finishings', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        customers: trackModule(fetchAllWithPagination('customers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        suppliers: trackModule(fetchAllWithPagination('suppliers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        employees: trackModule(fetchAllWithPagination('employees', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        salaries: trackModule(fetchAllWithPagination('salaries', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        attendance: trackModule(fetchAllWithPagination('attendance', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        payroll_records: trackModule(fetchAllWithPagination('payroll_records', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        inventory: trackModule(fetchAllWithPagination('inventory', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        expenses: trackModule(fetchAllWithPagination('expenses', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        profiles: trackModule(fetchAllWithPagination('profiles', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        legacy_data: trackModule(fetchAllWithPagination('legacy_data', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        legacy_expense: trackModule(fetchAllWithPagination('legacy_expense', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        legacy_receivables: trackModule(fetchAllWithPagination('legacy_receivables', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        assets: trackModule(fetchAllWithPagination('assets', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        debts: trackModule(fetchAllWithPagination('debts', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        purchases: trackModule(fetchAllWithPagination('purchases', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        supplier_bills: trackModule(fetchAllWithPagination('supplier_bills', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        product_cost_metadata: trackModule(fetchAllWithPagination('product_cost_metadata', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        inventory_metadata: trackModule(fetchAllWithPagination('inventory_metadata', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        expense_metadata: trackModule(fetchAllWithPagination('expense_metadata', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        owner_transactions: trackModule(fetchAllWithPagination('owner_transactions', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        cash_drawer_logs: trackModule(fetchAllWithPagination('cash_drawer_logs', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        cash_transfers: trackModule(fetchAllWithPagination('cash_transfers', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        private_expenses: trackModule(fetchAllWithPagination('private_expenses', { branchId: effectiveBranchId, mode: 'branch', onBatchLoaded: trackBatch })),
+        app_settings: trackModule(fetchAllWithPagination('app_settings', { branchId: effectiveBranchId, mode: 'app_settings', onBatchLoaded: trackBatch })),
+        app_sequences: trackModule(fetchSequenceForBranch()),
     };
 
     const results = await Promise.all(Object.values(tableFetchPromises));
@@ -867,6 +939,7 @@ const App: React.FC = () => {
         if (error) console.error(`Error fetching ${key}:`, error.message);
         dataMap[key] = data || (Array.isArray(data) ? [] : null);
     });
+    reportProgress(true);
     
     setAllOrders(dataMap.orders);
     setReceivables(dataMap.receivables);
@@ -1140,11 +1213,18 @@ const App: React.FC = () => {
 
   const handleSwitchBranch = useCallback(async (nextBranchId: string) => {
     if (isDemoMode || !nextBranchId || nextBranchId === activeBranchIdRef.current) return;
-    if (!isOwnerFlag) return;
-    const targetExists = branches.some((b) => b.id === nextBranchId);
-    if (!targetExists) return;
+    if (!isOwnerFlag || isSwitchingBranch || isSyncingWorkspace) return;
+    const targetBranch = branches.find((b) => b.id === nextBranchId);
+    if (!targetBranch) return;
 
     setIsSwitchingBranch(true);
+    setWorkspaceLoadProgress({
+      title: `Memuat data ${targetBranch.name}...`,
+      subtitle: 'Seluruh order, pembayaran, stok, dan laporan sedang disinkronkan untuk cabang ini.',
+      completedModules: 0,
+      totalModules: 30,
+      loadedRecords: 0,
+    });
     try {
       activeBranchIdRef.current = nextBranchId;
       activeBranchIdGlobal = nextBranchId;
@@ -1156,12 +1236,39 @@ const App: React.FC = () => {
       } catch {
         // Ignore storage error
       }
-      await fetchAllData(nextBranchId);
+      await fetchAllData(nextBranchId, {
+        title: `Memuat data ${targetBranch.name}...`,
+        subtitle: 'Menyiapkan seluruh transaksi, stok, dan ringkasan operasional cabang terpilih.',
+      });
       setActiveMenu((prev) => (prev === 'allBranchesReport' ? 'dashboard' : prev));
+    } catch (err) {
+      console.error('Error switching branch:', err);
     } finally {
       setIsSwitchingBranch(false);
     }
-  }, [branches, fetchAllData, isDemoMode, isOwnerFlag]);
+  }, [branches, fetchAllData, isDemoMode, isOwnerFlag, isSwitchingBranch, isSyncingWorkspace]);
+
+  const handleManualSyncWorkspace = useCallback(async (customTitle?: string) => {
+    if (isSyncingWorkspace || isSwitchingBranch || isLoadingInitialData || isInitializingWorkspace) return;
+    setIsSyncingWorkspace(true);
+    setWorkspaceLoadProgress({
+      title: customTitle || 'Menyinkronkan ulang data toko...',
+      subtitle: 'Memperbarui riwayat transaksi, ringkasan kas, stok, dan laporan terbaru.',
+      completedModules: 0,
+      totalModules: 30,
+      loadedRecords: 0,
+    });
+    try {
+      await fetchAllData(activeBranchIdRef.current, {
+        title: customTitle || 'Menyinkronkan ulang data toko...',
+        subtitle: 'Memperbarui riwayat transaksi, ringkasan kas, stok, dan laporan terbaru.',
+      });
+    } catch (err) {
+      console.error('Error syncing workspace data:', err);
+    } finally {
+      setIsSyncingWorkspace(false);
+    }
+  }, [fetchAllData, isInitializingWorkspace, isLoadingInitialData, isSwitchingBranch, isSyncingWorkspace]);
 
   const handleEnterDemoMode = useCallback(() => {
     let demoRec = getDemoSession();
@@ -1199,7 +1306,11 @@ const App: React.FC = () => {
     setProfile(null);
     setDemoRemainingMs(0);
     setIsDemoMode(false);
-    setIsLoading(false);
+    setHasLoadedInitialData(false);
+    setWorkspaceLoadError(null);
+    setIsInitializingWorkspace(false);
+    setIsLoadingInitialData(false);
+    setIsSyncingWorkspace(false);
     if (options?.expired) {
       setIsDemoExpiredModalOpen(true);
     } else {
@@ -1245,6 +1356,17 @@ const App: React.FC = () => {
     if (success && verifiedSession) {
       clearAllDemoStorage();
       resetDemoDatabase();
+      setWorkspaceLoadError(null);
+      setHasLoadedInitialData(false);
+      setIsInitializingWorkspace(true);
+      setIsLoadingInitialData(true);
+      setWorkspaceLoadProgress({
+        title: 'Membuka workspace toko...',
+        subtitle: 'Memverifikasi profil pengguna, pengaturan toko, dan cabang aktif.',
+        completedModules: 0,
+        totalModules: 0,
+        loadedRecords: 0,
+      });
       setSession(verifiedSession);
       void initializeSessionRef.current?.();
     }
@@ -1270,7 +1392,8 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (isAdminDomain || isDevRoute || isRegisterRoute) {
-      setIsLoading(false);
+      setIsInitializingWorkspace(false);
+      setIsLoadingInitialData(false);
       return;
     }
 
@@ -1278,7 +1401,17 @@ const App: React.FC = () => {
       demoModeClientFlag = true;
       let cancelled = false;
       const initializeDemoSession = async () => {
-        setIsLoading(true);
+        setWorkspaceLoadError(null);
+        setHasLoadedInitialData(false);
+        setIsInitializingWorkspace(true);
+        setIsLoadingInitialData(true);
+        setWorkspaceLoadProgress({
+          title: 'Menyiapkan ruang simulasi demo...',
+          subtitle: 'Memuat data contoh order, produk, dan laporan operasional untuk sesi 1 jam.',
+          completedModules: 0,
+          totalModules: 0,
+          loadedRecords: 0,
+        });
         try {
           const demoRecord = getDemoSession();
           if (!demoRecord || !demoRecord.isActive) {
@@ -1323,16 +1456,23 @@ const App: React.FC = () => {
           });
           setBranches([]);
 
-          await fetchAllData();
+          await fetchAllData(null, {
+            title: 'Menyiapkan ruang simulasi demo...',
+            subtitle: 'Memuat data simulasi operasional toko percetakan.',
+          });
           if (!cancelled) {
             setMenuPermissions(DEMO_MENU_PERMISSIONS);
             setActiveMenu(prev => (isMenuAllowed(prev, { isDemoMode: true }) ? prev : 'dashboard'));
+            setHasLoadedInitialData(true);
           }
         } catch (err) {
           console.error('Error initializing local demo session:', err);
           if (!cancelled) handleExitDemoMode();
         } finally {
-          if (!cancelled) setIsLoading(false);
+          if (!cancelled) {
+            setIsInitializingWorkspace(false);
+            setIsLoadingInitialData(false);
+          }
         }
       };
 
@@ -1345,22 +1485,38 @@ const App: React.FC = () => {
     demoModeClientFlag = false;
 
     if (!isSupabaseConfigured || !prodSupabase) {
-      setIsLoading(false);
+      setIsInitializingWorkspace(false);
+      setIsLoadingInitialData(false);
       return;
     }
 
     const initializeSession = async () => {
+      const runId = ++sessionInitRunIdRef.current;
+      let hasAuthenticatedUser = false;
+      setWorkspaceLoadError(null);
+      setIsInitializingWorkspace(true);
+      setWorkspaceLoadProgress({
+        title: 'Memeriksa sesi masuk...',
+        subtitle: 'Memverifikasi akun dan akses workspace toko Anda.',
+        completedModules: 0,
+        totalModules: 0,
+        loadedRecords: 0,
+      });
+
       try {
         const { data: { session }, error: sessionError } = await prodSupabase.auth.getSession();
+        if (runId !== sessionInitRunIdRef.current) return;
         
         if (sessionError) {
           console.error("Error getting session, possibly invalid token. Signing out.", sessionError);
           await prodSupabase.auth.signOut();
           clearAllData();
+          setHasLoadedInitialData(false);
           return;
         }
 
         if (session?.user) {
+          hasAuthenticatedUser = true;
           // Pastikan tidak ada sisa data demo lokal saat sesi produksi aktif
           clearAllDemoStorage();
           resetDemoDatabase();
@@ -1370,11 +1526,21 @@ const App: React.FC = () => {
         
         if (session?.user) {
           setUnprovisionedNotice('');
+          setIsLoadingInitialData(true);
+          setWorkspaceLoadProgress({
+            title: 'Memverifikasi profil & akses toko...',
+            subtitle: 'Menyiapkan informasi toko, hak akses, dan paket aktif.',
+            completedModules: 0,
+            totalModules: 0,
+            loadedRecords: 0,
+          });
+
           let { data: userProfile, error: profileError } = await prodSupabase
             .from('profiles')
             .select('id, uuid, tenant_id, branch_id, name, level, position, email')
             .eq('uuid', session.user.id)
             .single();
+          if (runId !== sessionInitRunIdRef.current) return;
 
           if (profileError || !userProfile || !userProfile.tenant_id) {
             // Pastikan akun Developer murni tidak otomatis dibuatkan workspace POS
@@ -1413,6 +1579,8 @@ const App: React.FC = () => {
             }
           }
 
+          if (runId !== sessionInitRunIdRef.current) return;
+
           if (profileError || !userProfile) {
             activeUserIdRef.current = null;
             setUnprovisionedNotice(
@@ -1440,6 +1608,7 @@ const App: React.FC = () => {
                 .select('id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
                 .eq('id', userProfile.tenant_id)
                 .single();
+              if (runId !== sessionInitRunIdRef.current) return;
               if (tenantRow) {
                 resolvedOwnerFlag = Boolean(
                   tenantRow.owner_user_id
@@ -1468,6 +1637,7 @@ const App: React.FC = () => {
             }
 
             const branchFetchResult = await fetchBranches(session.access_token);
+            if (runId !== sessionInitRunIdRef.current) return;
             const isOwnerEffective = branchFetchResult.isOwner || resolvedOwnerFlag;
             let initialBranchId: string | null = userProfile.branch_id || null;
 
@@ -1494,7 +1664,13 @@ const App: React.FC = () => {
             activeBranchIdGlobal = initialBranchId;
             setActiveBranchId(initialBranchId);
 
-            await fetchAllData(initialBranchId);
+            await fetchAllData(initialBranchId, {
+              title: 'Memuat data toko & riwayat transaksi...',
+              subtitle: 'Menyiapkan ringkasan operasional, kas, produksi, dan laporan toko.',
+            });
+            if (runId !== sessionInitRunIdRef.current) return;
+
+            setHasLoadedInitialData(true);
 
             if (typeof window !== 'undefined' && normalizePathname(window.location.pathname) === '/login') {
               window.history.replaceState({}, '', '/');
@@ -1504,12 +1680,24 @@ const App: React.FC = () => {
         } else {
           tenantIdRef.current = null;
           clearAllData();
+          setHasLoadedInitialData(false);
         }
       } catch (error) {
         console.error("Error initializing session:", error);
-        clearAllData();
+        if (runId !== sessionInitRunIdRef.current) return;
+        if (hasAuthenticatedUser) {
+          setWorkspaceLoadError(
+            'Koneksi sempat terganggu saat memuat data toko. Silakan periksa jaringan internet Anda lalu klik "Coba Muat Ulang".'
+          );
+        } else {
+          clearAllData();
+          setHasLoadedInitialData(false);
+        }
       } finally {
-        setIsLoading(false);
+        if (runId === sessionInitRunIdRef.current) {
+          setIsInitializingWorkspace(false);
+          setIsLoadingInitialData(false);
+        }
       }
     };
 
@@ -1524,9 +1712,15 @@ const App: React.FC = () => {
       }
       setSession(session);
       if (_event === 'SIGNED_OUT') {
+        sessionInitRunIdRef.current += 1;
         activeUserIdRef.current = null;
         tenantIdRef.current = null;
         clearAllData();
+        setHasLoadedInitialData(false);
+        setWorkspaceLoadError(null);
+        setIsInitializingWorkspace(false);
+        setIsLoadingInitialData(false);
+        setIsSyncingWorkspace(false);
         if (typeof window !== 'undefined' && !isAdminDomain) {
           const activePath = normalizePathname(window.location.pathname);
           const isAllowedLocalDevPath =
@@ -1541,10 +1735,14 @@ const App: React.FC = () => {
       } else if (_event === 'SIGNED_IN') {
         clearAllDemoStorage();
         resetDemoDatabase();
-        if (session?.user?.id && activeUserIdRef.current === session.user.id) {
+        if (session?.user?.id && activeUserIdRef.current === session.user.id && hasLoadedInitialDataRef.current) {
           return;
         }
-        initializeSession();
+        setWorkspaceLoadError(null);
+        setHasLoadedInitialData(false);
+        setIsInitializingWorkspace(true);
+        setIsLoadingInitialData(true);
+        void initializeSession();
       }
     });
 
@@ -5383,8 +5581,16 @@ const App: React.FC = () => {
       handleExitDemoMode();
       return;
     }
-    // @FIX: Corrected method call for compatibility.
-    await prodSupabase.auth.signOut();
+    try {
+      // @FIX: Corrected method call for compatibility.
+      await prodSupabase.auth.signOut();
+    } finally {
+      setWorkspaceLoadError(null);
+      setHasLoadedInitialData(false);
+      setIsInitializingWorkspace(false);
+      setIsLoadingInitialData(false);
+      setIsSyncingWorkspace(false);
+    }
   };
 
   const isTenantOwner = React.useMemo(() => {
@@ -5499,6 +5705,7 @@ const App: React.FC = () => {
           getAccessToken={getAccessToken}
           activeBranchId={activeBranch?.id || activeBranchId}
           onSwitchBranch={handleSwitchBranch}
+          isSwitchingBranch={isSwitchingBranch}
           isDemoMode={isDemoMode}
         />
       );
@@ -5530,7 +5737,7 @@ const App: React.FC = () => {
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} />;
       case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
-      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => fetchAllData(activeBranchIdRef.current)} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
+      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
       default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
     }
   };
@@ -5612,14 +5819,35 @@ const App: React.FC = () => {
     );
   }
 
-  if (isLoading) {
+  const shouldShowWorkspaceInitOverlay =
+    isInitializingWorkspace ||
+    (Boolean(session) && !unprovisionedNotice && (isLoadingInitialData || !hasLoadedInitialData || Boolean(workspaceLoadError)));
+
+  if (shouldShowWorkspaceInitOverlay) {
+    const overlayStoreName =
+      tenantInfo?.name ||
+      selectedTenant?.name ||
+      (storeInfo.name !== DEFAULT_STORE_FULL_NAME ? storeInfo.name : undefined);
+    const overlayLogoUrl =
+      resolvedLogoUrl ||
+      selectedTenant?.logo_url ||
+      platformBranding.platformLogoUrl ||
+      '/logo-square.svg';
+
     return (
-      <div className="flex items-center justify-center h-screen bg-gray-100">
-        <div className="text-center">
-          <img src="/logo-square.svg" alt="Loading..." className="h-32 w-32 animate-pulse mx-auto" />
-          <p className="mt-4 text-gray-600 font-medium">Memuat aplikasi...</p>
-        </div>
-      </div>
+      <WorkspaceInitOverlay
+        logoUrl={overlayLogoUrl}
+        storeName={overlayStoreName}
+        branchName={activeBranch?.name || null}
+        progress={workspaceLoadProgress}
+        errorMessage={workspaceLoadError}
+        isDemoMode={isDemoMode}
+        onRetry={() => {
+          setWorkspaceLoadError(null);
+          void initializeSessionRef.current?.();
+        }}
+        onLogout={handleLogout}
+      />
     );
   }
 
@@ -5992,7 +6220,9 @@ const App: React.FC = () => {
           activeBranch={activeBranch}
           isTenantOwner={isTenantOwner}
           isSwitchingBranch={isSwitchingBranch}
+          isSyncingWorkspace={isSyncingWorkspace}
           onSwitchBranch={handleSwitchBranch}
+          onSyncWorkspace={() => void handleManualSyncWorkspace()}
           isDemoMode={isDemoMode}
         />
         {subscriptionWarning && (
@@ -6028,16 +6258,21 @@ const App: React.FC = () => {
           </div>
         )}
         <main className="flex-1 min-w-0 overflow-x-hidden overflow-y-auto bg-gray-100 p-3 sm:p-6 lg:p-8 pb-24 md:pb-8">
-          {isSwitchingBranch ? (
-            <div className="max-w-md mx-auto mt-16 bg-white rounded-xl shadow-sm border border-gray-200 p-8 text-center space-y-3">
-              <div className="w-9 h-9 rounded-full border-2 border-gray-200 border-t-pink-600 animate-spin mx-auto" />
-              <p className="text-sm font-semibold text-gray-800">
-                Memuat data {activeBranch?.name || 'cabang'}...
-              </p>
-              <p className="text-xs text-gray-500">
-                Seluruh data order, produk, keuangan, dan laporan sedang disinkronkan khusus untuk cabang ini.
-              </p>
-            </div>
+          {isSwitchingBranch || isSyncingWorkspace ? (
+            <WorkspaceSyncCard
+              title={
+                isSwitchingBranch
+                  ? `Memuat data ${activeBranch?.name || 'cabang'}...`
+                  : workspaceLoadProgress.title || 'Menyinkronkan data toko...'
+              }
+              subtitle={
+                isSwitchingBranch
+                  ? 'Seluruh data order, produk, keuangan, dan laporan sedang disinkronkan khusus untuk cabang ini.'
+                  : workspaceLoadProgress.subtitle || 'Memperbarui seluruh data operasional dan ringkasan toko.'
+              }
+              branchName={!isDemoMode ? activeBranch?.name || null : null}
+              progress={workspaceLoadProgress}
+            />
           ) : tenantInfo?.status === 'suspended' && activeMenu !== 'settings' ? (
             showSuspendedExport ? (
               <SuspendedDataExportPanel
@@ -6117,7 +6352,10 @@ const App: React.FC = () => {
         isTenantOwner={isTenantOwner}
         branches={branches}
         activeBranch={activeBranch}
+        isSwitchingBranch={isSwitchingBranch}
+        isSyncingWorkspace={isSyncingWorkspace}
         onSwitchBranch={handleSwitchBranch}
+        onSyncWorkspace={() => void handleManualSyncWorkspace()}
       />
     </div>
   );

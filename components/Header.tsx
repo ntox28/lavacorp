@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { BellIcon, BuildingStorefrontIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
+import { ArrowPathIcon, BellIcon, BuildingStorefrontIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
 import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type NotificationItem, type StoreInfo } from '../types';
 import CommandPalette from './CommandPalette';
 import { resolveStoreBranding } from './storeBrandingUtils';
@@ -99,7 +99,9 @@ interface HeaderProps {
   activeBranch?: BranchItem | null;
   isTenantOwner?: boolean;
   isSwitchingBranch?: boolean;
+  isSyncingWorkspace?: boolean;
   onSwitchBranch?: (branchId: string) => void;
+  onSyncWorkspace?: () => void;
   isDemoMode?: boolean;
 }
 
@@ -116,7 +118,7 @@ const Header: React.FC<HeaderProps> = ({
     onNavigateToPage, allOrders, customers, products, expenses, employees, menuPermissions,
     notifications, onDismissNotification, storeInfo, resolvedLogoUrl,
     branches = [], activeBranch = null, isTenantOwner = false, isSwitchingBranch = false,
-    onSwitchBranch, isDemoMode = false
+    isSyncingWorkspace = false, onSwitchBranch, onSyncWorkspace, isDemoMode = false
 }) => {
   const [isNotificationsOpen, setNotificationsOpen] = useState(false);
   const [isProfileOpen, setProfileOpen] = useState(false);
@@ -200,11 +202,15 @@ const Header: React.FC<HeaderProps> = ({
         {/* Branch Switcher (Owner only) / Static Branch Indicator (Admin Cabang & Staf) */}
         {!isDemoMode && isTenantOwner && branches.length > 0 && onSwitchBranch ? (
           <div className="hidden sm:flex items-center gap-1.5 bg-pink-50 border border-pink-200 rounded-lg px-2.5 py-1.5 max-w-[230px]">
-            <BuildingStorefrontIcon className="h-4 w-4 text-pink-600 flex-shrink-0" />
+            {isSwitchingBranch ? (
+              <ArrowPathIcon className="h-4 w-4 text-pink-600 flex-shrink-0 animate-spin" />
+            ) : (
+              <BuildingStorefrontIcon className="h-4 w-4 text-pink-600 flex-shrink-0" />
+            )}
             <select
               aria-label="Pilih Cabang Aktif"
               value={activeBranch?.id || branches[0]?.id || ''}
-              disabled={isSwitchingBranch}
+              disabled={isSwitchingBranch || isSyncingWorkspace}
               onChange={(e) => {
                 const nextId = e.target.value;
                 if (nextId && nextId !== activeBranch?.id) {
@@ -212,7 +218,7 @@ const Header: React.FC<HeaderProps> = ({
                 }
               }}
               className="bg-transparent text-xs font-semibold text-pink-900 focus:outline-none cursor-pointer truncate max-w-[175px] disabled:opacity-60"
-              title="Pindah cabang aktif (Owner)"
+              title={isSwitchingBranch ? 'Sedang memuat data cabang...' : 'Pindah cabang aktif (Owner)'}
             >
               {branches
                 .filter((b) => b.isActive || b.id === activeBranch?.id)
@@ -234,6 +240,22 @@ const Header: React.FC<HeaderProps> = ({
             </span>
           </div>
         ) : null}
+
+        {onSyncWorkspace && (
+          <button
+            type="button"
+            onClick={onSyncWorkspace}
+            disabled={isSyncingWorkspace || isSwitchingBranch}
+            className="min-h-[40px] min-w-[40px] sm:px-2.5 inline-flex items-center justify-center gap-1.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 text-gray-600 hover:text-gray-900 text-xs font-semibold disabled:opacity-60 transition-colors"
+            title={isSyncingWorkspace ? 'Sedang menyinkronkan data toko...' : 'Muat ulang & sinkronkan data toko'}
+            aria-label="Muat ulang data toko"
+          >
+            <ArrowPathIcon className={`h-4 w-4 flex-shrink-0 ${isSyncingWorkspace || isSwitchingBranch ? 'animate-spin text-pink-600' : ''}`} />
+            <span className="hidden xl:inline">
+              {isSyncingWorkspace ? 'Menyinkronkan...' : 'Sinkronkan'}
+            </span>
+          </button>
+        )}
 
         {/* Mobile search trigger for existing CommandPalette */}
         <button

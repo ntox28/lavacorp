@@ -109,13 +109,14 @@ const PaymentModal: React.FC<{
   categories: CategoryData[];
   paymentMethods: PaymentMethod[];
   onClose: () => void;
-  onConfirmPayment: (orderId: string, paymentDetails: Payment, discountAmount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => void;
+  onConfirmPayment: (orderId: string, paymentDetails: Payment, discountAmount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => Promise<void> | void;
 }> = ({ order, fullOrder, products, finishings, customers, categories, paymentMethods, onClose, onConfirmPayment }) => {
   const [paymentAmount, setPaymentAmount] = useState<string>('');
   const [paymentDate, setPaymentDate] = useState(getLocalDateString());
   const [paymentMethodId, setPaymentMethodId] = useState(paymentMethods[0]?.id || '');
   const [editedItems, setEditedItems] = useState<OrderItemData[] | null>(fullOrder?.orderItems || null);
   const [hasModifiedItems, setHasModifiedItems] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const productsMap = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
   const categoriesMap = useMemo(() => new Map(categories.map(c => [c.name, c])), [categories]);
@@ -223,7 +224,7 @@ const PaymentModal: React.FC<{
   };
 
 
-  const handleProcessPayment = () => {
+  const handleProcessPayment = async () => {
       const amountToPay = numPaymentAmount;
       const finalDiscount = existingDiscount;
       
@@ -244,19 +245,24 @@ const PaymentModal: React.FC<{
       }
 
       const amountToRecord = Math.min(amountToPay, sisaTagihan);
-
-      onConfirmPayment(
-        order.id,
-        {
-          amount: amountToRecord,
-          date: paymentDate,
-          methodId: selectedMethod.id,
-          methodName: selectedMethod.name,
-        },
-        finalDiscount,
-        hasModifiedItems && editedItems ? editedItems : undefined,
-        hasModifiedItems ? currentTotalAmount : undefined
-      );
+      if (isSubmitting) return;
+      setIsSubmitting(true);
+      try {
+        await onConfirmPayment(
+          order.id,
+          {
+            amount: amountToRecord,
+            date: paymentDate,
+            methodId: selectedMethod.id,
+            methodName: selectedMethod.name,
+          },
+          finalDiscount,
+          hasModifiedItems && editedItems ? editedItems : undefined,
+          hasModifiedItems ? currentTotalAmount : undefined
+        );
+      } finally {
+        setIsSubmitting(false);
+      }
   };
 
   return (
@@ -433,13 +439,21 @@ const PaymentModal: React.FC<{
             </div>
 
             <div className="border-t pt-4 mt-4 flex justify-end space-x-3">
-                <button onClick={onClose} className="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-semibold hover:bg-gray-300">Batal</button>
+                <button
+                    type="button"
+                    onClick={onClose}
+                    disabled={isSubmitting}
+                    className="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-semibold hover:bg-gray-300 disabled:opacity-60"
+                >
+                    Batal
+                </button>
                 <button 
+                    type="button"
                     onClick={handleProcessPayment} 
                     className="bg-pink-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300"
-                    disabled={numPaymentAmount <= 0 && sisaTagihan > 0}
+                    disabled={isSubmitting || (numPaymentAmount <= 0 && sisaTagihan > 0)}
                 >
-                    Proses Pembayaran
+                    {isSubmitting ? 'Memproses Pembayaran...' : 'Proses Pembayaran'}
                 </button>
             </div>
         </div>
@@ -1846,20 +1860,27 @@ const ReceivablesNotificationPopup: React.FC<{
 const BulkDueDateModal: React.FC<{
   itemCount: number;
   onClose: () => void;
-  onConfirm: (newDueDate: string) => void;
+  onConfirm: (newDueDate: string) => Promise<void> | void;
 }> = ({ itemCount, onClose, onConfirm }) => {
     const [newDueDate, setNewDueDate] = useState(getLocalDateString());
+    const [isSubmitting, setIsSubmitting] = useState(false);
 
-    const handleConfirm = () => {
-        onConfirm(newDueDate);
+    const handleConfirm = async () => {
+        if (isSubmitting) return;
+        setIsSubmitting(true);
+        try {
+            await onConfirm(newDueDate);
+        } finally {
+            setIsSubmitting(false);
+        }
     };
 
     return (
-        <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4" onClick={onClose}>
+        <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4" onClick={isSubmitting ? undefined : onClose}>
             <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-lg" onClick={e => e.stopPropagation()}>
                 <div className="flex justify-between items-center border-b pb-3 mb-4">
                     <h3 className="text-xl font-bold text-gray-800">Ubah Jatuh Tempo Massal</h3>
-                    <button onClick={onClose} className="text-gray-500 hover:text-gray-800 text-2xl leading-none">&times;</button>
+                    <button onClick={onClose} disabled={isSubmitting} className="text-gray-500 hover:text-gray-800 text-2xl leading-none disabled:opacity-50">&times;</button>
                 </div>
 
                 <div className="space-y-4">
@@ -1870,16 +1891,17 @@ const BulkDueDateModal: React.FC<{
                         <input 
                             type="date" 
                             value={newDueDate} 
+                            disabled={isSubmitting}
                             onChange={e => setNewDueDate(e.target.value)} 
-                            className="mt-1 w-full p-2 border rounded-md" 
+                            className="mt-1 w-full p-2 border rounded-md disabled:opacity-60" 
                         />
                     </div>
                 </div>
 
                 <div className="border-t pt-4 mt-6 flex justify-end space-x-3">
-                    <button onClick={onClose} className="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-semibold hover:bg-gray-300">Batal</button>
-                    <button onClick={handleConfirm} className="bg-pink-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-pink-700">
-                        Simpan Perubahan
+                    <button onClick={onClose} disabled={isSubmitting} className="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-semibold hover:bg-gray-300 disabled:opacity-60">Batal</button>
+                    <button onClick={handleConfirm} disabled={isSubmitting} className="bg-pink-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300">
+                        {isSubmitting ? 'Menyimpan...' : 'Simpan Perubahan'}
                     </button>
                 </div>
             </div>
@@ -1945,14 +1967,14 @@ interface ReceivablesProps {
     };
   }) => Promise<void>;
   onDeleteCashDrawerLog: (logId: string) => Promise<void>;
-  onProcessPayment: (orderId: string, paymentDetails: Payment, newDiscount?: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => void;
-  onPayUnprocessedOrder: (orderId: string, paymentDetails: Payment, newDiscount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => void;
+  onProcessPayment: (orderId: string, paymentDetails: Payment, newDiscount?: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => Promise<void> | void;
+  onPayUnprocessedOrder: (orderId: string, paymentDetails: Payment, newDiscount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => Promise<void> | void;
   onBulkProcessPayment: (allocations: BulkReceivableAllocation[], paymentDate: string, paymentMethodId: string) => Promise<void> | void;
   onUpdateDueDate: (orderId: string, newDueDate: string) => void;
-  onBulkUpdateDueDate: (orderIds: string[], newDueDate: string) => void;
+  onBulkUpdateDueDate: (orderIds: string[], newDueDate: string) => Promise<void> | void;
   notificationSettings: NotificationSettings;
   legacyReceivables: LegacyReceivable[];
-  onPayLegacyReceivable: (legacyItem: LegacyReceivable, paymentDetails: Payment, newDiscount: number) => void;
+  onPayLegacyReceivable: (legacyItem: LegacyReceivable, paymentDetails: Payment, newDiscount: number) => Promise<void> | void;
 }
 
 const priceLevelMap: Record<CustomerData['level'], keyof ProductData['price']> = {
@@ -2457,13 +2479,13 @@ const Receivables: React.FC<ReceivablesProps> = ({
     setSelectedOrder(null);
   };
   
-  const handleConfirmPayment = (orderId: string, paymentDetails: Payment, discountAmount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => {
+  const handleConfirmPayment = async (orderId: string, paymentDetails: Payment, discountAmount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => {
     if (selectedOrder?.isLegacy && selectedOrder.legacyData) {
-        onPayLegacyReceivable(selectedOrder.legacyData, paymentDetails, discountAmount);
+      await onPayLegacyReceivable(selectedOrder.legacyData, paymentDetails, discountAmount);
     } else if (selectedOrder?.isUnprocessed) {
-      onPayUnprocessedOrder(orderId, paymentDetails, discountAmount, updatedItems, newTotalAmount);
+      await onPayUnprocessedOrder(orderId, paymentDetails, discountAmount, updatedItems, newTotalAmount);
     } else {
-      onProcessPayment(orderId, paymentDetails, discountAmount, updatedItems, newTotalAmount);
+      await onProcessPayment(orderId, paymentDetails, discountAmount, updatedItems, newTotalAmount);
     }
     handleClosePaymentModal();
   };
@@ -2479,10 +2501,10 @@ const Receivables: React.FC<ReceivablesProps> = ({
     setBulkPayModalOpen(false);
   };
   
-  const handleConfirmBulkDueDateUpdate = (newDueDate: string) => {
+  const handleConfirmBulkDueDateUpdate = async (newDueDate: string) => {
     const orderIdsToUpdate = unpaidFilteredItems.map(o => o.id);
     if (orderIdsToUpdate.length > 0) {
-        onBulkUpdateDueDate(orderIdsToUpdate, newDueDate);
+        await onBulkUpdateDueDate(orderIdsToUpdate, newDueDate);
     }
     setBulkDueDateModalOpen(false);
   };
