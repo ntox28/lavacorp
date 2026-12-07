@@ -822,6 +822,23 @@ export interface AccountBalanceMeta {
 }
 
 // --- Component Props ---
+export interface ServerCashBalancesPayload {
+  asOfDate: string;
+  openingCash: number;
+  cashDrawerPeriodStartDate: string;
+  cashDrawerBalance: number;
+  ownerHoldBalance: number;
+  nonCashAccounts: Array<{
+    id: string;
+    name: string;
+    type: string;
+    balance: number;
+  }>;
+  totalBankBalance: number;
+  totalStoreLiquidCash: number;
+  unallocatedBankOutflowsGlobal?: number;
+}
+
 export interface CashFlowProps {
   receivables: ReceivableItem[];
   expenses: ExpenseItem[];
@@ -837,7 +854,8 @@ export interface CashFlowProps {
   legacyMonthlyIncomes: LegacyMonthlyIncome[];
   legacyMonthlyExpenses: LegacyMonthlyExpense[];
   storeInfo?: StoreInfo;
-  onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<void>;
+  serverCashBalances?: ServerCashBalancesPayload | null;
+  onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
   onDeleteCashTransfer: (id: string) => Promise<void>;
   onSaveAccountBalanceMeta: (methodId: string, meta: AccountBalanceMeta) => Promise<void>;
   isDemoMode?: boolean;
@@ -1009,7 +1027,8 @@ export interface OwnerFinanceProps {
     };
   }) => Promise<boolean>;
   onDeleteTransaction: (txId: string) => Promise<void>;
-  onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<void>;
+  onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
+  serverCashBalances?: ServerCashBalancesPayload | null;
   onAddAsset: (data: Omit<AssetItem, 'id'>) => Promise<void> | void;
   onUpdateAsset: (data: AssetItem) => Promise<void> | void;
   onDeleteAsset: (id: number) => Promise<void> | void;
@@ -1076,6 +1095,7 @@ export interface ReportsProps {
     includeExpenseMeta?: boolean;
   }) => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
   onLoadFullHistory?: () => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
+  serverCashBalances?: ServerCashBalancesPayload | null;
 }
 
 // --- Print Layout Template Generator Types ---

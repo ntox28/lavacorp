@@ -8,6 +8,9 @@ import {
 } from '../types';
 import {
   computeStoreCashSnapshot,
+  mergeServerCashSnapshot,
+  validateCashOutAvailability,
+  validateAccountTransferOut,
   computeMonthlyAccrualPerformance,
   OWNER_HOLD_ACCOUNT_ID,
   OWNER_HOLD_ACCOUNT_NAME,
@@ -106,6 +109,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   cashDrawerLogs,
   cashTransfers,
   accountBalancesMeta,
+  serverCashBalances = null,
   payrollRecords = [],
   assets = [],
   debts = [],
@@ -265,19 +269,22 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
 
   const cashSnapshot = useMemo(
     () =>
-      computeStoreCashSnapshot({
-        paymentMethods,
-        cashDrawerState,
-        cashDrawerLogs,
-        cashTransfers,
-        accountBalancesMeta,
-        receivables,
-        expenses,
-        expenseMetadata,
-        supplierBills,
-        bankInstallments,
-        privateExpenses,
-      }),
+      mergeServerCashSnapshot(
+        computeStoreCashSnapshot({
+          paymentMethods,
+          cashDrawerState,
+          cashDrawerLogs,
+          cashTransfers,
+          accountBalancesMeta,
+          receivables,
+          expenses,
+          expenseMetadata,
+          supplierBills,
+          bankInstallments,
+          privateExpenses,
+        }),
+        serverCashBalances
+      ),
     [
       paymentMethods,
       cashDrawerState,
@@ -290,8 +297,33 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       supplierBills,
       bankInstallments,
       privateExpenses,
+      serverCashBalances,
     ]
   );
+
+  useEffect(() => {
+    if (payFunding === 'Transfer Bank' && !payAccountId && cashSnapshot.nonCashAccounts.length > 0) {
+      setPayAccountId(cashSnapshot.nonCashAccounts[0].id);
+    }
+  }, [payFunding, payAccountId, cashSnapshot.nonCashAccounts]);
+
+  useEffect(() => {
+    if (bonusFunding === 'Transfer Bank' && !bonusAccountId && cashSnapshot.nonCashAccounts.length > 0) {
+      setBonusAccountId(cashSnapshot.nonCashAccounts[0].id);
+    }
+  }, [bonusFunding, bonusAccountId, cashSnapshot.nonCashAccounts]);
+
+  useEffect(() => {
+    if (useFunding === 'Transfer Bank' && !useAccountId && cashSnapshot.nonCashAccounts.length > 0) {
+      setUseAccountId(cashSnapshot.nonCashAccounts[0].id);
+    }
+  }, [useFunding, useAccountId, cashSnapshot.nonCashAccounts]);
+
+  useEffect(() => {
+    if (priveFunding === 'Transfer Bank' && !priveAccountId && cashSnapshot.nonCashAccounts.length > 0) {
+      setPriveAccountId(cashSnapshot.nonCashAccounts[0].id);
+    }
+  }, [priveFunding, priveAccountId, cashSnapshot.nonCashAccounts]);
 
   // Rekap gaji per bulan dari ownerTransactions
   const salaryByMonthMap = useMemo(() => {
@@ -1050,6 +1082,15 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       alert('Bulan hak, tanggal bayar, dan nominal gaji harus valid.');
       return;
     }
+    const cashCheck = validateCashOutAvailability(cashSnapshot, {
+      fundingSource: payFunding,
+      fundingAccountId: payFunding === 'Transfer Bank' ? payAccountId : undefined,
+      amount: numAmt,
+    });
+    if (!cashCheck.ok) {
+      alert(cashCheck.message);
+      return;
+    }
     const accountObj =
       payFunding === 'Transfer Bank' && payAccountId
         ? cashSnapshot.nonCashAccounts.find(a => a.id === payAccountId)
@@ -1137,11 +1178,20 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       return;
     }
 
+    const cashCheck = validateCashOutAvailability(cashSnapshot, {
+      fundingSource: bonusFunding,
+      fundingAccountId: bonusFunding === 'Transfer Bank' ? bonusAccountId : undefined,
+      amount: numAmt,
+    });
+    if (!cashCheck.ok) {
+      alert(cashCheck.message);
+      return;
+    }
+
     const exceedsBonusBalance = numAmt > Math.max(0, bucketStats.bonus.balance);
     const exceedsSafeCash = numAmt > Math.max(0, safeCashForBonus);
-    const exceedsSelectedAccount = numAmt > selectedBonusFundingAvailable;
 
-    if ((exceedsBonusBalance || exceedsSafeCash || exceedsSelectedAccount) && !bonusGuardrailOverride) {
+    if ((exceedsBonusBalance || exceedsSafeCash) && !bonusGuardrailOverride) {
       alert('Centang konfirmasi pengabaian peringatan Filter Kas Aman / Saldo Bonus terlebih dahulu untuk melanjutkan.');
       return;
     }
@@ -1178,6 +1228,17 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     if (useRecordExpense && !useExpenseName.trim()) {
       alert('Masukkan nama/deskripsi pengeluaran operasional (contoh: Beli Mesin Laminasi / Servis Printer).');
       return;
+    }
+    if (useRecordExpense) {
+      const cashCheck = validateCashOutAvailability(cashSnapshot, {
+        fundingSource: useFunding,
+        fundingAccountId: useFunding === 'Transfer Bank' ? useAccountId : undefined,
+        amount: numAmt,
+      });
+      if (!cashCheck.ok) {
+        alert(cashCheck.message);
+        return;
+      }
     }
 
     const shouldCreateAsset = useBucket === 'equipment' && useAddFixedAsset;
@@ -1228,10 +1289,22 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       alert('Pilih akun tujuan setor.');
       return;
     }
+    const cashMethodIds = new Set<string>(paymentMethods.filter(m => m.type === 'Tunai').map(m => String(m.id)));
+    const transferCheck = validateAccountTransferOut(cashSnapshot, {
+      fromAccountId: OWNER_HOLD_ACCOUNT_ID,
+      fromAccountName: OWNER_HOLD_ACCOUNT_NAME,
+      amount: numAmt,
+      cashMethodIds,
+    });
+    if (!transferCheck.ok) {
+      alert(transferCheck.message);
+      return;
+    }
 
     const isCashDrawer = ownerHoldTransferToAccountId === 'cash-drawer';
+    const primaryCashMethod = paymentMethods.find(m => m.type === 'Tunai');
     const targetAcc = isCashDrawer
-      ? { id: 'cash-drawer', name: 'Kas Laci (Tunai Kasir)' }
+      ? { id: primaryCashMethod?.id || 'cash-drawer', name: primaryCashMethod?.name || 'Tunai + Kas Awal (Kas Laci)' }
       : cashSnapshot.nonCashAccounts.find(a => a.id === ownerHoldTransferToAccountId);
 
     if (!targetAcc) {
@@ -1241,7 +1314,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
 
     setIsSubmittingOwnerHoldTransfer(true);
     try {
-      await onAddCashTransfer({
+      const ok = await onAddCashTransfer({
         date: ownerHoldTransferDate,
         transferType: 'Pindah Akun',
         fromAccountId: OWNER_HOLD_ACCOUNT_ID,
@@ -1253,7 +1326,9 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
         netAmount: numAmt,
         notes: ownerHoldTransferNotes.trim() || `Setor Kas Titipan Owner ke ${targetAcc.name}`,
       });
-      setIsOwnerHoldTransferModalOpen(false);
+      if (ok !== false) {
+        setIsOwnerHoldTransferModalOpen(false);
+      }
     } finally {
       setIsSubmittingOwnerHoldTransfer(false);
     }
@@ -1267,11 +1342,20 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       return;
     }
 
-    const exceedsSafeCash = numAmt > Math.max(0, safeCashForBonus);
-    const exceedsAccount = numAmt > selectedPriveFundingAvailable;
+    const cashCheck = validateCashOutAvailability(cashSnapshot, {
+      fundingSource: priveFunding,
+      fundingAccountId: priveFunding === 'Transfer Bank' ? priveAccountId : undefined,
+      amount: numAmt,
+    });
+    if (!cashCheck.ok) {
+      alert(cashCheck.message);
+      return;
+    }
 
-    if ((exceedsSafeCash || exceedsAccount) && !priveGuardrailOverride) {
-      alert('Centang konfirmasi pengabaian peringatan Filter Kas Aman / Saldo Akun terlebih dahulu.');
+    const exceedsSafeCash = numAmt > Math.max(0, safeCashForBonus);
+
+    if (exceedsSafeCash && !priveGuardrailOverride) {
+      alert('Centang konfirmasi pengabaian peringatan Filter Kas Aman terlebih dahulu.');
       return;
     }
 
@@ -1324,12 +1408,12 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   const bonusExceedsBalance = bonusNumInput > Math.max(0, bucketStats.bonus.balance);
   const bonusExceedsSafeCash = bonusNumInput > Math.max(0, safeCashForBonus);
   const bonusExceedsAccount = bonusNumInput > selectedBonusFundingAvailable;
-  const hasBonusGuardrailWarning = bonusNumInput > 0 && (bonusExceedsBalance || bonusExceedsSafeCash || bonusExceedsAccount);
+  const hasBonusSoftWarning = bonusNumInput > 0 && (bonusExceedsBalance || bonusExceedsSafeCash);
 
   const priveNumInput = Number(priveAmount || 0);
   const priveExceedsSafeCash = priveNumInput > Math.max(0, safeCashForBonus);
   const priveExceedsAccount = priveNumInput > selectedPriveFundingAvailable;
-  const hasPriveGuardrailWarning = priveNumInput > 0 && (priveExceedsSafeCash || priveExceedsAccount);
+  const hasPriveSoftWarning = priveNumInput > 0 && priveExceedsSafeCash;
 
   return (
     <div className="space-y-6">
@@ -2908,7 +2992,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                   className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
                 >
                   <option value="Transfer Bank">Transfer Bank / Rekening Usaha</option>
-                  <option value="Kas Laci">Kas Laci (Tunai) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}</option>
                   <option value="Kas Dipegang Owner">
                     Kas Dipegang Owner (Titipan Toko) — Saldo {formatCurrency(cashSnapshot.ownerHoldBalance)}
                   </option>
@@ -2917,13 +3001,14 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
 
               {payFunding === 'Transfer Bank' && cashSnapshot.nonCashAccounts.length > 0 && (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700">Pilih Rekening / Dompet Non-Tunai</label>
+                  <label className="block text-xs font-semibold text-slate-700">Pilih Rekening / Dompet Non-Tunai *</label>
                   <select
                     value={payAccountId}
                     onChange={e => setPayAccountId(e.target.value)}
+                    required
                     className="mt-1 w-full px-3 py-2 border border-indigo-300 bg-indigo-50/40 rounded-lg text-sm"
                   >
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    <option value="">-- Pilih Rekening / Dompet --</option>
                     {cashSnapshot.nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>
                         {acc.name} ({acc.type}) — {formatCurrency(acc.balance)}
@@ -2934,8 +3019,8 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
               )}
 
               {Number(payAmount || 0) > selectedPayFundingAvailable && (
-                <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-xs text-amber-900">
-                  Nominal melebihi saldo sistem sumber dana terpilih ({formatCurrency(selectedPayFundingAvailable)}). Pertimbangkan memakai <strong>Catat Sebagai Gaji Terhutang</strong> jika kas masih tertahan piutang tempo.
+                <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-700">
+                  Nilai uang sumber dana terpilih tidak mencukupi (Saldo tersedia: <strong>{formatCurrency(selectedPayFundingAvailable)}</strong>). Silakan mutasikan dahulu atau gunakan <strong>Catat Sebagai Gaji Terhutang</strong>.
                 </div>
               )}
 
@@ -3165,7 +3250,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                   className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
                 >
                   <option value="Transfer Bank">Transfer Bank / Rekening Usaha</option>
-                  <option value="Kas Laci">Kas Laci (Tunai) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}</option>
                   <option value="Kas Dipegang Owner">
                     Kas Dipegang Owner (Titipan Toko) — Saldo {formatCurrency(cashSnapshot.ownerHoldBalance)}
                   </option>
@@ -3174,16 +3259,17 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
 
               {bonusFunding === 'Transfer Bank' && cashSnapshot.nonCashAccounts.length > 0 && (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700">Pilih Rekening / Dompet Non-Tunai</label>
+                  <label className="block text-xs font-semibold text-slate-700">Pilih Rekening / Dompet Non-Tunai *</label>
                   <select
                     value={bonusAccountId}
                     onChange={e => {
                       setBonusAccountId(e.target.value);
                       setBonusGuardrailOverride(false);
                     }}
+                    required
                     className="mt-1 w-full px-3 py-2 border border-indigo-300 bg-indigo-50/40 rounded-lg text-sm"
                   >
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    <option value="">-- Pilih Rekening / Dompet --</option>
                     {cashSnapshot.nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>
                         {acc.name} ({acc.type}) — {formatCurrency(acc.balance)}
@@ -3193,7 +3279,13 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                 </div>
               )}
 
-              {hasBonusGuardrailWarning && (
+              {bonusNumInput > 0 && bonusExceedsAccount && (
+                <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-700 font-medium">
+                  Nilai uang sumber dana terpilih tidak mencukupi (Saldo tersedia: {formatCurrency(selectedBonusFundingAvailable)}). Silakan mutasikan dahulu atau pilih sumber dana lain.
+                </div>
+              )}
+
+              {hasBonusSoftWarning && (
                 <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2 text-xs text-amber-900">
                   <p className="font-semibold">Peringatan Filter Kas Aman:</p>
                   <ul className="list-disc pl-4 space-y-1">
@@ -3205,11 +3297,6 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                     {bonusExceedsSafeCash && (
                       <li>
                         Nominal melebihi Batas Kas Aman ({formatCurrency(Math.max(0, safeCashForBonus))}) setelah menyisihkan hutang jatuh tempo &amp; buffer.
-                      </li>
-                    )}
-                    {bonusExceedsAccount && (
-                      <li>
-                        Nominal melebihi saldo akun terpilih ({formatCurrency(selectedBonusFundingAvailable)}).
                       </li>
                     )}
                   </ul>
@@ -3430,7 +3517,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                       className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
                     >
                       <option value="Transfer Bank">Transfer Bank / Rekening Usaha</option>
-                      <option value="Kas Laci">Kas Laci (Tunai) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}</option>
+                      <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}</option>
                       <option value="Kas Dipegang Owner">
                         Kas Dipegang Owner (Titipan Toko) — Saldo {formatCurrency(cashSnapshot.ownerHoldBalance)}
                       </option>
@@ -3439,13 +3526,14 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
 
                   {useFunding === 'Transfer Bank' && cashSnapshot.nonCashAccounts.length > 0 && (
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700">Pilih Rekening / Dompet Non-Tunai</label>
+                      <label className="block text-xs font-semibold text-slate-700">Pilih Rekening / Dompet Non-Tunai *</label>
                       <select
                         value={useAccountId}
                         onChange={e => setUseAccountId(e.target.value)}
+                        required
                         className="mt-1 w-full px-3 py-2 border border-indigo-300 bg-indigo-50/40 rounded-lg text-sm"
                       >
-                        <option value="">-- Rekening Usaha (Umum) --</option>
+                        <option value="">-- Pilih Rekening / Dompet --</option>
                         {cashSnapshot.nonCashAccounts.map(acc => (
                           <option key={acc.id} value={acc.id}>
                             {acc.name} ({acc.type}) — {formatCurrency(acc.balance)}
@@ -3456,8 +3544,8 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                   )}
 
                   {Number(useAmount || 0) > selectedUseFundingAvailable && (
-                    <div className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 text-xs text-amber-900">
-                      Nominal melebihi saldo sistem sumber dana terpilih ({formatCurrency(selectedUseFundingAvailable)}).
+                    <div className="bg-red-50 border border-red-200 rounded-lg p-2.5 text-xs text-red-700 font-medium">
+                      Nilai uang sumber dana terpilih tidak mencukupi (Saldo tersedia: {formatCurrency(selectedUseFundingAvailable)}). Silakan mutasikan dahulu atau konsultasikan ke Admin atau Owner.
                     </div>
                   )}
                 </div>
@@ -3602,7 +3690,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                   className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
                 >
                   <option value="Transfer Bank">Transfer Bank / Rekening Usaha</option>
-                  <option value="Kas Laci">Kas Laci (Tunai) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}</option>
                   <option value="Kas Dipegang Owner">
                     Kas Dipegang Owner (Titipan Toko) — Saldo {formatCurrency(cashSnapshot.ownerHoldBalance)}
                   </option>
@@ -3611,16 +3699,17 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
 
               {priveFunding === 'Transfer Bank' && cashSnapshot.nonCashAccounts.length > 0 && (
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700">Pilih Rekening / Dompet Non-Tunai</label>
+                  <label className="block text-xs font-semibold text-slate-700">Pilih Rekening / Dompet Non-Tunai *</label>
                   <select
                     value={priveAccountId}
                     onChange={e => {
                       setPriveAccountId(e.target.value);
                       setPriveGuardrailOverride(false);
                     }}
+                    required
                     className="mt-1 w-full px-3 py-2 border border-indigo-300 bg-indigo-50/40 rounded-lg text-sm"
                   >
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    <option value="">-- Pilih Rekening / Dompet --</option>
                     {cashSnapshot.nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>
                         {acc.name} ({acc.type}) — {formatCurrency(acc.balance)}
@@ -3630,18 +3719,19 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                 </div>
               )}
 
-              {hasPriveGuardrailWarning && (
+              {priveNumInput > 0 && priveExceedsAccount && (
+                <div className="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-700 font-medium">
+                  Nilai uang sumber dana terpilih tidak mencukupi (Saldo tersedia: {formatCurrency(selectedPriveFundingAvailable)}). Silakan mutasikan dahulu atau pilih sumber dana lain.
+                </div>
+              )}
+
+              {hasPriveSoftWarning && (
                 <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2 text-xs text-amber-900">
                   <p className="font-semibold">Peringatan Filter Kas Aman:</p>
                   <ul className="list-disc pl-4 space-y-1">
                     {priveExceedsSafeCash && (
                       <li>
                         Nominal melebihi Batas Kas Aman ({formatCurrency(Math.max(0, safeCashForBonus))}) setelah menyisihkan hutang pemasok &le;14 hari &amp; pos buffer.
-                      </li>
-                    )}
-                    {priveExceedsAccount && (
-                      <li>
-                        Nominal melebihi saldo sistem akun terpilih ({formatCurrency(selectedPriveFundingAvailable)}).
                       </li>
                     )}
                   </ul>
@@ -3739,7 +3829,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                     </option>
                   ))}
                   <option value="cash-drawer">
-                    Kas Laci (Tunai Kasir) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}
+                    Tunai + Kas Awal (Kas Laci) — Saldo {formatCurrency(cashSnapshot.cashDrawerBalance)}
                   </option>
                 </select>
               </div>
@@ -3754,8 +3844,8 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                   required
                 />
                 {Number(ownerHoldTransferAmount || 0) > Math.max(0, cashSnapshot.ownerHoldBalance) && (
-                  <p className="text-xs text-amber-700 mt-1">
-                    Nominal melebihi saldo kas titipan di tangan Owner ({formatCurrency(cashSnapshot.ownerHoldBalance)}).
+                  <p className="text-xs text-red-700 font-medium mt-1">
+                    Nilai uang Kas Dipegang Owner tidak mencukupi (Saldo tersedia: {formatCurrency(cashSnapshot.ownerHoldBalance)}).
                   </p>
                 )}
               </div>

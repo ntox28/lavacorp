@@ -17,6 +17,11 @@ import {
   type DateRangeWindow,
   type PeriodLoadSummary,
 } from '../src/utils/supabaseRangeQuery';
+import {
+  validateCashOutAvailability,
+  getAvailableBalanceForSource,
+  type StoreCashSnapshot,
+} from './cashFlowUtils';
 
 const ITEMS_PER_PAGE = 15;
 
@@ -33,6 +38,7 @@ interface PurchasesProps {
   inventory: InventoryItem[];
   inventoryMetadata?: Record<number, InventoryItemMeta>;
   paymentMethods?: PaymentMethod[];
+  storeCashSnapshot?: StoreCashSnapshot;
   currentUserName?: string;
   onAddPurchase: (payload: {
     invoiceNumber: string;
@@ -296,6 +302,7 @@ const Purchases: React.FC<PurchasesProps> = ({
   inventory,
   inventoryMetadata = {},
   paymentMethods = [],
+  storeCashSnapshot,
   currentUserName,
   onAddPurchase,
   onDeletePurchase,
@@ -402,6 +409,12 @@ const Purchases: React.FC<PurchasesProps> = ({
   }, [suppliers, supplierId]);
 
   useEffect(() => {
+    if (fundingSource === 'Transfer Bank' && !fundingAccountId && nonCashAccounts.length > 0) {
+      setFundingAccountId(nonCashAccounts[0].id);
+    }
+  }, [fundingSource, fundingAccountId, nonCashAccounts]);
+
+  useEffect(() => {
     setCurrentPage(1);
   }, [searchQuery, statusFilter, monthFilter]);
 
@@ -483,14 +496,35 @@ const Purchases: React.FC<PurchasesProps> = ({
       return;
     }
 
+    const accountName =
+      fundingSource === 'Transfer Bank' && fundingAccountId
+        ? nonCashAccounts.find(a => a.id === fundingAccountId)?.name
+        : undefined;
+
+    const requiredOutflow = paymentType === 'Lunas' ? grandTotal : dpNum;
+    if (requiredOutflow > 0) {
+      if (fundingSource === 'Transfer Bank' && !fundingAccountId) {
+        alert('Pilih rekening Bank / QRIS / E-Wallet yang spesifik terlebih dahulu sebelum menyimpan pembelian.');
+        return;
+      }
+      if (storeCashSnapshot) {
+        const cashCheck = validateCashOutAvailability(storeCashSnapshot, {
+          fundingSource,
+          fundingAccountId: fundingSource === 'Transfer Bank' ? fundingAccountId : undefined,
+          fundingAccountName: accountName,
+          amount: requiredOutflow,
+        });
+        if (!cashCheck.ok) {
+          alert(cashCheck.message || 'Saldo sumber dana tidak mencukupi.');
+          return;
+        }
+      }
+    }
+
     const finalInvoice = invoiceNumber.trim() || `PB-${date.replace(/-/g, '')}-${String(purchases.length + 1).padStart(3, '0')}`;
 
     setIsSaving(true);
     try {
-      const accountName =
-        fundingSource === 'Transfer Bank' && fundingAccountId
-          ? nonCashAccounts.find(a => a.id === fundingAccountId)?.name
-          : undefined;
       const ok = await onAddPurchase({
         invoiceNumber: finalInvoice,
         date,
@@ -517,6 +551,17 @@ const Purchases: React.FC<PurchasesProps> = ({
       setIsSaving(false);
     }
   };
+
+  const purchaseBalanceInfo = useMemo(() => {
+    if (!storeCashSnapshot) return null;
+    const accName = fundingSource === 'Transfer Bank' ? nonCashAccounts.find(a => a.id === fundingAccountId)?.name : undefined;
+    return getAvailableBalanceForSource(
+      storeCashSnapshot,
+      fundingSource,
+      fundingSource === 'Transfer Bank' ? fundingAccountId : undefined,
+      accName
+    );
+  }, [storeCashSnapshot, fundingSource, fundingAccountId, nonCashAccounts]);
 
   // Summary metrics
   const monthlyStats = useMemo(() => {
@@ -771,18 +816,19 @@ const Purchases: React.FC<PurchasesProps> = ({
                     className="w-full p-2 border border-emerald-300 rounded-md bg-white text-sm"
                   >
                     <option value="Transfer Bank">Transfer Bank / Rekening Usaha</option>
-                    <option value="Kas Laci">Kas Laci (Tunai)</option>
+                    <option value="Kas Laci">Tunai + Kas Awal (Kas Laci)</option>
                     <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                   </select>
                   {fundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                     <div>
-                      <label className="block text-xs font-semibold text-emerald-800 mb-1">Pilih Rekening / Dompet Non-Tunai</label>
+                      <label className="block text-xs font-semibold text-emerald-800 mb-1">Pilih Rekening / Dompet Non-Tunai (Wajib)</label>
                       <select
                         value={fundingAccountId}
                         onChange={e => setFundingAccountId(e.target.value)}
                         className="w-full p-2 border border-emerald-300 rounded-md bg-white text-sm"
+                        required
                       >
-                        <option value="">-- Rekening Usaha (Umum) --</option>
+                        <option value="">-- Pilih Rekening / Dompet --</option>
                         {nonCashAccounts.map(acc => (
                           <option key={acc.id} value={acc.id}>
                             {acc.name} ({acc.type})
@@ -790,6 +836,12 @@ const Purchases: React.FC<PurchasesProps> = ({
                         ))}
                       </select>
                     </div>
+                  )}
+                  {purchaseBalanceInfo && purchaseBalanceInfo.isStoreCash && !purchaseBalanceInfo.missingAccount && (
+                    <p className={`text-xs font-semibold ${purchaseBalanceInfo.availableBalance >= grandTotal ? 'text-emerald-800' : 'text-rose-700'}`}>
+                      Saldo {purchaseBalanceInfo.accountLabel}: {formatCurrency(purchaseBalanceInfo.availableBalance)}
+                      {grandTotal > 0 && purchaseBalanceInfo.availableBalance < grandTotal ? ' (Tidak mencukupi)' : ''}
+                    </p>
                   )}
                   <p className="text-xs text-emerald-700">
                     Otomatis dicatat ke <b>Pengeluaran Operasional</b> sehingga tidak perlu input ulang.
@@ -830,19 +882,20 @@ const Purchases: React.FC<PurchasesProps> = ({
                           className="mt-1 w-full p-2 border border-amber-300 rounded-md bg-white text-sm"
                         >
                           <option value="Transfer Bank">Transfer Bank / Rekening Usaha</option>
-                          <option value="Kas Laci">Kas Laci (Tunai)</option>
+                          <option value="Kas Laci">Tunai + Kas Awal (Kas Laci)</option>
                           <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                         </select>
                       </div>
                       {fundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                         <div>
-                          <label className="block text-xs font-semibold text-amber-900">Pilih Rekening / Dompet DP</label>
+                          <label className="block text-xs font-semibold text-amber-900">Pilih Rekening / Dompet DP (Wajib)</label>
                           <select
                             value={fundingAccountId}
                             onChange={e => setFundingAccountId(e.target.value)}
                             className="mt-1 w-full p-2 border border-amber-300 rounded-md bg-white text-sm"
+                            required
                           >
-                            <option value="">-- Rekening Usaha (Umum) --</option>
+                            <option value="">-- Pilih Rekening / Dompet --</option>
                             {nonCashAccounts.map(acc => (
                               <option key={acc.id} value={acc.id}>
                                 {acc.name} ({acc.type})
@@ -850,6 +903,12 @@ const Purchases: React.FC<PurchasesProps> = ({
                             ))}
                           </select>
                         </div>
+                      )}
+                      {purchaseBalanceInfo && purchaseBalanceInfo.isStoreCash && !purchaseBalanceInfo.missingAccount && (
+                        <p className={`text-xs font-semibold ${purchaseBalanceInfo.availableBalance >= (parseFloat(dpAmount) || 0) ? 'text-emerald-800' : 'text-rose-700'}`}>
+                          Saldo {purchaseBalanceInfo.accountLabel}: {formatCurrency(purchaseBalanceInfo.availableBalance)}
+                          {purchaseBalanceInfo.availableBalance < (parseFloat(dpAmount) || 0) ? ' (Tidak mencukupi)' : ''}
+                        </p>
                       )}
                     </div>
                   )}

@@ -57,6 +57,13 @@ import {
   getTodayWibYmd,
   type BankInstallmentSlot,
 } from './bankInstallmentUtils';
+import {
+  validateCashOutAvailability,
+  getAvailableBalanceForSource,
+  NON_STORE_FUNDING_SOURCES,
+  type StoreCashSnapshot,
+  type CashOutValidationInput,
+} from './cashFlowUtils';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -104,10 +111,11 @@ interface ExpensesProps {
   bankInstallments: BankInstallment[];
   privateExpenses: PrivateExpenseItem[];
   paymentMethods?: PaymentMethod[];
+  storeCashSnapshot?: StoreCashSnapshot;
   storeInfo?: StoreInfo;
   menuPermissions: string[];
-  onAddExpense: (newExpense: Omit<ExpenseItem, 'id'>, metadata?: ExpenseMetadata) => Promise<void>;
-  onUpdateExpense: (updatedExpense: ExpenseItem, metadata?: ExpenseMetadata) => Promise<void>;
+  onAddExpense: (newExpense: Omit<ExpenseItem, 'id'>, metadata?: ExpenseMetadata) => Promise<boolean | void>;
+  onUpdateExpense: (updatedExpense: ExpenseItem, metadata?: ExpenseMetadata) => Promise<boolean | void>;
   onDeleteExpense: (id: number) => Promise<void>;
   onAddSupplierBill: (bill: Omit<SupplierBill, 'id' | 'payments' | 'status'> & {
     priorPaidAmount?: number;
@@ -130,7 +138,7 @@ interface ExpensesProps {
       fundingAccountName?: string;
       notes?: string;
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onBulkPaySupplierBills?: (payload: {
     allocations: Array<{ billId: string; amount: number }>;
     date: string;
@@ -138,7 +146,7 @@ interface ExpensesProps {
     fundingAccountId?: string;
     fundingAccountName?: string;
     notes?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
   onUpdateSupplierBillPayment: (
     billId: string,
     paymentId: string,
@@ -150,7 +158,7 @@ interface ExpensesProps {
       fundingAccountName?: string;
       notes?: string;
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onDeleteSupplierBillPayment: (billId: string, paymentId: string) => Promise<void>;
   onDeleteSupplierBill: (billId: string) => Promise<void>;
   onAddBankInstallment: (payload: {
@@ -184,7 +192,7 @@ interface ExpensesProps {
       nextDueDate?: string;
       notes?: string;
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onUpdateBankInstallmentPayment: (
     installmentId: string,
     paymentId: string,
@@ -200,11 +208,11 @@ interface ExpensesProps {
       installmentNumber?: number;
       notes?: string;
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onDeleteBankInstallmentPayment: (installmentId: string, paymentId: string) => Promise<void>;
   onDeleteBankInstallment: (installmentId: string) => Promise<void>;
-  onAddPrivateExpense: (item: Omit<PrivateExpenseItem, 'id'>) => Promise<void>;
-  onUpdatePrivateExpense: (item: PrivateExpenseItem) => Promise<void>;
+  onAddPrivateExpense: (item: Omit<PrivateExpenseItem, 'id'>) => Promise<boolean | void>;
+  onUpdatePrivateExpense: (item: PrivateExpenseItem) => Promise<boolean | void>;
   onToggleReimbursePrivateExpense: (id: string) => Promise<void>;
   onDeletePrivateExpense: (id: string) => Promise<void>;
   isDemoMode?: boolean;
@@ -227,6 +235,7 @@ const Expenses: React.FC<ExpensesProps> = ({
   bankInstallments,
   privateExpenses,
   paymentMethods = [],
+  storeCashSnapshot,
   storeInfo,
   menuPermissions,
   onAddExpense,
@@ -262,6 +271,78 @@ const Expenses: React.FC<ExpensesProps> = ({
     [paymentMethods]
   );
   const resolveAccountName = (id?: string) => nonCashAccounts.find(a => a.id === id)?.name;
+
+  const validateExpenseOutflow = (input: CashOutValidationInput): boolean => {
+    if (!storeCashSnapshot) {
+      const isLegacyUnallocatedSameOrLower =
+        input.fundingSource === 'Transfer Bank' &&
+        !input.fundingAccountId &&
+        input.previousOutflow &&
+        input.previousOutflow.fundingSource === 'Transfer Bank' &&
+        !input.previousOutflow.fundingAccountId &&
+        input.amount <= input.previousOutflow.amount;
+      if (input.fundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && !input.fundingAccountId && !isLegacyUnallocatedSameOrLower) {
+        alert('Pilih rekening / dompet non-tunai tujuan terlebih dahulu.');
+        return false;
+      }
+      return true;
+    }
+    const res = validateCashOutAvailability(storeCashSnapshot, input);
+    if (!res.ok) {
+      alert(res.message);
+      return false;
+    }
+    return true;
+  };
+
+  const renderBalanceHint = (
+    fundingSource: string,
+    fundingAccountId: string,
+    amountNum: number,
+    previousOutflow?: { fundingSource: string; fundingAccountId?: string; amount: number }
+  ) => {
+    if (!storeCashSnapshot || NON_STORE_FUNDING_SOURCES.has(fundingSource)) return null;
+    const isBankUnselected = fundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && !fundingAccountId;
+    if (isBankUnselected) {
+      const isLegacySameOrLower =
+        previousOutflow &&
+        previousOutflow.fundingSource === 'Transfer Bank' &&
+        !previousOutflow.fundingAccountId &&
+        amountNum <= previousOutflow.amount;
+      if (isLegacySameOrLower) return null;
+      return (
+        <div className="p-2 rounded-lg text-xs border bg-amber-50 border-amber-200 text-amber-800">
+          Pilih rekening / dompet non-tunai spesifik agar saldo dapat divalidasi.
+        </div>
+      );
+    }
+    const info = getAvailableBalanceForSource(storeCashSnapshot, fundingSource, fundingAccountId);
+    const check = validateCashOutAvailability(storeCashSnapshot, {
+      fundingSource,
+      fundingAccountId,
+      amount: Math.max(0, amountNum || 0),
+      previousOutflow,
+    });
+    return (
+      <div
+        className={`p-2 rounded-lg text-xs border ${
+          !check.ok
+            ? 'bg-red-50 border-red-200 text-red-700'
+            : info.availableBalance <= 0
+            ? 'bg-amber-50 border-amber-200 text-amber-800'
+            : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+        }`}
+      >
+        <div className="flex justify-between items-center gap-2">
+          <span>Saldo {info.accountLabel}:</span>
+          <span className="font-bold">{formatCurrency(info.availableBalance)}</span>
+        </div>
+        {!check.ok && check.message && (
+          <p className="mt-1 font-semibold leading-snug">{check.message}</p>
+        )}
+      </div>
+    );
+  };
 
   // Print Preview Modal (Iframe-safe, no window.open needed)
   const [printPreviewDoc, setPrintPreviewDoc] = useState<{
@@ -389,21 +470,37 @@ const Expenses: React.FC<ExpensesProps> = ({
     setCurrentPage(1);
   }, [searchQuery, opStartDate, opEndDate]);
 
+  useEffect(() => {
+    if (opFundingSource === 'Transfer Bank' && !opAccountId && nonCashAccounts.length > 0) {
+      setOpAccountId(nonCashAccounts[0].id);
+    }
+  }, [opFundingSource, opAccountId, nonCashAccounts]);
+
   const handleOpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSavingAction) return;
-    if (!expenseName || !amount) {
-      alert('Nama pengeluaran dan jumlah tidak boleh kosong.');
+    const numAmount = Number(amount);
+    if (!expenseName || !numAmount || numAmount <= 0) {
+      alert('Nama pengeluaran dan jumlah harus lebih dari 0.');
+      return;
+    }
+    if (
+      !validateExpenseOutflow({
+        fundingSource: opFundingSource,
+        fundingAccountId: opFundingSource === 'Transfer Bank' ? opAccountId : undefined,
+        amount: numAmount,
+      })
+    ) {
       return;
     }
     const accountName = opFundingSource === 'Transfer Bank' ? resolveAccountName(opAccountId) : undefined;
     setIsSavingAction(true);
     try {
-      await onAddExpense(
+      const ok = await onAddExpense(
         {
           name: expenseName,
           category,
-          amount: Number(amount),
+          amount: numAmount,
           date,
         },
         {
@@ -413,11 +510,13 @@ const Expenses: React.FC<ExpensesProps> = ({
           notes: opNotes.trim() || undefined,
         }
       );
-      setExpenseName('');
-      setCategory(OPERATIONAL_CATEGORIES[0]);
-      setAmount('');
-      setDate(today);
-      setOpNotes('');
+      if (ok !== false) {
+        setExpenseName('');
+        setCategory(OPERATIONAL_CATEGORIES[0]);
+        setAmount('');
+        setDate(today);
+        setOpNotes('');
+      }
     } finally {
       setIsSavingAction(false);
     }
@@ -438,14 +537,29 @@ const Expenses: React.FC<ExpensesProps> = ({
   const handleSaveEditOpExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingOpExpense) return;
-    const isPurchaseLinked = Boolean(expenseMetadata[editingOpExpense.id]?.purchaseId);
+    const prevMeta = expenseMetadata[editingOpExpense.id];
+    const isPurchaseLinked = Boolean(prevMeta?.purchaseId);
     const numAmount = isPurchaseLinked ? editingOpExpense.amount : Number(editOpAmount);
     if (!editOpName.trim() || numAmount < 0) {
       alert('Nama pengeluaran dan jumlah harus valid.');
       return;
     }
+    if (
+      !validateExpenseOutflow({
+        fundingSource: editOpFunding,
+        fundingAccountId: editOpFunding === 'Transfer Bank' ? editOpAccountId : undefined,
+        amount: numAmount,
+        previousOutflow: {
+          fundingSource: prevMeta?.fundingSource || 'Kas Laci',
+          fundingAccountId: prevMeta?.fundingAccountId,
+          amount: editingOpExpense.amount,
+        },
+      })
+    ) {
+      return;
+    }
     const accountName = editOpFunding === 'Transfer Bank' ? resolveAccountName(editOpAccountId) : undefined;
-    await onUpdateExpense(
+    const ok = await onUpdateExpense(
       {
         ...editingOpExpense,
         name: editOpName.trim(),
@@ -460,7 +574,9 @@ const Expenses: React.FC<ExpensesProps> = ({
         notes: editOpNotes.trim() || undefined,
       }
     );
-    setEditingOpExpense(null);
+    if (ok !== false) {
+      setEditingOpExpense(null);
+    }
   };
 
   const filteredExpenses = useMemo(() => {
@@ -962,7 +1078,7 @@ const Expenses: React.FC<ExpensesProps> = ({
     setIsMultiPayCustomAmount(false);
     setMultiPayDate(today);
     setMultiPayFunding('Transfer Bank');
-    setMultiPayAccountId(nonCashAccounts.length === 1 ? nonCashAccounts[0].id : '');
+    setMultiPayAccountId(nonCashAccounts[0]?.id || '');
     setMultiPayNotes('');
   };
 
@@ -1065,12 +1181,24 @@ const Expenses: React.FC<ExpensesProps> = ({
       .map(a => ({ billId: a.bill.id, amount: a.allocated }));
     if (allocations.length === 0) return;
 
+    const totalAllocated = allocations.reduce((s, a) => s + a.amount, 0);
+    if (
+      !validateExpenseOutflow({
+        fundingSource: multiPayFunding,
+        fundingAccountId: multiPayFunding === 'Transfer Bank' ? multiPayAccountId : undefined,
+        amount: totalAllocated,
+      })
+    ) {
+      return;
+    }
+
     const accountName = multiPayFunding === 'Transfer Bank' ? resolveAccountName(multiPayAccountId) : undefined;
     if (isSavingAction) return;
     setIsSavingAction(true);
     try {
+      let ok: boolean | void = true;
       if (onBulkPaySupplierBills) {
-        await onBulkPaySupplierBills({
+        ok = await onBulkPaySupplierBills({
           allocations,
           date: multiPayDate,
           fundingSource: multiPayFunding,
@@ -1080,7 +1208,7 @@ const Expenses: React.FC<ExpensesProps> = ({
         });
       } else {
         for (const a of allocations) {
-          await onPaySupplierBill(a.billId, {
+          const singleOk = await onPaySupplierBill(a.billId, {
             date: multiPayDate,
             amount: a.amount,
             fundingSource: multiPayFunding,
@@ -1088,18 +1216,24 @@ const Expenses: React.FC<ExpensesProps> = ({
             fundingAccountName: accountName,
             notes: multiPayNotes.trim() || undefined,
           });
+          if (singleOk === false) {
+            ok = false;
+            break;
+          }
         }
       }
 
-      // Clear checked IDs for paid bills
-      setSelectedBillIds(prev => {
-        const next = { ...prev };
-        multiPayCheckedIds.forEach(id => {
-          delete next[id];
+      if (ok !== false) {
+        // Clear checked IDs for paid bills
+        setSelectedBillIds(prev => {
+          const next = { ...prev };
+          multiPayCheckedIds.forEach(id => {
+            delete next[id];
+          });
+          return next;
         });
-        return next;
-      });
-      setMultiPaySupplier(null);
+        setMultiPaySupplier(null);
+      }
     } finally {
       setIsSavingAction(false);
     }
@@ -1112,7 +1246,7 @@ const Expenses: React.FC<ExpensesProps> = ({
     setBillPayDate(today);
     setBillPayAmount(rem.toString());
     setBillPayFunding('Transfer Bank');
-    setBillPayAccountId(nonCashAccounts.length === 1 ? nonCashAccounts[0].id : '');
+    setBillPayAccountId(nonCashAccounts[0]?.id || '');
     setBillPayNotes('');
   };
 
@@ -1168,8 +1302,22 @@ const Expenses: React.FC<ExpensesProps> = ({
       alert('Masukkan nominal pembayaran yang valid.');
       return;
     }
+    if (
+      !validateExpenseOutflow({
+        fundingSource: editBillPayFunding,
+        fundingAccountId: editBillPayFunding === 'Transfer Bank' ? editBillPayAccountId : undefined,
+        amount: num,
+        previousOutflow: {
+          fundingSource: editingBillPayment.payment.fundingSource,
+          fundingAccountId: editingBillPayment.payment.fundingAccountId,
+          amount: editingBillPayment.payment.amount,
+        },
+      })
+    ) {
+      return;
+    }
     const accountName = editBillPayFunding === 'Transfer Bank' ? resolveAccountName(editBillPayAccountId) : undefined;
-    await onUpdateSupplierBillPayment(editingBillPayment.billId, editingBillPayment.payment.id, {
+    const ok = await onUpdateSupplierBillPayment(editingBillPayment.billId, editingBillPayment.payment.id, {
       date: editBillPayDate,
       amount: num,
       fundingSource: editBillPayFunding,
@@ -1177,7 +1325,9 @@ const Expenses: React.FC<ExpensesProps> = ({
       fundingAccountName: accountName,
       notes: editBillPayNotes.trim() || undefined,
     });
-    setEditingBillPayment(null);
+    if (ok !== false) {
+      setEditingBillPayment(null);
+    }
   };
 
   const handleConfirmPayBill = async (e: React.FormEvent) => {
@@ -1188,11 +1338,20 @@ const Expenses: React.FC<ExpensesProps> = ({
       alert('Masukkan nominal pembayaran yang valid.');
       return;
     }
+    if (
+      !validateExpenseOutflow({
+        fundingSource: billPayFunding,
+        fundingAccountId: billPayFunding === 'Transfer Bank' ? billPayAccountId : undefined,
+        amount: num,
+      })
+    ) {
+      return;
+    }
     const accountName = billPayFunding === 'Transfer Bank' ? resolveAccountName(billPayAccountId) : undefined;
     if (isSavingAction) return;
     setIsSavingAction(true);
     try {
-      await onPaySupplierBill(payingBill.id, {
+      const ok = await onPaySupplierBill(payingBill.id, {
         date: billPayDate,
         amount: num,
         fundingSource: billPayFunding,
@@ -1200,7 +1359,9 @@ const Expenses: React.FC<ExpensesProps> = ({
         fundingAccountName: accountName,
         notes: billPayNotes.trim() || undefined,
       });
-      setPayingBill(null);
+      if (ok !== false) {
+        setPayingBill(null);
+      }
     } finally {
       setIsSavingAction(false);
     }
@@ -1359,7 +1520,7 @@ const Expenses: React.FC<ExpensesProps> = ({
     setPayingBank(inst);
     setBankPayDate(todayWib);
     setBankPayFunding('Transfer Bank');
-    setBankPayAccountId(nonCashAccounts.length === 1 ? nonCashAccounts[0].id : '');
+    setBankPayAccountId(nonCashAccounts[0]?.id || '');
 
     if (targetSlot) {
       const slotIdx = schedule.slots.findIndex(s => s.installmentNumber === targetSlot.installmentNumber);
@@ -1417,11 +1578,20 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const interest = Math.max(0, total - principal);
+    if (
+      !validateExpenseOutflow({
+        fundingSource: bankPayFunding,
+        fundingAccountId: bankPayFunding === 'Transfer Bank' ? bankPayAccountId : undefined,
+        amount: total,
+      })
+    ) {
+      return;
+    }
     const accountName = bankPayFunding === 'Transfer Bank' ? resolveAccountName(bankPayAccountId) : undefined;
     if (isSavingAction) return;
     setIsSavingAction(true);
     try {
-      await onPayBankInstallment(payingBank.id, {
+      const ok = await onPayBankInstallment(payingBank.id, {
         date: bankPayDate,
         totalPaid: total,
         principalPaid: principal,
@@ -1434,7 +1604,9 @@ const Expenses: React.FC<ExpensesProps> = ({
         nextDueDate: bankPayNextDue || undefined,
         notes: bankPayNotes.trim() || undefined,
       });
-      setPayingBank(null);
+      if (ok !== false) {
+        setPayingBank(null);
+      }
     } finally {
       setIsSavingAction(false);
     }
@@ -1463,9 +1635,23 @@ const Expenses: React.FC<ExpensesProps> = ({
       alert('Porsi pengurang pokok tidak boleh negatif atau melebihi total yang dibayar.');
       return;
     }
+    if (
+      !validateExpenseOutflow({
+        fundingSource: editBankPayFunding,
+        fundingAccountId: editBankPayFunding === 'Transfer Bank' ? editBankPayAccountId : undefined,
+        amount: total,
+        previousOutflow: {
+          fundingSource: editingBankPayment.payment.fundingSource,
+          fundingAccountId: editingBankPayment.payment.fundingAccountId,
+          amount: editingBankPayment.payment.totalPaid,
+        },
+      })
+    ) {
+      return;
+    }
     const interest = Math.max(0, total - principal);
     const accountName = editBankPayFunding === 'Transfer Bank' ? resolveAccountName(editBankPayAccountId) : undefined;
-    await onUpdateBankInstallmentPayment(editingBankPayment.installmentId, editingBankPayment.payment.id, {
+    const ok = await onUpdateBankInstallmentPayment(editingBankPayment.installmentId, editingBankPayment.payment.id, {
       date: editBankPayDate,
       totalPaid: total,
       principalPaid: principal,
@@ -1475,7 +1661,9 @@ const Expenses: React.FC<ExpensesProps> = ({
       fundingAccountName: accountName,
       notes: editBankPayNotes.trim() || undefined,
     });
-    setEditingBankPayment(null);
+    if (ok !== false) {
+      setEditingBankPayment(null);
+    }
   };
 
   // ==========================================
@@ -1521,19 +1709,40 @@ const Expenses: React.FC<ExpensesProps> = ({
     setEditPrivNotes(item.notes || '');
   };
 
+  useEffect(() => {
+    if (privFunding === 'Transfer Bank' && !privAccountId && nonCashAccounts.length > 0) {
+      setPrivAccountId(nonCashAccounts[0].id);
+    }
+  }, [privFunding, privAccountId, nonCashAccounts]);
+
   const handleSaveEditPrivate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingPrivate) return;
-    if (!editPrivName.trim() || !editPrivAmount) {
-      alert('Nama keperluan dan nominal tidak boleh kosong.');
+    const numAmount = Number(editPrivAmount);
+    if (!editPrivName.trim() || !numAmount || numAmount <= 0) {
+      alert('Nama keperluan dan nominal harus lebih dari 0.');
+      return;
+    }
+    if (
+      !validateExpenseOutflow({
+        fundingSource: editPrivFunding,
+        fundingAccountId: editPrivFunding === 'Transfer Bank' ? editPrivAccountId : undefined,
+        amount: numAmount,
+        previousOutflow: {
+          fundingSource: editingPrivate.fundingSource,
+          fundingAccountId: editingPrivate.fundingAccountId,
+          amount: editingPrivate.amount,
+        },
+      })
+    ) {
       return;
     }
     const accountName = editPrivFunding === 'Transfer Bank' ? resolveAccountName(editPrivAccountId) : undefined;
-    await onUpdatePrivateExpense({
+    const ok = await onUpdatePrivateExpense({
       ...editingPrivate,
       name: editPrivName.trim(),
       category: editPrivCat,
-      amount: Number(editPrivAmount),
+      amount: numAmount,
       date: editPrivDate,
       fundingSource: editPrivFunding,
       fundingAccountId: editPrivFunding === 'Transfer Bank' && editPrivAccountId ? editPrivAccountId : undefined,
@@ -1543,23 +1752,35 @@ const Expenses: React.FC<ExpensesProps> = ({
       reimbursed: editPrivFunding === 'Uang Pribadi Owner' && editPrivNeedsReimburse ? editPrivReimbursed : false,
       notes: editPrivNotes.trim() || undefined,
     });
-    setEditingPrivate(null);
+    if (ok !== false) {
+      setEditingPrivate(null);
+    }
   };
 
   const handlePrivSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!privName.trim() || !privAmount) {
-      alert('Nama keperluan dan nominal tidak boleh kosong.');
+    const numAmount = Number(privAmount);
+    if (!privName.trim() || !numAmount || numAmount <= 0) {
+      alert('Nama keperluan dan nominal harus lebih dari 0.');
+      return;
+    }
+    if (
+      !validateExpenseOutflow({
+        fundingSource: privFunding,
+        fundingAccountId: privFunding === 'Transfer Bank' ? privAccountId : undefined,
+        amount: numAmount,
+      })
+    ) {
       return;
     }
     const accountName = privFunding === 'Transfer Bank' ? resolveAccountName(privAccountId) : undefined;
     if (isSavingAction) return;
     setIsSavingAction(true);
     try {
-      await onAddPrivateExpense({
+      const ok = await onAddPrivateExpense({
         name: privName.trim(),
         category: privCat,
-        amount: Number(privAmount),
+        amount: numAmount,
         date: privDate,
         fundingSource: privFunding,
         fundingAccountId: privFunding === 'Transfer Bank' && privAccountId ? privAccountId : undefined,
@@ -1569,12 +1790,14 @@ const Expenses: React.FC<ExpensesProps> = ({
         reimbursed: false,
         notes: privNotes.trim() || undefined,
       });
-      setPrivName('');
-      setPrivAmount('');
-      setPrivDate(today);
-      setPrivGuest('');
-      setPrivNeedsReimburse(false);
-      setPrivNotes('');
+      if (ok !== false) {
+        setPrivName('');
+        setPrivAmount('');
+        setPrivDate(today);
+        setPrivGuest('');
+        setPrivNeedsReimburse(false);
+        setPrivNotes('');
+      }
     } finally {
       setIsSavingAction(false);
     }
@@ -1699,20 +1922,21 @@ const Expenses: React.FC<ExpensesProps> = ({
                   onChange={e => setOpFundingSource(e.target.value as ExpenseFundingSource)}
                   className="mt-1 block w-full px-3 py-2 border border-gray-300 bg-white rounded-md shadow-sm focus:ring-pink-500 focus:border-pink-500"
                 >
-                  <option value="Kas Laci">Kas Laci (Tunai) — Memotong Laci</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Memotong Laci</option>
                   <option value="Transfer Bank">Transfer Bank / Non-Laci — Tidak Memotong Laci</option>
                   <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                 </select>
               </div>
               {opFundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                 <div>
-                  <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
+                  <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai *</label>
                   <select
                     value={opAccountId}
                     onChange={e => setOpAccountId(e.target.value)}
+                    required
                     className="mt-1 block w-full px-3 py-2 border border-indigo-300 bg-indigo-50/40 rounded-md shadow-sm text-sm focus:ring-pink-500 focus:border-pink-500"
                   >
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    <option value="">-- Pilih Rekening / Dompet --</option>
                     {nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>
                         {acc.name} ({acc.type})
@@ -1721,6 +1945,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   </select>
                 </div>
               )}
+              {renderBalanceHint(opFundingSource, opAccountId, Number(amount || 0))}
               <div>
                 <label className="block text-sm font-medium text-gray-700">Catatan (Opsional)</label>
                 <input
@@ -2916,19 +3141,20 @@ const Expenses: React.FC<ExpensesProps> = ({
                 >
                   <option value="Uang Pribadi Owner">Uang Pribadi Owner (Tidak Potong Kas Toko)</option>
                   <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                  <option value="Kas Laci">Kas Laci (Tunai) — Potong Laci</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
                   <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                 </select>
               </div>
               {privFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                 <div>
-                  <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
+                  <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai *</label>
                   <select
                     value={privAccountId}
                     onChange={e => setPrivAccountId(e.target.value)}
+                    required
                     className="mt-1 w-full p-2 border border-indigo-300 bg-indigo-50/40 rounded-md text-sm"
                   >
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    <option value="">-- Pilih Rekening / Dompet --</option>
                     {nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>
                         {acc.name} ({acc.type})
@@ -2937,6 +3163,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   </select>
                 </div>
               )}
+              {renderBalanceHint(privFunding, privAccountId, Number(privAmount || 0))}
               {privFunding === 'Uang Pribadi Owner' && (
                 <label className="flex items-center space-x-2 text-sm text-gray-700 bg-gray-50 p-2.5 rounded-lg border">
                   <input
@@ -3712,7 +3939,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                     className="mt-1 w-full p-2 border rounded-md bg-white text-sm"
                   >
                     <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                    <option value="Kas Laci">Kas Laci (Tunai) — Potong Laci</option>
+                    <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
                     <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                     <option value="Dana Owner">Dana Pribadi Owner</option>
                     <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
@@ -3721,13 +3948,14 @@ const Expenses: React.FC<ExpensesProps> = ({
 
                 {multiPayFunding === 'Transfer Bank' && nonCashAccounts.length > 0 ? (
                   <div>
-                    <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
+                    <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai *</label>
                     <select
                       value={multiPayAccountId}
                       onChange={e => setMultiPayAccountId(e.target.value)}
+                      required
                       className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm"
                     >
-                      <option value="">-- Rekening Usaha (Umum) --</option>
+                      <option value="">-- Pilih Rekening / Dompet --</option>
                       {nonCashAccounts.map(acc => (
                         <option key={acc.id} value={acc.id}>
                           {acc.name} ({acc.type})
@@ -3748,6 +3976,8 @@ const Expenses: React.FC<ExpensesProps> = ({
                   </div>
                 )}
               </div>
+
+              {renderBalanceHint(multiPayFunding, multiPayAccountId, multiPayData.effectivePaidAmount || Number(multiPayAmount || 0))}
 
               {multiPayFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                 <div>
@@ -3811,7 +4041,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
                 <select value={billPayFunding} onChange={e => setBillPayFunding(e.target.value as InstallmentFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
                   <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                  <option value="Kas Laci">Kas Laci (Tunai) — Potong Laci</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
                   <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                   <option value="Dana Owner">Dana Pribadi Owner</option>
                   <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
@@ -3824,13 +4054,14 @@ const Expenses: React.FC<ExpensesProps> = ({
               </div>
               {billPayFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                 <div>
-                  <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
+                  <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai *</label>
                   <select
                     value={billPayAccountId}
                     onChange={e => setBillPayAccountId(e.target.value)}
+                    required
                     className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm"
                   >
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    <option value="">-- Pilih Rekening / Dompet --</option>
                     {nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>
                         {acc.name} ({acc.type})
@@ -3839,6 +4070,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   </select>
                 </div>
               )}
+              {renderBalanceHint(billPayFunding, billPayAccountId, parseFloat(billPayAmount) || 0)}
               <div>
                 <label className="block text-sm font-medium text-gray-700">Catatan Pembayaran</label>
                 <input type="text" value={billPayNotes} onChange={e => setBillPayNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" placeholder="Cicilan ke-1 / Pelunasan" />
@@ -4383,7 +4615,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
                   <select value={bankPayFunding} onChange={e => setBankPayFunding(e.target.value as InstallmentFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
                     <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                    <option value="Kas Laci">Kas Laci (Tunai) — Potong Laci</option>
+                    <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
                     <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                     <option value="Dana Owner">Dana Pribadi Owner</option>
                     <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
@@ -4396,13 +4628,14 @@ const Expenses: React.FC<ExpensesProps> = ({
                 </div>
                 {bankPayFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                   <div>
-                    <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
+                    <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai *</label>
                     <select
                       value={bankPayAccountId}
                       onChange={e => setBankPayAccountId(e.target.value)}
+                      required
                       className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm"
                     >
-                      <option value="">-- Rekening Usaha (Umum) --</option>
+                      <option value="">-- Pilih Rekening / Dompet --</option>
                       {nonCashAccounts.map(acc => (
                         <option key={acc.id} value={acc.id}>
                           {acc.name} ({acc.type})
@@ -4411,6 +4644,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                     </select>
                   </div>
                 )}
+                {renderBalanceHint(bankPayFunding, bankPayAccountId, parseFloat(bankPayTotal) || 0)}
                 <div>
                   <label className="block text-sm font-medium text-gray-700">Catatan</label>
                   <input type="text" value={bankPayNotes} onChange={e => setBankPayNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" placeholder="Angsuran ke-..." />
@@ -4722,7 +4956,7 @@ const Expenses: React.FC<ExpensesProps> = ({
               <div>
                 <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
                 <select value={editOpFunding} onChange={e => setEditOpFunding(e.target.value as ExpenseFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
-                  <option value="Kas Laci">Kas Laci (Tunai) — Memotong Laci</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Memotong Laci</option>
                   <option value="Transfer Bank">Transfer Bank / Non-Laci — Tidak Memotong Laci</option>
                   <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                 </select>
@@ -4731,12 +4965,26 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <div>
                   <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
                   <select value={editOpAccountId} onChange={e => setEditOpAccountId(e.target.value)} className="mt-1 w-full p-2 border border-indigo-300 bg-indigo-50/40 rounded-md text-sm">
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    {!expenseMetadata[editingOpExpense.id]?.fundingAccountId && expenseMetadata[editingOpExpense.id]?.fundingSource === 'Transfer Bank' ? (
+                      <option value="">-- Data Lama (Rekening Umum) --</option>
+                    ) : (
+                      <option value="">-- Pilih Rekening / Dompet --</option>
+                    )}
                     {nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
                     ))}
                   </select>
                 </div>
+              )}
+              {renderBalanceHint(
+                editOpFunding,
+                editOpAccountId,
+                expenseMetadata[editingOpExpense.id]?.purchaseId ? editingOpExpense.amount : Number(editOpAmount || 0),
+                {
+                  fundingSource: expenseMetadata[editingOpExpense.id]?.fundingSource || 'Kas Laci',
+                  fundingAccountId: expenseMetadata[editingOpExpense.id]?.fundingAccountId,
+                  amount: editingOpExpense.amount,
+                }
               )}
               <div>
                 <label className="block text-sm font-medium text-gray-700">Catatan</label>
@@ -4837,7 +5085,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
                 <select value={editBillPayFunding} onChange={e => setEditBillPayFunding(e.target.value as InstallmentFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
                   <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                  <option value="Kas Laci">Kas Laci (Tunai) — Potong Laci</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
                   <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                   <option value="Dana Owner">Dana Pribadi Owner</option>
                   <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
@@ -4852,12 +5100,26 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <div>
                   <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
                   <select value={editBillPayAccountId} onChange={e => setEditBillPayAccountId(e.target.value)} className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm">
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    {!editingBillPayment.payment.fundingAccountId && editingBillPayment.payment.fundingSource === 'Transfer Bank' ? (
+                      <option value="">-- Data Lama (Rekening Umum) --</option>
+                    ) : (
+                      <option value="">-- Pilih Rekening / Dompet --</option>
+                    )}
                     {nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
                     ))}
                   </select>
                 </div>
+              )}
+              {renderBalanceHint(
+                editBillPayFunding,
+                editBillPayAccountId,
+                parseFloat(editBillPayAmount) || 0,
+                {
+                  fundingSource: editingBillPayment.payment.fundingSource,
+                  fundingAccountId: editingBillPayment.payment.fundingAccountId,
+                  amount: editingBillPayment.payment.amount,
+                }
               )}
               <div>
                 <label className="block text-sm font-medium text-gray-700">Catatan Pembayaran</label>
@@ -5031,7 +5293,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
                 <select value={editBankPayFunding} onChange={e => setEditBankPayFunding(e.target.value as InstallmentFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
                   <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                  <option value="Kas Laci">Kas Laci (Tunai) — Potong Laci</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
                   <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                   <option value="Dana Owner">Dana Pribadi Owner</option>
                   <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
@@ -5046,12 +5308,26 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <div>
                   <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
                   <select value={editBankPayAccountId} onChange={e => setEditBankPayAccountId(e.target.value)} className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm">
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    {!editingBankPayment.payment.fundingAccountId && editingBankPayment.payment.fundingSource === 'Transfer Bank' ? (
+                      <option value="">-- Data Lama (Rekening Umum) --</option>
+                    ) : (
+                      <option value="">-- Pilih Rekening / Dompet --</option>
+                    )}
                     {nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
                     ))}
                   </select>
                 </div>
+              )}
+              {renderBalanceHint(
+                editBankPayFunding,
+                editBankPayAccountId,
+                parseFloat(editBankPayTotal) || 0,
+                {
+                  fundingSource: editingBankPayment.payment.fundingSource,
+                  fundingAccountId: editingBankPayment.payment.fundingAccountId,
+                  amount: editingBankPayment.payment.totalPaid,
+                }
               )}
               <div>
                 <label className="block text-sm font-medium text-gray-700">Catatan</label>
@@ -5105,7 +5381,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <select value={editPrivFunding} onChange={e => setEditPrivFunding(e.target.value as PrivateFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
                   <option value="Uang Pribadi Owner">Uang Pribadi Owner (Tidak Potong Kas Toko)</option>
                   <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                  <option value="Kas Laci">Kas Laci (Tunai) — Potong Laci</option>
+                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
                   <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                 </select>
               </div>
@@ -5113,12 +5389,26 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <div>
                   <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
                   <select value={editPrivAccountId} onChange={e => setEditPrivAccountId(e.target.value)} className="mt-1 w-full p-2 border border-indigo-300 bg-indigo-50/40 rounded-md text-sm">
-                    <option value="">-- Rekening Usaha (Umum) --</option>
+                    {!editingPrivate.fundingAccountId && editingPrivate.fundingSource === 'Transfer Bank' ? (
+                      <option value="">-- Data Lama (Rekening Umum) --</option>
+                    ) : (
+                      <option value="">-- Pilih Rekening / Dompet --</option>
+                    )}
                     {nonCashAccounts.map(acc => (
                       <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
                     ))}
                   </select>
                 </div>
+              )}
+              {renderBalanceHint(
+                editPrivFunding,
+                editPrivAccountId,
+                Number(editPrivAmount || 0),
+                {
+                  fundingSource: editingPrivate.fundingSource,
+                  fundingAccountId: editingPrivate.fundingAccountId,
+                  amount: editingPrivate.amount,
+                }
               )}
               {editPrivFunding === 'Uang Pribadi Owner' && (
                 <div className="space-y-2 bg-gray-50 p-2.5 rounded-lg border">

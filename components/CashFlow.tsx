@@ -20,10 +20,14 @@ import { exportToExcel } from './reportUtils';
 import { escapeHtml, resolveStoreBranding } from './storeBrandingUtils';
 import {
     calculateGlobalFinancialRecap,
+    computeStoreCashSnapshot,
+    mergeServerCashSnapshot,
+    validateAccountTransferOut,
     getUtcDateStr,
     getUtcMonthDateRange,
     OWNER_HOLD_ACCOUNT_ID,
     OWNER_HOLD_ACCOUNT_NAME,
+    type StoreCashSnapshot,
 } from './cashFlowUtils';
 import Pagination from './Pagination';
 import { isDateRangeCovered } from '../src/utils/supabaseRangeQuery';
@@ -59,8 +63,10 @@ const CashTransferModal: React.FC<{
     show: boolean;
     onClose: () => void;
     paymentMethods: PaymentMethod[];
-    onSave: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<void>;
-}> = ({ show, onClose, paymentMethods, onSave }) => {
+    storeCashSnapshot: StoreCashSnapshot;
+    cashMethodIds: Set<string>;
+    onSave: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
+}> = ({ show, onClose, paymentMethods, storeCashSnapshot, cashMethodIds, onSave }) => {
     const [transferType, setTransferType] = useState<CashTransferType>('Pindah Akun');
     const [date, setDate] = useState(getUtcDateStr());
     const [fromAccountId, setFromAccountId] = useState('');
@@ -153,9 +159,22 @@ const CashTransferModal: React.FC<{
         const fromAcc = paymentMethods.find(m => m.id === fromAccountId);
         const toAcc = paymentMethods.find(m => m.id === toAccountId);
 
+        if (transferType !== 'Suntik Modal') {
+            const check = validateAccountTransferOut(storeCashSnapshot, {
+                fromAccountId,
+                fromAccountName: fromAcc?.type === 'Tunai' ? `${fromAcc.name} + Kas Awal` : fromAcc?.name,
+                amount: numAmount,
+                cashMethodIds,
+            });
+            if (!check.ok) {
+                alert(check.message || 'Saldo akun asal tidak mencukupi.');
+                return;
+            }
+        }
+
         setIsSaving(true);
         try {
-            await onSave({
+            const res = await onSave({
                 date,
                 transferType,
                 fromAccountId: transferType !== 'Suntik Modal' ? fromAccountId : undefined,
@@ -167,11 +186,24 @@ const CashTransferModal: React.FC<{
                 netAmount: transferType === 'Pindah Akun' ? netAmount : numAmount,
                 notes: notes.trim() || undefined,
             });
-            onClose();
+            if (res !== false) {
+                onClose();
+            }
         } finally {
             setIsSaving(false);
         }
     };
+
+    const selectedFromAvailable = (() => {
+        if (transferType === 'Suntik Modal' || !fromAccountId) return null;
+        if (cashMethodIds.has(fromAccountId) || fromAccountId === 'cash-drawer') {
+            return storeCashSnapshot.cashDrawerBalance;
+        }
+        if (fromAccountId === OWNER_HOLD_ACCOUNT_ID) {
+            return storeCashSnapshot.ownerHoldBalance;
+        }
+        return storeCashSnapshot.nonCashAccounts.find(a => a.id === fromAccountId)?.balance ?? 0;
+    })();
 
     return (
         <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4" onClick={onClose}>
@@ -216,9 +248,16 @@ const CashTransferModal: React.FC<{
                                 <select value={fromAccountId} onChange={e => setFromAccountId(e.target.value)} className="w-full p-2 border rounded-lg text-sm bg-white" required>
                                     <option value="">-- Pilih Akun Asal --</option>
                                     {paymentMethods.map(m => (
-                                        <option key={m.id} value={m.id}>{m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})</option>
+                                        <option key={m.id} value={m.id}>
+                                            {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})
+                                        </option>
                                     ))}
                                 </select>
+                                {selectedFromAvailable !== null && (
+                                    <p className={`text-[11px] mt-1 font-semibold ${selectedFromAvailable >= numAmount ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                        Saldo tersedia: {formatCurrency(selectedFromAvailable)}
+                                    </p>
+                                )}
                             </div>
                         )}
                         {transferType !== 'Tarik Owner' && (
@@ -227,7 +266,9 @@ const CashTransferModal: React.FC<{
                                 <select value={toAccountId} onChange={e => setToAccountId(e.target.value)} className="w-full p-2 border rounded-lg text-sm bg-white" required>
                                     <option value="">-- Pilih Akun Tujuan --</option>
                                     {paymentMethods.map(m => (
-                                        <option key={m.id} value={m.id}>{m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})</option>
+                                        <option key={m.id} value={m.id}>
+                                            {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})
+                                        </option>
                                     ))}
                                 </select>
                             </div>
@@ -520,6 +561,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
     legacyMonthlyIncomes,
     legacyMonthlyExpenses,
     storeInfo,
+    serverCashBalances = null,
     onAddCashTransfer,
     onDeleteCashTransfer,
     onSaveAccountBalanceMeta,
@@ -1144,50 +1186,42 @@ const CashFlow: React.FC<CashFlowProps> = ({
         };
     }, [cashFlowDateEntries, privateExpenses, cashMethodIds]);
 
-    const activeCashDrawerBalance = useMemo(() => {
-        const todayLocal = getUtcDateStr();
-        const startDate = cashDrawerState?.periodStartDate || todayLocal;
-        let rawCashIn = 0;
-        receivables.forEach(r => {
-            r.payments?.forEach(p => {
-                if (p.date >= startDate && p.date <= todayLocal && isCashMethod(p.methodId, p.methodName)) {
-                    rawCashIn += p.amount;
-                }
-            });
-        });
+    const liveStoreCashSnapshot = useMemo(
+        () =>
+            mergeServerCashSnapshot(
+                computeStoreCashSnapshot({
+                    paymentMethods: effectivePaymentMethods,
+                    cashDrawerState,
+                    cashDrawerLogs,
+                    cashTransfers,
+                    accountBalancesMeta,
+                    receivables,
+                    expenses,
+                    expenseMetadata,
+                    supplierBills,
+                    bankInstallments,
+                    privateExpenses,
+                }),
+                serverCashBalances
+            ),
+        [
+            effectivePaymentMethods,
+            cashDrawerState,
+            cashDrawerLogs,
+            cashTransfers,
+            accountBalancesMeta,
+            receivables,
+            expenses,
+            expenseMetadata,
+            supplierBills,
+            bankInstallments,
+            privateExpenses,
+            serverCashBalances,
+        ]
+    );
 
-        let rawCashOut = 0;
-        expenses.forEach(e => {
-            const funding = expenseMetadata[e.id]?.fundingSource || 'Kas Laci';
-            if (funding === 'Kas Laci' && e.date >= startDate && e.date <= todayLocal) rawCashOut += e.amount;
-        });
-        supplierBills.forEach(b => b.payments.forEach(p => {
-            if (p.fundingSource === 'Kas Laci' && p.date >= startDate && p.date <= todayLocal) rawCashOut += p.amount;
-        }));
-        bankInstallments.forEach(i => i.payments.forEach(p => {
-            if (p.fundingSource === 'Kas Laci' && p.date >= startDate && p.date <= todayLocal) rawCashOut += p.totalPaid;
-        }));
-        privateExpenses.forEach(pe => {
-            if (pe.fundingSource === 'Kas Laci' && pe.date >= startDate && pe.date <= todayLocal) rawCashOut += pe.amount;
-        });
-
-        let rawTransferIn = 0;
-        let rawTransferOut = 0;
-        cashTransfers.forEach(t => {
-            const toIsCash = !!t.toAccountId && cashMethodIds.has(t.toAccountId);
-            const fromIsCash = !!t.fromAccountId && cashMethodIds.has(t.fromAccountId);
-            if (t.date >= startDate && t.date <= todayLocal) {
-                if (toIsCash) rawTransferIn += t.netAmount;
-                if (fromIsCash) rawTransferOut += t.amount;
-            }
-        });
-
-        const cashIn = Math.max(0, rawCashIn - (cashDrawerState?.settledCashInOnStartDate || 0));
-        const cashOut = Math.max(0, rawCashOut - (cashDrawerState?.settledCashOutOnStartDate || 0));
-        const transferIn = Math.max(0, rawTransferIn - (cashDrawerState?.settledCashTransferInOnStartDate || 0));
-        const transferOut = Math.max(0, rawTransferOut - (cashDrawerState?.settledCashTransferOutOnStartDate || 0));
-        return (cashDrawerState?.openingCash || 0) + cashIn - cashOut + transferIn - transferOut;
-    }, [cashDrawerState, receivables, expenses, expenseMetadata, supplierBills, bankInstallments, privateExpenses, cashTransfers, cashMethodIds, isCashMethod]);
+    const activeCashDrawerBalance = liveStoreCashSnapshot.cashDrawerBalance;
+    const activeOpeningCash = Number(serverCashBalances?.openingCash ?? cashDrawerState?.openingCash ?? 0);
 
     const { accountBalancesSummary, unallocatedBankOutflowsGlobal, unallocatedBankOutflowsPeriod } = useMemo(() => {
         const todayLocal = getUtcDateStr();
@@ -1405,9 +1439,17 @@ const CashFlow: React.FC<CashFlowProps> = ({
             }
         });
 
+        const serverBalanceById = new Map<string, number>();
+        if (serverCashBalances) {
+            serverCashBalances.nonCashAccounts.forEach(a => serverBalanceById.set(a.id, Number(a.balance || 0)));
+            serverBalanceById.set(OWNER_HOLD_ACCOUNT_ID, Number(serverCashBalances.ownerHoldBalance || 0));
+        }
+
         const summaryList = Array.from(statsMap.values()).map(stat => {
             if (stat.method.type === 'Tunai' && stat.method.id === primaryCashMethod?.id) {
                 stat.systemBalance = activeCashDrawerBalance;
+            } else if (serverBalanceById.has(stat.method.id)) {
+                stat.systemBalance = serverBalanceById.get(stat.method.id)!;
             } else if (stat.method.type !== 'Tunai' && stat.meta?.settledNetOnOpeningDate) {
                 stat.systemBalance -= stat.meta.settledNetOnOpeningDate;
             }
@@ -1420,7 +1462,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
 
         return {
             accountBalancesSummary: summaryList,
-            unallocatedBankOutflowsGlobal: unallocatedGlobal,
+            unallocatedBankOutflowsGlobal: serverCashBalances?.unallocatedBankOutflowsGlobal ?? unallocatedGlobal,
             unallocatedBankOutflowsPeriod: unallocatedPeriod,
         };
     }, [
@@ -1437,6 +1479,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
         matchPaymentMethodId,
         primaryCashMethod,
         activeCashDrawerBalance,
+        serverCashBalances,
         cashFlowStartDate,
         cashFlowEndDate,
     ]);
@@ -1665,16 +1708,20 @@ const CashFlow: React.FC<CashFlowProps> = ({
         });
     }, [cashFlowDateEntries, cashFlowWalletFilter, cashFlowActivityFilter, cashFlowSearch, cashMethodIds]);
 
+    const isTunaiLedgerFilter =
+        cashFlowWalletFilter === 'Kas Laci' ||
+        (selectedAccountFilterId !== null && cashMethodIds.has(selectedAccountFilterId));
+
     const cashFlowLedgerDesc = useMemo(() => {
         const asc = [...filteredCashFlowEntries].sort((a, b) => a.sortKey.localeCompare(b.sortKey));
-        let running = 0;
+        let running = isTunaiLedgerFilter ? activeOpeningCash : 0;
         const withRunning = asc.map(item => {
             const delta = getEntryDeltaForFilter(item, cashFlowWalletFilter);
             running += delta.netDelta;
             return { ...item, displayIn: delta.inAmt, displayOut: delta.outAmt, runningBalance: running };
         });
         return withRunning.reverse();
-    }, [filteredCashFlowEntries, cashFlowWalletFilter, getEntryDeltaForFilter]);
+    }, [filteredCashFlowEntries, cashFlowWalletFilter, getEntryDeltaForFilter, isTunaiLedgerFilter, activeOpeningCash]);
 
     const paginatedCashFlow = useMemo(() => {
         const start = (currentPage - 1) * ITEMS_PER_PAGE;
@@ -1928,7 +1975,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             <label className="text-xs font-medium text-gray-600">Kantong / Akun Metode</label>
                             <select value={cashFlowWalletFilter} onChange={e => setCashFlowWalletFilter(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm bg-white">
                                 <option value="Semua">Semua Kantong &amp; Akun</option>
-                                <option value="Kas Laci">Kas Laci (Tunai)</option>
+                                <option value="Kas Laci">Tunai + Kas Awal (Kas Laci)</option>
                                 <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
                                 <option value="Bank / Non-Tunai">Semua Bank / Non-Tunai</option>
                                 <option value="Uang Pribadi Owner">Uang Pribadi Owner (Talangan)</option>
@@ -1936,7 +1983,9 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                 {allTrackedAccounts.length > 0 && (
                                     <optgroup label="Per Akun Pembayaran">
                                         {allTrackedAccounts.map(m => (
-                                            <option key={m.id} value={`account:${m.id}`}>{m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})</option>
+                                            <option key={m.id} value={`account:${m.id}`}>
+                                                {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})
+                                            </option>
                                         ))}
                                     </optgroup>
                                 )}
@@ -2090,9 +2139,11 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                     <div className="space-y-1.5">
                                         <div className="flex items-start justify-between gap-2">
                                             <div className="min-w-0">
-                                                <p className="font-bold text-gray-900 text-sm truncate" title={item.method.name}>{item.method.name}</p>
+                                                <p className="font-bold text-gray-900 text-sm truncate" title={item.method.type === 'Tunai' ? `${item.method.name} + Kas Awal` : item.method.name}>
+                                                    {item.method.type === 'Tunai' ? `${item.method.name} + Kas Awal` : item.method.name}
+                                                </p>
                                                 <span className={`inline-block mt-0.5 text-[10px] font-semibold px-2 py-0.5 rounded-full ${badgeClass}`}>
-                                                    {isOwnerHoldCard ? 'Titipan Owner (Kas Toko)' : item.method.type}
+                                                    {isOwnerHoldCard ? 'Titipan Owner (Kas Toko)' : item.method.type === 'Tunai' ? 'Tunai + Kas Awal' : item.method.type}
                                                 </span>
                                             </div>
                                             {hasChecked ? (
@@ -2117,10 +2168,17 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                         </div>
 
                                         <div className="pt-1">
-                                            <p className="text-[11px] text-gray-500">Saldo Sistem</p>
+                                            <p className="text-[11px] text-gray-500">
+                                                {item.method.type === 'Tunai' ? 'Saldo Tunai + Kas Awal' : 'Saldo Sistem'}
+                                            </p>
                                             <p className={`text-lg font-extrabold ${item.systemBalance >= 0 ? 'text-gray-900' : 'text-rose-600'}`}>
                                                 {formatCurrency(item.systemBalance)}
                                             </p>
+                                            {item.method.type === 'Tunai' && (
+                                                <p className="text-[10px] text-emerald-700 font-medium mt-0.5">
+                                                    Termasuk Kas Awal: {formatCurrency(activeOpeningCash)}
+                                                </p>
+                                            )}
                                         </div>
 
                                         {hasChecked && (
@@ -2194,9 +2252,10 @@ const CashFlow: React.FC<CashFlowProps> = ({
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                     <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/40 space-y-2 text-sm">
                         <div className="flex items-center justify-between">
-                            <h4 className="font-bold text-emerald-900">Kantong 1: Kas Laci (Tunai)</h4>
+                            <h4 className="font-bold text-emerald-900">Kantong 1: Tunai + Kas Awal (Kas Laci)</h4>
                             <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">Fisik Kasir</span>
                         </div>
+                        <div className="flex justify-between text-gray-700"><span>Kas Awal Periode Laci</span><span className="font-semibold text-emerald-800">+ {formatCurrency(activeOpeningCash)}</span></div>
                         <div className="flex justify-between text-gray-700"><span>Masuk Tunai (Periode)</span><span className="font-semibold text-emerald-700">+ {formatCurrency(cashFlowSummary.inLaci)}</span></div>
                         <div className="flex justify-between text-gray-700"><span>Keluar Biaya/Cicilan Laci</span><span className="font-semibold text-rose-700">- {formatCurrency(cashFlowSummary.outLaciBelanja)}</span></div>
                         {cashFlowSummary.totalSetorOwnerHold > 0 && (
@@ -2212,12 +2271,12 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             </div>
                         )}
                         <div className="border-t border-emerald-200 pt-2 flex justify-between font-bold text-emerald-950">
-                            <span>Mutasi Bersih Periode</span>
-                            <span>{formatCurrency(cashFlowSummary.netLaciPeriod)}</span>
+                            <span>Kas Awal + Mutasi Periode</span>
+                            <span>{formatCurrency(activeOpeningCash + cashFlowSummary.netLaciPeriod)}</span>
                         </div>
                         <div className="bg-white/90 border border-emerald-200 rounded-lg px-3 py-2 flex justify-between items-center text-xs">
-                            <span className="text-gray-600">Saldo Laci Aktif Saat Ini:</span>
-                            <span className="font-bold text-emerald-700 text-sm">{formatCurrency(activeCashDrawerBalance)}</span>
+                            <span className="text-gray-600">Saldo Tunai + Kas Awal Saat Ini:</span>
+                            <span className={`font-bold text-sm ${activeCashDrawerBalance >= 0 ? 'text-emerald-700' : 'text-rose-600'}`}>{formatCurrency(activeCashDrawerBalance)}</span>
                         </div>
                     </div>
 
@@ -2302,7 +2361,9 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             )}
                         </h4>
                         <span className="text-xs text-gray-500">
-                            Urutan terbaru di atas • Kolom <strong>Akumulasi Periode</strong> dihitung kronologis dari awal filter tanggal
+                            {isTunaiLedgerFilter
+                                ? `Urutan terbaru di atas • Akumulasi dimulai dari Kas Awal (${formatCurrency(activeOpeningCash)})`
+                                : 'Urutan terbaru di atas • Kolom Akumulasi Periode dihitung kronologis dari awal filter tanggal'}
                         </span>
                     </div>
                     <div className="overflow-x-auto border rounded-xl">
@@ -2421,6 +2482,8 @@ const CashFlow: React.FC<CashFlowProps> = ({
                 show={isTransferModalOpen}
                 onClose={() => setIsTransferModalOpen(false)}
                 paymentMethods={allTrackedAccounts}
+                storeCashSnapshot={liveStoreCashSnapshot}
+                cashMethodIds={cashMethodIds}
                 onSave={onAddCashTransfer}
             />
 

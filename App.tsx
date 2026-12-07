@@ -1,6 +1,6 @@
 
 
-import React, { Suspense, useState, useCallback, useEffect } from 'react';
+import React, { Suspense, useState, useCallback, useEffect, useMemo } from 'react';
 import Sidebar from './components/Sidebar';
 import Dashboard from './components/Dashboard';
 import Sales from './components/Sales';
@@ -39,7 +39,18 @@ const DeveloperPortal = React.lazy(() => import('./components/DeveloperPortal'))
 import Purchases from './components/Purchases';
 import OwnerFinance from './components/OwnerFinance';
 import SuspendedDataExportPanel from './components/SuspendedDataExportPanel';
-import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME } from './components/cashFlowUtils';
+import {
+  OWNER_HOLD_ACCOUNT_ID,
+  OWNER_HOLD_ACCOUNT_NAME,
+  computeStoreCashSnapshot,
+  mergeServerCashSnapshot,
+  validateCashOutAvailability,
+  validateAccountTransferOut,
+  formatInsufficientCashMessage,
+  getLocalDateStr,
+  type CashOutValidationInput,
+  type ServerCashBalancesPayload,
+} from './components/cashFlowUtils';
 import { computeBankInstallmentSchedule } from './components/bankInstallmentUtils';
 import { DEFAULT_FINISHING_SPACE_RULES } from './components/printLayoutUtils';
 import {
@@ -469,7 +480,7 @@ const MENU_LAZY_MODULES: Partial<Record<MenuKey, LazyModuleGroup[]>> = {
   sales: ['inventoryMeta'],
   receivables: ['financeDetail', 'procurement', 'inventoryMeta', 'archiveAssets'],
   expenses: ['procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
-  purchases: ['procurement', 'inventoryMeta'],
+  purchases: ['procurement', 'financeDetail', 'inventoryMeta'],
   inventory: ['inventoryMeta', 'procurement'],
   cashFlow: ['financeDetail', 'procurement', 'inventoryMeta', 'archiveAssets'],
   ownerFinance: ['fullHistory', 'hrPayroll', 'procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
@@ -847,6 +858,118 @@ const App: React.FC = () => {
   const [ownerTransactions, setOwnerTransactions] = useState<OwnerTransaction[]>([]);
   const [ownerMonthlyClosings, setOwnerMonthlyClosings] = useState<OwnerMonthlyClosing[]>([]);
   const [finishingSpaceRules, setFinishingSpaceRules] = useState<FinishingSpaceRule[]>(DEFAULT_FINISHING_SPACE_RULES);
+  const [serverCashBalances, setServerCashBalances] = useState<ServerCashBalancesPayload | null>(null);
+
+  const fetchServerCashBalances = useCallback(async (branchIdOverride?: string | null): Promise<ServerCashBalancesPayload | null> => {
+    if (isDemoMode || !isSupabaseConfigured || !prodSupabase) {
+      setServerCashBalances(null);
+      return null;
+    }
+    const effectiveBranchId = branchIdOverride !== undefined ? branchIdOverride : (activeBranchIdRef.current ?? null);
+    try {
+      const { data, error } = await prodSupabase.rpc('get_branch_cash_balances', {
+        p_branch_id: effectiveBranchId,
+        p_as_of_date: getLocalDateStr(),
+      });
+      if (error || !data || typeof data !== 'object' || typeof (data as any).cashDrawerBalance !== 'number') {
+        return null;
+      }
+      const payload = data as ServerCashBalancesPayload;
+      setServerCashBalances(payload);
+      return payload;
+    } catch {
+      return null;
+    }
+  }, [isDemoMode]);
+
+  const clientStoreCashSnapshot = useMemo(
+    () =>
+      computeStoreCashSnapshot({
+        paymentMethods,
+        cashDrawerState,
+        cashDrawerLogs,
+        cashTransfers,
+        accountBalancesMeta,
+        receivables,
+        expenses,
+        expenseMetadata,
+        supplierBills,
+        bankInstallments,
+        privateExpenses,
+      }),
+    [
+      paymentMethods,
+      cashDrawerState,
+      cashDrawerLogs,
+      cashTransfers,
+      accountBalancesMeta,
+      receivables,
+      expenses,
+      expenseMetadata,
+      supplierBills,
+      bankInstallments,
+      privateExpenses,
+    ]
+  );
+
+  const clientStoreCashSnapshotRef = React.useRef(clientStoreCashSnapshot);
+  useEffect(() => {
+    clientStoreCashSnapshotRef.current = clientStoreCashSnapshot;
+  }, [clientStoreCashSnapshot]);
+
+  const liveStoreCashSnapshot = useMemo(
+    () => mergeServerCashSnapshot(clientStoreCashSnapshot, serverCashBalances),
+    [clientStoreCashSnapshot, serverCashBalances]
+  );
+
+  useEffect(() => {
+    if (!hasLoadedInitialData || isDemoMode) {
+      if (isDemoMode) setServerCashBalances(null);
+      return;
+    }
+    if (
+      activeMenu === 'cashFlow' ||
+      activeMenu === 'expenses' ||
+      activeMenu === 'purchases' ||
+      activeMenu === 'ownerFinance' ||
+      activeMenu === 'reports' ||
+      activeMenu === 'receivables'
+    ) {
+      void fetchServerCashBalances();
+    }
+  }, [hasLoadedInitialData, isDemoMode, activeBranchId, activeMenu, fetchServerCashBalances]);
+
+  const cashMethodIds = useMemo(
+    () => new Set(paymentMethods.filter(m => m.type === 'Tunai').map(m => m.id)),
+    [paymentMethods]
+  );
+
+  const ensureCashOutAllowed = useCallback(async (input: CashOutValidationInput): Promise<boolean> => {
+    const freshServer = isDemoMode ? null : await fetchServerCashBalances();
+    const snapshot = mergeServerCashSnapshot(clientStoreCashSnapshotRef.current, freshServer ?? serverCashBalances);
+    const check = validateCashOutAvailability(snapshot, input);
+    if (!check.ok) {
+      alert(check.message);
+      return false;
+    }
+    return true;
+  }, [isDemoMode, fetchServerCashBalances, serverCashBalances]);
+
+  const ensureTransferOutAllowed = useCallback(async (fromAccountId: string, amount: number, fromAccountName?: string): Promise<boolean> => {
+    const freshServer = isDemoMode ? null : await fetchServerCashBalances();
+    const snapshot = mergeServerCashSnapshot(clientStoreCashSnapshotRef.current, freshServer ?? serverCashBalances);
+    const check = validateAccountTransferOut(snapshot, {
+      fromAccountId,
+      fromAccountName,
+      amount,
+      cashMethodIds,
+    });
+    if (!check.ok) {
+      alert(check.message);
+      return false;
+    }
+    return true;
+  }, [isDemoMode, fetchServerCashBalances, serverCashBalances, cashMethodIds]);
 
   const getFinishingRulesStorageKey = (tid?: string | null) =>
     tid ? `saas_finishing_space_rules_${tid}` : null;
@@ -868,6 +991,7 @@ const App: React.FC = () => {
     setLoadedLazyModules([]);
     setLoadingLazyModules([]);
     setLazyModuleError(null);
+    setServerCashBalances(null);
     setCoreLoadedCutoffYmd('');
     setLoadedHistoryRanges([]);
     setPurchasesLoadedCutoffYmd('');
@@ -4357,9 +4481,10 @@ const App: React.FC = () => {
       setCashDrawerState(nextState);
       setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
       setInitialCash(amount);
+      void fetchServerCashBalances();
       alert("Kas awal laci berhasil diperbarui dan dicatat ke log.");
     }
-  }, [cashDrawerState, profile, upsertAppSettingRow]);
+  }, [cashDrawerState, profile, upsertAppSettingRow, fetchServerCashBalances]);
 
   const handleSetorCash = useCallback(async (payload: {
     depositAmount: number;
@@ -4386,6 +4511,10 @@ const App: React.FC = () => {
   }) => {
     const todayLocal = getLocalToday();
     const baseCash = payload.physicalCash !== undefined ? payload.physicalCash : payload.summary.expectedCash;
+    if (payload.depositAmount > baseCash) {
+      alert(formatInsufficientCashMessage('Tunai + Kas Awal (Kas Laci)', baseCash, payload.depositAmount));
+      return;
+    }
     const remainingCash = Math.max(0, baseCash - payload.depositAmount);
     const discrepancy = payload.physicalCash !== undefined ? payload.physicalCash - payload.summary.expectedCash : undefined;
     const prevSnapshot: CashDrawerState = { ...cashDrawerState };
@@ -4440,6 +4569,7 @@ const App: React.FC = () => {
       setCashDrawerState(nextState);
       setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
       setInitialCash(remainingCash);
+      void fetchServerCashBalances();
       const targetInfo = resolvedMode === 'owner_hold'
         ? ` (titipan kas toko di kantong Kas Dipegang Owner)`
         : resolvedMode === 'bank_account' && payload.depositToAccountName
@@ -4447,7 +4577,7 @@ const App: React.FC = () => {
           : ` (pengambilan permanen / prive owner)`;
       alert(`Setor ke ${payload.recipient}${targetInfo} berhasil dicatat! Sisa modal di laci: Rp ${remainingCash.toLocaleString('id-ID')}`);
     }
-  }, [cashDrawerState, profile, upsertAppSettingRow]);
+  }, [cashDrawerState, profile, upsertAppSettingRow, fetchServerCashBalances]);
 
   const handleDeleteCashDrawerLog = useCallback(async (logId: string) => {
     const targetIdx = cashDrawerLogs.findIndex(l => l.id === logId);
@@ -5147,16 +5277,25 @@ const App: React.FC = () => {
     return true;
   }, []);
 
-  const handleAddExpense = useCallback(async (newExpense: Omit<ExpenseItem, 'id'>, metadata?: ExpenseMetadata) => {
+  const handleAddExpense = useCallback(async (newExpense: Omit<ExpenseItem, 'id'>, metadata?: ExpenseMetadata): Promise<boolean> => {
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: metadata?.fundingSource || 'Kas Laci',
+      fundingAccountId: metadata?.fundingAccountId,
+      fundingAccountName: metadata?.fundingAccountName,
+      amount: Number(newExpense.amount || 0),
+    });
+    if (!allowed) return false;
     const { data, error } = await supabase.from('expenses').insert(newExpense).select().single();
     if (error) {
       alert(`Gagal tambah pengeluaran: ${error.message}`);
-      return;
+      return false;
     }
     if (data && metadata) {
       await upsertExpenseMetadataRow(data.id, { ...metadata, createdBy: profile?.name });
     }
-  }, [profile, upsertExpenseMetadataRow]);
+    void fetchServerCashBalances();
+    return true;
+  }, [profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances]);
 
   // --- Purchases / Barang Masuk Handlers ---
   const handleAddPurchase = useCallback(async (payload: {
@@ -5174,6 +5313,19 @@ const App: React.FC = () => {
     dueDate: string;
     notes: string;
   }): Promise<boolean> => {
+    const cashOutAmount = payload.paymentType === 'Lunas'
+      ? Number(payload.totalAmount || 0)
+      : Number(payload.dpAmount || 0);
+    if (cashOutAmount > 0) {
+      const allowed = await ensureCashOutAllowed({
+        fundingSource: payload.fundingSource,
+        fundingAccountId: payload.fundingSource === 'Transfer Bank' ? payload.fundingAccountId : undefined,
+        fundingAccountName: payload.fundingAccountName,
+        amount: cashOutAmount,
+      });
+      if (!allowed) return false;
+    }
+
     const purchaseId = `PB-${Date.now()}`;
     let createdExpenseId: number | undefined;
     let createdBillId: string | undefined;
@@ -5278,9 +5430,10 @@ const App: React.FC = () => {
     }
 
     setPurchases(prev => (prev.some(p => p.id === newPurchase.id) ? prev : [newPurchase, ...prev]));
+    void fetchServerCashBalances();
     alert('Pembelian / barang masuk berhasil dicatat ke keuangan (stok inventori dikelola manual).');
     return true;
-  }, [profile, upsertExpenseMetadataRow]);
+  }, [profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleDeletePurchase = useCallback(async (purchase: PurchaseRecord) => {
     // 1. Stok inventori dikelola manual sehingga penghapusan pembelian tidak mengubah angka stok
@@ -5443,9 +5596,17 @@ const App: React.FC = () => {
       fundingAccountName?: string;
       notes?: string;
     }
-  ) => {
+  ): Promise<boolean> => {
     const targetBill = supplierBills.find(bill => bill.id === billId);
-    if (!targetBill) return;
+    if (!targetBill) return false;
+
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payment.fundingSource,
+      fundingAccountId: payment.fundingAccountId,
+      fundingAccountName: payment.fundingAccountName,
+      amount: Number(payment.amount || 0),
+    });
+    if (!allowed) return false;
 
     const newPayment: BillPayment = {
       id: `PAY-${Date.now()}`,
@@ -5463,13 +5624,15 @@ const App: React.FC = () => {
 
     if (error) {
       alert(`Gagal menyimpan pembayaran tagihan pemasok: ${error.message}`);
-      return;
+      return false;
     }
 
     setSupplierBills(prev =>
       prev.map(bill => (bill.id === billId ? { ...bill, payments: newPayments, status: nextStatus } : bill))
     );
-  }, [supplierBills, profile]);
+    void fetchServerCashBalances();
+    return true;
+  }, [supplierBills, profile, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleBulkPaySupplierBills = useCallback(async (payload: {
     allocations: Array<{ billId: string; amount: number }>;
@@ -5478,9 +5641,18 @@ const App: React.FC = () => {
     fundingAccountId?: string;
     fundingAccountName?: string;
     notes?: string;
-  }) => {
+  }): Promise<boolean> => {
     const validAllocations = payload.allocations.filter(a => a.amount > 0);
-    if (validAllocations.length === 0) return;
+    if (validAllocations.length === 0) return false;
+    const totalBulkAmount = validAllocations.reduce((s, a) => s + Number(a.amount || 0), 0);
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payload.fundingSource,
+      fundingAccountId: payload.fundingAccountId,
+      fundingAccountName: payload.fundingAccountName,
+      amount: totalBulkAmount,
+    });
+    if (!allowed) return false;
+
     const allocMap = new Map<string, number>();
     validAllocations.forEach(a => {
       allocMap.set(a.billId, (allocMap.get(a.billId) || 0) + a.amount);
@@ -5525,7 +5697,7 @@ const App: React.FC = () => {
       });
     });
 
-    if (updates.length === 0) return;
+    if (updates.length === 0) return false;
 
     const results = await Promise.all(
       updates.map(async u => {
@@ -5554,12 +5726,15 @@ const App: React.FC = () => {
           return patch ? { ...bill, ...patch } : bill;
         })
       );
+      void fetchServerCashBalances();
     }
 
     if (errors.length > 0) {
       alert(`Sebagian pembayaran tagihan gagal disimpan:\n${errors.join('\n')}`);
+      return false;
     }
-  }, [supplierBills, profile]);
+    return true;
+  }, [supplierBills, profile, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleUpdateSupplierBillPayment = useCallback(async (
     billId: string,
@@ -5572,9 +5747,25 @@ const App: React.FC = () => {
       fundingAccountName?: string;
       notes?: string;
     }
-  ) => {
+  ): Promise<boolean> => {
     const targetBill = supplierBills.find(bill => bill.id === billId);
-    if (!targetBill) return;
+    if (!targetBill) return false;
+
+    const oldPayment = targetBill.payments.find(p => p.id === paymentId);
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payment.fundingSource,
+      fundingAccountId: payment.fundingAccountId,
+      fundingAccountName: payment.fundingAccountName,
+      amount: Number(payment.amount || 0),
+      previousOutflow: oldPayment
+        ? {
+            fundingSource: oldPayment.fundingSource,
+            fundingAccountId: oldPayment.fundingAccountId,
+            amount: oldPayment.amount,
+          }
+        : undefined,
+    });
+    if (!allowed) return false;
 
     const newPayments = targetBill.payments.map(p =>
       p.id === paymentId ? { ...p, ...payment } : p
@@ -5589,13 +5780,15 @@ const App: React.FC = () => {
 
     if (error) {
       alert(`Gagal memperbarui riwayat pembayaran tagihan: ${error.message}`);
-      return;
+      return false;
     }
 
     setSupplierBills(prev =>
       prev.map(bill => (bill.id === billId ? { ...bill, payments: newPayments, status: nextStatus } : bill))
     );
-  }, [supplierBills]);
+    void fetchServerCashBalances();
+    return true;
+  }, [supplierBills, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleDeleteSupplierBillPayment = useCallback(async (billId: string, paymentId: string) => {
     const targetBill = supplierBills.find(bill => bill.id === billId);
@@ -5743,7 +5936,15 @@ const App: React.FC = () => {
       nextDueDate?: string;
       notes?: string;
     }
-  ) => {
+  ): Promise<boolean> => {
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payment.fundingSource,
+      fundingAccountId: payment.fundingAccountId,
+      fundingAccountName: payment.fundingAccountName,
+      amount: Number(payment.totalPaid || 0),
+    });
+    if (!allowed) return false;
+
     let targetDebtId: number | undefined;
     let newRemaining = 0;
 
@@ -5785,7 +5986,9 @@ const App: React.FC = () => {
     if (targetDebtId) {
       await supabase.from('debts').update({ value: newRemaining }).eq('id', targetDebtId);
     }
-  }, [bankInstallments, profile, saveAppSetting]);
+    void fetchServerCashBalances();
+    return true;
+  }, [bankInstallments, profile, saveAppSetting, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleUpdateBankInstallmentPayment = useCallback(async (
     installmentId: string,
@@ -5802,16 +6005,33 @@ const App: React.FC = () => {
       installmentNumber?: number;
       notes?: string;
     }
-  ) => {
+  ): Promise<boolean> => {
+    const targetInst = bankInstallments.find(inst => inst.id === installmentId);
+    const oldPay = targetInst?.payments.find(p => p.id === paymentId);
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payment.fundingSource,
+      fundingAccountId: payment.fundingAccountId,
+      fundingAccountName: payment.fundingAccountName,
+      amount: Number(payment.totalPaid || 0),
+      previousOutflow: oldPay
+        ? {
+            fundingSource: oldPay.fundingSource,
+            fundingAccountId: oldPay.fundingAccountId,
+            amount: oldPay.totalPaid,
+          }
+        : undefined,
+    });
+    if (!allowed) return false;
+
     let targetDebtId: number | undefined;
     let newRemaining = 0;
 
     const updated = bankInstallments.map(inst => {
       if (inst.id !== installmentId) return inst;
-      const oldPay = inst.payments.find(p => p.id === paymentId);
-      if (!oldPay) return inst;
+      const prevPay = inst.payments.find(p => p.id === paymentId);
+      if (!prevPay) return inst;
       targetDebtId = inst.debtId;
-      const principalDiff = Number(payment.principalPaid || 0) - Number(oldPay.principalPaid || 0);
+      const principalDiff = Number(payment.principalPaid || 0) - Number(prevPay.principalPaid || 0);
       newRemaining = Math.max(0, Number(inst.remainingPrincipal || 0) - principalDiff);
       const newPayments = inst.payments.map(p =>
         p.id === paymentId ? { ...p, ...payment } : p
@@ -5835,7 +6055,9 @@ const App: React.FC = () => {
     if (targetDebtId) {
       await supabase.from('debts').update({ value: newRemaining }).eq('id', targetDebtId);
     }
-  }, [bankInstallments, saveAppSetting]);
+    void fetchServerCashBalances();
+    return true;
+  }, [bankInstallments, saveAppSetting, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleDeleteBankInstallmentPayment = useCallback(async (installmentId: string, paymentId: string) => {
     let targetDebtId: number | undefined;
@@ -5867,16 +6089,26 @@ const App: React.FC = () => {
     if (targetDebtId) {
       await supabase.from('debts').update({ value: newRemaining }).eq('id', targetDebtId);
     }
-  }, [bankInstallments, saveAppSetting]);
+    void fetchServerCashBalances();
+  }, [bankInstallments, saveAppSetting, fetchServerCashBalances]);
 
   const handleDeleteBankInstallment = useCallback(async (installmentId: string) => {
     const updated = bankInstallments.filter(b => b.id !== installmentId);
     setBankInstallments(updated);
     await saveAppSetting('bankInstallments', updated);
-  }, [bankInstallments, saveAppSetting]);
+    void fetchServerCashBalances();
+  }, [bankInstallments, saveAppSetting, fetchServerCashBalances]);
 
   // --- Private / Non-Operational Expenses Handlers ---
-  const handleAddPrivateExpense = useCallback(async (item: Omit<PrivateExpenseItem, 'id'>) => {
+  const handleAddPrivateExpense = useCallback(async (item: Omit<PrivateExpenseItem, 'id'>): Promise<boolean> => {
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: item.fundingSource,
+      fundingAccountId: item.fundingAccountId,
+      fundingAccountName: item.fundingAccountName,
+      amount: Number(item.amount || 0),
+    });
+    if (!allowed) return false;
+
     const newItem: PrivateExpenseItem = {
       ...item,
       id: `PRIV-${Date.now()}`,
@@ -5887,12 +6119,30 @@ const App: React.FC = () => {
     const { error } = await supabase.from('private_expenses').insert(newItem);
     if (error) {
       alert(`Gagal menambah pengeluaran pribadi/non-operasional: ${error.message}`);
-      return;
+      return false;
     }
     setPrivateExpenses(prev => (prev.some(p => p.id === newItem.id) ? prev : [newItem, ...prev]));
-  }, [profile]);
+    void fetchServerCashBalances();
+    return true;
+  }, [profile, ensureCashOutAllowed, fetchServerCashBalances]);
 
-  const handleUpdatePrivateExpense = useCallback(async (updatedItem: PrivateExpenseItem) => {
+  const handleUpdatePrivateExpense = useCallback(async (updatedItem: PrivateExpenseItem): Promise<boolean> => {
+    const oldItem = privateExpenses.find(p => p.id === updatedItem.id);
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: updatedItem.fundingSource,
+      fundingAccountId: updatedItem.fundingAccountId,
+      fundingAccountName: updatedItem.fundingAccountName,
+      amount: Number(updatedItem.amount || 0),
+      previousOutflow: oldItem
+        ? {
+            fundingSource: oldItem.fundingSource,
+            fundingAccountId: oldItem.fundingAccountId,
+            amount: oldItem.amount,
+          }
+        : undefined,
+    });
+    if (!allowed) return false;
+
     const { error } = await supabase
       .from('private_expenses')
       .update({
@@ -5911,10 +6161,12 @@ const App: React.FC = () => {
       .eq('id', updatedItem.id);
     if (error) {
       alert(`Gagal memperbarui pengeluaran pribadi/non-operasional: ${error.message}`);
-      return;
+      return false;
     }
     setPrivateExpenses(prev => prev.map(p => (p.id === updatedItem.id ? { ...p, ...updatedItem } : p)));
-  }, []);
+    void fetchServerCashBalances();
+    return true;
+  }, [privateExpenses, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleToggleReimbursePrivateExpense = useCallback(async (id: string) => {
     const target = privateExpenses.find(p => p.id === id);
@@ -5938,10 +6190,15 @@ const App: React.FC = () => {
       return;
     }
     setPrivateExpenses(prev => prev.filter(p => p.id !== id));
-  }, []);
+    void fetchServerCashBalances();
+  }, [fetchServerCashBalances]);
 
   // --- Mutasi Antar Akun & Rekonsiliasi Saldo ---
-  const handleAddCashTransfer = useCallback(async (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => {
+  const handleAddCashTransfer = useCallback(async (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>): Promise<boolean> => {
+    if ((payload.transferType === 'Pindah Akun' || payload.transferType === 'Tarik Owner') && payload.fromAccountId) {
+      const allowed = await ensureTransferOutAllowed(payload.fromAccountId, Number(payload.amount || 0), payload.fromAccountName);
+      if (!allowed) return false;
+    }
     const newTransfer: CashTransferRecord = {
       ...payload,
       id: `TRF-${Date.now()}`,
@@ -5951,11 +6208,13 @@ const App: React.FC = () => {
     const { error } = await supabase.from('cash_transfers').insert(newTransfer);
     if (error) {
       alert(`Gagal mencatat mutasi dana: ${error.message}`);
-      return;
+      return false;
     }
     setCashTransfers(prev => (prev.some(t => t.id === newTransfer.id) ? prev : [newTransfer, ...prev]));
+    void fetchServerCashBalances();
     alert('Mutasi dana berhasil dicatat.');
-  }, [profile]);
+    return true;
+  }, [profile, ensureTransferOutAllowed, fetchServerCashBalances]);
 
   const handleDeleteCashTransfer = useCallback(async (id: string) => {
     const { error } = await supabase.from('cash_transfers').delete().eq('id', id);
@@ -5976,7 +6235,8 @@ const App: React.FC = () => {
       }
       setOwnerTransactions(prev => prev.filter(tx => tx.linkedTransferId !== id));
     }
-  }, [ownerTransactions]);
+    void fetchServerCashBalances();
+  }, [ownerTransactions, fetchServerCashBalances]);
 
   const handleSaveAccountBalanceMeta = useCallback(async (methodId: string, meta: AccountBalanceMeta) => {
     const nextMeta: AccountBalanceMeta = {
@@ -5990,9 +6250,10 @@ const App: React.FC = () => {
     setAccountBalancesMeta(updated);
     const ok = await saveAppSetting('accountBalancesMeta', updated);
     if (ok) {
+      void fetchServerCashBalances();
       alert('Saldo awal & rekonsiliasi saldo real berhasil disimpan.');
     }
-  }, [accountBalancesMeta, profile, saveAppSetting]);
+  }, [accountBalancesMeta, profile, saveAppSetting, fetchServerCashBalances]);
 
   // --- Keuangan Owner (Paket 1) ---
   const handleSaveOwnerFinanceConfig = useCallback(async (nextConfig: OwnerFinanceConfig) => {
@@ -6012,6 +6273,14 @@ const App: React.FC = () => {
     fundingAccountName?: string;
     notes?: string;
   }): Promise<boolean> => {
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payload.fundingSource,
+      fundingAccountId: payload.fundingAccountId,
+      fundingAccountName: payload.fundingAccountName,
+      amount: Number(payload.amount || 0),
+    });
+    if (!allowed) return false;
+
     const txId = `OWN-${Date.now()}`;
     const [yr, mo] = payload.month.split('-').map(Number);
     const monthLabel = yr && mo
@@ -6066,9 +6335,10 @@ const App: React.FC = () => {
       return false;
     }
     setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    void fetchServerCashBalances();
     alert('Gaji Owner berhasil dibayarkan & otomatis tercatat di Pengeluaran Operasional.');
     return true;
-  }, [profile, upsertExpenseMetadataRow]);
+  }, [profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleAccrueOwnerSalary = useCallback(async (payload: {
     month: string;
@@ -6168,6 +6438,14 @@ const App: React.FC = () => {
     fundingAccountName?: string;
     notes?: string;
   }): Promise<boolean> => {
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payload.fundingSource,
+      fundingAccountId: payload.fundingAccountId,
+      fundingAccountName: payload.fundingAccountName,
+      amount: Number(payload.amount || 0),
+    });
+    if (!allowed) return false;
+
     const primaryCashMethod = paymentMethods.find(m => m.type === 'Tunai');
     let fromAccountId: string | undefined;
     let fromAccountName: string;
@@ -6232,9 +6510,10 @@ const App: React.FC = () => {
       return false;
     }
     setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    void fetchServerCashBalances();
     alert('Pencairan Bonus Owner berhasil dicatat & otomatis sinkron ke mutasi Arus Kas.');
     return true;
-  }, [paymentMethods, ownerFinanceConfig.ownerName, profile]);
+  }, [paymentMethods, ownerFinanceConfig.ownerName, profile, ensureCashOutAllowed, fetchServerCashBalances]);
 
   // --- Keuangan Owner (Paket 3: Penarikan Prive Darurat) ---
   const handleWithdrawOwnerPrive = useCallback(async (payload: {
@@ -6246,6 +6525,14 @@ const App: React.FC = () => {
     fundingAccountName?: string;
     notes?: string;
   }): Promise<boolean> => {
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payload.fundingSource,
+      fundingAccountId: payload.fundingAccountId,
+      fundingAccountName: payload.fundingAccountName,
+      amount: Number(payload.amount || 0),
+    });
+    if (!allowed) return false;
+
     const primaryCashMethod = paymentMethods.find(m => m.type === 'Tunai');
     let fromAccountId: string | undefined;
     let fromAccountName: string;
@@ -6309,9 +6596,10 @@ const App: React.FC = () => {
       return false;
     }
     setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    void fetchServerCashBalances();
     alert('Penarikan Prive Darurat berhasil dicatat & otomatis sinkron sebagai Tarik Owner di Arus Kas.');
     return true;
-  }, [paymentMethods, ownerFinanceConfig.ownerName, profile]);
+  }, [paymentMethods, ownerFinanceConfig.ownerName, profile, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleUseOwnerAllocationBucket = useCallback(async (payload: {
     bucket: Exclude<OwnerAllocationBucket, 'bonus'>;
@@ -6330,6 +6618,16 @@ const App: React.FC = () => {
       value: number;
     };
   }): Promise<boolean> => {
+    if (payload.recordOperationalExpense) {
+      const allowed = await ensureCashOutAllowed({
+        fundingSource: payload.fundingSource || 'Transfer Bank',
+        fundingAccountId: payload.fundingAccountId,
+        fundingAccountName: payload.fundingAccountName,
+        amount: Number(payload.amount || 0),
+      });
+      if (!allowed) return false;
+    }
+
     const txId = `OWN-POS-${Date.now()}`;
     const bucketLabelMap: Record<Exclude<OwnerAllocationBucket, 'bonus'>, string> = {
       reserve: 'Cadangan Usaha',
@@ -6417,13 +6715,16 @@ const App: React.FC = () => {
       return false;
     }
     setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
+    if (payload.recordOperationalExpense) {
+      void fetchServerCashBalances();
+    }
     alert(
       payload.recordOperationalExpense
         ? `Pemakaian pos ${bucketLabelMap[payload.bucket]} berhasil dicatat, masuk Pengeluaran Operasional${assetAddedMsg}.`
         : `Pemakaian pos ${bucketLabelMap[payload.bucket]} berhasil dicatat pada saldo kantong alokasi${assetAddedMsg}.`
     );
     return true;
-  }, [profile, upsertExpenseMetadataRow]);
+  }, [profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances]);
   
   const handleProductionMove = useCallback(async (orderId: string, from: ProductionStatus, to: ProductionStatus) => {
     const statusMap: Record<ProductionStatus, ProductionStatusDisplay> = { queue: 'Dalam Antrian', printing: 'Proses Cetak', warehouse: 'Siap Ambil', delivered: 'Telah Dikirim' };
@@ -7274,14 +7575,30 @@ const App: React.FC = () => {
   }, [isDemoMode]);
   const handleUpdateSupplier = (s: SupplierData) => genericUpdateHandler('suppliers', s);
   const handleDeleteSupplier = (id: number) => genericDeleteHandler('suppliers', id);
-  const handleUpdateExpense = useCallback(async (e: ExpenseItem, metadata?: ExpenseMetadata) => {
+  const handleUpdateExpense = useCallback(async (e: ExpenseItem, metadata?: ExpenseMetadata): Promise<boolean> => {
+    const existingExp = expenses.find(item => item.id === e.id);
+    const existingMeta = expenseMetadata[e.id];
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: metadata?.fundingSource || existingMeta?.fundingSource || 'Kas Laci',
+      fundingAccountId: metadata ? metadata.fundingAccountId : existingMeta?.fundingAccountId,
+      fundingAccountName: metadata ? metadata.fundingAccountName : existingMeta?.fundingAccountName,
+      amount: Number(e.amount || 0),
+      previousOutflow: existingExp
+        ? {
+            fundingSource: existingMeta?.fundingSource || 'Kas Laci',
+            fundingAccountId: existingMeta?.fundingAccountId,
+            amount: existingExp.amount,
+          }
+        : undefined,
+    });
+    if (!allowed) return false;
+
     const { error } = await supabase.from('expenses').update(e).eq('id', e.id);
     if (error) {
       alert(`Gagal update pengeluaran: ${error.message}`);
-      return;
+      return false;
     }
     if (metadata) {
-      const existingMeta = expenseMetadata[e.id];
       const mergedMeta: ExpenseMetadata = {
         ...existingMeta,
         ...metadata,
@@ -7323,8 +7640,8 @@ const App: React.FC = () => {
           );
         }
       }
-    } else if (expenseMetadata[e.id]?.ownerTxId) {
-      const linkedTxId = expenseMetadata[e.id].ownerTxId!;
+    } else if (existingMeta?.ownerTxId) {
+      const linkedTxId = existingMeta.ownerTxId;
       const { error: txErr } = await supabase
         .from('owner_transactions')
         .update({ amount: e.amount, date: e.date })
@@ -7337,7 +7654,9 @@ const App: React.FC = () => {
         );
       }
     }
-  }, [expenseMetadata, profile, upsertExpenseMetadataRow]);
+    void fetchServerCashBalances();
+    return true;
+  }, [expenses, expenseMetadata, profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances]);
 
   const handleDeleteExpense = useCallback(async (id: number) => {
     const { error } = await supabase.from('expenses').delete().eq('id', id);
@@ -7709,19 +8028,19 @@ const App: React.FC = () => {
 
     switch (activeMenu) {
       case 'dashboard': return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
-      case 'cashFlow': return <CashFlow receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
-      case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
+      case 'cashFlow': return <CashFlow receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
+      case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} />;
       case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} />;
-      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
-      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
+      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
+      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
       case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
       case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
-      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
+      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
       case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
       default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
     }

@@ -4,7 +4,7 @@ import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, R
 import { type SavedOrder, type ExpenseItem, type ReceivableItem, type ProductData, type CustomerData, type SupplierData, type PaymentMethod, type InventoryItem, type InventoryCategory, type InventoryCondition, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type CategoryData, type FinishingData, type ReportsProps, type OrderItemData, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket } from '../types';
 import { CurrencyDollarIcon, ReceiptTaxIcon, ChartBarIcon, ShoppingCartIcon, UsersIcon, CubeIcon, PencilIcon, TrashIcon, ExclamationTriangleIcon, CreditCardIcon, ArrowDownTrayIcon, PrinterIcon, FilterIcon, ArrowUpTrayIcon, CheckCircleIcon, MagnifyingGlassIcon, LockClosedIcon } from './Icons';
 import { exportToExcel, resolveLockedOrderItemTotals, formatSafeDateId, resolveEffectiveProductCost } from './reportUtils';
-import { calculateGlobalFinancialRecap, computeStoreCashSnapshot, computeMonthlyAccrualPerformance, type StoreCashSnapshot } from './cashFlowUtils';
+import { calculateGlobalFinancialRecap, computeStoreCashSnapshot, computeMonthlyAccrualPerformance, mergeServerCashSnapshot, type StoreCashSnapshot } from './cashFlowUtils';
 import * as XLSX from 'xlsx';
 import Pagination from './Pagination';
 import { resolveStoreBranding } from './storeBrandingUtils';
@@ -927,6 +927,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
     loadedHistoryRanges = [],
     onLoadHistoryPeriod,
     onLoadFullHistory,
+    serverCashBalances = null,
     } = props;
 
     const [printPreviewDoc, setPrintPreviewDoc] = useState<{ title: string; html: string; canExportExcel?: boolean } | null>(null);
@@ -936,25 +937,28 @@ const Reports: React.FC<ReportsProps> = (props) => {
 
     const storeCashSnapshot = useMemo(
         () =>
-            computeStoreCashSnapshot({
-                paymentMethods,
-                cashDrawerState: cashDrawerState || {
-                    periodStartDate: getCurrentLocalDateStr(),
-                    periodStartAt: new Date().toISOString(),
-                    openingCash: 0,
-                    settledCashInOnStartDate: 0,
-                    settledCashOutOnStartDate: 0,
-                },
-                cashDrawerLogs,
-                cashTransfers,
-                accountBalancesMeta,
-                receivables,
-                expenses,
-                expenseMetadata,
-                supplierBills,
-                bankInstallments,
-                privateExpenses,
-            }),
+            mergeServerCashSnapshot(
+                computeStoreCashSnapshot({
+                    paymentMethods,
+                    cashDrawerState: cashDrawerState || {
+                        periodStartDate: getCurrentLocalDateStr(),
+                        periodStartAt: new Date().toISOString(),
+                        openingCash: 0,
+                        settledCashInOnStartDate: 0,
+                        settledCashOutOnStartDate: 0,
+                    },
+                    cashDrawerLogs,
+                    cashTransfers,
+                    accountBalancesMeta,
+                    receivables,
+                    expenses,
+                    expenseMetadata,
+                    supplierBills,
+                    bankInstallments,
+                    privateExpenses,
+                }),
+                serverCashBalances
+            ),
         [
             paymentMethods,
             cashDrawerState,
@@ -967,6 +971,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
             supplierBills,
             bankInstallments,
             privateExpenses,
+            serverCashBalances,
         ]
     );
 
@@ -3251,7 +3256,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                             </p>
                             <div className="bg-white border rounded-md p-2.5 space-y-1">
                                 <div className="flex justify-between">
-                                    <span className="text-gray-600">Kas Laci Aktif</span>
+                                    <span className="text-gray-600">Tunai + Kas Awal (Kas Laci Aktif)</span>
                                     <span className="font-semibold">{formatCurrency(storeCashSnapshot.cashDrawerBalance)}</span>
                                 </div>
                                 <div className="flex justify-between">
@@ -3269,7 +3274,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                             </div>
                             {Math.abs(cashDiffVsEst) >= 1 && (
                                 <p className="text-[11px] text-gray-500">
-                                    Selisih kas riil vs estimasi ({cashDiffVsEst >= 0 ? '+' : ''}{formatCurrency(cashDiffVsEst)}) berasal dari saldo awal masing-masing rekening/laci sebelum pencatatan sistem.
+                                    Selisih kas riil vs estimasi ({cashDiffVsEst >= 0 ? '+' : ''}{formatCurrency(cashDiffVsEst)}) berasal dari Kas Awal / saldo awal rekening sebelum pencatatan sistem{!isFullHistoryLoaded && !isDemoMode ? ' (dan mode hemat 30 hari pada estimasi kumulatif)' : ''}.
                                 </p>
                             )}
                             <div className="flex justify-between font-bold text-sm border-t pt-2">
