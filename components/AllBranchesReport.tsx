@@ -224,6 +224,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             <button
               type="button"
               onClick={() => handleSelectPreset('month')}
+              title="Atur rentang tanggal laporan gabungan secara cepat"
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                 periodMode === 'month'
                   ? 'bg-pink-600 text-white border-pink-600'
@@ -235,6 +236,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             <button
               type="button"
               onClick={() => handleSelectPreset('year')}
+              title="Atur rentang tanggal laporan gabungan secara cepat"
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                 periodMode === 'year'
                   ? 'bg-pink-600 text-white border-pink-600'
@@ -246,6 +248,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             <button
               type="button"
               onClick={() => handleSelectPreset('all')}
+              title="Atur rentang tanggal laporan gabungan secara cepat"
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
                 periodMode === 'all'
                   ? 'bg-pink-600 text-white border-pink-600'
@@ -264,6 +267,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
                 )
               }
               disabled={loading}
+              title="Muat ulang data rekapitulasi terbaru dari seluruh cabang"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-800 border border-gray-300 disabled:opacity-50"
             >
               <ArrowPathIcon className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
@@ -351,7 +355,10 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
         <>
           {/* Grand Total KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+            <div
+              title="Akumulasi nilai order dari seluruh cabang pada rentang tanggal terpilih"
+              className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm"
+            >
               <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Total Omzet Gabungan
               </p>
@@ -363,7 +370,10 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
               </p>
             </div>
 
-            <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+            <div
+              title="Akumulasi dana pembayaran yang telah diterima dari seluruh cabang"
+              className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm"
+            >
               <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Total Uang Masuk (Terbayar)
               </p>
@@ -375,7 +385,10 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
               </p>
             </div>
 
-            <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+            <div
+              title="Akumulasi biaya pengeluaran dari seluruh cabang pada periode terpilih"
+              className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm"
+            >
               <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Total Pengeluaran
               </p>
@@ -387,7 +400,10 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
               </p>
             </div>
 
-            <div className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm">
+            <div
+              title="Perkiraan selisih pendapatan dan pengeluaran gabungan seluruh cabang"
+              className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm"
+            >
               <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
                 Estimasi Laba Bersih
               </p>
@@ -492,6 +508,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
                               type="button"
                               disabled={isSwitchingBranch || isCurrent}
                               onClick={() => onSwitchBranch(branch.branchId)}
+                              title="Tandai cabang yang sedang aktif atau beralih ke cabang tersebut untuk mengelola data"
                               className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-60 ${
                                 isCurrent
                                   ? 'bg-pink-600 text-white border-pink-600'

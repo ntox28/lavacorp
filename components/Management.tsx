@@ -1133,9 +1133,23 @@ const Management: React.FC<ManagementProps> = ({
     };
 
     
+    const MANAGEMENT_TAB_DESCRIPTIONS: Record<string, string> = {
+        penjualan: 'Telusuri dan kelola catatan nota order yang tersimpan pada sistem.',
+        produk: 'Kelola data produk atau layanan yang tercatat di katalog sistem.',
+        stok: 'Pantau dan kelola catatan stok bahan atau barang pada sistem.',
+        kategori: 'Kelola daftar kategori produk atau layanan yang tersedia.',
+        finishing: 'Kelola daftar jenis finishing beserta pengaturannya.',
+        pelanggan: 'Telusuri dan kelola data pelanggan yang tersimpan.',
+        supplier: 'Telusuri dan kelola data pemasok bahan atau barang.',
+        pengeluaran: 'Telusuri dan kelola catatan pengeluaran yang tercatat di sistem.',
+        karyawan: 'Kelola data profil karyawan yang terdaftar pada sistem.',
+        gaji: 'Telusuri dan kelola catatan rekap gaji karyawan pada sistem.',
+    };
+
     const TabButton: React.FC<{ tabKey: string; label: string }> = ({ tabKey, label }) => (
         <button
             onClick={() => setActiveTab(tabKey)}
+            title={MANAGEMENT_TAB_DESCRIPTIONS[tabKey]}
             className={`${ activeTab === tabKey ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors`}
         >
             {label}
@@ -1158,8 +1172,8 @@ const Management: React.FC<ManagementProps> = ({
     
     const ActionButtons: React.FC<{ onEdit: () => void, onDelete: () => void }> = ({ onEdit, onDelete }) => (
         <td className="py-4 px-4 whitespace-nowrap text-sm space-x-2">
-            <button onClick={onEdit} className="p-1.5 text-gray-500 hover:text-blue-600"><PencilIcon className="h-4 w-4" /></button>
-            <button onClick={onDelete} className="p-1.5 text-gray-500 hover:text-red-600"><TrashIcon className="h-4 w-4" /></button>
+            <button onClick={onEdit} title="Ubah atau hapus catatan data pada baris ini sesuai hak akses" className="p-1.5 text-gray-500 hover:text-blue-600"><PencilIcon className="h-4 w-4" /></button>
+            <button onClick={onDelete} title="Ubah atau hapus catatan data pada baris ini sesuai hak akses" className="p-1.5 text-gray-500 hover:text-red-600"><TrashIcon className="h-4 w-4" /></button>
         </td>
     );
 
@@ -1368,13 +1382,23 @@ const Management: React.FC<ManagementProps> = ({
 
     return (
         <div className="bg-white p-6 rounded-xl shadow-md flex flex-col">
-            <h2 className="text-xl font-bold mb-4">Manajemen Data</h2>
+            <div className="mb-3">
+                <h2 className="text-xl font-bold text-gray-900">Manajemen Data</h2>
+                <p className="text-xs text-gray-500 mt-0.5">
+                    Kelola, cari, ubah, atau hapus data catatan sistem secara terpusat sesuai hak akses.
+                </p>
+            </div>
             {accessibleTabs.length > 1 && (
                 <div className="border-b border-gray-200">
                     <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
                         {accessibleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
                     </nav>
                 </div>
+            )}
+            {MANAGEMENT_TAB_DESCRIPTIONS[activeTab] && (
+                <p className="text-xs text-gray-500 mt-2.5">
+                    {MANAGEMENT_TAB_DESCRIPTIONS[activeTab]}
+                </p>
             )}
             
             <div className="my-4 space-y-2.5">
@@ -1402,6 +1426,7 @@ const Management: React.FC<ManagementProps> = ({
                             type="button"
                             disabled={isLoadingServer || !searchQuery.trim()}
                             onClick={() => void handleServerSearchActiveTab()}
+                            title="Cari data sesuai kata kunci dan rentang tanggal yang dipilih"
                             className="px-3.5 py-2 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-gray-300 whitespace-nowrap"
                         >
                             {isLoadingServer ? 'Mencari...' : 'Cari di Database'}
@@ -1414,7 +1439,7 @@ const Management: React.FC<ManagementProps> = ({
                                 value={filterStartDate}
                                 onChange={(e) => setFilterStartDate(e.target.value)}
                                 className="p-2 border rounded-lg text-xs bg-white"
-                                title="Dari Tanggal"
+                                title="Saring catatan data berdasarkan rentang tanggal tertentu"
                             />
                             <span className="text-xs text-gray-400">s/d</span>
                             <input
@@ -1422,7 +1447,7 @@ const Management: React.FC<ManagementProps> = ({
                                 value={filterEndDate}
                                 onChange={(e) => setFilterEndDate(e.target.value)}
                                 className="p-2 border rounded-lg text-xs bg-white"
-                                title="Sampai Tanggal"
+                                title="Saring catatan data berdasarkan rentang tanggal tertentu"
                             />
                             {!isDemoMode && onLoadHistoryPeriod && filterStartDate && !isSelectedPeriodCovered && (
                                 <button

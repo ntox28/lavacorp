@@ -1,0 +1,1120 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isSupabaseConfigured, supabase as prodSupabase } from '../supabaseClient';
+import type { BranchItem, Profile } from '../types';
+import {
+  BRANCH_CHAT_SETTINGS_EVENT,
+  BRANCH_CHAT_SETTINGS_KEY,
+  canDeleteBranchChatMessage,
+  canPinBranchChatMessage,
+  CHAT_DIVISION_TARGETS,
+  DEFAULT_BRANCH_CHAT_SETTINGS,
+  fetchBranchChatSettings,
+  fetchTodayBranchChats,
+  formatChatTimeWib,
+  formatUtcDayWibHint,
+  getCurrentUtcDateYmd,
+  loadLastReadTimestamp,
+  loadSavedDivisionTarget,
+  mapDbRowToBranchChatMessage,
+  normalizeBranchChatSettings,
+  runLazyExpiredChatCleanup,
+  saveDivisionTargetPreference,
+  saveLastReadTimestamp,
+  sendBranchChatMessage,
+  softDeleteBranchChatMessage,
+  toggleBranchChatPin,
+  type BranchChatSettings,
+  type BranchDailyChatMessage,
+  type ChatDivisionTarget,
+} from '../src/utils/branchTeamChat';
+import {
+  ArrowPathIcon,
+  ChatBubbleLeftRightIcon,
+  PaperAirplaneIcon,
+  PinIcon,
+  TrashIcon,
+} from './Icons';
+
+interface BranchTeamChatDrawerProps {
+  currentUser: Profile;
+  activeBranch?: BranchItem | null;
+  isTenantOwner?: boolean;
+  isDemoMode?: boolean;
+  isTenantSuspended?: boolean;
+}
+
+interface IncomingToast {
+  id: string;
+  senderName: string;
+  senderRole: string;
+  roomTag: string;
+  preview: string;
+}
+
+const NEAR_BOTTOM_THRESHOLD_PX = 64;
+
+const getRoleBadgeClasses = (role: string): string => {
+  const normalized = role.toLowerCase();
+  if (normalized === 'owner') return 'bg-pink-600 text-white';
+  if (normalized === 'admin') return 'bg-indigo-100 text-indigo-700';
+  if (normalized === 'produksi') return 'bg-amber-100 text-amber-800';
+  if (normalized === 'office') return 'bg-sky-100 text-sky-700';
+  return 'bg-gray-100 text-gray-700';
+};
+
+const getTargetChipClasses = (target: string): string => {
+  const normalized = target.toLowerCase();
+  if (normalized === 'semua') return 'bg-pink-50 text-pink-700 border-pink-200';
+  if (normalized === 'admin') return 'bg-indigo-50 text-indigo-700 border-indigo-200';
+  if (normalized === 'kasir') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+  if (normalized === 'office') return 'bg-sky-50 text-sky-700 border-sky-200';
+  if (normalized === 'produksi') return 'bg-amber-50 text-amber-800 border-amber-200';
+  return 'bg-gray-50 text-gray-700 border-gray-200';
+};
+
+const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
+  currentUser,
+  activeBranch = null,
+  isTenantOwner = false,
+  isDemoMode = false,
+  isTenantSuspended = false,
+}) => {
+  const [isOpen, setIsOpen] = useState(false);
+  const [utcYmd, setUtcYmd] = useState<string>(() => getCurrentUtcDateYmd());
+  const [messages, setMessages] = useState<BranchDailyChatMessage[]>([]);
+  const [chatSettings, setChatSettings] = useState<BranchChatSettings>(
+    DEFAULT_BRANCH_CHAT_SETTINGS
+  );
+  const [isLoading, setIsLoading] = useState(false);
+  const [isSending, setIsSending] = useState(false);
+  const [busyMessageId, setBusyMessageId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [schemaNotReady, setSchemaNotReady] = useState(false);
+  const [activeDivisionFilter, setActiveDivisionFilter] =
+    useState<ChatDivisionTarget>('Semua');
+  const [selectedDivisionTarget, setSelectedDivisionTarget] = useState<ChatDivisionTarget>(
+    () => loadSavedDivisionTarget()
+  );
+  const [draftMessage, setDraftMessage] = useState('');
+  const [isPinnedExpanded, setIsPinnedExpanded] = useState(true);
+  const [lastReadMs, setLastReadMs] = useState<number>(0);
+  const [toast, setToast] = useState<IncomingToast | null>(null);
+  const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
+
+  const isOpenRef = useRef(isOpen);
+  const utcYmdRef = useRef(utcYmd);
+  const chatSettingsRef = useRef(chatSettings);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+  }, [isOpen]);
+
+  useEffect(() => {
+    utcYmdRef.current = utcYmd;
+  }, [utcYmd]);
+
+  useEffect(() => {
+    chatSettingsRef.current = chatSettings;
+  }, [chatSettings]);
+
+  const effectiveTenantId = isDemoMode ? 'demo-tenant' : currentUser.tenantId || '';
+  const effectiveBranchId = isDemoMode
+    ? 'demo-branch'
+    : activeBranch?.id || currentUser.branchId || '';
+  const branchDisplayName = isDemoMode
+    ? 'Cabang Demo'
+    : activeBranch?.name || 'Cabang Aktif';
+
+  const canUseChat = Boolean(effectiveTenantId && effectiveBranchId);
+  const isReadOnly = !isDemoMode && isTenantSuspended;
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    window.requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      container.scrollTo({ top: container.scrollHeight, behavior });
+      isNearBottomRef.current = true;
+      setHasUnseenBelow(false);
+    });
+  }, []);
+
+  const handleMessagesScroll = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    const nearBottom = distanceFromBottom <= NEAR_BOTTOM_THRESHOLD_PX;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setHasUnseenBelow(false);
+    }
+  }, []);
+
+  const markAllAsRead = useCallback(
+    (referenceMs?: number) => {
+      if (!effectiveTenantId || !effectiveBranchId) return;
+      const ts = referenceMs ?? Date.now();
+      setLastReadMs(ts);
+      saveLastReadTimestamp(effectiveTenantId, effectiveBranchId, utcYmdRef.current, ts);
+    },
+    [effectiveTenantId, effectiveBranchId]
+  );
+
+  const showIncomingToast = useCallback((msg: BranchDailyChatMessage) => {
+    if (!chatSettingsRef.current.enabled || !chatSettingsRef.current.showClosedToast) {
+      return;
+    }
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast({
+      id: msg.id,
+      senderName: msg.senderName,
+      senderRole: msg.senderRole,
+      roomTag: msg.roomTag,
+      preview: msg.message,
+    });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 6000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Load per-branch chat settings & listen to instant same-tab updates from Settings.tsx
+  useEffect(() => {
+    if (!canUseChat) {
+      setChatSettings(DEFAULT_BRANCH_CHAT_SETTINGS);
+      return;
+    }
+    let cancelled = false;
+    void fetchBranchChatSettings({
+      tenantId: effectiveTenantId,
+      branchId: effectiveBranchId,
+      isDemoMode,
+    }).then((loaded) => {
+      if (!cancelled) {
+        setChatSettings(loaded);
+      }
+    });
+
+    const handleSettingsEvent = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail;
+      if (!detail) return;
+      if (
+        detail.tenantId === effectiveTenantId &&
+        detail.branchId === effectiveBranchId &&
+        detail.settings
+      ) {
+        setChatSettings(normalizeBranchChatSettings(detail.settings));
+      }
+    };
+
+    window.addEventListener(BRANCH_CHAT_SETTINGS_EVENT, handleSettingsEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(BRANCH_CHAT_SETTINGS_EVENT, handleSettingsEvent);
+    };
+  }, [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode]);
+
+  // If branch chat is disabled, close drawer and clear toast cleanly
+  useEffect(() => {
+    if (!chatSettings.enabled) {
+      setIsOpen(false);
+      setToast(null);
+    } else if (!chatSettings.showClosedToast) {
+      setToast(null);
+    }
+  }, [chatSettings.enabled, chatSettings.showClosedToast]);
+
+  // Load initial messages for current branch + UTC day
+  const loadChats = useCallback(
+    async (options?: { triggerCleanup?: boolean }) => {
+      if (!canUseChat) {
+        setMessages([]);
+        return;
+      }
+      setIsLoading(true);
+      setErrorMessage(null);
+      const currentDay = getCurrentUtcDateYmd();
+      if (currentDay !== utcYmdRef.current) {
+        setUtcYmd(currentDay);
+      }
+
+      if (options?.triggerCleanup && !isReadOnly) {
+        void runLazyExpiredChatCleanup(
+          effectiveTenantId,
+          effectiveBranchId,
+          currentDay,
+          isDemoMode
+        );
+      }
+
+      const res = await fetchTodayBranchChats({
+        tenantId: effectiveTenantId,
+        branchId: effectiveBranchId,
+        utcYmd: currentDay,
+        isDemoMode,
+      });
+
+      setMessages(res.messages);
+      setSchemaNotReady(Boolean(res.schemaNotReady));
+      if (res.error) {
+        setErrorMessage(res.error);
+      }
+      setIsLoading(false);
+
+      if (isOpenRef.current && isNearBottomRef.current) {
+        scrollToBottom('auto');
+      }
+    },
+    [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode, isReadOnly, scrollToBottom]
+  );
+
+  // Reload whenever tenant / activeBranch / UTC day changes
+  useEffect(() => {
+    setToast(null);
+    setConfirmDeleteId(null);
+    setActiveDivisionFilter('Semua');
+    isNearBottomRef.current = true;
+    setHasUnseenBelow(false);
+
+    if (!canUseChat) {
+      setMessages([]);
+      setLastReadMs(0);
+      return;
+    }
+
+    const savedRead = loadLastReadTimestamp(effectiveTenantId, effectiveBranchId, utcYmd);
+    setLastReadMs(savedRead);
+    void loadChats({ triggerCleanup: true });
+  }, [canUseChat, effectiveTenantId, effectiveBranchId, utcYmd, loadChats]);
+
+  // Lightweight UTC rollover detector (for always-on workshop PCs)
+  useEffect(() => {
+    const checkUtcDayRollover = () => {
+      const nextUtc = getCurrentUtcDateYmd();
+      if (nextUtc !== utcYmdRef.current) {
+        setUtcYmd(nextUtc);
+        setMessages([]);
+        setToast(null);
+      }
+    };
+    const intervalId = window.setInterval(checkUtcDayRollover, 30_000);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        checkUtcDayRollover();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
+  // Dedicated isolated Realtime channel per tenant + branch (messages + branchChatSettings)
+  useEffect(() => {
+    if (isDemoMode || !canUseChat || !isSupabaseConfigured || !prodSupabase) return;
+
+    const channelName = `branch-chat-${effectiveTenantId}-${effectiveBranchId}`;
+    const channel = prodSupabase
+      .channel(channelName)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'branch_daily_chats',
+          filter: `branch_id=eq.${effectiveBranchId}`,
+        },
+        (payload: any) => {
+          const eventType = payload.eventType as 'INSERT' | 'UPDATE' | 'DELETE';
+          const rawNew = payload.new;
+          const rawOld = payload.old;
+
+          if (eventType === 'DELETE') {
+            const oldId = rawOld?.id ? String(rawOld.id) : '';
+            if (oldId) {
+              setMessages((prev) => prev.filter((item) => item.id !== oldId));
+            }
+            return;
+          }
+
+          if (!rawNew) return;
+          const incoming = mapDbRowToBranchChatMessage(rawNew);
+
+          // Strict client-side guard: tenant, branch, and active UTC day
+          if (incoming.tenantId !== effectiveTenantId || incoming.branchId !== effectiveBranchId) {
+            return;
+          }
+          if (incoming.chatDateUtc !== utcYmdRef.current) {
+            return;
+          }
+
+          setSchemaNotReady(false);
+
+          setMessages((prev) => {
+            const exists = prev.some((item) => item.id === incoming.id);
+            if (exists) {
+              return prev.map((item) => (item.id === incoming.id ? incoming : item));
+            }
+            return [...prev, incoming].sort((a, b) =>
+              a.createdAt.localeCompare(b.createdAt)
+            );
+          });
+
+          if (eventType === 'INSERT' && !incoming.isDeleted) {
+            const isFromOther = incoming.senderUserId !== currentUser.id;
+            if (isOpenRef.current) {
+              const msgMs = new Date(incoming.createdAt).getTime();
+              markAllAsRead(Number.isFinite(msgMs) ? Math.max(Date.now(), msgMs) : Date.now());
+              if (isNearBottomRef.current || !isFromOther) {
+                scrollToBottom('smooth');
+              } else {
+                setHasUnseenBelow(true);
+              }
+            } else if (isFromOther) {
+              showIncomingToast(incoming);
+            }
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'app_settings',
+          filter: `branch_id=eq.${effectiveBranchId}`,
+        },
+        (payload: any) => {
+          const rec = payload.new;
+          if (!rec) return;
+          if (rec.tenant_id !== effectiveTenantId || rec.branch_id !== effectiveBranchId) {
+            return;
+          }
+          if (rec.key === BRANCH_CHAT_SETTINGS_KEY) {
+            setChatSettings(normalizeBranchChatSettings(rec.value));
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void prodSupabase.removeChannel(channel);
+    };
+  }, [
+    isDemoMode,
+    canUseChat,
+    effectiveTenantId,
+    effectiveBranchId,
+    currentUser.id,
+    markAllAsRead,
+    scrollToBottom,
+    showIncomingToast,
+  ]);
+
+  // When drawer opens: mark read & force position to bottom
+  useEffect(() => {
+    if (!isOpen) return;
+    setToast(null);
+    const latestMs = messages.reduce((max, item) => {
+      const ts = new Date(item.createdAt).getTime();
+      return Number.isFinite(ts) && ts > max ? ts : max;
+    }, Date.now());
+    markAllAsRead(latestMs);
+    isNearBottomRef.current = true;
+    scrollToBottom('auto');
+  }, [isOpen, markAllAsRead, scrollToBottom]);
+
+  // When changing division filter while drawer is open: snap to bottom by default
+  useEffect(() => {
+    if (!isOpen) return;
+    isNearBottomRef.current = true;
+    scrollToBottom('auto');
+  }, [activeDivisionFilter, isOpen, scrollToBottom]);
+
+  // Close drawer with Escape key
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen]);
+
+  const pinnedMessages = useMemo(
+    () =>
+      messages
+        .filter((item) => item.isPinned && !item.isDeleted)
+        .sort((a, b) => (b.pinnedAt || b.createdAt).localeCompare(a.pinnedAt || a.createdAt)),
+    [messages]
+  );
+
+  const unreadCount = useMemo(() => {
+    if (isOpen || !chatSettings.enabled) return 0;
+    return messages.filter((item) => {
+      if (item.isDeleted || item.senderUserId === currentUser.id) return false;
+      const createdMs = new Date(item.createdAt).getTime();
+      return Number.isFinite(createdMs) && createdMs > lastReadMs;
+    }).length;
+  }, [isOpen, chatSettings.enabled, messages, currentUser.id, lastReadMs]);
+
+  const filteredMessages = useMemo(() => {
+    if (activeDivisionFilter === 'Semua') return messages;
+    return messages.filter(
+      (item) => item.roomTag === activeDivisionFilter || item.roomTag === 'Semua'
+    );
+  }, [messages, activeDivisionFilter]);
+
+  const handleSelectDivisionTarget = (nextTarget: ChatDivisionTarget) => {
+    setSelectedDivisionTarget(nextTarget);
+    saveDivisionTargetPreference(nextTarget);
+  };
+
+  const handleSend = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (isSending || isReadOnly || !canUseChat || !chatSettings.enabled) return;
+    const text = draftMessage.trim();
+    if (!text) return;
+
+    setIsSending(true);
+    setErrorMessage(null);
+
+    const currentDay = getCurrentUtcDateYmd();
+    if (currentDay !== utcYmdRef.current) {
+      setUtcYmd(currentDay);
+    }
+
+    const res = await sendBranchChatMessage({
+      tenantId: effectiveTenantId,
+      branchId: effectiveBranchId,
+      utcYmd: currentDay,
+      roomTag: selectedDivisionTarget,
+      message: text,
+      currentUser,
+      isTenantOwner,
+      isDemoMode,
+    });
+
+    setIsSending(false);
+
+    if (!res.ok) {
+      if (res.schemaNotReady) setSchemaNotReady(true);
+      setErrorMessage(res.error || 'Gagal mengirim pesan.');
+      return;
+    }
+
+    setDraftMessage('');
+    if (res.message) {
+      const inserted = res.message;
+      setMessages((prev) => {
+        if (prev.some((item) => item.id === inserted.id)) return prev;
+        return [...prev, inserted];
+      });
+      markAllAsRead(Date.now());
+    }
+
+    // Trigger opportunistic cleanup once per UTC day after sending
+    void runLazyExpiredChatCleanup(effectiveTenantId, effectiveBranchId, currentDay, isDemoMode);
+
+    isNearBottomRef.current = true;
+    scrollToBottom('smooth');
+    window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  };
+
+  const handleTogglePin = async (msg: BranchDailyChatMessage) => {
+    if (
+      busyMessageId ||
+      isReadOnly ||
+      msg.isDeleted ||
+      !canPinBranchChatMessage(msg, currentUser, isTenantOwner, chatSettings)
+    ) {
+      return;
+    }
+    setBusyMessageId(msg.id);
+    setErrorMessage(null);
+
+    const res = await toggleBranchChatPin({
+      messageId: msg.id,
+      nextPinned: !msg.isPinned,
+      utcYmd: utcYmdRef.current,
+      currentUser,
+      isDemoMode,
+    });
+
+    setBusyMessageId(null);
+    if (!res.ok) {
+      setErrorMessage(res.error || 'Gagal mengubah sematan.');
+      return;
+    }
+
+    if (res.message) {
+      const updated = res.message;
+      setMessages((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    }
+  };
+
+  const handleConfirmDelete = async (msg: BranchDailyChatMessage) => {
+    if (busyMessageId || isReadOnly || msg.isDeleted) return;
+    setBusyMessageId(msg.id);
+    setConfirmDeleteId(null);
+    setErrorMessage(null);
+
+    const res = await softDeleteBranchChatMessage({
+      messageId: msg.id,
+      utcYmd: utcYmdRef.current,
+      currentUser,
+      isTenantOwner,
+      isDemoMode,
+    });
+
+    setBusyMessageId(null);
+    if (!res.ok) {
+      setErrorMessage(res.error || 'Gagal menghapus pesan.');
+      return;
+    }
+
+    if (res.message) {
+      const updated = res.message;
+      setMessages((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+    }
+  };
+
+  // Keep component mounted so Realtime app_settings re-enable works instantly; render nothing when disabled
+  if (!canUseChat || !chatSettings.enabled) return null;
+
+  const panelBody = (
+    <div className="flex flex-col h-full min-h-0 bg-white">
+      {/* Compact Header */}
+      <div className="px-3.5 py-2.5 border-b border-gray-200 flex items-center justify-between gap-2 flex-shrink-0 bg-white">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="text-sm font-bold text-gray-900 truncate">
+              Chat Tim · {branchDisplayName}
+            </h2>
+            {isDemoMode && (
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 flex-shrink-0">
+                Demo
+              </span>
+            )}
+          </div>
+          <p className="text-[11px] text-gray-500 truncate mt-0.5">
+            {formatUtcDayWibHint(utcYmd)} · Isolasi khusus cabang ini
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 flex-shrink-0">
+          <button
+            type="button"
+            onClick={() => void loadChats()}
+            disabled={isLoading}
+            className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center rounded-lg text-gray-500 hover:text-gray-800 hover:bg-gray-100 disabled:opacity-50"
+            title="Muat ulang chat hari ini"
+            aria-label="Muat ulang chat"
+          >
+            <ArrowPathIcon className={`h-4 w-4 ${isLoading ? 'animate-spin text-pink-600' : ''}`} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsOpen(false)}
+            className="min-h-[34px] min-w-[34px] inline-flex items-center justify-center rounded-lg text-gray-500 hover:text-gray-800 hover:bg-gray-100"
+            title="Tutup panel chat"
+            aria-label="Tutup panel chat tim"
+          >
+            <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {/* Sticky Pinned Messages Bar */}
+      {pinnedMessages.length > 0 && (
+        <div className="border-b border-amber-200 bg-amber-50/90 px-3 py-1.5 flex-shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-900">
+              <PinIcon className="h-3.5 w-3.5 text-amber-700 flex-shrink-0" />
+              <span>Pesan Sematan ({pinnedMessages.length})</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsPinnedExpanded((prev) => !prev)}
+              className="text-[11px] font-semibold text-amber-800 hover:text-amber-950 underline"
+            >
+              {isPinnedExpanded ? 'Lipat' : 'Lihat'}
+            </button>
+          </div>
+
+          {isPinnedExpanded && (
+            <div className="mt-1 space-y-1 max-h-32 overflow-y-auto pr-0.5">
+              {pinnedMessages.map((pin) => {
+                const canUnpin =
+                  !isReadOnly &&
+                  canPinBranchChatMessage(pin, currentUser, isTenantOwner, chatSettings);
+                return (
+                  <div
+                    key={`pin-${pin.id}`}
+                    className="bg-white/95 border border-amber-200/80 rounded-lg px-2 py-1 text-xs flex items-start justify-between gap-1.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="font-semibold text-gray-900 truncate max-w-[130px]">
+                          {pin.senderName}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-1.5 py-0 rounded border ${getTargetChipClasses(
+                            pin.roomTag
+                          )}`}
+                        >
+                          {pin.roomTag}
+                        </span>
+                        <span className="text-[10px] text-gray-400">
+                          {formatChatTimeWib(pin.createdAt)} WIB
+                        </span>
+                      </div>
+                      <p className="text-gray-700 leading-snug mt-0.5 whitespace-pre-wrap break-words">
+                        {pin.message}
+                      </p>
+                    </div>
+                    {canUnpin && (
+                      <button
+                        type="button"
+                        disabled={busyMessageId === pin.id}
+                        onClick={() => void handleTogglePin(pin)}
+                        className="p-1 rounded text-amber-700 hover:text-amber-950 hover:bg-amber-100 flex-shrink-0 disabled:opacity-50"
+                        title="Lepas sematan pesan"
+                        aria-label="Lepas sematan pesan"
+                      >
+                        <PinIcon className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 1-Line Division Quick Filter Bar */}
+      <div className="px-3 py-1.5 border-b border-gray-100 bg-gray-50/80 flex items-center gap-1 overflow-x-auto flex-shrink-0">
+        {CHAT_DIVISION_TARGETS.map((division) => {
+          const isActive = activeDivisionFilter === division;
+          return (
+            <button
+              key={division}
+              type="button"
+              onClick={() => setActiveDivisionFilter(division)}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap border transition-colors flex-shrink-0 ${
+                isActive
+                  ? 'bg-pink-600 text-white border-pink-600'
+                  : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
+              }`}
+            >
+              {division}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Message Stream with Sticky-to-Bottom Scroll Tracking */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleMessagesScroll}
+          className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2 bg-gray-50/50"
+        >
+          {errorMessage && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 flex items-start justify-between gap-2">
+              <span>{errorMessage}</span>
+              <button
+                type="button"
+                onClick={() => setErrorMessage(null)}
+                className="font-bold text-red-500 hover:text-red-700 flex-shrink-0"
+                aria-label="Tutup pesan error"
+              >
+                &times;
+              </button>
+            </div>
+          )}
+
+          {isLoading && messages.length === 0 ? (
+            <div className="py-10 text-center text-xs text-gray-500">
+              Memuat chat cabang hari ini...
+            </div>
+          ) : schemaNotReady ? (
+            <div className="py-8 px-4 text-center bg-white rounded-xl border border-amber-200 space-y-1.5">
+              <p className="text-xs font-semibold text-amber-900">
+                Migrasi Tabel Chat Belum Dijalankan
+              </p>
+              <p className="text-[11px] text-gray-600 leading-relaxed">
+                Jalankan file <strong>supabase_stage3_14_branch_daily_chats.sql</strong> di Supabase SQL Editor untuk mengaktifkan Chat Tim per Cabang.
+              </p>
+            </div>
+          ) : filteredMessages.length === 0 ? (
+            <div className="py-10 px-4 text-center space-y-1">
+              <p className="text-xs font-semibold text-gray-700">
+                {activeDivisionFilter === 'Semua'
+                  ? 'Belum ada obrolan hari ini.'
+                  : `Belum ada pesan untuk divisi ${activeDivisionFilter}.`}
+              </p>
+              <p className="text-[11px] text-gray-500">
+                Kirim info cepat antar-divisi, arahan Owner, atau sematkan catatan estafet antar-shift.
+              </p>
+            </div>
+          ) : (
+            filteredMessages.map((msg) => {
+              const isOwn = msg.senderUserId === currentUser.id;
+              const isOwnerMsg = msg.senderRole.toLowerCase() === 'owner';
+              const canPin =
+                !isReadOnly &&
+                canPinBranchChatMessage(msg, currentUser, isTenantOwner, chatSettings);
+              const canDelete =
+                !isReadOnly && canDeleteBranchChatMessage(msg, currentUser, isTenantOwner);
+              const isConfirmingDelete = confirmDeleteId === msg.id;
+
+              if (msg.isDeleted) {
+                const deleterText = msg.deletedByName
+                  ? `${msg.deletedByName}${msg.deletedByRole ? ` (${msg.deletedByRole})` : ''}`
+                  : 'pengguna';
+                return (
+                  <div
+                    key={msg.id}
+                    className={`flex flex-col ${isOwn ? 'items-end' : 'items-start'}`}
+                  >
+                    <div className="max-w-[92%] rounded-xl border border-dashed border-gray-200 bg-gray-100/80 px-2.5 py-1.5 text-[11px] text-gray-500">
+                      <div className="flex items-center gap-1 text-[10px] text-gray-400">
+                        <span className="font-medium text-gray-500">{msg.senderName}</span>
+                        <span>·</span>
+                        <span>{msg.roomTag}</span>
+                        <span>·</span>
+                        <span>{formatChatTimeWib(msg.createdAt)} WIB</span>
+                      </div>
+                      <p className="italic mt-0.5">Pesan ini dihapus oleh {deleterText}</p>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${isOwn ? 'items-end' : 'items-start'}`}
+                >
+                  <div
+                    className={`w-full max-w-[94%] rounded-xl border px-2.5 py-1.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] ${
+                      isOwnerMsg
+                        ? 'bg-pink-50/70 border-pink-200'
+                        : isOwn
+                        ? 'bg-white border-pink-200/80'
+                        : 'bg-white border-gray-200'
+                    }`}
+                  >
+                    {/* Compact Top Row: Identity + Target + Time + Tight Action Icons */}
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1 min-w-0">
+                        <span className="text-xs font-bold text-gray-900 truncate max-w-[125px]">
+                          {msg.senderName}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-1.5 py-0.5 rounded leading-none ${getRoleBadgeClasses(
+                            msg.senderRole
+                          )}`}
+                        >
+                          {msg.senderRole}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border leading-none ${getTargetChipClasses(
+                            msg.roomTag
+                          )}`}
+                          title={`Peruntukan: ${msg.roomTag}`}
+                        >
+                          {msg.roomTag}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-0.5 flex-shrink-0">
+                        <span className="text-[10px] text-gray-400 whitespace-nowrap mr-0.5">
+                          {formatChatTimeWib(msg.createdAt)}
+                        </span>
+
+                        {isConfirmingDelete ? (
+                          <div className="flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              disabled={busyMessageId === msg.id}
+                              onClick={() => void handleConfirmDelete(msg)}
+                              className="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-semibold hover:bg-red-700 disabled:opacity-50"
+                              title="Konfirmasi hapus pesan"
+                            >
+                              Hapus
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-1 py-0.5 rounded bg-gray-100 text-gray-600 text-[10px] font-semibold hover:bg-gray-200"
+                              title="Batal hapus"
+                            >
+                              Batal
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            {canPin && (
+                              <button
+                                type="button"
+                                disabled={busyMessageId === msg.id}
+                                onClick={() => void handleTogglePin(msg)}
+                                className={`p-1 rounded transition-colors disabled:opacity-50 ${
+                                  msg.isPinned
+                                    ? 'text-amber-700 bg-amber-100/90 hover:bg-amber-200/80'
+                                    : 'text-gray-400 hover:text-amber-700 hover:bg-gray-100'
+                                }`}
+                                title={
+                                  msg.isPinned
+                                    ? `Lepas sematan${msg.pinnedByName ? ` (disematkan oleh ${msg.pinnedByName})` : ''}`
+                                    : 'Sematkan pesan di bagian atas'
+                                }
+                                aria-label={msg.isPinned ? 'Lepas sematan pesan' : 'Sematkan pesan'}
+                              >
+                                <PinIcon className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+
+                            {canDelete && (
+                              <button
+                                type="button"
+                                disabled={busyMessageId === msg.id}
+                                onClick={() => setConfirmDeleteId(msg.id)}
+                                className="p-1 rounded text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors disabled:opacity-50"
+                                title="Hapus pesan"
+                                aria-label="Hapus pesan"
+                              >
+                                <TrashIcon className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Message Body */}
+                    <p className="mt-1 text-xs sm:text-[13px] text-gray-800 leading-snug whitespace-pre-wrap break-words">
+                      {msg.message}
+                    </p>
+
+                    {/* Subtle inline pin indicator only when pinned & user cannot pin */}
+                    {msg.isPinned && !canPin && (
+                      <p className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-medium text-amber-700">
+                        <PinIcon className="h-3 w-3 flex-shrink-0" />
+                        <span>Disematkan</span>
+                      </p>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Jump-to-Bottom Button when user intentionally scrolled up */}
+        {hasUnseenBelow && (
+          <button
+            type="button"
+            onClick={() => scrollToBottom('smooth')}
+            className="absolute bottom-2.5 right-3 px-2.5 py-1 rounded-full bg-pink-600 text-white text-[11px] font-semibold shadow-md hover:bg-pink-700 transition-colors"
+            title="Lompat ke pesan paling bawah"
+          >
+            Pesan baru ↓
+          </button>
+        )}
+      </div>
+
+      {/* Composer Footer */}
+      <form
+        onSubmit={(e) => void handleSend(e)}
+        className="border-t border-gray-200 bg-white px-3 py-2 flex-shrink-0 space-y-1.5 pb-[calc(0.5rem+env(safe-area-inset-bottom))] md:pb-2"
+      >
+        {isReadOnly ? (
+          <p className="text-xs text-red-600 font-medium text-center py-1">
+            Mode baca saja — workspace sedang ditangguhkan.
+          </p>
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <label className="flex items-center gap-1.5 text-gray-600 font-medium min-w-0">
+                <span className="flex-shrink-0">Peruntukan:</span>
+                <select
+                  value={selectedDivisionTarget}
+                  onChange={(e) =>
+                    handleSelectDivisionTarget(e.target.value as ChatDivisionTarget)
+                  }
+                  className="bg-gray-100 border border-gray-200 rounded-md px-2 py-0.5 text-[11px] font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-pink-500"
+                  aria-label="Pilih divisi peruntukan pesan"
+                >
+                  {CHAT_DIVISION_TARGETS.map((division) => (
+                    <option key={division} value={division}>
+                      {division}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="text-[10px] text-gray-400 flex-shrink-0">
+                {draftMessage.length > 0 ? `${draftMessage.length}/1000` : 'Enter kirim'}
+              </span>
+            </div>
+
+            <div className="flex items-end gap-2">
+              <textarea
+                ref={inputRef}
+                rows={1}
+                maxLength={1000}
+                value={draftMessage}
+                onChange={(e) => setDraftMessage(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                placeholder={`Tulis pesan untuk ${
+                  selectedDivisionTarget === 'Semua'
+                    ? `semua tim ${branchDisplayName}`
+                    : `divisi ${selectedDivisionTarget}`
+                }...`}
+                className="flex-1 min-h-[38px] max-h-24 resize-none rounded-xl border border-gray-300 bg-gray-50 px-3 py-2 text-xs sm:text-sm text-gray-900 placeholder-gray-400 focus:bg-white focus:border-pink-500 focus:outline-none focus:ring-2 focus:ring-pink-500/20"
+              />
+              <button
+                type="submit"
+                disabled={isSending || !draftMessage.trim() || schemaNotReady}
+                className="min-h-[38px] min-w-[38px] px-3 inline-flex items-center justify-center gap-1 rounded-xl bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 active:bg-pink-800 disabled:opacity-50 disabled:cursor-not-allowed transition-colors flex-shrink-0"
+                title="Kirim pesan"
+                aria-label="Kirim pesan chat tim"
+              >
+                <PaperAirplaneIcon className="h-4 w-4" />
+                <span className="hidden sm:inline">Kirim</span>
+              </button>
+            </div>
+          </>
+        )}
+      </form>
+    </div>
+  );
+
+  return (
+    <>
+      {/* Top Bar Trigger Button */}
+      <button
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
+        className={`relative min-h-[44px] min-w-[44px] flex items-center justify-center p-2 rounded-full focus:outline-none transition-colors ${
+          isOpen
+            ? 'bg-pink-50 text-pink-600'
+            : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100'
+        }`}
+        title={`Chat Tim · ${branchDisplayName}`}
+        aria-label="Buka Chat Tim Cabang"
+        aria-expanded={isOpen}
+      >
+        <ChatBubbleLeftRightIcon className="h-6 w-6" />
+        {unreadCount > 0 ? (
+          <span className="absolute top-1 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none flex items-center justify-center border-2 border-white">
+            {unreadCount > 9 ? '9+' : unreadCount}
+          </span>
+        ) : pinnedMessages.length > 0 ? (
+          <span
+            className="absolute top-1.5 right-1.5 h-2.5 w-2.5 rounded-full bg-amber-500 border-2 border-white"
+            aria-hidden="true"
+          />
+        ) : null}
+      </button>
+
+      {/* 1-Line Compact Toast When Drawer Is Closed (No Audio) */}
+      {!isOpen && toast && chatSettings.showClosedToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="no-print fixed top-[4.5rem] md:top-[5.5rem] right-3 sm:right-6 z-40 max-w-[min(24rem,calc(100vw-1.5rem))] bg-gray-900 text-white rounded-xl shadow-lg border border-gray-700 px-3 py-2 flex items-center gap-2"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setToast(null);
+              setIsOpen(true);
+            }}
+            className="flex items-center gap-1.5 min-w-0 flex-1 text-left text-xs"
+          >
+            <span className="px-1.5 py-0.5 rounded bg-pink-600 text-white text-[10px] font-bold flex-shrink-0">
+              {toast.roomTag}
+            </span>
+            <span className="font-semibold text-pink-200 flex-shrink-0">
+              {toast.senderName}:
+            </span>
+            <span className="truncate text-gray-100">{toast.preview}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            className="text-gray-400 hover:text-white text-sm leading-none px-1 flex-shrink-0"
+            aria-label="Tutup notifikasi chat"
+          >
+            &times;
+          </button>
+        </div>
+      )}
+
+      {/* Desktop Non-Blocking Right Slide-Over Drawer */}
+      {isOpen && (
+        <aside
+          aria-label="Panel Chat Tim Cabang"
+          className="no-print hidden md:flex fixed top-20 right-0 bottom-0 w-[390px] lg:w-[410px] z-40 border-l border-gray-200 shadow-2xl flex-col bg-white"
+        >
+          {panelBody}
+        </aside>
+      )}
+
+      {/* Mobile Bottom Sheet Drawer */}
+      {isOpen && (
+        <div
+          className="no-print fixed inset-0 z-50 md:hidden flex flex-col justify-end bg-black/45 backdrop-blur-[1px]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Panel Chat Tim Cabang"
+          onClick={() => setIsOpen(false)}
+        >
+          <div
+            className="w-full h-[84dvh] bg-white rounded-t-2xl shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex justify-center pt-2 pb-0.5 flex-shrink-0 bg-white">
+              <span className="w-10 h-1.5 rounded-full bg-gray-300" aria-hidden="true" />
+            </div>
+            <div className="flex-1 min-h-0">{panelBody}</div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
+
+export default BranchTeamChatDrawer;

@@ -633,7 +633,10 @@ export const MarkupInvoice: React.FC<MarkupInvoiceProps> = ({
               </div>
               <div>
                 <h3 className="font-bold text-emerald-900 text-base">Cari Nota Asli Reseller</h3>
-                <p className="text-emerald-700 text-sm mt-1">
+                <p className="text-emerald-800 text-xs mt-0.5">
+                  Kelola nota dengan penyesuaian harga markup secara terpisah tanpa mengubah data order utama.
+                </p>
+                <p className="text-emerald-700 text-xs mt-1">
                   Ketik nomor nota (contoh: <span className="font-mono font-bold bg-white px-1.5 py-0.5 rounded border border-emerald-300">INV-12345</span>) atau nama pelanggan. Pencarian ini berlangsung instan di aplikasi tanpa membebani server.
                 </p>
               </div>
@@ -797,7 +800,7 @@ export const MarkupInvoice: React.FC<MarkupInvoiceProps> = ({
               <span className="text-xs font-semibold text-emerald-700 uppercase tracking-wide">
                 Mode Nota Markup (Client-Side Only)
               </span>
-              <p className="text-xs text-gray-500">Perubahan harga ini TIDAK akan mengubah data pembukuan toko Anda.</p>
+              <p className="text-xs text-gray-500">Kelola nota dengan penyesuaian harga markup secara terpisah tanpa mengubah data order utama.</p>
             </div>
             <button
               type="button"

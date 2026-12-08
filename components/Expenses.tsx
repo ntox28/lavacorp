@@ -1867,7 +1867,7 @@ const Expenses: React.FC<ExpensesProps> = ({
         <div className="lg:col-span-2">
           <div className="bg-white p-6 rounded-xl shadow-md h-full border">
             <h2 className="text-xl font-bold mb-1">Catat Pengeluaran Operasional</h2>
-            <p className="text-xs text-gray-500 mb-4">Untuk biaya operasional rutin toko & kantor. Masuk ke Laba Rugi usaha.</p>
+            <p className="text-xs text-gray-500 mb-4">Pastikan sumber dana dipilih dengan tepat agar mutasi kas dan laporan tetap akurat.</p>
             <form onSubmit={handleOpSubmit} className="space-y-4">
               <div>
                 <label className="block text-sm font-medium text-gray-700">Nama Pengeluaran</label>
@@ -1957,7 +1957,12 @@ const Expenses: React.FC<ExpensesProps> = ({
                 />
               </div>
               <div className="pt-2">
-                <button type="submit" disabled={isSavingAction} className="w-full bg-pink-600 text-white py-2.5 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300 transition-colors">
+                <button
+                  type="submit"
+                  disabled={isSavingAction}
+                  title="Simpan catatan pengeluaran baru ke riwayat dan perbarui saldo sumber dana"
+                  className="w-full bg-pink-600 text-white py-2.5 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300 transition-colors"
+                >
                   {isSavingAction ? 'Menyimpan...' : 'Simpan Pengeluaran Operasional'}
                 </button>
               </div>
@@ -1968,8 +1973,11 @@ const Expenses: React.FC<ExpensesProps> = ({
         <div className="lg:col-span-3">
           <div className="bg-white p-6 rounded-xl shadow-md h-full flex flex-col border">
             <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-              <h2 className="text-xl font-bold">Riwayat Pengeluaran Operasional</h2>
-              <div className="flex items-center gap-2">
+              <div className="min-w-0">
+                <h2 className="text-xl font-bold">Riwayat Pengeluaran Operasional</h2>
+                <p className="text-xs text-gray-500 mt-0.5">Cari, saring tanggal, cetak, atau ekspor catatan pengeluaran yang telah tersimpan.</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() =>
@@ -1980,6 +1988,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                     )
                   }
                   disabled={filteredExpenses.length === 0}
+                  title="Cetak daftar riwayat pengeluaran sesuai filter yang tampil"
                   className="inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-bold hover:bg-gray-50 disabled:opacity-40"
                 >
                   <PrinterIcon className="h-4 w-4 mr-1.5 text-pink-600" /> Cetak
@@ -1988,6 +1997,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   type="button"
                   onClick={() => exportOperationalExpensesExcel(filteredExpenses, expenseMetadata, opFilterLabel)}
                   disabled={filteredExpenses.length === 0}
+                  title="Unduh data riwayat pengeluaran ke format Excel"
                   className="inline-flex items-center px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-40"
                 >
                   <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> Export Excel
@@ -2032,7 +2042,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   type="button"
                   onClick={() => void handleSearchOperationalHistory()}
                   disabled={isSearchingExpenseHistory}
-                  title="Cari data pengeluaran hingga riwayat lama di database"
+                  title="Saring riwayat pengeluaran berdasarkan kata kunci dan rentang tanggal"
                   className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
                 >
                   {isSearchingExpenseHistory ? (
@@ -2295,6 +2305,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                     )
                   }
                   disabled={filteredSupplierBills.length === 0}
+                  title="Cetak daftar riwayat pengeluaran sesuai filter yang tampil"
                   className="inline-flex items-center px-3 py-2 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-bold hover:bg-gray-50 disabled:opacity-40"
                 >
                   <PrinterIcon className="h-4 w-4 mr-1.5 text-pink-600" /> Cetak Rekap
@@ -2303,6 +2314,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   type="button"
                   onClick={() => exportSupplierBillsExcel(filteredSupplierBills, supplierFilterLabel)}
                   disabled={filteredSupplierBills.length === 0}
+                  title="Unduh data riwayat pengeluaran ke format Excel"
                   className="inline-flex items-center px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-40"
                 >
                   <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> Export Excel
@@ -2841,6 +2853,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                     )
                   }
                   disabled={bankInstallments.length === 0}
+                  title="Cetak daftar riwayat pengeluaran sesuai filter yang tampil"
                   className="inline-flex items-center px-3 py-2 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-bold hover:bg-gray-50 disabled:opacity-40"
                 >
                   <PrinterIcon className="h-4 w-4 mr-1.5 text-pink-600" /> Cetak Rekap
@@ -2849,6 +2862,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   type="button"
                   onClick={() => exportBankInstallmentsExcel(bankInstallments)}
                   disabled={bankInstallments.length === 0}
+                  title="Unduh data riwayat pengeluaran ke format Excel"
                   className="inline-flex items-center px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-40"
                 >
                   <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> Export Excel
@@ -3082,7 +3096,7 @@ const Expenses: React.FC<ExpensesProps> = ({
           <div className="bg-white p-6 rounded-xl shadow-md border">
             <h2 className="text-xl font-bold mb-1">Catat Pengeluaran Pribadi / Non-Operasional</h2>
             <p className="text-xs text-gray-500 mb-4">
-              Untuk jamuan klien, hotel teknisi/tamu, perjalanan bisnis, atau prive owner. Tidak mengganggu Laba Operasional toko.
+              Pastikan sumber dana dipilih dengan tepat agar mutasi kas dan laporan tetap akurat.
             </p>
             <form onSubmit={handlePrivSubmit} className="space-y-4">
               <div>
@@ -3198,6 +3212,7 @@ const Expenses: React.FC<ExpensesProps> = ({
               <button
                 type="submit"
                 disabled={isSavingAction}
+                title="Simpan catatan pengeluaran baru ke riwayat dan perbarui saldo sumber dana"
                 className="w-full bg-pink-600 text-white py-2.5 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300 transition-colors"
               >
                 {isSavingAction ? 'Menyimpan...' : 'Simpan Pengeluaran Non-Operasional'}
@@ -3209,8 +3224,11 @@ const Expenses: React.FC<ExpensesProps> = ({
         <div className="lg:col-span-3">
           <div className="bg-white p-6 rounded-xl shadow-md border h-full flex flex-col">
             <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-              <h2 className="text-xl font-bold">Riwayat Pengeluaran Pribadi & Jamuan</h2>
-              <div className="flex items-center gap-2">
+              <div className="min-w-0">
+                <h2 className="text-xl font-bold">Riwayat Pengeluaran Pribadi & Jamuan</h2>
+                <p className="text-xs text-gray-500 mt-0.5">Cari, saring tanggal, cetak, atau ekspor catatan pengeluaran yang telah tersimpan.</p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() =>
@@ -3221,6 +3239,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                     )
                   }
                   disabled={filteredPrivateExpenses.length === 0}
+                  title="Cetak daftar riwayat pengeluaran sesuai filter yang tampil"
                   className="inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-bold hover:bg-gray-50 disabled:opacity-40"
                 >
                   <PrinterIcon className="h-4 w-4 mr-1.5 text-pink-600" /> Cetak
@@ -3229,6 +3248,7 @@ const Expenses: React.FC<ExpensesProps> = ({
                   type="button"
                   onClick={() => exportPrivateExpensesExcel(filteredPrivateExpenses, privFilterLabel)}
                   disabled={filteredPrivateExpenses.length === 0}
+                  title="Unduh data riwayat pengeluaran ke format Excel"
                   className="inline-flex items-center px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-40"
                 >
                   <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> Export Excel
@@ -3378,19 +3398,31 @@ const Expenses: React.FC<ExpensesProps> = ({
       {/* Main Tabs */}
       {accessibleTabs.length > 0 ? (
         <>
-          <div className="bg-white px-6 pt-4 rounded-xl shadow-md">
+          <div className="bg-white px-4 sm:px-6 pt-4 pb-3 rounded-xl shadow-md border border-gray-200">
+            <div className="mb-3">
+              <h2 className="text-xl font-bold text-gray-900">Pengeluaran</h2>
+              <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
+                Catat dan tinjau pengeluaran usaha agar biaya operasional dan kas tetap terkontrol.
+              </p>
+            </div>
             <div className="border-b border-gray-200">
               <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
                 {visibleTabs.map(tab => {
                   const tabKey = `expenses/${tab.key}`;
                   const isLocked = !isTabAllowed(tabKey, accessCtx);
                   const badgeLabel = isLocked ? getLockedBadgeLabel(tabKey, accessCtx) : '';
+                  const tabDesc =
+                    tab.key === 'operational'
+                      ? 'Catat biaya operasional rutin toko dan kantor yang masuk ke laporan laba rugi.'
+                      : tab.key === 'installments'
+                        ? 'Catat dan pantau pembayaran cicilan bank serta kewajiban ke pemasok.'
+                        : 'Catat pengeluaran pribadi atau kebutuhan lain-lain di luar operasional rutin.';
                   return (
                     <button
                       key={tab.key}
                       type="button"
                       disabled={isLocked}
-                      title={isLocked ? getLockedTooltip(tabKey, accessCtx) : undefined}
+                      title={isLocked ? getLockedTooltip(tabKey, accessCtx) : tabDesc}
                       onClick={() => !isLocked && setActiveTab(tab.key)}
                       className={`${
                         isLocked
@@ -3412,6 +3444,13 @@ const Expenses: React.FC<ExpensesProps> = ({
                 })}
               </nav>
             </div>
+            <p className="text-xs text-gray-500 mt-2.5">
+              {activeTab === 'operational'
+                ? 'Catat biaya operasional rutin toko dan kantor yang masuk ke laporan laba rugi.'
+                : activeTab === 'installments'
+                  ? 'Catat dan pantau pembayaran cicilan bank serta kewajiban ke pemasok.'
+                  : 'Catat pengeluaran pribadi atau kebutuhan lain-lain di luar operasional rutin.'}
+            </p>
           </div>
 
           {activeTab === 'operational' && isTabAllowed('expenses/operational', accessCtx) && renderOperationalTab()}

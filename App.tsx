@@ -205,6 +205,7 @@ const createDefaultCashDrawerState = (openingCash = 0): CashDrawerState => ({
     settledCashTransferOutOnStartDate: 0,
 });
 import { MENU_ITEMS, ALL_BRANCHES_REPORT_MENU_ITEM, ALL_PERMISSIONS_LIST } from './constants';
+import { createNewTenantMenuPermissions } from './shared/menuPermissionKeys';
 import { ShoppingCartIcon, ExclamationTriangleIcon, CreditCardIcon, KeyIcon, EyeIcon, EyeSlashIcon } from './components/Icons';
 
 const normalizePathname = (rawPath: string): string => {
@@ -3439,6 +3440,28 @@ const App: React.FC = () => {
                   .single();
                 userProfile = retryRes.data;
                 profileError = retryRes.error;
+
+                if (userProfile?.tenant_id) {
+                  try {
+                    const { data: existingMenuPerms } = await prodSupabase
+                      .from('app_settings')
+                      .select('key')
+                      .eq('tenant_id', userProfile.tenant_id)
+                      .is('branch_id', null)
+                      .eq('key', 'menuPermissions')
+                      .maybeSingle();
+                    if (!existingMenuPerms) {
+                      await prodSupabase.from('app_settings').insert({
+                        tenant_id: userProfile.tenant_id,
+                        branch_id: null,
+                        key: 'menuPermissions',
+                        value: createNewTenantMenuPermissions(),
+                      });
+                    }
+                  } catch (seedErr) {
+                    console.warn('Gagal inisialisasi menuPermissions default tenant baru:', seedErr);
+                  }
+                }
               }
             } else if (isDeveloperOnly) {
               setUnprovisionedNotice(
@@ -3685,6 +3708,7 @@ const App: React.FC = () => {
 
     const handleRealtimeUpdate = (payload: any) => {
         const { table, eventType, new: newRecord, old: oldRecord } = payload;
+        if (table === 'branch_daily_chats') return;
         const activeTenantId = tenantIdRef.current;
         const recordTenantId = newRecord?.tenant_id || oldRecord?.tenant_id;
         if (activeTenantId && recordTenantId && recordTenantId !== activeTenantId) {
@@ -8534,6 +8558,16 @@ const App: React.FC = () => {
           onSwitchBranch={handleSwitchBranch}
           onSyncWorkspace={() => void handleManualSyncWorkspace()}
           isDemoMode={isDemoMode}
+          activeMenu={activeMenu}
+          plan={tenantInfo?.plan}
+          canSeeSettings={
+            isDemoMode
+              ? true
+              : profile
+                ? (menuPermissions[profile.level] || []).includes('settings')
+                : false
+          }
+          isTenantSuspended={tenantInfo?.status === 'suspended'}
         />
         {subscriptionWarning && (
           <div className={`px-3 sm:px-4 py-2 text-xs font-medium flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 sm:gap-3 ${subscriptionWarning.tone}`}>

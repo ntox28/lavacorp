@@ -106,18 +106,27 @@ const DeliveredDetailsModal: React.FC<{ receivable: ReceivableItem; fullOrder?: 
 
 // --- END: MODAL COMPONENTS ---
 
+const PRODUCTION_TAB_DESCRIPTIONS: Record<ProductionStatus, string> = {
+  queue: 'Daftar order yang menunggu masuk ke tahap proses produksi.',
+  printing: 'Daftar order yang sedang dikerjakan oleh tim produksi.',
+  warehouse: 'Daftar item pesanan yang sudah selesai dan siap diserahkan ke pelanggan.',
+  delivered: 'Riwayat order yang telah diserahkan atau dikirim ke pelanggan.',
+};
+
 interface StatCardProps {
   icon: React.ReactElement<{ className?: string }>;
   title: string;
   value: string;
   onClick: () => void;
   gradient: string;
+  tooltip?: string;
 }
 
-const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient }) => (
+const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient, tooltip }) => (
   <div 
     className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
     onClick={onClick}
+    title={tooltip}
   >
     <div className="flex justify-between items-start">
         <div>
@@ -383,17 +392,23 @@ const Production: React.FC<ProductionProps> = ({
       {detailModalOrder && <OrderDetailModal order={detailModalOrder} onClose={() => setDetailModalOrder(null)} />}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
-           <StatCard icon={<ShoppingCartIcon />} title="Antrian Cetak" value={`${unprocessedItemsCount} Item`} onClick={() => setActiveTab('queue')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" />
-           <StatCard icon={<WrenchScrewdriverIcon />} title="Proses Cetak" value={`${printingItemsCount} Item`} onClick={() => setActiveTab('printing')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" />
-           <StatCard icon={<CubeIcon />} title="Siap Ambil Hari Ini" value={`${readyForPickupTodayCount} Item`} onClick={() => setActiveTab('warehouse')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" />
-           <StatCard icon={<HomeIcon />} title="Terkirim Hari Ini" value={`${deliveredTodayCount} Nota`} onClick={() => setActiveTab('delivered')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" />
+           <StatCard icon={<ShoppingCartIcon />} title="Antrian Cetak" value={`${unprocessedItemsCount} Item`} onClick={() => setActiveTab('queue')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" tooltip="Jumlah item pesanan yang menunggu masuk ke proses cetak" />
+           <StatCard icon={<WrenchScrewdriverIcon />} title="Proses Cetak" value={`${printingItemsCount} Item`} onClick={() => setActiveTab('printing')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" tooltip="Jumlah item pesanan yang sedang dikerjakan oleh tim produksi" />
+           <StatCard icon={<CubeIcon />} title="Siap Ambil Hari Ini" value={`${readyForPickupTodayCount} Item`} onClick={() => setActiveTab('warehouse')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" tooltip="Jumlah item pesanan yang sudah selesai dan siap diambil pelanggan hari ini" />
+           <StatCard icon={<HomeIcon />} title="Terkirim Hari Ini" value={`${deliveredTodayCount} Nota`} onClick={() => setActiveTab('delivered')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" tooltip="Jumlah nota pesanan yang telah diserahkan atau dikirim pada hari ini" />
       </div>
       <div className="bg-white p-6 rounded-xl shadow-md">
-        <h2 className="text-xl font-bold mb-4">Status Produksi / Order</h2>
+        <div className="mb-3">
+          <h2 className="text-xl font-bold text-gray-900">Status Produksi / Order</h2>
+          <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
+            Pantau alur pengerjaan pesanan mulai dari antrian cetak hingga siap diambil atau terkirim.
+          </p>
+        </div>
         
-        <div className="border-b border-gray-200"><nav className="-mb-px flex space-x-6" aria-label="Tabs">{TABS.map(tab => (<button key={tab.key} onClick={() => setActiveTab(tab.key)} className={`${ activeTab === tab.key ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors`}>{tab.label}</button>))} </nav></div>
+        <div className="border-b border-gray-200"><nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">{TABS.map(tab => (<button key={tab.key} onClick={() => setActiveTab(tab.key)} title={PRODUCTION_TAB_DESCRIPTIONS[tab.key]} className={`${ activeTab === tab.key ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-3.5 px-1 border-b-2 font-medium text-sm transition-colors`}>{tab.label}</button>))} </nav></div>
+        <p className="text-xs text-gray-500 mt-2.5">{PRODUCTION_TAB_DESCRIPTIONS[activeTab]}</p>
 
-        <div className="mt-6">
+        <div className="mt-4">
           <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
               <div className="relative flex-1 min-w-[220px] max-w-md">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"><MagnifyingGlassIcon className="h-5 w-5 text-gray-400" /></div>

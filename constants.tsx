@@ -16,7 +16,6 @@ export const MENU_ITEMS: MenuItem[] = [
       { key: 'produksi', label: 'Dasbor Produksi' },
     ]
   },
-  { key: 'cashFlow', label: 'Arus Kas', icon: <CurrencyDollarIcon /> },
   { 
     key: 'ownerFinance', 
     label: 'Owner Dashboard', 
@@ -31,8 +30,7 @@ export const MENU_ITEMS: MenuItem[] = [
     ]
   },
   { key: 'sales', label: 'Order', icon: <ShoppingCartIcon /> },
-  { key: 'production', label: 'Produksi / Status Order', icon: <WrenchScrewdriverIcon /> },
-  { key: 'printLayout', label: 'Layout Otomatis', icon: <Squares2X2Icon /> },
+  { key: 'production', label: 'Produksi', icon: <WrenchScrewdriverIcon /> },
   { key: 'receivables', label: 'Pembayaran', icon: <CreditCardIcon /> },
   { 
     key: 'expenses', 
@@ -44,7 +42,8 @@ export const MENU_ITEMS: MenuItem[] = [
       { key: 'private', label: 'Pengeluaran Pribadi / Lain-lain' },
     ]
   },
-  { key: 'purchases', label: 'Pembelian / Barang Masuk', icon: <TruckIcon /> },
+  { key: 'purchases', label: 'Pembelian Barang', icon: <TruckIcon /> },
+  { key: 'printLayout', label: 'Layout Otomatis', icon: <Squares2X2Icon /> },
   { key: 'inventory', label: 'Stok / Inventori', icon: <CubeIcon /> },
   { 
     key: 'payroll', 
@@ -69,22 +68,6 @@ export const MENU_ITEMS: MenuItem[] = [
     ]
   },
   { 
-    key: 'reports', 
-    label: 'Laporan', 
-    icon: <ChartBarIcon />,
-    tabs: [
-      { key: 'finalRecap', label: 'Final Rekapitulasi' },
-      { key: 'profitAndLoss', label: 'Laba Rugi' },
-      { key: 'sales', label: 'Penjualan' },
-      { key: 'categorySales', label: 'Penjualan per Kategori' },
-      { key: 'receivables', label: 'Piutang' },
-      { key: 'inventory', label: 'Stok' },
-      { key: 'assetsDebts', label: 'Neraca (Aset & Hutang)' },
-      { key: 'dataPenjualanLama', label: 'Data Penjualan Lama' },
-      { key: 'dataPiutangLama', label: 'Data Piutang Lama' },
-    ]
-  },
-  { 
     key: 'managementData', 
     label: 'Manajemen Data', 
     icon: <TableCellsIcon />,
@@ -99,6 +82,23 @@ export const MENU_ITEMS: MenuItem[] = [
         { key: 'pengeluaran', label: 'Pengeluaran' },
         { key: 'karyawan', label: 'Karyawan' },
         { key: 'gaji', label: 'Gaji' },
+    ]
+  },
+  { key: 'cashFlow', label: 'Arus Kas', icon: <CurrencyDollarIcon /> },
+  { 
+    key: 'reports', 
+    label: 'Laporan', 
+    icon: <ChartBarIcon />,
+    tabs: [
+      { key: 'finalRecap', label: 'Final Rekapitulasi' },
+      { key: 'profitAndLoss', label: 'Laba Rugi' },
+      { key: 'sales', label: 'Penjualan' },
+      { key: 'categorySales', label: 'Penjualan per Kategori' },
+      { key: 'receivables', label: 'Piutang' },
+      { key: 'inventory', label: 'Stok' },
+      { key: 'assetsDebts', label: 'Neraca (Aset & Hutang)' },
+      { key: 'dataPenjualanLama', label: 'Data Penjualan Lama' },
+      { key: 'dataPiutangLama', label: 'Data Piutang Lama' },
     ]
   },
 ];

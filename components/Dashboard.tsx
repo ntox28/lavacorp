@@ -9,18 +9,25 @@ const TABS = [
     { key: 'produksi', label: 'Dasbor Produksi' }
 ];
 
+const DASHBOARD_TAB_DESCRIPTIONS: Record<string, string> = {
+    penjualan: 'Ringkasan pemasukan, jumlah transaksi, piutang aktif, pengeluaran, serta pembayaran masuk hari ini.',
+    produksi: 'Ringkasan item order masuk, beban proses cetak, item siap diambil, serta pengiriman hari ini.',
+};
+
 interface StatCardProps {
   icon: React.ReactElement<{ className?: string }>;
   title: string;
   value: string;
   onClick: () => void;
   gradient: string;
+  tooltip?: string;
 }
 
-const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient }) => (
+const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient, tooltip }) => (
   <div 
     className={`min-w-0 p-4 sm:p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
     onClick={onClick}
+    title={tooltip}
   >
     <div className="flex justify-between items-start gap-3">
         <div className="min-w-0 flex-1">
@@ -309,11 +316,13 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
 
   const TabButton: React.FC<{ label: string; tabKey: string }> = ({ label, tabKey }) => (
     <button
+      type="button"
       onClick={() => setActiveTab(tabKey)}
-      className={`min-h-[44px] px-4 py-2 text-sm font-medium rounded-t-lg whitespace-nowrap flex-shrink-0 transition-colors duration-200 ${
+      title={DASHBOARD_TAB_DESCRIPTIONS[tabKey]}
+      className={`px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg border whitespace-nowrap flex-shrink-0 transition-colors duration-200 ${
         activeTab === tabKey
-          ? 'bg-white border border-gray-200 border-b-0 text-pink-600 shadow-sm'
-          : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+          ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+          : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
       }`}
     >
       {label}
@@ -322,24 +331,39 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
 
   return (
     <div className="space-y-5 sm:space-y-6 min-w-0">
-      {accessibleTabs.length > 1 && (
-        <div className="flex gap-2 border-b border-gray-200 overflow-x-auto">
-            {accessibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
+      <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-xl font-bold text-gray-900">Dashboard</h2>
+            <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
+              Pantau kondisi penjualan, kas, piutang, dan alur produksi toko secara ringkas dalam satu tampilan.
+            </p>
+          </div>
+          {accessibleTabs.length > 1 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {accessibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
+            </div>
+          )}
         </div>
-      )}
+        {DASHBOARD_TAB_DESCRIPTIONS[activeTab] && (
+          <p className="text-xs text-gray-500 mt-2.5 pt-2.5 border-t border-gray-100">
+            {DASHBOARD_TAB_DESCRIPTIONS[activeTab]}
+          </p>
+        )}
+      </div>
 
       {activeTab === 'penjualan' && (
         <div className="space-y-5 sm:space-y-8 min-w-0">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
-            <StatCard icon={<CurrencyDollarIcon />} title="Pemasukan Hari Ini" value={formatCurrency(incomeToday)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-cyan-500 to-blue-500" />
-            <StatCard icon={<ShoppingCartIcon />} title="Jumlah Transaksi" value={`${transactionsToday}`} onClick={() => onNavigate('sales')} gradient="bg-gradient-to-br from-violet-500 to-purple-500" />
-            <StatCard icon={<UsersIcon />} title="Piutang Aktif Hari Ini" value={formatCurrency(activeReceivablesTodayAmount)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-amber-500 to-orange-500" />
-            <StatCard icon={<ReceiptTaxIcon />} title="Pengeluaran Hari Ini" value={formatCurrency(expensesToday)} onClick={() => onNavigate('expenses')} gradient="bg-gradient-to-br from-rose-500 to-red-500" />
+            <StatCard icon={<CurrencyDollarIcon />} title="Pemasukan Hari Ini" value={formatCurrency(incomeToday)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-cyan-500 to-blue-500" tooltip="Dana masuk dari transaksi dan pembayaran pelanggan yang tercatat hari ini" />
+            <StatCard icon={<ShoppingCartIcon />} title="Jumlah Transaksi" value={`${transactionsToday}`} onClick={() => onNavigate('sales')} gradient="bg-gradient-to-br from-violet-500 to-purple-500" tooltip="Total nota atau transaksi yang tercatat pada hari ini" />
+            <StatCard icon={<UsersIcon />} title="Piutang Aktif Hari Ini" value={formatCurrency(activeReceivablesTodayAmount)} onClick={() => onNavigate('receivables')} gradient="bg-gradient-to-br from-amber-500 to-orange-500" tooltip="Total sisa tagihan pelanggan yang belum lunas pada hari ini" />
+            <StatCard icon={<ReceiptTaxIcon />} title="Pengeluaran Hari Ini" value={formatCurrency(expensesToday)} onClick={() => onNavigate('expenses')} gradient="bg-gradient-to-br from-rose-500 to-red-500" tooltip="Biaya operasional dan kas keluar yang tercatat pada hari ini" />
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-8 min-w-0">
             <div className="min-w-0 lg:col-span-2 bg-white p-4 sm:p-6 rounded-xl shadow-md h-80 sm:h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
-              <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4">Grafik Penjualan (30 Hari Terakhir)</h3>
+              <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4" title="Pergerakan nilai penjualan harian selama 30 hari terakhir">Grafik Penjualan (30 Hari Terakhir)</h3>
               <div className="flex-1 min-h-0 min-w-0">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={salesChartData} margin={{ top: 5, right: 12, left: -12, bottom: 5 }}>
@@ -364,7 +388,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
             </div>
             
             <div className="min-w-0 bg-white p-4 sm:p-6 rounded-xl shadow-md h-80 sm:h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
-                <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4 flex items-center"><CurrencyDollarIcon className="mr-2 text-pink-600 flex-shrink-0" />Arus Keuangan Hari Ini</h3>
+                <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4 flex items-center" title="Proporsi pendapatan, piutang, pengeluaran, dan pembayaran pada hari ini"><CurrencyDollarIcon className="mr-2 text-pink-600 flex-shrink-0" />Arus Keuangan Hari Ini</h3>
                 {financialFlowData.length > 0 ? (
                     <div className="flex-1 min-h-0 min-w-0">
                       <ResponsiveContainer width="100%" height="100%">
@@ -394,7 +418,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
             </div>
           </div>
            <div className="min-w-0 bg-white p-4 sm:p-6 rounded-xl shadow-md hover:shadow-lg transition-shadow duration-300">
-             <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-4">Aktivitas Pembayaran Terbaru Hari Ini</h3>
+             <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-4" title="Catatan pembayaran masuk terbaru yang baru saja diproses hari ini">Aktivitas Pembayaran Terbaru Hari Ini</h3>
              {recentPayments.length > 0 ? (
                 <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
                     <table className="min-w-full text-sm">
@@ -432,15 +456,15 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
       {activeTab === 'produksi' && (
         <div className="space-y-5 sm:space-y-8 min-w-0">
            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
-            <StatCard icon={<ShoppingCartIcon />} title="Order Hari Ini" value={`${totalItemsToday} Item`} onClick={() => onNavigate('sales')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" />
-            <StatCard icon={<WrenchScrewdriverIcon />} title="Order Perlu Proses" value={`${itemsToProcess} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" />
-            <StatCard icon={<CubeIcon />} title="Item Bisa Diambil Hari Ini" value={`${itemsFinishedToday} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" />
-            <StatCard icon={<HomeIcon />} title="Order Delivered Hari Ini" value={`${itemsDeliveredToday} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" />
+            <StatCard icon={<ShoppingCartIcon />} title="Order Hari Ini" value={`${totalItemsToday} Item`} onClick={() => onNavigate('sales')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" tooltip="Total item pesanan masuk yang tercatat pada hari ini" />
+            <StatCard icon={<WrenchScrewdriverIcon />} title="Order Perlu Proses" value={`${itemsToProcess} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" tooltip="Item pesanan yang menunggu antrian atau sedang dikerjakan" />
+            <StatCard icon={<CubeIcon />} title="Item Bisa Diambil Hari Ini" value={`${itemsFinishedToday} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" tooltip="Item pesanan yang sudah selesai dan siap diambil pelanggan hari ini" />
+            <StatCard icon={<HomeIcon />} title="Order Delivered Hari Ini" value={`${itemsDeliveredToday} Item`} onClick={() => onNavigate('production')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" tooltip="Item pesanan yang telah diserahkan atau dikirim ke pelanggan hari ini" />
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-8 min-w-0">
             <div className="min-w-0 lg:col-span-2 bg-white p-4 sm:p-6 rounded-xl shadow-md h-80 sm:h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
-              <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4">Grafik Order Produksi (30 Hari Terakhir)</h3>
+              <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4" title="Tren jumlah item order produksi harian selama 30 hari terakhir">Grafik Order Produksi (30 Hari Terakhir)</h3>
               <div className="flex-1 min-h-0 min-w-0">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={productionOrdersChartData} margin={{ top: 5, right: 12, left: -12, bottom: 5 }}>
@@ -464,7 +488,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
             </div>
             
              <div className="min-w-0 bg-white p-4 sm:p-6 rounded-xl shadow-md h-80 sm:h-96 hover:shadow-lg transition-shadow duration-300 flex flex-col">
-                <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4">Status Produksi Hari Ini</h3>
+                <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-3 sm:mb-4" title="Sebaran persentase status produksi item pada hari ini">Status Produksi Hari Ini</h3>
                 {pieChartData.length > 0 ? (
                     <div className="flex-1 min-h-0 min-w-0">
                       <ResponsiveContainer width="100%" height="100%">
@@ -495,7 +519,7 @@ const Dashboard: React.FC<DashboardProps> = ({ onNavigate, allOrders, boardData,
           </div>
 
           <div className="min-w-0 bg-white p-4 sm:p-6 rounded-xl shadow-md hover:shadow-lg transition-shadow duration-300">
-             <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-4">Aktivitas Order Terbaru Hari Ini</h3>
+             <h3 className="font-bold text-base sm:text-lg text-gray-700 mb-4" title="Daftar order masuk dan pembaruan status produksi terbaru hari ini">Aktivitas Order Terbaru Hari Ini</h3>
              {recentProductionActivity.length > 0 ? (
                 <div className="overflow-x-auto -mx-4 px-4 sm:mx-0 sm:px-0">
                     <table className="min-w-full text-sm">

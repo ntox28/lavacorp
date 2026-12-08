@@ -39,17 +39,19 @@ interface StatCardProps {
   value: string;
   onClick?: () => void;
   gradient: string;
+  tooltip?: string;
 }
 
-const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient }) => (
+const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient, tooltip }) => (
   <div 
     className={`p-6 rounded-xl shadow-lg text-white ${gradient} ${onClick ? 'transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1' : ''}`}
     onClick={onClick}
+    title={tooltip}
   >
     <div className="flex justify-between items-start gap-4">
         <div className="flex-1 min-w-0">
           <p className="text-lg font-medium text-white/90 truncate">{title}</p>
-          <p className="text-2xl lg:text-3xl font-bold text-white mt-1 truncate" title={value}>{value}</p>
+          <p className="text-2xl lg:text-3xl font-bold text-white mt-1 truncate">{value}</p>
         </div>
         <div className="p-3 rounded-full bg-black/20 flex-shrink-0">
           {React.cloneElement(icon, { className: "h-7 w-7 text-white" })}
@@ -3522,6 +3524,12 @@ const Receivables: React.FC<ReceivablesProps> = ({
 
   return (
     <>
+      <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4 mb-6">
+        <h2 className="text-xl font-bold text-gray-900">Pembayaran</h2>
+        <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
+          Kelola tagihan, pelunasan nota, piutang pelanggan, serta kas laci dan setoran harian.
+        </p>
+      </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6 mb-8">
         <StatCard 
             icon={<CurrencyDollarIcon />} 
@@ -3529,6 +3537,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
             value={formatCurrency(effectiveOpeningCash)}
             gradient="bg-gradient-to-br from-gray-500 to-gray-600"
             onClick={() => setSummaryModal({ type: 'initialCashInfo', title: `Kas Awal (Sejak ${formatDate(periodStartDate)})` })}
+            tooltip="Saldo kas awal di laci pada awal periode berjalan"
         />
         <StatCard 
             icon={<CreditCardIcon />} 
@@ -3536,6 +3545,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
             value={formatCurrency(paymentsToday)}
             gradient="bg-gradient-to-br from-green-500 to-emerald-500"
             onClick={() => setSummaryModal({ type: 'payments', title: 'Ringkasan Pembayaran Hari Ini' })}
+            tooltip="Total pembayaran tagihan dan transaksi yang diterima pada hari ini"
         />
         <StatCard 
             icon={<ChartBarIcon />} 
@@ -3543,6 +3553,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
             value={formatCurrency(receivablesTodayUnpaid)}
             gradient="bg-gradient-to-br from-amber-500 to-orange-500"
             onClick={() => setSummaryModal({ type: 'receivables', title: 'Piutang Order Hari Ini (Belum Lunas)' })}
+            tooltip="Total nilai piutang atau tagihan baru yang tercatat pada hari ini"
         />
         <StatCard 
             icon={<ReceiptTaxIcon />} 
@@ -3550,6 +3561,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
             value={formatCurrency(expensesToday)}
             gradient="bg-gradient-to-br from-rose-500 to-red-500"
             onClick={() => setSummaryModal({ type: 'expenses', title: 'Pengeluaran dari Kas Laci Hari Ini' })}
+            tooltip="Total dana yang keluar dari kas laci untuk kebutuhan hari ini"
         />
         <StatCard 
             icon={<CurrencyDollarIcon />} 
@@ -3557,12 +3569,18 @@ const Receivables: React.FC<ReceivablesProps> = ({
             value={formatCurrency(finalCash)}
             gradient="bg-gradient-to-br from-fuchsia-500 to-purple-500"
             onClick={() => setSummaryModal({ type: 'finalCash', title: 'Rincian Kas Akhir Laci (Akumulatif)' })}
+            tooltip="Perkiraan saldo kas yang tersisa di laci saat ini"
         />
     </div>
 
       <div className="bg-white p-6 rounded-xl shadow-md">
-        <div className="flex justify-between items-center mb-4">
-            <h2 className="text-xl font-bold">Daftar Pembayaran / Piutang</h2>
+        <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
+            <div className="min-w-0">
+              <h2 className="text-xl font-bold">Daftar Pembayaran / Piutang</h2>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Pantau status pembayaran nota, jatuh tempo, dan proses pelunasan tagihan pelanggan.
+              </p>
+            </div>
             <div className="flex items-center space-x-2">
                 <div className="relative" ref={notificationRef}>
                   <button 
@@ -3624,7 +3642,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                                 type="button"
                                 onClick={() => void handleSearchAcrossHistory()}
                                 disabled={isSearchingHistory}
-                                title="Cari nota lama atau rentang tanggal di seluruh riwayat database"
+                                title="Tampilkan riwayat pembayaran dan tagihan sesuai kata kunci atau filter yang dipilih"
                                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap shrink-0"
                             >
                                 {isSearchingHistory ? (
@@ -3800,6 +3818,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                          <button 
                             onClick={() => setInitialCashModalOpen(true)}
+                            title="Atur atau perbarui saldo kas awal laci untuk periode kas saat ini"
                             className="bg-gray-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-gray-700"
                         >
                             Kas Awal
@@ -3815,7 +3834,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         <button
                             onClick={() => setHistoryModalOpen(true)}
                             className="bg-indigo-50 text-indigo-700 border border-indigo-200 px-3.5 py-2 rounded-lg text-sm font-semibold hover:bg-indigo-100 flex items-center space-x-1.5"
-                            title="Lihat riwayat setoran dan penyesuaian kas awal"
+                            title="Lihat riwayat pencatatan kas awal dan penyetoran dana laci"
                         >
                             <CalendarDaysIcon className="h-4 w-4" />
                             <span>Log Kas & Setoran ({cashDrawerLogs.length})</span>
@@ -3824,13 +3843,14 @@ const Receivables: React.FC<ReceivablesProps> = ({
                             onClick={() => setBulkPayModalOpen(true)}
                             className="bg-green-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-green-700 disabled:bg-green-300 disabled:cursor-not-allowed"
                             disabled={!filterCustomer || unpaidFilteredItems.length === 0}
-                            title={!filterCustomer ? 'Pilih pelanggan di filter untuk mengaktifkan' : 'Pilih nota yang ingin dilunasi atau dicicil untuk pelanggan ini'}
+                            title="Proses pembayaran tagihan pelanggan secara langsung atau massal"
                         >
                             Bayar Langsung ({unpaidFilteredItems.length} Nota)
                         </button>
                         {filterStatus === 'Belum Lunas' && (
                              <button 
                                 onClick={() => setBulkDueDateModalOpen(true)}
+                                title="Perbarui tanggal jatuh tempo pada nota tagihan yang dipilih"
                                 className="bg-amber-500 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-amber-600 disabled:bg-amber-300 disabled:cursor-not-allowed"
                                 disabled={unpaidFilteredItems.length === 0}
                             >
@@ -3839,6 +3859,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         )}
                         <button 
                             onClick={handlePrintCustomerReport}
+                            title="Lihat rekapitulasi tagihan dan riwayat pembayaran per pelanggan"
                             className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-blue-700 disabled:bg-blue-300 disabled:cursor-not-allowed"
                             disabled={!filterCustomer}
                         >
@@ -3846,11 +3867,17 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         </button>
                     </div>
                     <div className="flex items-center space-x-3">
-                        <button onClick={handleDefaultFilters} className="text-xs text-gray-700 hover:text-pink-600 font-medium bg-gray-100 hover:bg-gray-200 px-2.5 py-1 rounded border">Default (30 Hari Belum Lunas)</button>
+                        <button
+                            onClick={handleDefaultFilters}
+                            title="Tampilkan daftar tagihan belum lunas dalam rentang 30 hari bawaan"
+                            className="text-xs text-gray-700 hover:text-pink-600 font-medium bg-gray-100 hover:bg-gray-200 px-2.5 py-1 rounded border"
+                        >
+                            Default (30 Hari Belum Lunas)
+                        </button>
                         <span className="text-gray-300">|</span>
                         <button
                             onClick={handleShowAllLast30Days}
-                            title="Menampilkan semua status (Lunas & Belum Lunas) selama 30 hari terakhir"
+                            title="Tampilkan seluruh catatan pembayaran dan tagihan dalam 30 hari terakhir"
                             className="text-xs text-pink-600 font-semibold hover:underline"
                         >
                             Tampilkan Semua (30 Hari)

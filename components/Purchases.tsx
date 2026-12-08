@@ -606,21 +606,40 @@ const Purchases: React.FC<PurchasesProps> = ({
 
   return (
     <div className="space-y-6">
+      <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4">
+        <h2 className="text-xl font-bold text-gray-900">Pembelian / Barang Masuk</h2>
+        <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
+          Catat belanja bahan atau barang dari pemasok beserta status pembayaran lunas atau tempo.
+        </p>
+      </div>
+
       {/* Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-        <div className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-pink-500 to-rose-600">
+        <div
+          className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-pink-500 to-rose-600"
+          title="Total nilai belanja barang atau bahan masuk pada periode terpilih"
+        >
           <p className="text-sm font-medium text-white/90">Total Pembelian ({monthFilter || 'Semua'})</p>
           <p className="text-2xl font-bold mt-1">{formatCurrency(monthlyStats.total)}</p>
         </div>
-        <div className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-emerald-500 to-green-600">
+        <div
+          className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-emerald-500 to-green-600"
+          title="Total nilai pembelian barang masuk yang sudah dibayar lunas"
+        >
           <p className="text-sm font-medium text-white/90">Pembelian Lunas</p>
           <p className="text-2xl font-bold mt-1">{formatCurrency(monthlyStats.cashPaid)}</p>
         </div>
-        <div className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-amber-500 to-orange-600">
+        <div
+          className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-amber-500 to-orange-600"
+          title="Total nilai pembelian barang masuk dengan pembayaran tempo atau belum lunas"
+        >
           <p className="text-sm font-medium text-white/90">Pembelian Kredit / Tempo</p>
           <p className="text-2xl font-bold mt-1">{formatCurrency(monthlyStats.creditTotal)}</p>
         </div>
-        <div className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-between">
+        <div
+          className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-between"
+          title="Jumlah faktur atau catatan barang masuk pada periode terpilih"
+        >
           <div>
             <p className="text-sm font-medium text-white/90">Total Faktur Masuk</p>
             <p className="text-2xl font-bold mt-1">{monthlyStats.count} Faktur</p>
@@ -635,15 +654,16 @@ const Purchases: React.FC<PurchasesProps> = ({
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
         {/* Form Input Barang Masuk */}
         <div className="xl:col-span-5 bg-white p-6 rounded-xl shadow-md">
-          <div className="flex justify-between items-center mb-4 border-b pb-3">
-            <div>
+          <div className="flex justify-between items-center gap-3 mb-4 border-b pb-3">
+            <div className="min-w-0">
               <h2 className="text-xl font-bold text-gray-800">Input Barang Masuk / Pembelian</h2>
-              <p className="text-xs text-gray-500">Daftar barang diambil dari Inventori &amp; dicatat ke keuangan (tidak mengubah stok fisik secara otomatis).</p>
+              <p className="text-xs text-gray-500 mt-0.5">Catat faktur masuk, pemasok, item bahan, jumlah, dan metode pembayaran.</p>
             </div>
             <button
               type="button"
               onClick={() => setQuickInvOpen(true)}
-              className="text-xs bg-pink-50 text-pink-700 border border-pink-200 px-3 py-1.5 rounded-lg font-semibold hover:bg-pink-100 whitespace-nowrap"
+              title="Tambah data bahan atau barang baru jika belum tersedia di daftar"
+              className="text-xs bg-pink-50 text-pink-700 border border-pink-200 px-3 py-1.5 rounded-lg font-semibold hover:bg-pink-100 whitespace-nowrap shrink-0"
             >
               + Bahan Baru
             </button>
@@ -702,6 +722,7 @@ const Purchases: React.FC<PurchasesProps> = ({
                 <button
                   type="button"
                   onClick={handleAddRow}
+                  title="Tambah baris item bahan atau barang baru pada faktur pembelian ini"
                   className="inline-flex items-center text-xs font-semibold text-pink-600 hover:text-pink-700"
                 >
                   <PlusCircleIcon className="h-4 w-4 mr-1" /> Tambah Baris
@@ -786,6 +807,7 @@ const Purchases: React.FC<PurchasesProps> = ({
                 <button
                   type="button"
                   onClick={() => setPaymentType('Lunas')}
+                  title="Pilih apakah pembelian ini dibayar lunas saat ini atau dicatat sebagai tempo"
                   className={`py-2.5 px-3 rounded-lg border text-sm font-bold transition-colors ${
                     paymentType === 'Lunas'
                       ? 'bg-emerald-600 text-white border-emerald-600'
@@ -797,6 +819,7 @@ const Purchases: React.FC<PurchasesProps> = ({
                 <button
                   type="button"
                   onClick={() => setPaymentType('Kredit')}
+                  title="Pilih apakah pembelian ini dibayar lunas saat ini atau dicatat sebagai tempo"
                   className={`py-2.5 px-3 rounded-lg border text-sm font-bold transition-colors ${
                     paymentType === 'Kredit'
                       ? 'bg-amber-500 text-white border-amber-500'
@@ -943,8 +966,11 @@ const Purchases: React.FC<PurchasesProps> = ({
         {/* Log / Riwayat Barang Masuk */}
         <div className="xl:col-span-7 bg-white p-6 rounded-xl shadow-md flex flex-col">
           <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-            <h2 className="text-xl font-bold text-gray-800">Log Barang Masuk & Pembelian</h2>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="min-w-0">
+              <h2 className="text-xl font-bold text-gray-800">Log Barang Masuk & Pembelian</h2>
+              <p className="text-xs text-gray-500 mt-0.5">Cari dan tinjau riwayat faktur barang masuk berdasarkan periode atau status.</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               <input
                 type="month"
                 value={monthFilter}
@@ -988,6 +1014,7 @@ const Purchases: React.FC<PurchasesProps> = ({
                 type="button"
                 disabled={isLoadingPeriod || !searchQuery.trim()}
                 onClick={() => void handleSearchPurchasesServer()}
+                title="Cari faktur barang masuk sesuai kata kunci, bulan, atau status pembayaran"
                 className="px-3.5 py-2 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-gray-300 whitespace-nowrap"
               >
                 {isLoadingPeriod ? 'Mencari...' : 'Cari Riwayat Pembelian'}
@@ -998,6 +1025,7 @@ const Purchases: React.FC<PurchasesProps> = ({
                 type="button"
                 disabled={isLoadingPeriod}
                 onClick={() => void handleLoadAllPurchases()}
+                title="Muat seluruh riwayat faktur pembelian tanpa batasan periode awal"
                 className="px-3 py-2 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-semibold hover:bg-gray-50 disabled:opacity-50 whitespace-nowrap"
               >
                 Muat Semua Riwayat

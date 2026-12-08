@@ -5,7 +5,6 @@ import {
   ArrowPathIcon,
   BuildingStorefrontIcon,
   CreditCardIcon,
-  CurrencyDollarIcon,
   HomeIcon,
   LockClosedIcon,
   MagnifyingGlassIcon,
@@ -24,7 +23,7 @@ interface MobileNavProps {
   activeMenu: MenuKey;
   onMenuClick: (menu: MenuKey) => void;
   currentUser: Profile | null;
-  onLogout: () => void;
+  onLogout?: () => void;
   menuPermissions: MenuPermissions;
   storeInfo?: StoreInfo | null;
   resolvedLogoUrl?: string;
@@ -48,10 +47,10 @@ const getInitials = (text: string, fallback = 'TC'): string => {
 };
 
 const SHORTCUT_KEYS_ORDER: MenuKey[] = [
-  'receivables',
-  'inventory',
   'expenses',
   'purchases',
+  'cashFlow',
+  'inventory',
   'printLayout',
   'ownerFinance',
   'reports',
@@ -62,7 +61,7 @@ const SHORTCUT_SHORT_LABELS: Partial<Record<MenuKey, string>> = {
   receivables: 'Pembayaran',
   inventory: 'Stok',
   expenses: 'Pengeluaran',
-  purchases: 'Pembelian',
+  purchases: 'Pembelian Barang',
   printLayout: 'Layout Otomatis',
   ownerFinance: 'Owner Dashboard',
   reports: 'Laporan',
@@ -74,7 +73,6 @@ const MobileNav: React.FC<MobileNavProps> = ({
   activeMenu,
   onMenuClick,
   currentUser,
-  onLogout,
   menuPermissions,
   storeInfo,
   resolvedLogoUrl,
@@ -142,10 +140,8 @@ const MobileNav: React.FC<MobileNavProps> = ({
     if (canUse('production')) {
       items.push({ key: 'production', label: 'Produksi', icon: <WrenchScrewdriverIcon className="h-6 w-6" /> });
     }
-    if (canUse('cashFlow')) {
-      items.push({ key: 'cashFlow', label: 'Kas / Bayar', icon: <CurrencyDollarIcon className="h-6 w-6" /> });
-    } else if (canUse('receivables')) {
-      items.push({ key: 'receivables', label: 'Bayar', icon: <CreditCardIcon className="h-6 w-6" /> });
+    if (canUse('receivables')) {
+      items.push({ key: 'receivables', label: 'Pembayaran', icon: <CreditCardIcon className="h-6 w-6" /> });
     }
 
     return items.slice(0, 4);
@@ -441,31 +437,20 @@ const MobileNav: React.FC<MobileNavProps> = ({
               </section>
             </div>
 
-            {/* Account & Logout Footer */}
-            <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-gray-200 bg-gray-50 flex-shrink-0">
-              <div className="flex items-center gap-3 min-w-0 flex-1">
-                <div className="h-10 w-10 rounded-full bg-pink-100 text-pink-700 font-bold text-sm flex items-center justify-center flex-shrink-0">
-                  {userInitials}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-gray-900 truncate">
-                    {currentUser.name || 'Pengguna'}
-                  </p>
-                  <p className="text-xs text-gray-500 truncate">
-                    {currentUser.position ? `${currentUser.level} · ${currentUser.position}` : currentUser.level}
-                  </p>
-                </div>
+            {/* Compact Account Info Footer (tanpa tombol Keluar duplikat; Keluar ada di ikon profil atas) */}
+            <div className="flex items-center gap-2.5 px-4 py-2.5 border-t border-gray-200 bg-gray-50 flex-shrink-0">
+              <div className="h-8 w-8 rounded-full bg-pink-100 text-pink-700 font-bold text-xs flex items-center justify-center flex-shrink-0">
+                {userInitials}
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsDrawerOpen(false);
-                  onLogout();
-                }}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-red-50 hover:bg-red-100 active:bg-red-200 border border-red-200 text-red-700 text-sm font-semibold transition-colors flex-shrink-0"
-              >
-                Keluar
-              </button>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-semibold text-gray-800 leading-tight truncate">
+                  {currentUser.name || 'Pengguna'}
+                </p>
+                <p className="text-[11px] text-gray-500 leading-tight truncate mt-0.5">
+                  {currentUser.position ? `${currentUser.level} · ${currentUser.position}` : currentUser.level}
+                  {!isDemoMode && activeBranch ? ` · ${activeBranch.name}` : ''}
+                </p>
+              </div>
             </div>
           </div>
         </div>

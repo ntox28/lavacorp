@@ -27,6 +27,7 @@ import {
   RESET_ORDER_TABLES,
   coerceColumnValue,
 } from './shared/backupImportSchema.js';
+import { createNewTenantMenuPermissions } from './shared/menuPermissionKeys.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -4191,6 +4192,23 @@ export function createApiApp(): express.Express {
             ],
             { onConflict: 'tenant_id,key' }
           ),
+          (async () => {
+            const { data: existingMenuPerms } = await adminClient
+              .from('app_settings')
+              .select('key')
+              .eq('tenant_id', createdTenantId)
+              .is('branch_id', null)
+              .eq('key', 'menuPermissions')
+              .maybeSingle();
+            if (!existingMenuPerms) {
+              await adminClient.from('app_settings').insert({
+                tenant_id: createdTenantId,
+                branch_id: null,
+                key: 'menuPermissions',
+                value: createNewTenantMenuPermissions(),
+              });
+            }
+          })(),
           adminClient.from('subscription_history').insert({
             tenant_id: createdTenantId,
             event_type: targetStatus === 'trial' ? 'trial_started' : 'manual_override',

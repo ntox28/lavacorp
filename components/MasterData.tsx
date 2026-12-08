@@ -2336,7 +2336,7 @@ const MasterData: React.FC<MasterDataProps> = ({
               type="button"
               onClick={() => handleOpenEditModal(item)}
               className="p-1.5 text-blue-600 hover:bg-blue-50 rounded"
-              title={`Edit ${label}`}
+              title="Ubah atau hapus data acuan yang dipilih sesuai hak akses"
             >
               <PencilIcon className="h-4 w-4" />
             </button>
@@ -2346,7 +2346,7 @@ const MasterData: React.FC<MasterDataProps> = ({
               type="button"
               onClick={() => handleDeleteRow(item.id, label)}
               className="p-1.5 text-red-600 hover:bg-red-50 rounded"
-              title={`Hapus ${label}`}
+              title="Ubah atau hapus data acuan yang dipilih sesuai hak akses"
             >
               <TrashIcon className="h-4 w-4" />
             </button>
@@ -2543,8 +2543,23 @@ const MasterData: React.FC<MasterDataProps> = ({
     }
   };
 
+  const MASTER_DATA_TAB_DESCRIPTIONS: Record<string, string> = {
+    products: 'Atur daftar produk atau layanan, harga per level pelanggan, serta estimasi HPP.',
+    categories: 'Kelompokkan jenis produk atau layanan agar pencatatan katalog lebih rapi.',
+    finishings: 'Kelola pilihan jenis finishing cetak beserta tarif atau pengaturannya.',
+    customers: 'Simpan data pelanggan beserta tingkat harga dan informasi kontak.',
+    suppliers: 'Kelola data pemasok bahan atau barang untuk kebutuhan pembelian.',
+    karyawan: 'Kelola data profil karyawan yang terhubung dengan operasional dan SDM.',
+  };
+
   const TabButton: React.FC<{tabKey: string; label: string}> = ({ tabKey, label }) => (
-    <button onClick={() => setActiveTab(tabKey)} className={`px-4 py-2 text-sm font-medium rounded-md transition-colors duration-200 ${ activeTab === tabKey ? 'bg-pink-600 text-white shadow' : 'text-gray-600 hover:bg-gray-200' }`}>{label}</button>
+    <button
+      onClick={() => setActiveTab(tabKey)}
+      title={MASTER_DATA_TAB_DESCRIPTIONS[tabKey]}
+      className={`px-4 py-2 text-sm font-medium rounded-md transition-colors duration-200 ${ activeTab === tabKey ? 'bg-pink-600 text-white shadow' : 'text-gray-600 hover:bg-gray-200' }`}
+    >
+      {label}
+    </button>
   );
   
   const getModalTitle = () => {
@@ -2573,12 +2588,18 @@ const MasterData: React.FC<MasterDataProps> = ({
 
   return (
     <div className="bg-white p-6 rounded-xl shadow-md flex flex-col">
-      <div className="flex flex-wrap gap-2 justify-between items-center mb-4">
-        <h2 className="text-xl font-bold">Manajemen Data Master</h2>
-        <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap gap-3 justify-between items-center mb-4">
+        <div className="min-w-0">
+          <h2 className="text-xl font-bold text-gray-900">Manajemen Data Master</h2>
+          <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
+            Kelola data acuan utama toko seperti produk, kategori, finishing, pelanggan, pemasok, dan karyawan.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2 shrink-0">
             {activeTab === 'products' && canEdit && onSaveProductCostGroup && onDeleteProductCostGroup && (
               <button
                 onClick={() => setIsCostGroupsModalOpen(true)}
+                title="Kelola pengelompokan modal bahan agar estimasi HPP bahan sejenis lebih teratur"
                 className="bg-indigo-600 text-white px-3.5 py-2 rounded-lg font-semibold text-sm hover:bg-indigo-700 transition-colors"
               >
                 Grup Modal Bahan{productCostGroups.length > 0 ? ` (${productCostGroups.length})` : ''}
@@ -2587,19 +2608,35 @@ const MasterData: React.FC<MasterDataProps> = ({
             {activeTab === 'products' && canEdit && onBulkUpdateProductCosts && (
               <button
                 onClick={() => setIsBulkCostModalOpen(true)}
+                title="Perbarui perhitungan atau pengaturan HPP beberapa produk sekaligus"
                 className="bg-amber-600 text-white px-3.5 py-2 rounded-lg font-semibold text-sm hover:bg-amber-700 transition-colors"
               >
                 Atur HPP Massal
               </button>
             )}
-            <button onClick={() => setIsImportExportModalOpen(true)} className="bg-gray-600 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-gray-700 transition-colors">Impor dan Ekspor Data</button>
-            <button onClick={handleOpenAddModal} className="bg-pink-600 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-pink-700 transition-colors">+ Tambah Baru</button>
+            <button
+              onClick={() => setIsImportExportModalOpen(true)}
+              title="Impor data dari berkas atau ekspor data master ke format pendukung"
+              className="bg-gray-600 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-gray-700 transition-colors"
+            >
+              Impor dan Ekspor Data
+            </button>
+            <button
+              onClick={handleOpenAddModal}
+              title="Tambah data baru sesuai tab data master yang sedang dibuka"
+              className="bg-pink-600 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-pink-700 transition-colors"
+            >
+              + Tambah Baru
+            </button>
         </div>
       </div>
       
-      <div className="flex space-x-2 border-b mb-4 flex-wrap">
+      <div className="flex space-x-2 border-b pb-2 mb-2.5 flex-wrap">
         {accessibleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
       </div>
+      {MASTER_DATA_TAB_DESCRIPTIONS[activeTab] && (
+        <p className="text-xs text-gray-500 mb-3">{MASTER_DATA_TAB_DESCRIPTIONS[activeTab]}</p>
+      )}
 
       <div className="flex flex-wrap items-center gap-2 mb-3">
         <div className="relative flex-1 min-w-[220px] max-w-md">
@@ -2625,6 +2662,7 @@ const MasterData: React.FC<MasterDataProps> = ({
             type="button"
             onClick={() => void handleRunMasterServerSearch()}
             disabled={isSearchingServer}
+            title="Cari data produk atau layanan berdasarkan nama maupun kategori"
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
           >
             {isSearchingServer ? (

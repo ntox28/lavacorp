@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ArrowPathIcon, BellIcon, BuildingStorefrontIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
+import { ArrowPathIcon, BellIcon, BuildingStorefrontIcon, ChartBarIcon, Cog6ToothIcon, LockClosedIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
 import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem, type NotificationItem, type StoreInfo } from '../types';
 import CommandPalette from './CommandPalette';
 import { resolveStoreBranding } from './storeBrandingUtils';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
+import { getLockedTooltip, isMenuAllowed } from '../src/utils/planAccess';
+import BranchTeamChatDrawer from './BranchTeamChatDrawer';
 
 // --- Notification Pop-up Component ---
 // This component renders the notification list when the bell icon is clicked.
@@ -110,6 +112,10 @@ interface HeaderProps {
   onSwitchBranch?: (branchId: string) => void;
   onSyncWorkspace?: () => void;
   isDemoMode?: boolean;
+  activeMenu?: MenuKey;
+  plan?: string | null;
+  canSeeSettings?: boolean;
+  isTenantSuspended?: boolean;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -126,7 +132,8 @@ const Header: React.FC<HeaderProps> = ({
     onEnsureSearchDataLoaded, onSearchGlobalArchive, onSelectOrderFromSearch, isSearchDataLoading = false, menuPermissions,
     notifications, onDismissNotification, storeInfo, resolvedLogoUrl,
     branches = [], activeBranch = null, isTenantOwner = false, isSwitchingBranch = false,
-    isSyncingWorkspace = false, onSwitchBranch, onSyncWorkspace, isDemoMode = false
+    isSyncingWorkspace = false, onSwitchBranch, onSyncWorkspace, isDemoMode = false,
+    activeMenu, plan, canSeeSettings, isTenantSuspended = false
 }) => {
   const [isNotificationsOpen, setNotificationsOpen] = useState(false);
   const [isProfileOpen, setProfileOpen] = useState(false);
@@ -166,6 +173,11 @@ const Header: React.FC<HeaderProps> = ({
   const brandTitle = resolvedBranding.displayShortTitle;
   const effectiveLogoUrl = resolvedLogoUrl || resolvedBranding.logoUrl;
   const storeInitials = getInitials(brandTitle, 'TC');
+  const accessCtx = { isDemoMode, plan };
+  const showAllBranchesReport = isTenantOwner && !isDemoMode;
+  const showSettingsShortcut = canSeeSettings ?? (isDemoMode || menuPermissions.includes('settings'));
+  const isSettingsLocked = !isMenuAllowed('settings', accessCtx);
+  const settingsLockTooltip = isSettingsLocked ? getLockedTooltip('settings', accessCtx) : 'Pengaturan';
 
   return (
     <>
@@ -265,6 +277,54 @@ const Header: React.FC<HeaderProps> = ({
           </button>
         )}
 
+        {/* Akses Pendukung Desktop: Laporan Semua Cabang & Pengaturan */}
+        {showAllBranchesReport && (
+          <button
+            type="button"
+            onClick={() => onNavigateToPage('allBranchesReport')}
+            className={`hidden md:inline-flex min-h-[40px] min-w-[40px] xl:px-2.5 items-center justify-center gap-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+              activeMenu === 'allBranchesReport'
+                ? 'border-pink-600 bg-pink-600 text-white shadow-sm'
+                : 'border-gray-200 bg-white hover:bg-pink-50 hover:border-pink-200 text-gray-600 hover:text-pink-700'
+            }`}
+            title="Laporan Semua Cabang"
+            aria-label="Laporan Semua Cabang"
+          >
+            <ChartBarIcon className="h-4 w-4 flex-shrink-0" />
+            <span className="hidden xl:inline whitespace-nowrap">Semua Cabang</span>
+          </button>
+        )}
+
+        {showSettingsShortcut && (
+          isSettingsLocked ? (
+            <button
+              type="button"
+              disabled
+              className="hidden md:inline-flex min-h-[40px] min-w-[40px] xl:px-2.5 items-center justify-center gap-1.5 rounded-lg border border-gray-200 bg-gray-50 text-gray-400 text-xs font-semibold opacity-75 cursor-not-allowed"
+              title={settingsLockTooltip}
+              aria-label="Pengaturan (Terkunci)"
+            >
+              <LockClosedIcon className="h-4 w-4 flex-shrink-0" />
+              <span className="hidden xl:inline whitespace-nowrap">Pengaturan</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onNavigateToSettings}
+              className={`hidden md:inline-flex min-h-[40px] min-w-[40px] xl:px-2.5 items-center justify-center gap-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                activeMenu === 'settings'
+                  ? 'border-pink-600 bg-pink-600 text-white shadow-sm'
+                  : 'border-gray-200 bg-white hover:bg-pink-50 hover:border-pink-200 text-gray-600 hover:text-pink-700'
+              }`}
+              title="Pengaturan"
+              aria-label="Pengaturan"
+            >
+              <Cog6ToothIcon className="h-4 w-4 flex-shrink-0" />
+              <span className="hidden xl:inline whitespace-nowrap">Pengaturan</span>
+            </button>
+          )
+        )}
+
         {/* Mobile search trigger for existing CommandPalette */}
         <button
           type="button"
@@ -285,6 +345,14 @@ const Header: React.FC<HeaderProps> = ({
                 <kbd className="text-xs border rounded-md px-1.5 py-0.5 bg-white shadow-sm font-sans">Ctrl+K</kbd>
             </button>
         </div>
+
+        <BranchTeamChatDrawer
+          currentUser={currentUser}
+          activeBranch={activeBranch}
+          isTenantOwner={isTenantOwner}
+          isDemoMode={isDemoMode}
+          isTenantSuspended={isTenantSuspended}
+        />
 
         <div className="relative" ref={notificationRef}>
           <button 

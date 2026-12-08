@@ -45,8 +45,12 @@ const ProminentStatCard: React.FC<{
     title: string;
     value: string;
     gradient: string;
-}> = ({ icon, title, value, gradient }) => (
-    <div className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 hover:shadow-xl hover:-translate-y-1`}>
+    tooltip?: string;
+}> = ({ icon, title, value, gradient, tooltip }) => (
+    <div
+        className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 hover:shadow-xl hover:-translate-y-1`}
+        title={tooltip}
+    >
         <div className="flex justify-between items-start">
             <div>
                 <p className="text-lg font-medium text-white/90">{title}</p>
@@ -1942,6 +1946,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                         <div className="flex items-center gap-3">
                             <button
                                 onClick={() => setIsTransferModalOpen(true)}
+                                title="Catat pencairan QRIS, transfer antar rekening, setor laci, atau pemindahan dana"
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-pink-600 text-white rounded-lg hover:bg-pink-700 shadow-sm"
                             >
                                 <ArrowPathIcon className="h-3.5 w-3.5" />
@@ -2022,7 +2027,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                                 ? periodNotice
                                                 : !isCurrentPeriodCovered
                                                     ? `Periode ${cashFlowStartDate} s/d ${cashFlowEndDate} melampaui jendela default (${loadedCutoffYmd || '30 hari terakhir'}).`
-                                                    : `Mode hemat aktif (memuat sejak ${loadedCutoffYmd || '30 hari terakhir'} + periode pilihan). Saldo global akumulatif dapat dimuat penuh bila perlu.`}
+                                                    : `Mode hemat aktif: memuat data sejak ${loadedCutoffYmd || '30 hari terakhir'} sesuai periode pilihan. Klik 'Muat Seluruh Riwayat' bila perlu melihat riwayat penuh.`}
                                 </span>
                             </div>
                             <div className="flex flex-wrap items-center gap-2">
@@ -2057,30 +2062,30 @@ const CashFlow: React.FC<CashFlowProps> = ({
                         <div>
                             <h4 className="font-bold text-sm text-cyan-950">Rekap Saldo Akhir Kas Keseluruhan (Sinkron Final Rekapitulasi)</h4>
                             <p className="text-xs text-cyan-800">
-                                Menghubungkan akumulasi sejak Data Lama + Order + Operasional + Pemasok + Cicilan Bank + Non-Opr Kas Toko + Setor/Tarik Owner &amp; Suntik Modal.
+                                Menggabungkan akumulasi sejak Data Lama, Order, Operasional, Pemasok, Cicilan Bank, Non-Opr Kas Toko, serta Setor/Tarik Owner dan Suntik Modal.
                             </p>
                         </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                        <div className="bg-white/90 border border-cyan-100 rounded-lg p-3">
+                        <div className="bg-white/90 border border-cyan-100 rounded-lg p-3" title="Posisi saldo sebelum tanggal awal periode yang dipilih">
                             <p className="text-[11px] font-medium text-gray-500">Saldo Awal (Sebelum {cashFlowStartDate ? formatDate(cashFlowStartDate) : 'Periode'})</p>
                             <p className={`text-base font-bold mt-1 ${cashFlowCumulativeBridge.openingBeforePeriod >= 0 ? 'text-gray-900' : 'text-rose-600'}`}>
                                 {formatCurrency(cashFlowCumulativeBridge.openingBeforePeriod)}
                             </p>
                         </div>
-                        <div className="bg-white/90 border border-cyan-100 rounded-lg p-3">
+                        <div className="bg-white/90 border border-cyan-100 rounded-lg p-3" title="Selisih kas masuk dan keluar pada rentang tanggal yang aktif">
                             <p className="text-[11px] font-medium text-gray-500">Mutasi Bersih Periode Filter</p>
                             <p className={`text-base font-bold mt-1 ${cashFlowCumulativeBridge.periodNet >= 0 ? 'text-emerald-700' : 'text-rose-600'}`}>
                                 {cashFlowCumulativeBridge.periodNet >= 0 ? '+ ' : ''}{formatCurrency(cashFlowCumulativeBridge.periodNet)}
                             </p>
                         </div>
-                        <div className="bg-white/90 border border-cyan-100 rounded-lg p-3">
+                        <div className="bg-white/90 border border-cyan-100 rounded-lg p-3" title="Akumulasi saldo hingga batas akhir periode filter">
                             <p className="text-[11px] font-medium text-gray-500">Saldo s/d {cashFlowEndDate ? formatDate(cashFlowEndDate) : 'Akhir Periode'}</p>
                             <p className={`text-base font-bold mt-1 ${cashFlowCumulativeBridge.endingAtPeriodEnd >= 0 ? 'text-indigo-700' : 'text-rose-600'}`}>
                                 {formatCurrency(cashFlowCumulativeBridge.endingAtPeriodEnd)}
                             </p>
                         </div>
-                        <div className="bg-gradient-to-br from-cyan-600 to-blue-600 text-white rounded-lg p-3 shadow-sm">
+                        <div className="bg-gradient-to-br from-cyan-600 to-blue-600 text-white rounded-lg p-3 shadow-sm" title="Estimasi saldo menyeluruh yang selaras dengan Final Rekapitulasi">
                             <p className="text-[11px] font-medium text-white/90">Saldo Akhir (Estimasi Keseluruhan)</p>
                             <p className="text-lg font-extrabold mt-1">{formatCurrency(cashFlowCumulativeBridge.endingGlobalToday)}</p>
                             <p className="text-[10px] text-white/80 mt-0.5">= Sama dengan Final Rekapitulasi</p>
@@ -2093,7 +2098,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                             <h4 className="font-bold text-base text-gray-800">Saldo Semua Metode Pembayaran (Sistem vs Real)</h4>
-                            <p className="text-xs text-gray-500">Klik kartu akun untuk menyaring buku kas, atau klik <strong>Cek Real / Saldo Awal</strong> untuk mencocokkan saldo aktual di bank / QRIS / laci.</p>
+                            <p className="text-xs text-gray-500">Klik kartu akun untuk menyaring buku kas, atau klik <strong>&apos;Cek Real / Saldo Awal&apos;</strong> untuk mencocokkan saldo aktual bank, QRIS, atau kas laci.</p>
                         </div>
                         <div className="text-xs font-semibold bg-gray-100 text-gray-800 px-3 py-1.5 rounded-lg">
                             Total Saldo Sistem Semua Akun: {formatCurrency(accountBalancesSummary.reduce((s, a) => s + a.systemBalance, 0))}
@@ -2128,6 +2133,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                 <div
                                     key={item.method.id}
                                     onClick={() => setCashFlowWalletFilter(isSelected ? 'Semua' : `account:${item.method.id}`)}
+                                    title="Saring buku kas untuk akun ini dan bandingkan saldo sistem dengan saldo aktual"
                                     className={`cursor-pointer rounded-xl border p-3.5 transition-all flex flex-col justify-between gap-2 ${
                                         isSelected
                                             ? 'border-pink-500 ring-2 ring-pink-200 bg-pink-50/30'
@@ -2139,7 +2145,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                     <div className="space-y-1.5">
                                         <div className="flex items-start justify-between gap-2">
                                             <div className="min-w-0">
-                                                <p className="font-bold text-gray-900 text-sm truncate" title={item.method.type === 'Tunai' ? `${item.method.name} + Kas Awal` : item.method.name}>
+                                                <p className="font-bold text-gray-900 text-sm truncate">
                                                     {item.method.type === 'Tunai' ? `${item.method.name} + Kas Awal` : item.method.name}
                                                 </p>
                                                 <span className={`inline-block mt-0.5 text-[10px] font-semibold px-2 py-0.5 rounded-full ${badgeClass}`}>
@@ -2208,6 +2214,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                                     e.stopPropagation();
                                                     setReconcileAccount(item.method);
                                                 }}
+                                                title="Cocokkan atau atur saldo aktual maupun saldo awal akun ini"
                                                 className="px-2 py-1 rounded-md bg-gray-100 hover:bg-pink-100 hover:text-pink-700 text-gray-700 font-semibold text-[11px] whitespace-nowrap"
                                             >
                                                 Cek Real / Saldo Awal
@@ -2227,30 +2234,37 @@ const CashFlow: React.FC<CashFlowProps> = ({
                         title="Total Kas Masuk Riil"
                         value={formatCurrency(cashFlowSummary.totalIn)}
                         gradient="bg-gradient-to-br from-emerald-500 to-green-600"
+                        tooltip="Seluruh dana riil yang masuk ke kas/rekening pada periode terpilih"
                     />
                     <ProminentStatCard
                         icon={<ReceiptTaxIcon />}
                         title="Kas Keluar (Belanja & Cicilan)"
                         value={formatCurrency(cashFlowSummary.totalOutBelanja)}
                         gradient="bg-gradient-to-br from-rose-500 to-red-600"
+                        tooltip="Total pengeluaran belanja bahan, operasional, dan cicilan pada periode terpilih"
                     />
                     <ProminentStatCard
                         icon={<ChartBarIcon />}
                         title="Arus Kas Bersih Usaha"
                         value={formatCurrency(cashFlowSummary.netBusinessCashFlow)}
                         gradient={cashFlowSummary.netBusinessCashFlow >= 0 ? 'bg-gradient-to-br from-blue-500 to-indigo-600' : 'bg-gradient-to-br from-amber-600 to-red-600'}
+                        tooltip="Selisih kas masuk dan kas keluar usaha pada periode yang dipilih"
                     />
                     <ProminentStatCard
                         icon={<ArrowUpTrayIcon />}
                         title="Tarik Permanen Owner (Prive)"
                         value={formatCurrency(cashFlowSummary.totalSetorOwner)}
                         gradient="bg-gradient-to-br from-purple-500 to-fuchsia-600"
+                        tooltip="Pengambilan dana permanen oleh owner pada periode yang dipilih"
                     />
                 </div>
 
                 {/* 3 Wallet Breakdown Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                    <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/40 space-y-2 text-sm">
+                    <div
+                        className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/40 space-y-2 text-sm"
+                        title="Rincian kas fisik di laci mulai dari kas awal, pemasukan tunai, keluar laci, prive, hingga mutasi antar akun"
+                    >
                         <div className="flex items-center justify-between">
                             <h4 className="font-bold text-emerald-900">Kantong 1: Tunai + Kas Awal (Kas Laci)</h4>
                             <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">Fisik Kasir</span>
@@ -2280,7 +2294,10 @@ const CashFlow: React.FC<CashFlowProps> = ({
                         </div>
                     </div>
 
-                    <div className="p-4 rounded-xl border border-sky-200 bg-sky-50/40 space-y-2 text-sm">
+                    <div
+                        className="p-4 rounded-xl border border-sky-200 bg-sky-50/40 space-y-2 text-sm"
+                        title="Rincian dana masuk/keluar lewat transfer atau QRIS beserta pencairan QRIS, setor laci, atau pindah dana"
+                    >
                         <div className="flex items-center justify-between">
                             <h4 className="font-bold text-sky-900">Kantong 2: Bank / Non-Tunai</h4>
                             <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-100 text-sky-800">Transfer / QRIS</span>
@@ -2304,7 +2321,10 @@ const CashFlow: React.FC<CashFlowProps> = ({
                         </p>
                     </div>
 
-                    <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/40 space-y-2 text-sm">
+                    <div
+                        className="p-4 rounded-xl border border-amber-200 bg-amber-50/40 space-y-2 text-sm"
+                        title="Catatan dana toko yang dipegang owner, talangan pribadi, dan total reimburse yang belum diselesaikan"
+                    >
                         <div className="flex items-center justify-between">
                             <h4 className="font-bold text-amber-900">Kantong 3: Posisi Dana di Owner</h4>
                             <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-800">Titipan vs Pribadi</span>
@@ -2328,7 +2348,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
 
                 {/* Chart */}
                 <div className="bg-white border rounded-xl p-4">
-                    <h4 className="font-bold text-base text-gray-800 mb-3">Grafik Arus Kas Masuk vs Keluar</h4>
+                    <h4 className="font-bold text-base text-gray-800 mb-3" title="Perbandingan pergerakan kas masuk dan kas keluar sepanjang periode yang dipilih">Grafik Arus Kas Masuk vs Keluar</h4>
                     {cashFlowChartData.length > 0 ? (
                         <div className="h-72">
                             <ResponsiveContainer width="100%" height="100%">

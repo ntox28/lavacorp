@@ -136,8 +136,11 @@ const formatDaysAgoLabel = (iso?: string): string => {
     return `${diff} hari lalu`;
 };
 
-const ProminentStatCard: React.FC<{ icon: React.ReactElement<{ className?: string }>; title: string; value: string; gradient: string; }> = ({ icon, title, value, gradient }) => (
-  <div className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 hover:shadow-xl hover:-translate-y-1`}>
+const ProminentStatCard: React.FC<{ icon: React.ReactElement<{ className?: string }>; title: string; value: string; gradient: string; tooltip?: string; }> = ({ icon, title, value, gradient, tooltip }) => (
+  <div
+    title={tooltip || 'Ringkasan nilai laporan sesuai indikator dan periode yang sedang aktif'}
+    className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 hover:shadow-xl hover:-translate-y-1`}
+  >
     <div className="flex justify-between items-start">
         <div>
           <p className="text-lg font-medium text-white/90">{title}</p>
@@ -163,6 +166,18 @@ const TABS = [
     { key: 'dataPenjualanLama', label: 'Data Penjualan Lama' },
     { key: 'dataPiutangLama', label: 'Data Piutang Lama' },
 ];
+
+const REPORT_TAB_DESCRIPTIONS: Record<string, string> = {
+    finalRecap: 'Ringkasan menyeluruh akumulasi keuangan dan transaksi usaha.',
+    profitAndLoss: 'Pantau pendapatan, beban, dan estimasi laba/rugi pada periode terpilih.',
+    sales: 'Tinjau rekapitulasi transaksi penjualan pada periode yang dipilih.',
+    categorySales: 'Lihat sebaran nilai dan volume penjualan berdasarkan kategori produk.',
+    receivables: 'Pantau daftar sisa tagihan pelanggan yang masih berjalan atau belum lunas.',
+    inventory: 'Periksa posisi stok bahan atau barang yang tercatat pada sistem.',
+    assetsDebts: 'Tinjau posisi aset, modal, serta kewajiban/hutang usaha.',
+    dataPenjualanLama: 'Akses arsip rekap data penjualan lama yang tercatat pada sistem.',
+    dataPiutangLama: 'Akses arsip data piutang lama yang tercatat pada sistem.',
+};
 
 // Reusable component for managing monthly legacy data
 const MonthlyLegacyDataForm: React.FC<{
@@ -4315,7 +4330,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
             <button
                 type="button"
                 disabled={isLocked}
-                title={isLocked ? getLockedTooltip(fullKey, accessCtx) : undefined}
+                title={isLocked ? getLockedTooltip(fullKey, accessCtx) : REPORT_TAB_DESCRIPTIONS[tabKey]}
                 onClick={() => !isLocked && setActiveTab(tabKey)}
                 className={`${
                     isLocked
@@ -4343,13 +4358,23 @@ const Reports: React.FC<ReportsProps> = (props) => {
 
     return (
         <div className="bg-white p-6 rounded-xl shadow-md flex flex-col h-full">
-            <h2 className="text-xl font-bold mb-4">Laporan</h2>
+            <div className="mb-3">
+                <h2 className="text-xl font-bold text-gray-900">Laporan</h2>
+                <p className="text-xs text-gray-500 mt-0.5">
+                    Lihat rekapitulasi kinerja, keuangan, penjualan, piutang, stok, dan neraca usaha.
+                </p>
+            </div>
             {roleTabs.length > 1 && (
                 <div className="border-b border-gray-200 mb-4">
                     <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
                         {roleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
                     </nav>
                 </div>
+            )}
+            {REPORT_TAB_DESCRIPTIONS[activeTab] && (
+                <p className="text-xs text-gray-500 -mt-2 mb-3">
+                    {REPORT_TAB_DESCRIPTIONS[activeTab]}
+                </p>
             )}
 
             {!isDemoMode &&
@@ -4594,7 +4619,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                         disabled={isExportingExcel || isPreparingPrint}
                         onClick={() => void handleExport()} 
                         className="bg-green-600 text-white p-3 rounded-full shadow-lg hover:bg-green-700 transition-transform hover:scale-110 disabled:opacity-60 disabled:hover:scale-100"
-                        title={isExportingExcel ? 'Menyiapkan file Excel...' : 'Ekspor Excel'}
+                        title={isExportingExcel ? 'Menyiapkan file Excel...' : 'Unduh tampilan laporan yang sedang aktif ke dalam berkas Excel'}
                     >
                         <ArrowDownTrayIcon className="h-6 w-6" />
                     </button>

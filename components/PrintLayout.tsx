@@ -1252,11 +1252,45 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
         onSave={onSaveFinishingSpaceRules}
       />
 
-      {/* Top Action & Live Unit & Smart Selection Bar */}
-      <div className="bg-white rounded-xl border border-gray-200 p-4 flex flex-wrap items-center justify-between gap-4">
+      {/* Top Header, Actions & Live Unit / Smart Selection Bar */}
+      <div className="bg-white rounded-xl border border-gray-200 p-4 sm:px-6 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 border-b border-gray-100 pb-3">
+          <div className="min-w-0">
+            <h2 className="text-xl font-bold text-gray-900">Layout Otomatis</h2>
+            <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
+              Atur tata letak objek cetak pada media lembaran atau roll agar pemakaian bahan lebih efisien.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setAutoSyncLayout(true);
+                runAutoLayout();
+              }}
+              title="Susun ulang tata letak objek secara otomatis sesuai pengaturan media dan jarak"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-gray-700 bg-gray-100 border border-gray-300 rounded-lg hover:bg-gray-200 whitespace-nowrap shrink-0"
+            >
+              <ArrowPathIcon className="h-4 w-4" />
+              {hasManualEdits ? 'Reset & Susun Ulang' : 'Susun Otomatis'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleDownloadPageSvg(activePage)}
+              disabled={activePage.items.length === 0}
+              title="Unduh hasil tata letak halaman aktif dalam format file SVG"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-pink-600 rounded-lg hover:bg-pink-700 disabled:bg-gray-300 transition-colors whitespace-nowrap shrink-0"
+            >
+              <ArrowDownTrayIcon className="h-4 w-4" />
+              Simpan SVG ({mediaMode === 'roll' ? 'Roll' : `Hal ${activePage.pageNumber}`})
+            </button>
+          </div>
+        </div>
+
         <div className="flex flex-wrap items-center gap-3">
           {/* Live Unit Switcher */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2" title="Pilih satuan ukuran yang digunakan untuk media dan objek cetak">
             <span className="text-xs font-semibold text-gray-600">Satuan:</span>
             <div className="inline-flex p-1 bg-gray-100 rounded-lg border border-gray-200">
               {(['mm', 'cm', 'm'] as LayoutUnit[]).map((u) => (
@@ -1264,6 +1298,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
                   key={u}
                   type="button"
                   onClick={() => setUnit(u)}
+                  title="Pilih satuan ukuran yang digunakan untuk media dan objek cetak"
                   className={`px-3 py-1.5 text-xs font-bold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     unit === u
                       ? 'bg-pink-600 text-white shadow-sm'
@@ -1279,7 +1314,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
           <div className="h-6 w-px bg-gray-200 hidden sm:block" />
 
           {/* Nesting Mode */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2" title="Atur pola penempatan objek agar lebih hemat bahan atau tersusun sejajar lurus">
             <span className="text-xs font-semibold text-gray-600">Susunan:</span>
             <div className="inline-flex p-1 bg-gray-100 rounded-lg border border-gray-200">
               <button
@@ -1288,6 +1323,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
                   setAlgorithm('bestFit');
                   setAutoSyncLayout(true);
                 }}
+                title="Atur pola penempatan objek agar lebih hemat bahan atau tersusun sejajar lurus"
                 className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   algorithm === 'bestFit'
                     ? 'bg-white text-pink-600 shadow-sm'
@@ -1302,6 +1338,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
                   setAlgorithm('guillotineRow');
                   setAutoSyncLayout(true);
                 }}
+                title="Atur pola penempatan objek agar lebih hemat bahan atau tersusun sejajar lurus"
                 className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   algorithm === 'guillotineRow'
                     ? 'bg-white text-pink-600 shadow-sm'
@@ -1316,7 +1353,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
           <div className="h-6 w-px bg-gray-200 hidden sm:block" />
 
           {/* Smart Efficiency Selection Mode */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2" title="Pilih apakah seluruh objek disusun atau hanya susunan yang paling efisien">
             <span className="text-xs font-semibold text-gray-600">Seleksi Object:</span>
             <div className="inline-flex p-1 bg-gray-100 rounded-lg border border-gray-200">
               <button
@@ -1325,6 +1362,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
                   setEfficiencyMode('all');
                   setAutoSyncLayout(true);
                 }}
+                title="Pilih apakah seluruh objek disusun atau hanya susunan yang paling efisien"
                 className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   efficiencyMode === 'all'
                     ? 'bg-white text-gray-900 shadow-sm'
@@ -1339,6 +1377,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
                   setEfficiencyMode('smart');
                   setAutoSyncLayout(true);
                 }}
+                title="Pilih apakah seluruh objek disusun atau hanya susunan yang paling efisien"
                 className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
                   efficiencyMode === 'smart'
                     ? 'bg-emerald-600 text-white shadow-sm'
@@ -1369,30 +1408,6 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
             )}
           </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setAutoSyncLayout(true);
-              runAutoLayout();
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-gray-700 bg-gray-100 border border-gray-300 rounded-lg hover:bg-gray-200 whitespace-nowrap shrink-0"
-          >
-            <ArrowPathIcon className="h-4 w-4" />
-            {hasManualEdits ? 'Reset & Susun Ulang' : 'Susun Otomatis'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => handleDownloadPageSvg(activePage)}
-            disabled={activePage.items.length === 0}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-pink-600 rounded-lg hover:bg-pink-700 disabled:bg-gray-300 transition-colors whitespace-nowrap shrink-0"
-          >
-            <ArrowDownTrayIcon className="h-4 w-4" />
-            Simpan SVG ({mediaMode === 'roll' ? 'Roll' : `Hal ${activePage.pageNumber}`})
-          </button>
-        </div>
       </div>
 
       {/* Main Split Workspace */}
@@ -1401,35 +1416,42 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
         <div className="lg:col-span-4 space-y-5">
           {/* Card 1: Media & Margin & Gap */}
           <div className="bg-white rounded-xl border border-gray-200 p-5 space-y-4">
-            <div className="flex items-center justify-between border-b pb-3">
-              <h2 className="text-base font-bold text-gray-800">1. Ukuran Bahan &amp; Jarak</h2>
-              <div className="inline-flex p-0.5 bg-gray-100 rounded-md border border-gray-200 text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMediaMode('sheet');
-                    setAutoSyncLayout(true);
-                  }}
-                  className={`px-2.5 py-1 rounded ${
-                    mediaMode === 'sheet' ? 'bg-white text-pink-600 shadow-sm' : 'text-gray-600'
-                  }`}
-                >
-                  Lembaran
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMediaMode('roll');
-                    if (mediaWidthMm < 500) setMediaWidthMm(1000);
-                    setAutoSyncLayout(true);
-                  }}
-                  className={`px-2.5 py-1 rounded ${
-                    mediaMode === 'roll' ? 'bg-white text-pink-600 shadow-sm' : 'text-gray-600'
-                  }`}
-                >
-                  Roll
-                </button>
+            <div className="border-b pb-3 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-gray-800">1. Ukuran Bahan &amp; Jarak</h2>
+                <div className="inline-flex p-0.5 bg-gray-100 rounded-md border border-gray-200 text-xs font-semibold shrink-0" title="Beralih antara media lembaran atau bahan roll kontinu">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMediaMode('sheet');
+                      setAutoSyncLayout(true);
+                    }}
+                    title="Beralih antara media lembaran atau bahan roll kontinu"
+                    className={`px-2.5 py-1 rounded ${
+                      mediaMode === 'sheet' ? 'bg-white text-pink-600 shadow-sm' : 'text-gray-600'
+                    }`}
+                  >
+                    Lembaran
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMediaMode('roll');
+                      if (mediaWidthMm < 500) setMediaWidthMm(1000);
+                      setAutoSyncLayout(true);
+                    }}
+                    title="Beralih antara media lembaran atau bahan roll kontinu"
+                    className={`px-2.5 py-1 rounded ${
+                      mediaMode === 'roll' ? 'bg-white text-pink-600 shadow-sm' : 'text-gray-600'
+                    }`}
+                  >
+                    Roll
+                  </button>
+                </div>
               </div>
+              <p className="text-xs text-gray-500">
+                Tentukan jenis media, ukuran bahan, margin, serta jarak antar objek cetak.
+              </p>
             </div>
 
             <div>
@@ -1670,29 +1692,35 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
 
           {/* Card 2: Daftar Object with Independent Finishing Space & Shape Selection */}
           <div className="bg-white rounded-xl border border-gray-200 p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
-              <h2 className="text-base font-bold text-gray-800">
-                2. Daftar Object ({objectSpecs.length})
-              </h2>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setIsFinishingModalOpen(true)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-gray-700 bg-gray-100 border border-gray-200 rounded-lg hover:bg-gray-200 whitespace-nowrap"
-                  title="Preset default penambahan ukuran saat menarik Order"
-                >
-                  <Cog6ToothIcon className="h-3.5 w-3.5" />
-                  Preset Finishing
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsOrderModalOpen(true)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-pink-700 bg-pink-50 border border-pink-200 rounded-lg hover:bg-pink-100 whitespace-nowrap"
-                >
-                  <ClipboardIcon className="h-3.5 w-3.5" />
-                  Ambil dari Order
-                </button>
+            <div className="border-b pb-3 space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-gray-800">
+                  2. Daftar Object ({objectSpecs.length})
+                </h2>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setIsFinishingModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-gray-700 bg-gray-100 border border-gray-200 rounded-lg hover:bg-gray-200 whitespace-nowrap"
+                    title="Terapkan pengaturan ukuran atau jarak sesuai jenis finishing"
+                  >
+                    <Cog6ToothIcon className="h-3.5 w-3.5" />
+                    Preset Finishing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsOrderModalOpen(true)}
+                    title="Ambil data item pesanan dari daftar order untuk disusun layout-nya"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-pink-700 bg-pink-50 border border-pink-200 rounded-lg hover:bg-pink-100 whitespace-nowrap"
+                  >
+                    <ClipboardIcon className="h-3.5 w-3.5" />
+                    Ambil dari Order
+                  </button>
+                </div>
               </div>
+              <p className="text-xs text-gray-500">
+                Kelola daftar objek cetak, ukuran, jumlah, atau ambil langsung dari data order.
+              </p>
             </div>
 
             <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
@@ -2017,7 +2045,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
         <div className="lg:col-span-8 space-y-4">
           {/* Metrics Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="bg-white border border-gray-200 rounded-xl p-3.5">
+            <div className="bg-white border border-gray-200 rounded-xl p-3.5" title="Jumlah lembar atau halaman media yang dihasilkan dari susunan saat ini">
               <p className="text-xs text-gray-500">
                 {mediaMode === 'roll' ? 'Panjang Roll Terpakai' : 'Total Halaman'}
               </p>
@@ -2027,13 +2055,13 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
                   : `${pages.length} Lembar`}
               </p>
             </div>
-            <div className="bg-white border border-gray-200 rounded-xl p-3.5">
+            <div className="bg-white border border-gray-200 rounded-xl p-3.5" title="Jumlah objek yang berhasil ditempatkan dibanding total objek yang dimasukkan">
               <p className="text-xs text-gray-500">Object Tertata</p>
               <p className="text-lg font-bold text-gray-900 tabular-nums mt-0.5">
                 {metrics.totalPlaced} / {metrics.totalRequestedActive} pcs
               </p>
             </div>
-            <div className="bg-white border border-gray-200 rounded-xl p-3.5">
+            <div className="bg-white border border-gray-200 rounded-xl p-3.5" title="Persentase pemanfaatan area media cetak pada susunan saat ini">
               <p className="text-xs text-gray-500">Efisiensi Bahan</p>
               <p
                 className={`text-lg font-bold tabular-nums mt-0.5 ${
@@ -2045,7 +2073,7 @@ const PrintLayout: React.FC<PrintLayoutProps> = ({
                 {metrics.activeEfficiency.toFixed(1)}%
               </p>
             </div>
-            <div className="bg-white border border-gray-200 rounded-xl p-3.5">
+            <div className="bg-white border border-gray-200 rounded-xl p-3.5" title="Total luas media bahan yang terpakai pada tata letak saat ini">
               <p className="text-xs text-gray-500">Luas Bahan Total</p>
               <p className="text-lg font-bold text-gray-900 tabular-nums mt-0.5">
                 {metrics.totalMediaAreaM2.toFixed(2)} m²

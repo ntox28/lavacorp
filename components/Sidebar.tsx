@@ -1,5 +1,5 @@
 import React from 'react';
-import { ALL_BRANCHES_REPORT_MENU_ITEM, MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
+import { MENU_ITEMS } from '../constants';
 import { type BranchItem, type MenuKey, type Profile, type MenuPermissions, type StoreInfo } from '../types';
 import { resolveStoreBranding } from './storeBrandingUtils';
 import { BuildingStorefrontIcon, LockClosedIcon } from './Icons';
@@ -14,7 +14,7 @@ interface SidebarProps {
   onMenuClick: (menu: MenuKey) => void;
   isOpen: boolean;
   currentUser: Profile | null;
-  onLogout: () => void;
+  onLogout?: () => void;
   menuPermissions: MenuPermissions;
   storeInfo?: StoreInfo | null;
   resolvedLogoUrl?: string;
@@ -38,13 +38,11 @@ const Sidebar: React.FC<SidebarProps> = ({
   onMenuClick,
   isOpen,
   currentUser,
-  onLogout,
   menuPermissions,
   storeInfo,
   resolvedLogoUrl,
   isDemoMode = false,
   plan,
-  isTenantOwner = false,
   activeBranch = null,
   branchesCount = 0,
 }) => {
@@ -61,7 +59,6 @@ const Sidebar: React.FC<SidebarProps> = ({
   const accessibleMenuItems = isDemoMode
     ? MENU_ITEMS
     : MENU_ITEMS.filter(item => accessibleMenuKeys.includes(item.key));
-  const canSeeSettings = isDemoMode ? true : accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
 
   const resolvedBranding = resolveStoreBranding(storeInfo);
   const brandTitle = resolvedBranding.displayShortTitle;
@@ -184,34 +181,19 @@ const Sidebar: React.FC<SidebarProps> = ({
         ))}
       </nav>
 
-      {/* Bottom fixed items */}
-      <div className="flex-shrink-0">
-
-        {/* Owner Consolidated Report + Settings Links */}
-        {((isTenantOwner && !isDemoMode) || canSeeSettings) && (
-          <div className="px-3 py-3 space-y-1.5 border-t">
-            {isTenantOwner && !isDemoMode && (
-              <SidebarLink item={ALL_BRANCHES_REPORT_MENU_ITEM} />
-            )}
-            {canSeeSettings && <SidebarLink item={SETTINGS_MENU_ITEM} />}
+      {/* Compact User Info Footer (tanpa tombol Keluar ganda) */}
+      <div className={`flex-shrink-0 px-3 py-2.5 border-t border-gray-100 ${!isOpen && 'hidden'}`}>
+        <div className="flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-gray-50">
+          <div className="w-8 h-8 rounded-full bg-pink-100 text-pink-700 font-bold text-xs flex items-center justify-center flex-shrink-0">
+            {userInitials}
           </div>
-        )}
-
-        {/* User Profile */}
-        <div className={`p-4 border-t ${!isOpen && 'hidden'}`}>
-          <div className="flex items-center p-3 rounded-lg bg-gray-50">
-            <div className="w-10 h-10 rounded-full bg-pink-100 text-pink-700 font-bold text-sm flex items-center justify-center flex-shrink-0">
-              {userInitials}
-            </div>
-            <div className="ml-3 min-w-0 flex-1">
-              <p className="font-semibold text-sm text-gray-800 truncate">{currentUser.name || 'Pengguna'}</p>
-              <p className="text-[11px] text-gray-500 truncate">
-                {currentUser.position ? `${currentUser.level} • ${currentUser.position}` : currentUser.level}
-              </p>
-              <button onClick={onLogout} className="text-xs text-red-600 hover:underline font-semibold mt-0.5">
-                Keluar
-              </button>
-            </div>
+          <div className="min-w-0 flex-1">
+            <p className="font-semibold text-xs text-gray-800 leading-tight truncate">
+              {currentUser.name || 'Pengguna'}
+            </p>
+            <p className="text-[11px] text-gray-500 leading-tight truncate mt-0.5">
+              {currentUser.position ? `${currentUser.level} • ${currentUser.position}` : currentUser.level}
+            </p>
           </div>
         </div>
       </div>

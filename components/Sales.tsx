@@ -37,18 +37,27 @@ const SIMULATION_CUSTOMERS = [
 ];
 
 
+const SALES_MODE_DESCRIPTIONS: Record<'order' | 'simulation' | 'markup' | 'legacy', string> = {
+  order: 'Input pesanan pelanggan baru dengan pilihan bahan, finishing, ukuran, dan jumlah.',
+  simulation: 'Hitung perkiraan biaya pesanan cepat sebelum nota dibuat.',
+  markup: 'Susun catatan harga markup khusus kebutuhan reseller atau pelanggan tertentu.',
+  legacy: 'Catat saldo tagihan lama pelanggan agar terpantau pada sistem.',
+};
+
 interface StatCardProps {
   icon: React.ReactElement<{ className?: string }>;
   title: string;
   value: string;
   onClick: () => void;
   gradient: string;
+  tooltip?: string;
 }
 
-const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient }) => (
+const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient, tooltip }) => (
   <div 
     className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
     onClick={onClick}
+    title={tooltip}
   >
     <div className="flex justify-between items-start">
         <div>
@@ -1042,6 +1051,12 @@ const Sales: React.FC<SalesProps> = ({
               finishings={finishings}
           />
       )}
+       <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4 mb-6">
+          <h2 className="text-xl font-bold text-gray-900">Order</h2>
+          <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
+            Buat pesanan baru, hitung estimasi harga, dan pantau antrian order masuk hari ini.
+          </p>
+       </div>
        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
           <StatCard 
             icon={<ShoppingCartIcon />} 
@@ -1055,6 +1070,7 @@ const Sales: React.FC<SalesProps> = ({
                 setModalData({ title: "Daftar Order Hari Ini", orders: ordersToday });
             }}
             gradient="bg-gradient-to-br from-blue-500 to-sky-500"
+            tooltip="Total item pesanan yang tercatat masuk pada hari ini"
           />
           <StatCard 
             icon={<WrenchScrewdriverIcon />} 
@@ -1067,6 +1083,7 @@ const Sales: React.FC<SalesProps> = ({
                 setModalData({ title: "Daftar Order Perlu Diproses", orders: unprocessedOrdersAsCards });
             }}
             gradient="bg-gradient-to-br from-amber-500 to-yellow-500"
+            tooltip="Item pesanan yang masih menunggu antrian atau belum selesai diproses"
           />
           <StatCard 
             icon={<CubeIcon />} 
@@ -1074,6 +1091,7 @@ const Sales: React.FC<SalesProps> = ({
             value={`${finishedInWarehouseTodayCount}`}
             onClick={() => setModalData({ title: "Daftar Order Selesai Hari Ini (di Gudang)", orders: warehouseCardsToday })}
             gradient="bg-gradient-to-br from-teal-500 to-cyan-500"
+            tooltip="Item pesanan yang sudah selesai diproses pada hari ini"
           />
           <StatCard 
             icon={<HomeIcon />} 
@@ -1091,34 +1109,46 @@ const Sales: React.FC<SalesProps> = ({
                 setModalData({ title: "Daftar Order Terkirim Hari Ini", orders: deliveredTodayOrders });
             }}
             gradient="bg-gradient-to-br from-pink-500 to-rose-500"
+            tooltip="Item pesanan yang sudah diserahkan atau dikirim ke pelanggan hari ini"
           />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-8">
         <div className="lg:col-span-3 bg-white p-6 rounded-xl shadow-md">
-          <div className="flex justify-between items-center mb-4 border-b pb-4">
-            <h2 className="text-xl font-bold">{formTitle}</h2>
-            {mode === 'order' && <button onClick={handleNewOrder} className="bg-gray-200 text-gray-700 px-4 py-2 rounded-lg font-semibold text-sm hover:bg-gray-300">Buat Baru</button>}
+          <div className="flex flex-wrap justify-between items-center gap-3 mb-4 border-b pb-4">
+            <div className="min-w-0">
+              <h2 className="text-xl font-bold">{formTitle}</h2>
+              <p className="text-xs text-gray-500 mt-0.5">{SALES_MODE_DESCRIPTIONS[mode]}</p>
+            </div>
+            {mode === 'order' && (
+              <button
+                onClick={handleNewOrder}
+                title="Bersihkan form untuk mulai membuat order baru"
+                className="bg-gray-200 text-gray-700 px-4 py-2 rounded-lg font-semibold text-sm hover:bg-gray-300 shrink-0"
+              >
+                Buat Baru
+              </button>
+            )}
           </div>
           
            <div className="flex mb-6 border border-gray-200 rounded-lg p-1 bg-gray-100 max-w-3xl overflow-x-auto">
-              <button type="button" onClick={() => handleModeChange('order')} className={`flex-1 min-w-[90px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'order' ? 'bg-white text-pink-600 shadow' : 'text-gray-600'}`}>
+              <button type="button" onClick={() => handleModeChange('order')} title={SALES_MODE_DESCRIPTIONS.order} className={`flex-1 min-w-[90px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'order' ? 'bg-white text-pink-600 shadow' : 'text-gray-600'}`}>
                   Buat Order
               </button>
-              <button type="button" onClick={() => handleModeChange('simulation')} className={`flex-1 min-w-[110px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'simulation' ? 'bg-white text-blue-600 shadow' : 'text-gray-600'}`}>
+              <button type="button" onClick={() => handleModeChange('simulation')} title={SALES_MODE_DESCRIPTIONS.simulation} className={`flex-1 min-w-[110px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'simulation' ? 'bg-white text-blue-600 shadow' : 'text-gray-600'}`}>
                   Simulasi Harga
               </button>
-              <button type="button" onClick={() => handleModeChange('markup')} className={`flex-1 min-w-[110px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'markup' ? 'bg-white text-emerald-600 shadow' : 'text-gray-600'}`}>
+              <button type="button" onClick={() => handleModeChange('markup')} title={SALES_MODE_DESCRIPTIONS.markup} className={`flex-1 min-w-[110px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'markup' ? 'bg-white text-emerald-600 shadow' : 'text-gray-600'}`}>
                   Nota Markup
               </button>
               {canAccessLegacyInput && (
-                 <button type="button" onClick={() => handleModeChange('legacy')} className={`flex-1 min-w-[100px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'legacy' ? 'bg-white text-amber-600 shadow' : 'text-gray-600'}`}>
+                 <button type="button" onClick={() => handleModeChange('legacy')} title={SALES_MODE_DESCRIPTIONS.legacy} className={`flex-1 min-w-[100px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'legacy' ? 'bg-white text-amber-600 shadow' : 'text-gray-600'}`}>
                     Piutang Lama
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => window.open('https://nalamedia.com/', '_blank', 'noopener,noreferrer')}
-                title="Buka Prompt Generator di nalamedia.com (tab baru)"
+                title="Bantu menyusun prompt teks untuk kebutuhan desain atau cetak."
                 className="flex-1 min-w-[130px] py-2 text-sm font-semibold rounded-md transition-all duration-300 text-gray-600 hover:bg-white hover:text-purple-600 hover:shadow"
               >
                   Prompt Generator

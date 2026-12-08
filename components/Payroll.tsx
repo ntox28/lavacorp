@@ -623,9 +623,20 @@ const Payroll: React.FC<PayrollProps> = ({
         }
     };
     
+    const PAYROLL_TAB_DESCRIPTIONS: Record<string, string> = {
+        attendance: 'Pantau dan perbarui jam kerja reguler serta lembur tiap karyawan per divisi.',
+        summary: 'Tinjau rekapitulasi perhitungan gaji karyawan berdasarkan jam kerja dan ketentuan yang berlaku.',
+    };
+
     // UI RENDER METHODS
     const TabButton: React.FC<{ label: string; tabKey: string; }> = ({ label, tabKey }) => (
-        <button onClick={() => setActiveTab(tabKey)} className={`${ activeTab === tabKey ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-4 px-1 border-b-2 font-medium text-sm transition-colors`}>{label}</button>
+        <button
+            onClick={() => setActiveTab(tabKey)}
+            title={PAYROLL_TAB_DESCRIPTIONS[tabKey]}
+            className={`${ activeTab === tabKey ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-3.5 px-1 border-b-2 font-medium text-sm transition-colors`}
+        >
+            {label}
+        </button>
     );
 
     const renderAttendanceTab = () => {
@@ -668,8 +679,20 @@ const Payroll: React.FC<PayrollProps> = ({
                                 <td className="py-4 px-4">{formatDuration(summary.regularMinutes)}</td>
                                 <td className="py-4 px-4">{formatDuration(summary.overtimeMinutes)}</td>
                                 <td className="py-4 px-4 space-x-2">
-                                    <button onClick={() => setDetailModalEmployee(summary)} className="bg-cyan-100 text-cyan-800 px-3 py-1 rounded-md text-xs font-semibold hover:bg-cyan-200">Perbarui</button>
-                                    <button onClick={() => handleResetAttendance(summary.employeeId)} className="bg-red-100 text-red-800 px-3 py-1 rounded-md text-xs font-semibold hover:bg-red-200">Reset</button>
+                                    <button
+                                        onClick={() => setDetailModalEmployee(summary)}
+                                        title="Perbarui catatan jam kerja reguler atau jam lembur karyawan ini"
+                                        className="bg-cyan-100 text-cyan-800 px-3 py-1 rounded-md text-xs font-semibold hover:bg-cyan-200"
+                                    >
+                                        Perbarui
+                                    </button>
+                                    <button
+                                        onClick={() => handleResetAttendance(summary.employeeId)}
+                                        title="Kembalikan atau atur ulang catatan jam kerja karyawan ini sesuai aturan yang berlaku"
+                                        className="bg-red-100 text-red-800 px-3 py-1 rounded-md text-xs font-semibold hover:bg-red-200"
+                                    >
+                                        Reset
+                                    </button>
                                 </td>
                             </tr>
                         ))}
@@ -851,10 +874,15 @@ const Payroll: React.FC<PayrollProps> = ({
                     })}
                 />
             )}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-xl font-bold">Absensi dan Gaji</h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                    <h2 className="text-xl font-bold text-gray-900">Absensi dan Gaji</h2>
+                    <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
+                        Kelola jam kerja karyawan serta ringkasan perhitungan gaji per periode.
+                    </p>
+                </div>
                 {!isDemoMode && !isFullPayrollLoaded && onLoadPayrollPeriod && (
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 text-xs shrink-0">
                         {!isFilterPeriodCovered && filterStartDate && (
                             <button
                                 type="button"
@@ -869,6 +897,7 @@ const Payroll: React.FC<PayrollProps> = ({
                             type="button"
                             disabled={isLoadingPeriod}
                             onClick={() => void handleLoadPayrollPeriodClick(true)}
+                            title="Muat seluruh riwayat absensi dan perhitungan gaji tanpa batasan tanggal awal"
                             className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 font-semibold hover:bg-gray-50 disabled:opacity-50"
                         >
                             {isLoadingPeriod ? 'Memuat Riwayat...' : 'Muat Semua Riwayat SDM'}
@@ -885,7 +914,7 @@ const Payroll: React.FC<PayrollProps> = ({
                         <span>
                             {isLoadingPeriod
                                 ? 'Memuat data absensi & ringkasan gaji dari database...'
-                                : periodNotice || `Mode cepat aktif: memuat absensi & ringkasan gaji sejak ${loadedCutoffYmd || '90 hari terakhir'}. Pilih tanggal periode lama untuk memuat otomatis atau klik "Muat Semua Riwayat SDM".`}
+                                : periodNotice || `Mode cepat aktif: memuat absensi dan ringkasan gaji sejak ${loadedCutoffYmd || '90 hari terakhir'}. Pilih tanggal periode lama atau klik 'Muat Semua Riwayat SDM' bila perlu.`}
                         </span>
                     </div>
                     {periodNotice && !isLoadingPeriod && (
@@ -897,12 +926,15 @@ const Payroll: React.FC<PayrollProps> = ({
             )}
             {accessibleTabs.length > 1 && (
                  <div className="border-b border-gray-200 mt-4">
-                    <nav className="-mb-px flex space-x-6" aria-label="Tabs">
+                    <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
                         {accessibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
                     </nav>
                 </div>
             )}
-            <div className="mt-6">
+            {PAYROLL_TAB_DESCRIPTIONS[activeTab] && (
+                <p className="text-xs text-gray-500 mt-2.5">{PAYROLL_TAB_DESCRIPTIONS[activeTab]}</p>
+            )}
+            <div className="mt-4">
                 {activeTab === 'attendance' && renderAttendanceTab()}
                 {activeTab === 'summary' && renderSummaryTab()}
             </div>

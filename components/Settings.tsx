@@ -29,6 +29,13 @@ import {
     DEFAULT_STORE_FULL_NAME,
     DEFAULT_STORE_SHORT_TITLE,
 } from './storeBrandingUtils';
+import {
+    DEFAULT_BRANCH_CHAT_SETTINGS,
+    fetchBranchChatSettings,
+    saveBranchChatSettings,
+    triggerManualExpiredChatCleanup,
+    type BranchChatSettings,
+} from '../src/utils/branchTeamChat';
 
 const ROLE_DESCRIPTIONS: Record<UserLevel, string> = {
     Kasir: 'Fungsi Office + Pembayaran & input order saat tim office sibuk',
@@ -682,14 +689,66 @@ const MenuAccessManager: React.FC<{
 const NotificationSettingsManager: React.FC<{
     settings: NotificationSettings;
     onSave: (settings: NotificationSettings) => void;
-}> = ({ settings, onSave }) => {
+    canEditNotifications: boolean;
+    tenantId: string;
+    activeBranch: BranchItem | null;
+    isDemoMode: boolean;
+    isTenantSuspended: boolean;
+}> = ({
+    settings,
+    onSave,
+    canEditNotifications,
+    tenantId,
+    activeBranch,
+    isDemoMode,
+    isTenantSuspended,
+}) => {
     const [localSettings, setLocalSettings] = useState(settings);
+    const [chatSettings, setChatSettings] = useState<BranchChatSettings>(DEFAULT_BRANCH_CHAT_SETTINGS);
+    const [isLoadingChatSettings, setIsLoadingChatSettings] = useState(false);
+    const [isSavingChatSettings, setIsSavingChatSettings] = useState(false);
+    const [chatFeedback, setChatFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+    const [isCleaningChats, setIsCleaningChats] = useState(false);
+    const [cleanupFeedback, setCleanupFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+    const effectiveTenantId = isDemoMode ? 'demo-tenant' : tenantId;
+    const effectiveBranchId = isDemoMode ? 'demo-branch' : activeBranch?.id || '';
+    const branchDisplayName = isDemoMode ? 'Cabang Demo' : activeBranch?.name || 'Cabang Aktif';
+    const canEditChatSettings = Boolean(effectiveTenantId && effectiveBranchId) && (!isTenantSuspended || isDemoMode);
 
     useEffect(() => {
         setLocalSettings(settings);
     }, [settings]);
 
+    useEffect(() => {
+        let cancelled = false;
+        setChatFeedback(null);
+        setCleanupFeedback(null);
+
+        if (!effectiveTenantId || !effectiveBranchId) {
+            setChatSettings(DEFAULT_BRANCH_CHAT_SETTINGS);
+            return;
+        }
+
+        setIsLoadingChatSettings(true);
+        void fetchBranchChatSettings({
+            tenantId: effectiveTenantId,
+            branchId: effectiveBranchId,
+            isDemoMode,
+        }).then((loaded) => {
+            if (!cancelled) {
+                setChatSettings(loaded);
+                setIsLoadingChatSettings(false);
+            }
+        });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [effectiveTenantId, effectiveBranchId, isDemoMode]);
+
     const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+        if (!canEditNotifications) return;
         const { name, value, type, checked } = e.target;
         setLocalSettings(prev => ({
             ...prev,
@@ -698,102 +757,339 @@ const NotificationSettingsManager: React.FC<{
     };
 
     const handleSave = () => {
+        if (!canEditNotifications) return;
         onSave(localSettings);
     };
 
-    const ToggleSwitch: React.FC<{ checked: boolean; onChange: (e: React.ChangeEvent<HTMLInputElement>) => void; name: string; }> = ({ checked, onChange, name }) => (
-        <label className="relative inline-flex items-center cursor-pointer">
-            <input type="checkbox" name={name} checked={checked} onChange={onChange} className="sr-only peer" />
+    const handleChatSettingChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+        if (!canEditChatSettings) return;
+        const { name, checked } = e.target;
+        setChatFeedback(null);
+        setChatSettings(prev => ({
+            ...prev,
+            [name]: checked,
+        }));
+    };
+
+    const handleSaveChatSettings = async () => {
+        if (!canEditChatSettings || isSavingChatSettings) return;
+        setIsSavingChatSettings(true);
+        setChatFeedback(null);
+
+        const res = await saveBranchChatSettings({
+            tenantId: effectiveTenantId,
+            branchId: effectiveBranchId,
+            settings: chatSettings,
+            isDemoMode,
+        });
+
+        setIsSavingChatSettings(false);
+        if (res.ok) {
+            if (res.settings) setChatSettings(res.settings);
+            setChatFeedback({
+                type: 'success',
+                text: `Pengaturan Chat Tim untuk ${branchDisplayName} berhasil disimpan.`,
+            });
+        } else {
+            setChatFeedback({
+                type: 'error',
+                text: res.error || 'Gagal menyimpan pengaturan Chat Tim.',
+            });
+        }
+    };
+
+    const handleManualCleanup = async () => {
+        if (!canEditChatSettings || isCleaningChats) return;
+        setIsCleaningChats(true);
+        setCleanupFeedback(null);
+
+        const res = await triggerManualExpiredChatCleanup({
+            tenantId: effectiveTenantId,
+            branchId: effectiveBranchId,
+            isDemoMode,
+        });
+
+        setIsCleaningChats(false);
+        setCleanupFeedback({
+            type: res.ok ? 'success' : 'error',
+            text: res.message,
+        });
+    };
+
+    const ToggleSwitch: React.FC<{
+        checked: boolean;
+        onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
+        name: string;
+        disabled?: boolean;
+    }> = ({ checked, onChange, name, disabled = false }) => (
+        <label className={`relative inline-flex items-center ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+            <input
+                type="checkbox"
+                name={name}
+                checked={checked}
+                onChange={onChange}
+                disabled={disabled}
+                className="sr-only peer"
+            />
             <div className="w-11 h-6 bg-gray-200 rounded-full peer peer-focus:ring-2 peer-focus:ring-pink-300 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-pink-600"></div>
         </label>
     );
 
     return (
-        <div className="max-w-3xl">
-            <h3 className="text-lg font-bold text-gray-700 mb-4">Pengaturan Notifikasi & Piutang</h3>
-            <div className="space-y-6">
-                <div className="flex justify-between items-center p-4 border rounded-lg">
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
+            {/* Kolom Kiri: Pengaturan Notifikasi & Piutang */}
+            <div className="bg-white border border-gray-200 rounded-xl p-5">
+                <div className="flex items-start justify-between gap-2 mb-4">
                     <div>
-                        <h4 className="font-semibold text-gray-800">Peringatan Stok Menipis</h4>
-                        <p className="text-sm text-gray-500">Dapatkan notifikasi saat stok barang mencapai batas minimum.</p>
+                        <h3 className="text-lg font-bold text-gray-800">Pengaturan Notifikasi & Piutang</h3>
+                        <p className="text-xs text-gray-500 mt-0.5">
+                            Pengingat stok menipis, antrian order, dan jatuh tempo piutang toko.
+                        </p>
                     </div>
-                    <div className="flex items-center space-x-4">
-                        <div className="flex items-center space-x-2">
-                            <input
-                                type="number"
-                                name="lowStockThreshold"
-                                value={localSettings.lowStockThreshold}
-                                onChange={handleChange}
-                                className="w-20 p-1 border rounded-md text-sm text-center"
-                                disabled={!localSettings.lowStockAlert}
-                            />
-                            <span className="text-sm text-gray-600">item</span>
+                    {!canEditNotifications && (
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-gray-100 text-gray-600 border border-gray-200 whitespace-nowrap">
+                            Baca Saja
+                        </span>
+                    )}
+                </div>
+
+                {!canEditNotifications && (
+                    <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                        Pengaturan notifikasi & jatuh tempo piutang dikelola oleh <strong>Owner</strong> untuk seluruh cabang. Anda tetap dapat mengatur <strong>Pengaturan Chat Tim</strong> di sebelah kanan.
+                    </div>
+                )}
+
+                <div className="space-y-4">
+                    <div className="flex flex-wrap sm:flex-nowrap justify-between items-center gap-3 p-3.5 border rounded-lg">
+                        <div className="min-w-0">
+                            <h4 className="font-semibold text-sm text-gray-800">Peringatan Stok Menipis</h4>
+                            <p className="text-xs text-gray-500 mt-0.5">Dapatkan notifikasi saat stok barang mencapai batas minimum.</p>
                         </div>
-                        <ToggleSwitch name="lowStockAlert" checked={localSettings.lowStockAlert} onChange={handleChange} />
-                    </div>
-                </div>
-
-                <div className="flex justify-between items-center p-4 border rounded-lg">
-                    <div>
-                        <h4 className="font-semibold text-gray-800">Peringatan Piutang Akan Jatuh Tempo</h4>
-                        <p className="text-sm text-gray-500">Dapatkan pengingat beberapa hari sebelum piutang jatuh tempo.</p>
-                    </div>
-                    <div className="flex items-center space-x-4">
-                        <div className="flex items-center space-x-2">
-                            <input
-                                type="number"
-                                name="receivableDueSoonDays"
-                                value={localSettings.receivableDueSoonDays}
+                        <div className="flex items-center space-x-3 flex-shrink-0">
+                            <div className="flex items-center space-x-1.5">
+                                <input
+                                    type="number"
+                                    name="lowStockThreshold"
+                                    value={localSettings.lowStockThreshold}
+                                    onChange={handleChange}
+                                    className="w-16 p-1 border rounded-md text-sm text-center disabled:bg-gray-100 disabled:text-gray-500"
+                                    disabled={!canEditNotifications || !localSettings.lowStockAlert}
+                                />
+                                <span className="text-xs text-gray-600">item</span>
+                            </div>
+                            <ToggleSwitch
+                                name="lowStockAlert"
+                                checked={localSettings.lowStockAlert}
                                 onChange={handleChange}
-                                className="w-20 p-1 border rounded-md text-sm text-center"
-                                disabled={!localSettings.receivableDueSoonAlert}
+                                disabled={!canEditNotifications}
                             />
-                            <span className="text-sm text-gray-600">hari sebelumnya</span>
                         </div>
-                        <ToggleSwitch name="receivableDueSoonAlert" checked={localSettings.receivableDueSoonAlert} onChange={handleChange} />
                     </div>
-                </div>
 
-                <div className="flex justify-between items-center p-4 border rounded-lg">
-                    <div>
-                        <h4 className="font-semibold text-gray-800">Peringatan Piutang Telah Jatuh Tempo</h4>
-                        <p className="text-sm text-gray-500">Dapatkan notifikasi saat piutang melewati tanggal pembayaran.</p>
+                    <div className="flex flex-wrap sm:flex-nowrap justify-between items-center gap-3 p-3.5 border rounded-lg">
+                        <div className="min-w-0">
+                            <h4 className="font-semibold text-sm text-gray-800">Peringatan Piutang Akan Jatuh Tempo</h4>
+                            <p className="text-xs text-gray-500 mt-0.5">Dapatkan pengingat beberapa hari sebelum piutang jatuh tempo.</p>
+                        </div>
+                        <div className="flex items-center space-x-3 flex-shrink-0">
+                            <div className="flex items-center space-x-1.5">
+                                <input
+                                    type="number"
+                                    name="receivableDueSoonDays"
+                                    value={localSettings.receivableDueSoonDays}
+                                    onChange={handleChange}
+                                    className="w-16 p-1 border rounded-md text-sm text-center disabled:bg-gray-100 disabled:text-gray-500"
+                                    disabled={!canEditNotifications || !localSettings.receivableDueSoonAlert}
+                                />
+                                <span className="text-xs text-gray-600 whitespace-nowrap">hari sebelumnya</span>
+                            </div>
+                            <ToggleSwitch
+                                name="receivableDueSoonAlert"
+                                checked={localSettings.receivableDueSoonAlert}
+                                onChange={handleChange}
+                                disabled={!canEditNotifications}
+                            />
+                        </div>
                     </div>
-                    <ToggleSwitch name="receivableOverdueAlert" checked={localSettings.receivableOverdueAlert} onChange={handleChange} />
-                </div>
 
-                <div className="flex justify-between items-center p-4 border rounded-lg">
-                    <div>
-                        <h4 className="font-semibold text-gray-800">Notifikasi Order Baru Masuk Antrian</h4>
-                        <p className="text-sm text-gray-500">Terima notifikasi setiap kali order baru masuk ke antrian produksi.</p>
-                    </div>
-                    <ToggleSwitch name="newOrderInQueueAlert" checked={localSettings.newOrderInQueueAlert} onChange={handleChange} />
-                </div>
-
-                <div className="flex justify-between items-center p-4 border rounded-lg">
-                    <div>
-                        <h4 className="font-semibold text-gray-800">Jatuh Tempo Piutang Otomatis</h4>
-                        <p className="text-sm text-gray-500">Jumlah hari setelah tanggal order untuk jatuh tempo otomatis.</p>
-                    </div>
-                    <div className="flex items-center space-x-2">
-                        <input
-                            type="number"
-                            name="defaultDueDateDays"
-                            value={localSettings.defaultDueDateDays ?? 7}
+                    <div className="flex justify-between items-center gap-3 p-3.5 border rounded-lg">
+                        <div className="min-w-0">
+                            <h4 className="font-semibold text-sm text-gray-800">Peringatan Piutang Telah Jatuh Tempo</h4>
+                            <p className="text-xs text-gray-500 mt-0.5">Dapatkan notifikasi saat piutang melewati tanggal pembayaran.</p>
+                        </div>
+                        <ToggleSwitch
+                            name="receivableOverdueAlert"
+                            checked={localSettings.receivableOverdueAlert}
                             onChange={handleChange}
-                            className="w-20 p-1 border rounded-md text-sm text-center"
+                            disabled={!canEditNotifications}
                         />
-                        <span className="text-sm text-gray-600">hari</span>
+                    </div>
+
+                    <div className="flex justify-between items-center gap-3 p-3.5 border rounded-lg">
+                        <div className="min-w-0">
+                            <h4 className="font-semibold text-sm text-gray-800">Notifikasi Order Baru Masuk Antrian</h4>
+                            <p className="text-xs text-gray-500 mt-0.5">Terima notifikasi setiap kali order baru masuk ke antrian produksi.</p>
+                        </div>
+                        <ToggleSwitch
+                            name="newOrderInQueueAlert"
+                            checked={localSettings.newOrderInQueueAlert}
+                            onChange={handleChange}
+                            disabled={!canEditNotifications}
+                        />
+                    </div>
+
+                    <div className="flex justify-between items-center gap-3 p-3.5 border rounded-lg">
+                        <div className="min-w-0">
+                            <h4 className="font-semibold text-sm text-gray-800">Jatuh Tempo Piutang Otomatis</h4>
+                            <p className="text-xs text-gray-500 mt-0.5">Jumlah hari setelah tanggal order untuk jatuh tempo otomatis.</p>
+                        </div>
+                        <div className="flex items-center space-x-1.5 flex-shrink-0">
+                            <input
+                                type="number"
+                                name="defaultDueDateDays"
+                                value={localSettings.defaultDueDateDays ?? 7}
+                                onChange={handleChange}
+                                disabled={!canEditNotifications}
+                                className="w-16 p-1 border rounded-md text-sm text-center disabled:bg-gray-100 disabled:text-gray-500"
+                            />
+                            <span className="text-xs text-gray-600">hari</span>
+                        </div>
                     </div>
                 </div>
+
+                {canEditNotifications && (
+                    <div className="flex justify-end mt-6 border-t pt-4">
+                        <button
+                            type="button"
+                            onClick={handleSave}
+                            className="bg-pink-600 text-white px-5 py-2 rounded-lg text-sm font-semibold hover:bg-pink-700 transition-colors"
+                        >
+                            Simpan Perubahan
+                        </button>
+                    </div>
+                )}
             </div>
-            <div className="flex justify-end mt-8 border-t pt-4">
-                <button
-                    onClick={handleSave}
-                    className="bg-pink-600 text-white px-5 py-2 rounded-lg text-sm font-semibold hover:bg-pink-700 transition-colors"
-                >
-                    Simpan Perubahan
-                </button>
+
+            {/* Kolom Kanan: Pengaturan Chat Tim (Per Cabang) */}
+            <div className="bg-white border border-gray-200 rounded-xl p-5">
+                <div className="flex items-start justify-between gap-2 mb-4">
+                    <div>
+                        <h3 className="text-lg font-bold text-gray-800">Pengaturan Chat Tim</h3>
+                        <p className="text-xs text-gray-500 mt-0.5">
+                            Berlaku khusus untuk <strong>{branchDisplayName}</strong> (terisolasi per cabang).
+                        </p>
+                    </div>
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-pink-50 text-pink-700 border border-pink-200 whitespace-nowrap">
+                        Per Cabang
+                    </span>
+                </div>
+
+                {isLoadingChatSettings ? (
+                    <div className="py-10 text-center text-xs text-gray-500">
+                        Memuat pengaturan Chat Tim cabang...
+                    </div>
+                ) : (
+                    <>
+                        <div className="space-y-4">
+                            <div className="flex justify-between items-center gap-3 p-3.5 border rounded-lg">
+                                <div className="min-w-0">
+                                    <h4 className="font-semibold text-sm text-gray-800">Aktifkan Chat Tim di Cabang Ini</h4>
+                                    <p className="text-xs text-gray-500 mt-0.5">
+                                        Menampilkan tombol Chat Tim di bilah atas bagi seluruh staf di {branchDisplayName}.
+                                    </p>
+                                </div>
+                                <ToggleSwitch
+                                    name="enabled"
+                                    checked={chatSettings.enabled}
+                                    onChange={handleChatSettingChange}
+                                    disabled={!canEditChatSettings}
+                                />
+                            </div>
+
+                            <div className={`flex justify-between items-center gap-3 p-3.5 border rounded-lg ${!chatSettings.enabled ? 'opacity-60 bg-gray-50/70' : ''}`}>
+                                <div className="min-w-0">
+                                    <h4 className="font-semibold text-sm text-gray-800">Tampilkan Toast 1 Baris Saat Panel Tertutup</h4>
+                                    <p className="text-xs text-gray-500 mt-0.5">
+                                        Menampilkan pratinjau singkat tanpa suara di kanan atas saat pesan baru masuk.
+                                    </p>
+                                </div>
+                                <ToggleSwitch
+                                    name="showClosedToast"
+                                    checked={chatSettings.showClosedToast}
+                                    onChange={handleChatSettingChange}
+                                    disabled={!canEditChatSettings || !chatSettings.enabled}
+                                />
+                            </div>
+
+                            <div className={`flex justify-between items-center gap-3 p-3.5 border rounded-lg ${!chatSettings.enabled ? 'opacity-60 bg-gray-50/70' : ''}`}>
+                                <div className="min-w-0">
+                                    <h4 className="font-semibold text-sm text-gray-800">Izinkan Semua Staf Menyematkan (Pin) Pesan</h4>
+                                    <p className="text-xs text-gray-500 mt-0.5">
+                                        Jika dimatikan, hanya <strong>Admin & Owner</strong> yang dapat menyematkan atau melepas sematan pesan.
+                                    </p>
+                                </div>
+                                <ToggleSwitch
+                                    name="allowAllStaffPin"
+                                    checked={chatSettings.allowAllStaffPin}
+                                    onChange={handleChatSettingChange}
+                                    disabled={!canEditChatSettings || !chatSettings.enabled}
+                                />
+                            </div>
+
+                            <div className="p-3.5 border border-gray-200 bg-gray-50/80 rounded-lg space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="min-w-0">
+                                        <h4 className="font-semibold text-sm text-gray-800">Reset Harian Otomatis 07:00 WIB (00:00 UTC)</h4>
+                                        <p className="text-xs text-gray-500 mt-0.5">
+                                            Obrolan shift pagi & sore tetap menyatu di hari UTC yang sama dan otomatis bersih setiap pergantian hari UTC.
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => void handleManualCleanup()}
+                                        disabled={!canEditChatSettings || isCleaningChats}
+                                        className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-100 disabled:opacity-50 transition-colors whitespace-nowrap"
+                                    >
+                                        {isCleaningChats ? 'Membersihkan...' : 'Bersihkan Chat Hari Sebelumnya'}
+                                    </button>
+                                </div>
+
+                                {cleanupFeedback && (
+                                    <p
+                                        className={`text-xs font-medium ${
+                                            cleanupFeedback.type === 'success' ? 'text-emerald-700' : 'text-red-600'
+                                        }`}
+                                    >
+                                        {cleanupFeedback.text}
+                                    </p>
+                                )}
+                            </div>
+                        </div>
+
+                        {chatFeedback && (
+                            <div
+                                className={`mt-4 rounded-lg border px-3 py-2 text-xs font-medium ${
+                                    chatFeedback.type === 'success'
+                                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                        : 'border-red-200 bg-red-50 text-red-700'
+                                }`}
+                            >
+                                {chatFeedback.text}
+                            </div>
+                        )}
+
+                        <div className="flex justify-end mt-6 border-t pt-4">
+                            <button
+                                type="button"
+                                onClick={() => void handleSaveChatSettings()}
+                                disabled={!canEditChatSettings || isSavingChatSettings}
+                                className="bg-pink-600 text-white px-5 py-2 rounded-lg text-sm font-semibold hover:bg-pink-700 disabled:opacity-50 transition-colors"
+                            >
+                                {isSavingChatSettings ? 'Menyimpan...' : 'Simpan Pengaturan Chat'}
+                            </button>
+                        </div>
+                    </>
+                )}
             </div>
         </div>
     );
@@ -852,7 +1148,7 @@ const TABS_ADMIN = [
     { key: 'userManagement', label: 'Manajemen Tim & Akses' },
     { key: 'branches', label: 'Manajemen Cabang' },
     { key: 'subscription', label: 'Paket & Langganan' },
-    { key: 'notifications', label: 'Notifikasi & Piutang' },
+    { key: 'notifications', label: 'Notifikasi' },
     { key: 'backupImport', label: 'Backup & Restore Data' },
 ];
 
@@ -860,6 +1156,7 @@ const TABS_BRANCH_ADMIN = [
     { key: 'storeInfo', label: 'Identitas & Kontak Cabang' },
     { key: 'paymentMethods', label: 'Metode Pembayaran' },
     { key: 'userManagement', label: 'Manajemen Tim Cabang' },
+    { key: 'notifications', label: 'Notifikasi' },
     { key: 'backupImport', label: 'Backup & Restore Data' },
 ];
 
@@ -2296,10 +2593,15 @@ const Settings: React.FC<SettingsProps> = ({
                         />
                     )}
 
-                    {activeTab === 'notifications' && effectiveIsOwner && isTabAllowed('settings/notifications', accessCtx) && (
+                    {activeTab === 'notifications' && currentUserLevel === 'Admin' && isTabAllowed('settings/notifications', accessCtx) && (
                         <NotificationSettingsManager
                             settings={notificationSettings}
                             onSave={onUpdateNotificationSettings}
+                            canEditNotifications={effectiveIsOwner}
+                            tenantId={tenantInfo?.id || currentUser?.tenantId || ''}
+                            activeBranch={activeBranch}
+                            isDemoMode={isDemoMode}
+                            isTenantSuspended={isSuspended}
                         />
                     )}
 
