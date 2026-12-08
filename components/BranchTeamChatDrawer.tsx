@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { isSupabaseConfigured, supabase as prodSupabase } from '../supabaseClient';
 import type { BranchItem, Profile } from '../types';
 import {
@@ -101,12 +101,20 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   const [lastReadMs, setLastReadMs] = useState<number>(0);
   const [toast, setToast] = useState<IncomingToast | null>(null);
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
+  const [isDesktop, setIsDesktop] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 768px)').matches
+      : true
+  );
 
   const isOpenRef = useRef(isOpen);
   const utcYmdRef = useRef(utcYmd);
   const chatSettingsRef = useRef(chatSettings);
+  const messagesRef = useRef(messages);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const bottomAnchorRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef<boolean>(true);
+  const pendingScrollBehaviorRef = useRef<ScrollBehavior | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -122,6 +130,26 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     chatSettingsRef.current = chatSettings;
   }, [chatSettings]);
 
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  // Track viewport breakpoint so only ONE panelBody instance (Desktop OR Mobile) is mounted in DOM
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(min-width: 768px)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      setIsDesktop(event.matches);
+    };
+    setIsDesktop(mql.matches);
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleChange);
+      return () => mql.removeEventListener('change', handleChange);
+    }
+    mql.addListener(handleChange);
+    return () => mql.removeListener(handleChange);
+  }, []);
+
   const effectiveTenantId = isDemoMode ? 'demo-tenant' : currentUser.tenantId || '';
   const effectiveBranchId = isDemoMode
     ? 'demo-branch'
@@ -134,12 +162,27 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   const isReadOnly = !isDemoMode && isTenantSuspended;
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
-    window.requestAnimationFrame(() => {
+    const performScroll = () => {
       const container = scrollContainerRef.current;
-      if (!container) return;
-      container.scrollTo({ top: container.scrollHeight, behavior });
+      if (container) {
+        if (behavior === 'auto') {
+          container.scrollTop = container.scrollHeight;
+        } else {
+          container.scrollTo({ top: container.scrollHeight, behavior });
+        }
+      }
+      if (behavior === 'smooth' && bottomAnchorRef.current) {
+        bottomAnchorRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      }
       isNearBottomRef.current = true;
       setHasUnseenBelow(false);
+    };
+
+    if (behavior === 'auto') {
+      performScroll();
+    }
+    window.requestAnimationFrame(() => {
+      performScroll();
     });
   }, []);
 
@@ -270,18 +313,17 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         isDemoMode,
       });
 
+      if (isNearBottomRef.current) {
+        pendingScrollBehaviorRef.current = 'auto';
+      }
       setMessages(res.messages);
       setSchemaNotReady(Boolean(res.schemaNotReady));
       if (res.error) {
         setErrorMessage(res.error);
       }
       setIsLoading(false);
-
-      if (isOpenRef.current && isNearBottomRef.current) {
-        scrollToBottom('auto');
-      }
     },
-    [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode, isReadOnly, scrollToBottom]
+    [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode, isReadOnly]
   );
 
   // Reload whenever tenant / activeBranch / UTC day changes
@@ -382,8 +424,8 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
             if (isOpenRef.current) {
               const msgMs = new Date(incoming.createdAt).getTime();
               markAllAsRead(Number.isFinite(msgMs) ? Math.max(Date.now(), msgMs) : Date.now());
-              if (isNearBottomRef.current || !isFromOther) {
-                scrollToBottom('smooth');
+              if (!isFromOther || isNearBottomRef.current) {
+                pendingScrollBehaviorRef.current = 'smooth';
               } else {
                 setHasUnseenBelow(true);
               }
@@ -428,25 +470,32 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     showIncomingToast,
   ]);
 
-  // When drawer opens: mark read & force position to bottom
+  // Mark messages read when opening the drawer
   useEffect(() => {
     if (!isOpen) return;
     setToast(null);
-    const latestMs = messages.reduce((max, item) => {
+    const latestMs = messagesRef.current.reduce((max, item) => {
       const ts = new Date(item.createdAt).getTime();
       return Number.isFinite(ts) && ts > max ? ts : max;
     }, Date.now());
     markAllAsRead(latestMs);
-    isNearBottomRef.current = true;
-    scrollToBottom('auto');
-  }, [isOpen, markAllAsRead, scrollToBottom]);
+  }, [isOpen, markAllAsRead]);
 
-  // When changing division filter while drawer is open: snap to bottom by default
-  useEffect(() => {
+  // Snap to bottom whenever drawer opens, division filter changes, or viewport mode switches
+  useLayoutEffect(() => {
     if (!isOpen) return;
     isNearBottomRef.current = true;
     scrollToBottom('auto');
-  }, [activeDivisionFilter, isOpen, scrollToBottom]);
+  }, [isOpen, activeDivisionFilter, isDesktop, scrollToBottom]);
+
+  // Execute queued scroll (after initial fetch, own message send, or incoming message while near bottom)
+  useLayoutEffect(() => {
+    if (!isOpen || isLoading) return;
+    const behavior = pendingScrollBehaviorRef.current;
+    if (!behavior) return;
+    pendingScrollBehaviorRef.current = null;
+    scrollToBottom(behavior);
+  }, [messages, isOpen, isLoading, scrollToBottom]);
 
   // Close drawer with Escape key
   useEffect(() => {
@@ -523,6 +572,8 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     }
 
     setDraftMessage('');
+    isNearBottomRef.current = true;
+    pendingScrollBehaviorRef.current = 'smooth';
     if (res.message) {
       const inserted = res.message;
       setMessages((prev) => {
@@ -530,13 +581,13 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         return [...prev, inserted];
       });
       markAllAsRead(Date.now());
+    } else {
+      scrollToBottom('smooth');
     }
 
     // Trigger opportunistic cleanup once per UTC day after sending
     void runLazyExpiredChatCleanup(effectiveTenantId, effectiveBranchId, currentDay, isDemoMode);
 
-    isNearBottomRef.current = true;
-    scrollToBottom('smooth');
     window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
@@ -742,6 +793,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         <div
           ref={scrollContainerRef}
           onScroll={handleMessagesScroll}
+          style={{ overflowAnchor: 'none' }}
           className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2 bg-gray-50/50"
         >
           {errorMessage && (
@@ -935,6 +987,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
               );
             })
           )}
+          <div ref={bottomAnchorRef} aria-hidden="true" className="h-px shrink-0" />
         </div>
 
         {/* Jump-to-Bottom Button when user intentionally scrolled up */}
@@ -1083,36 +1136,34 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         </div>
       )}
 
-      {/* Desktop Non-Blocking Right Slide-Over Drawer */}
-      {isOpen && (
-        <aside
-          aria-label="Panel Chat Tim Cabang"
-          className="no-print hidden md:flex fixed top-20 right-0 bottom-0 w-[390px] lg:w-[410px] z-40 border-l border-gray-200 shadow-2xl flex-col bg-white"
-        >
-          {panelBody}
-        </aside>
-      )}
-
-      {/* Mobile Bottom Sheet Drawer */}
-      {isOpen && (
-        <div
-          className="no-print fixed inset-0 z-50 md:hidden flex flex-col justify-end bg-black/45 backdrop-blur-[1px]"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Panel Chat Tim Cabang"
-          onClick={() => setIsOpen(false)}
-        >
-          <div
-            className="w-full h-[84dvh] bg-white rounded-t-2xl shadow-2xl flex flex-col overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
+      {/* Render ONLY ONE panelBody instance matching active viewport so scroll refs never collide */}
+      {isOpen &&
+        (isDesktop ? (
+          <aside
+            aria-label="Panel Chat Tim Cabang"
+            className="no-print fixed top-20 right-0 bottom-0 w-[390px] lg:w-[410px] z-40 border-l border-gray-200 shadow-2xl flex flex-col bg-white"
           >
-            <div className="flex justify-center pt-2 pb-0.5 flex-shrink-0 bg-white">
-              <span className="w-10 h-1.5 rounded-full bg-gray-300" aria-hidden="true" />
+            {panelBody}
+          </aside>
+        ) : (
+          <div
+            className="no-print fixed inset-0 z-50 flex flex-col justify-end bg-black/45 backdrop-blur-[1px]"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Panel Chat Tim Cabang"
+            onClick={() => setIsOpen(false)}
+          >
+            <div
+              className="w-full h-[84dvh] bg-white rounded-t-2xl shadow-2xl flex flex-col overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex justify-center pt-2 pb-0.5 flex-shrink-0 bg-white">
+                <span className="w-10 h-1.5 rounded-full bg-gray-300" aria-hidden="true" />
+              </div>
+              <div className="flex-1 min-h-0">{panelBody}</div>
             </div>
-            <div className="flex-1 min-h-0">{panelBody}</div>
           </div>
-        </div>
-      )}
+        ))}
     </>
   );
 };
