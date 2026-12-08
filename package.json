@@ -11,6 +11,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@google/genai": "^3.8.0",
     "@supabase/supabase-js": "2",
     "@types/express": "^5.0.6",
     "express": "^5.3.0",

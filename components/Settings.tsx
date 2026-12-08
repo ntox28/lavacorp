@@ -30,12 +30,30 @@ import {
     DEFAULT_STORE_SHORT_TITLE,
 } from './storeBrandingUtils';
 import {
+    CHAT_DIVISION_TARGETS,
     DEFAULT_BRANCH_CHAT_SETTINGS,
     fetchBranchChatSettings,
     saveBranchChatSettings,
     triggerManualExpiredChatCleanup,
     type BranchChatSettings,
 } from '../src/utils/branchTeamChat';
+import {
+    BRANCH_TIMEZONE_OPTIONS,
+    DAY_OF_WEEK_OPTIONS,
+    SCHEDULE_PURPOSE_OPTIONS,
+    buildDefaultBranchChatAiSettings,
+    buildLockedAccessFallback,
+    fetchBranchChatAiConfig,
+    saveBranchChatAiConfig,
+    sanitizeClientBotHandle,
+    type BranchAiScheduleSlot,
+    type BranchChatAiSettings,
+    type BranchShiftItem,
+    type BranchTimezone,
+    type EffectiveAiAccessStatus,
+    type ScheduleMessageMode,
+    type SchedulePurpose,
+} from '../src/utils/branchChatAi';
 
 const ROLE_DESCRIPTIONS: Record<UserLevel, string> = {
     Kasir: 'Fungsi Office + Pembayaran & input order saat tim office sibuk',
@@ -694,6 +712,9 @@ const NotificationSettingsManager: React.FC<{
     activeBranch: BranchItem | null;
     isDemoMode: boolean;
     isTenantSuspended: boolean;
+    getAccessToken: () => Promise<string | null>;
+    tenantPlan?: string | null;
+    supportContact?: string;
 }> = ({
     settings,
     onSave,
@@ -702,6 +723,9 @@ const NotificationSettingsManager: React.FC<{
     activeBranch,
     isDemoMode,
     isTenantSuspended,
+    getAccessToken,
+    tenantPlan,
+    supportContact,
 }) => {
     const [localSettings, setLocalSettings] = useState(settings);
     const [chatSettings, setChatSettings] = useState<BranchChatSettings>(DEFAULT_BRANCH_CHAT_SETTINGS);
@@ -715,6 +739,18 @@ const NotificationSettingsManager: React.FC<{
     const effectiveBranchId = isDemoMode ? 'demo-branch' : activeBranch?.id || '';
     const branchDisplayName = isDemoMode ? 'Cabang Demo' : activeBranch?.name || 'Cabang Aktif';
     const canEditChatSettings = Boolean(effectiveTenantId && effectiveBranchId) && (!isTenantSuspended || isDemoMode);
+
+    const [aiSettings, setAiSettings] = useState<BranchChatAiSettings>(() =>
+        buildDefaultBranchChatAiSettings(effectiveTenantId, effectiveBranchId)
+    );
+    const [aiAccess, setAiAccess] = useState<EffectiveAiAccessStatus>(() => buildLockedAccessFallback());
+    const [canEditAiFromServer, setCanEditAiFromServer] = useState(true);
+    const [aiSchemaNotReady, setAiSchemaNotReady] = useState(false);
+    const [isLoadingAiSettings, setIsLoadingAiSettings] = useState(false);
+    const [isSavingAiSettings, setIsSavingAiSettings] = useState(false);
+    const [aiFeedback, setAiFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+    const canEditAiSettings = canEditChatSettings && (isDemoMode || canEditAiFromServer);
 
     useEffect(() => {
         setLocalSettings(settings);
@@ -746,6 +782,38 @@ const NotificationSettingsManager: React.FC<{
             cancelled = true;
         };
     }, [effectiveTenantId, effectiveBranchId, isDemoMode]);
+
+    useEffect(() => {
+        let cancelled = false;
+        setAiFeedback(null);
+
+        if (!effectiveTenantId || !effectiveBranchId) {
+            setAiSettings(buildDefaultBranchChatAiSettings('', ''));
+            setAiAccess(buildLockedAccessFallback());
+            setAiSchemaNotReady(false);
+            setIsLoadingAiSettings(false);
+            return;
+        }
+
+        setIsLoadingAiSettings(true);
+        void fetchBranchChatAiConfig({
+            tenantId: effectiveTenantId,
+            branchId: effectiveBranchId,
+            isDemoMode,
+            getAccessToken,
+        }).then((res) => {
+            if (cancelled) return;
+            setAiSettings(res.settings);
+            setAiAccess(res.access);
+            setCanEditAiFromServer(res.canEdit);
+            setAiSchemaNotReady(Boolean(res.schemaNotReady));
+            setIsLoadingAiSettings(false);
+        });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [effectiveTenantId, effectiveBranchId, isDemoMode, getAccessToken, tenantPlan]);
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         if (!canEditNotifications) return;
@@ -816,26 +884,201 @@ const NotificationSettingsManager: React.FC<{
         });
     };
 
+    const handleAddShift = () => {
+        if (!canEditAiSettings || aiSettings.shifts.length >= 6) return;
+        setAiFeedback(null);
+        const nextIdx = aiSettings.shifts.length + 1;
+        const newShift: BranchShiftItem = {
+            id: `shift-${Date.now()}-${nextIdx}`,
+            name: `Shift ${nextIdx}`,
+            start: '08:00',
+            end: '17:00',
+        };
+        setAiSettings((prev) => ({
+            ...prev,
+            shifts: [...prev.shifts, newShift],
+        }));
+    };
+
+    const handleUpdateShift = (
+        shiftId: string,
+        field: 'name' | 'start' | 'end',
+        value: string
+    ) => {
+        if (!canEditAiSettings) return;
+        setAiFeedback(null);
+        setAiSettings((prev) => ({
+            ...prev,
+            shifts: prev.shifts.map((s) => (s.id === shiftId ? { ...s, [field]: value } : s)),
+        }));
+    };
+
+    const handleRemoveShift = (shiftId: string) => {
+        if (!canEditAiSettings || aiSettings.shifts.length <= 1) return;
+        setAiFeedback(null);
+        setAiSettings((prev) => ({
+            ...prev,
+            shifts: prev.shifts.filter((s) => s.id !== shiftId),
+        }));
+    };
+
+    const handleAddScheduleSlot = () => {
+        if (!canEditAiSettings || aiSettings.schedules.length >= 12) return;
+        setAiFeedback(null);
+        const nextSlot: BranchAiScheduleSlot = {
+            id: `slot-${Date.now()}`,
+            enabled: true,
+            time: '09:00',
+            purpose: 'custom_notice',
+            label: 'Pengingat Tim',
+            shiftName: aiSettings.workMode === 'shift' ? (aiSettings.shifts[0]?.name || '') : '',
+            roomTag: 'Semua',
+            mode: 'natural_template',
+            customText: '',
+            daysOfWeek: [1, 2, 3, 4, 5, 6],
+        };
+        setAiSettings((prev) => ({
+            ...prev,
+            schedules: [...prev.schedules, nextSlot],
+        }));
+    };
+
+    const handleUpdateScheduleSlot = <K extends keyof BranchAiScheduleSlot>(
+        slotId: string,
+        field: K,
+        value: BranchAiScheduleSlot[K]
+    ) => {
+        if (!canEditAiSettings) return;
+        setAiFeedback(null);
+        setAiSettings((prev) => ({
+            ...prev,
+            schedules: prev.schedules.map((slot) =>
+                slot.id === slotId ? { ...slot, [field]: value } : slot
+            ),
+        }));
+    };
+
+    const handleToggleScheduleDay = (slotId: string, dayValue: number) => {
+        if (!canEditAiSettings) return;
+        setAiFeedback(null);
+        setAiSettings((prev) => ({
+            ...prev,
+            schedules: prev.schedules.map((slot) => {
+                if (slot.id !== slotId) return slot;
+                const exists = slot.daysOfWeek.includes(dayValue);
+                const nextDays = exists
+                    ? slot.daysOfWeek.filter((d) => d !== dayValue)
+                    : [...slot.daysOfWeek, dayValue];
+                return {
+                    ...slot,
+                    daysOfWeek: nextDays.length > 0 ? nextDays : [dayValue],
+                };
+            }),
+        }));
+    };
+
+    const handleRemoveScheduleSlot = (slotId: string) => {
+        if (!canEditAiSettings) return;
+        setAiFeedback(null);
+        setAiSettings((prev) => ({
+            ...prev,
+            schedules: prev.schedules.filter((slot) => slot.id !== slotId),
+        }));
+    };
+
+    const handleSaveAiSettings = async () => {
+        if (!canEditAiSettings || isSavingAiSettings) return;
+        setIsSavingAiSettings(true);
+        setAiFeedback(null);
+
+        const payload: BranchChatAiSettings = {
+            ...aiSettings,
+            botName: aiSettings.botName.trim().slice(0, 40) || 'Nala Bot',
+            botHandle: sanitizeClientBotHandle(aiSettings.botHandle),
+            cityRegion: aiSettings.cityRegion.trim().slice(0, 80),
+            aiEnabled: aiAccess.canUseInteractiveAi && !aiAccess.isForceDisabled ? aiSettings.aiEnabled : false,
+        };
+
+        const res = await saveBranchChatAiConfig({
+            tenantId: effectiveTenantId,
+            branchId: effectiveBranchId,
+            settings: payload,
+            isDemoMode,
+            getAccessToken,
+        });
+
+        setIsSavingAiSettings(false);
+        if (res.ok) {
+            if (res.settings) setAiSettings(res.settings);
+            if (res.access) setAiAccess(res.access);
+            setAiFeedback({
+                type: 'success',
+                text: `Pengaturan Pengingat Otomatis & AI untuk ${branchDisplayName} berhasil disimpan.`,
+            });
+        } else {
+            setAiFeedback({
+                type: 'error',
+                text: res.error || 'Gagal menyimpan pengaturan Pengingat & AI.',
+            });
+        }
+    };
+
     const ToggleSwitch: React.FC<{
         checked: boolean;
         onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
         name: string;
         disabled?: boolean;
-    }> = ({ checked, onChange, name, disabled = false }) => (
-        <label className={`relative inline-flex items-center ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
-            <input
-                type="checkbox"
-                name={name}
-                checked={checked}
-                onChange={onChange}
-                disabled={disabled}
-                className="sr-only peer"
-            />
-            <div className="w-11 h-6 bg-gray-200 rounded-full peer peer-focus:ring-2 peer-focus:ring-pink-300 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-pink-600"></div>
-        </label>
-    );
+        accent?: 'pink' | 'violet' | 'sky';
+    }> = ({ checked, onChange, name, disabled = false, accent = 'pink' }) => {
+        const accentClass =
+            accent === 'violet'
+                ? 'peer-focus:ring-violet-300 peer-checked:bg-violet-600'
+                : accent === 'sky'
+                ? 'peer-focus:ring-sky-300 peer-checked:bg-sky-600'
+                : 'peer-focus:ring-pink-300 peer-checked:bg-pink-600';
+        return (
+            <label className={`relative inline-flex items-center flex-shrink-0 ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+                <input
+                    type="checkbox"
+                    name={name}
+                    checked={checked}
+                    onChange={onChange}
+                    disabled={disabled}
+                    className="sr-only peer"
+                />
+                <div className={`w-11 h-6 bg-gray-200 rounded-full peer peer-focus:ring-2 ${accentClass} peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all`}></div>
+            </label>
+        );
+    };
+
+    const aiStatusBadge = (() => {
+        if (aiAccess.isForceDisabled) {
+            return {
+                label: 'Dikunci Pengembang',
+                className: 'bg-red-50 text-red-700 border-red-200',
+            };
+        }
+        if (aiAccess.canUseInteractiveAi) {
+            return aiAccess.accessSource === 'custom_granted'
+                ? {
+                      label: 'Akses Khusus Aktif',
+                      className: 'bg-violet-50 text-violet-700 border-violet-200',
+                  }
+                : {
+                      label: isDemoMode ? 'Simulasi Enterprise' : 'Enterprise Aktif',
+                      className: 'bg-violet-50 text-violet-700 border-violet-200',
+                  };
+        }
+        return {
+            label: 'Eksklusif Enterprise',
+            className: 'bg-amber-50 text-amber-800 border-amber-200',
+        };
+    })();
+
+    const canUseAiNaturalMode = aiAccess.canUseInteractiveAi && !aiAccess.isForceDisabled && aiSettings.aiEnabled;
 
     return (
+        <div className="space-y-6">
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
             {/* Kolom Kiri: Pengaturan Notifikasi & Piutang */}
             <div className="bg-white border border-gray-200 rounded-xl p-5">
@@ -1091,6 +1334,664 @@ const NotificationSettingsManager: React.FC<{
                     </>
                 )}
             </div>
+        </div>
+
+        {/* Bagian Bawah (Lebar Penuh): Pengingat Otomatis & Asisten AI Chat Tim */}
+        <div className="bg-white border border-gray-200 rounded-xl p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3 mb-4 pb-3 border-b border-gray-100">
+                <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                        <SparklesIcon className="h-5 w-5 text-violet-600 flex-shrink-0" />
+                        <h3 className="text-lg font-bold text-gray-800">
+                            Pengingat Otomatis & Asisten AI Chat Tim
+                        </h3>
+                    </div>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                        Atur jadwal sapaan/notice jam kerja & shift untuk <strong>{branchDisplayName}</strong> serta asisten AI interaktif (@{sanitizeClientBotHandle(aiSettings.botHandle)}).
+                    </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-sky-50 text-sky-700 border border-sky-200 whitespace-nowrap">
+                        Per Cabang · {branchDisplayName}
+                    </span>
+                    <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border whitespace-nowrap ${aiStatusBadge.className}`}>
+                        {aiStatusBadge.label}
+                    </span>
+                </div>
+            </div>
+
+            {aiSchemaNotReady && !isDemoMode && (
+                <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                    Tabel pengaturan AI & Pengingat Chat cabang belum tersedia di database. Jalankan migrasi <code className="font-mono font-semibold">supabase_stage3_15_branch_chat_ai.sql</code> di Supabase SQL Editor terlebih dahulu.
+                </div>
+            )}
+
+            {isLoadingAiSettings ? (
+                <div className="py-10 text-center text-xs text-gray-500">
+                    Memuat pengaturan Pengingat Otomatis & Asisten AI cabang...
+                </div>
+            ) : (
+                <>
+                    <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                        {/* Kolom Kiri (7 kolom): Pengingat & Sapaan Otomatis (Semua Paket) */}
+                        <div className="xl:col-span-7 space-y-4">
+                            <div className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-sky-200 bg-sky-50/40">
+                                <div className="min-w-0">
+                                    <div className="flex items-center gap-2">
+                                        <h4 className="font-semibold text-sm text-gray-800">
+                                            Aktifkan Pengingat & Sapaan Otomatis
+                                        </h4>
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-100 text-sky-700">
+                                            Semua Paket
+                                        </span>
+                                    </div>
+                                    <p className="text-xs text-gray-600 mt-0.5">
+                                        Kirim sapaan masuk kerja, pengingat istirahat, pergantian shift, atau notice pulang otomatis ke Chat Tim cabang (anti-dobel meski banyak PC aktif).
+                                    </p>
+                                </div>
+                                <ToggleSwitch
+                                    name="reminderEnabled"
+                                    accent="sky"
+                                    checked={aiSettings.reminderEnabled}
+                                    onChange={(e) => {
+                                        if (!canEditAiSettings) return;
+                                        setAiFeedback(null);
+                                        setAiSettings((prev) => ({ ...prev, reminderEnabled: e.target.checked }));
+                                    }}
+                                    disabled={!canEditAiSettings}
+                                />
+                            </div>
+
+                            {/* Zona Waktu & Wilayah Cabang */}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 border border-gray-200 rounded-lg">
+                                <div>
+                                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                        Zona Waktu Cabang
+                                    </label>
+                                    <select
+                                        value={aiSettings.timezone}
+                                        disabled={!canEditAiSettings}
+                                        onChange={(e) => {
+                                            setAiFeedback(null);
+                                            setAiSettings((prev) => ({
+                                                ...prev,
+                                                timezone: e.target.value as BranchTimezone,
+                                            }));
+                                        }}
+                                        className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-200 focus:border-sky-400 disabled:bg-gray-100"
+                                    >
+                                        {BRANCH_TIMEZONE_OPTIONS.map((opt) => (
+                                            <option key={opt.value} value={opt.value}>
+                                                {opt.label}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                                <div>
+                                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                        Wilayah / Kota Cabang
+                                    </label>
+                                    <input
+                                        type="text"
+                                        value={aiSettings.cityRegion}
+                                        disabled={!canEditAiSettings}
+                                        maxLength={80}
+                                        placeholder="Contoh: Bandung, Makassar, Surabaya"
+                                        onChange={(e) => {
+                                            setAiFeedback(null);
+                                            setAiSettings((prev) => ({ ...prev, cityRegion: e.target.value }));
+                                        }}
+                                        className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-200 focus:border-sky-400 disabled:bg-gray-100"
+                                    />
+                                </div>
+                            </div>
+
+                            {/* Mode Jam Kerja / Shift */}
+                            <div className="p-3.5 border border-gray-200 rounded-lg space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                        <h4 className="font-semibold text-xs text-gray-800 uppercase tracking-wide">
+                                            Pola Jam Kerja Cabang
+                                        </h4>
+                                        <p className="text-[11px] text-gray-500">
+                                            Pilih jam kerja reguler (non-shift) atau sistem beberapa shift.
+                                        </p>
+                                    </div>
+                                    <div className="inline-flex rounded-lg border border-gray-200 p-0.5 bg-gray-50">
+                                        <button
+                                            type="button"
+                                            disabled={!canEditAiSettings}
+                                            onClick={() => {
+                                                setAiFeedback(null);
+                                                setAiSettings((prev) => ({ ...prev, workMode: 'non_shift' }));
+                                            }}
+                                            className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors ${
+                                                aiSettings.workMode === 'non_shift'
+                                                    ? 'bg-white text-sky-700 shadow-sm'
+                                                    : 'text-gray-600 hover:text-gray-800'
+                                            }`}
+                                        >
+                                            Non-Shift
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={!canEditAiSettings}
+                                            onClick={() => {
+                                                setAiFeedback(null);
+                                                setAiSettings((prev) => ({ ...prev, workMode: 'shift' }));
+                                            }}
+                                            className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors ${
+                                                aiSettings.workMode === 'shift'
+                                                    ? 'bg-white text-sky-700 shadow-sm'
+                                                    : 'text-gray-600 hover:text-gray-800'
+                                            }`}
+                                        >
+                                            Multi-Shift
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {aiSettings.workMode === 'non_shift' ? (
+                                    <div className="grid grid-cols-2 gap-3 pt-1">
+                                        <div>
+                                            <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                                                Jam Masuk
+                                            </label>
+                                            <input
+                                                type="time"
+                                                value={aiSettings.workHours.start}
+                                                disabled={!canEditAiSettings}
+                                                onChange={(e) => {
+                                                    setAiFeedback(null);
+                                                    setAiSettings((prev) => ({
+                                                        ...prev,
+                                                        workHours: { ...prev.workHours, start: e.target.value },
+                                                    }));
+                                                }}
+                                                className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md disabled:bg-gray-100"
+                                            />
+                                        </div>
+                                        <div>
+                                            <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                                                Jam Pulang
+                                            </label>
+                                            <input
+                                                type="time"
+                                                value={aiSettings.workHours.end}
+                                                disabled={!canEditAiSettings}
+                                                onChange={(e) => {
+                                                    setAiFeedback(null);
+                                                    setAiSettings((prev) => ({
+                                                        ...prev,
+                                                        workHours: { ...prev.workHours, end: e.target.value },
+                                                    }));
+                                                }}
+                                                className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md disabled:bg-gray-100"
+                                            />
+                                        </div>
+                                    </div>
+                                ) : (
+                                    <div className="space-y-2 pt-1">
+                                        {aiSettings.shifts.map((shift) => (
+                                            <div key={shift.id} className="grid grid-cols-12 gap-2 items-center">
+                                                <input
+                                                    type="text"
+                                                    value={shift.name}
+                                                    disabled={!canEditAiSettings}
+                                                    maxLength={32}
+                                                    placeholder="Nama Shift"
+                                                    onChange={(e) => handleUpdateShift(shift.id, 'name', e.target.value)}
+                                                    className="col-span-5 px-2.5 py-1.5 text-xs border border-gray-300 rounded-md disabled:bg-gray-100"
+                                                />
+                                                <input
+                                                    type="time"
+                                                    value={shift.start}
+                                                    disabled={!canEditAiSettings}
+                                                    onChange={(e) => handleUpdateShift(shift.id, 'start', e.target.value)}
+                                                    className="col-span-3 px-2 py-1.5 text-xs border border-gray-300 rounded-md disabled:bg-gray-100"
+                                                />
+                                                <input
+                                                    type="time"
+                                                    value={shift.end}
+                                                    disabled={!canEditAiSettings}
+                                                    onChange={(e) => handleUpdateShift(shift.id, 'end', e.target.value)}
+                                                    className="col-span-3 px-2 py-1.5 text-xs border border-gray-300 rounded-md disabled:bg-gray-100"
+                                                />
+                                                <div className="col-span-1 flex justify-end">
+                                                    <button
+                                                        type="button"
+                                                        disabled={!canEditAiSettings || aiSettings.shifts.length <= 1}
+                                                        onClick={() => handleRemoveShift(shift.id)}
+                                                        title="Hapus Shift"
+                                                        className="p-1 text-gray-400 hover:text-red-600 disabled:opacity-30"
+                                                    >
+                                                        <TrashIcon className="h-4 w-4" />
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        ))}
+                                        {aiSettings.shifts.length < 6 && (
+                                            <button
+                                                type="button"
+                                                disabled={!canEditAiSettings}
+                                                onClick={handleAddShift}
+                                                className="inline-flex items-center gap-1 text-xs font-semibold text-sky-700 hover:text-sky-800 disabled:opacity-40"
+                                            >
+                                                <PlusCircleIcon className="h-4 w-4" />
+                                                Tambah Shift
+                                            </button>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Daftar Jadwal Sapaan & Notice */}
+                            <div className="p-3.5 border border-gray-200 rounded-lg space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                        <h4 className="font-semibold text-xs text-gray-800 uppercase tracking-wide">
+                                            Daftar Jadwal Sapaan & Notice ({aiSettings.schedules.length}/12)
+                                        </h4>
+                                        <p className="text-[11px] text-gray-500">
+                                            Teks alami template tidak memanggil AI berbayar dan tidak mengklaim kondisi cuaca.
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        disabled={!canEditAiSettings || aiSettings.schedules.length >= 12}
+                                        onClick={handleAddScheduleSlot}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-200 bg-sky-50 text-xs font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-40 transition-colors"
+                                    >
+                                        <PlusCircleIcon className="h-4 w-4" />
+                                        Tambah Jadwal
+                                    </button>
+                                </div>
+
+                                {aiSettings.schedules.length === 0 ? (
+                                    <div className="text-center py-4 text-xs text-gray-400 border border-dashed rounded-lg">
+                                        Belum ada jadwal pengingat. Klik "Tambah Jadwal" untuk menambahkan.
+                                    </div>
+                                ) : (
+                                    <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
+                                        {aiSettings.schedules.map((slot) => (
+                                            <div
+                                                key={slot.id}
+                                                className={`p-3 rounded-lg border space-y-2.5 transition-colors ${
+                                                    slot.enabled
+                                                        ? 'border-gray-200 bg-white'
+                                                        : 'border-gray-200 bg-gray-50/70 opacity-75'
+                                                }`}
+                                            >
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={slot.enabled}
+                                                            disabled={!canEditAiSettings}
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(slot.id, 'enabled', e.target.checked)
+                                                            }
+                                                            className="h-4 w-4 rounded border-gray-300 text-sky-600 focus:ring-sky-500"
+                                                        />
+                                                        <input
+                                                            type="time"
+                                                            value={slot.time}
+                                                            disabled={!canEditAiSettings}
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(slot.id, 'time', e.target.value)
+                                                            }
+                                                            className="px-2 py-1 text-xs font-semibold border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        />
+                                                        <input
+                                                            type="text"
+                                                            value={slot.label}
+                                                            disabled={!canEditAiSettings}
+                                                            maxLength={48}
+                                                            placeholder="Nama jadwal (mis. Sapaan Pagi)"
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(slot.id, 'label', e.target.value)
+                                                            }
+                                                            className="flex-1 min-w-[130px] px-2.5 py-1 text-xs border border-gray-300 rounded-md disabled:bg-gray-100"
+                                                        />
+                                                    </div>
+                                                    <button
+                                                        type="button"
+                                                        disabled={!canEditAiSettings}
+                                                        onClick={() => handleRemoveScheduleSlot(slot.id)}
+                                                        title="Hapus Jadwal"
+                                                        className="p-1 text-gray-400 hover:text-red-600 disabled:opacity-30"
+                                                    >
+                                                        <TrashIcon className="h-4 w-4" />
+                                                    </button>
+                                                </div>
+
+                                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                                    <select
+                                                        value={slot.purpose}
+                                                        disabled={!canEditAiSettings}
+                                                        onChange={(e) =>
+                                                            handleUpdateScheduleSlot(
+                                                                slot.id,
+                                                                'purpose',
+                                                                e.target.value as SchedulePurpose
+                                                            )
+                                                        }
+                                                        className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                    >
+                                                        {SCHEDULE_PURPOSE_OPTIONS.map((p) => (
+                                                            <option key={p.value} value={p.value}>
+                                                                {p.label}
+                                                            </option>
+                                                        ))}
+                                                    </select>
+
+                                                    <select
+                                                        value={slot.roomTag}
+                                                        disabled={!canEditAiSettings}
+                                                        onChange={(e) =>
+                                                            handleUpdateScheduleSlot(slot.id, 'roomTag', e.target.value)
+                                                        }
+                                                        className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                    >
+                                                        {CHAT_DIVISION_TARGETS.map((div) => (
+                                                            <option key={div} value={div}>
+                                                                Target: {div}
+                                                            </option>
+                                                        ))}
+                                                    </select>
+
+                                                    <select
+                                                        value={slot.mode}
+                                                        disabled={!canEditAiSettings}
+                                                        onChange={(e) =>
+                                                            handleUpdateScheduleSlot(
+                                                                slot.id,
+                                                                'mode',
+                                                                e.target.value as ScheduleMessageMode
+                                                            )
+                                                        }
+                                                        className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                    >
+                                                        <option value="natural_template">Template Alami (Gratis)</option>
+                                                        <option value="custom">Teks Kustom</option>
+                                                        <option value="ai_natural" disabled={!canUseAiNaturalMode}>
+                                                            Variasi AI Alami {!canUseAiNaturalMode ? '(Enterprise)' : ''}
+                                                        </option>
+                                                    </select>
+                                                </div>
+
+                                                {aiSettings.workMode === 'shift' && (
+                                                    <div>
+                                                        <select
+                                                            value={slot.shiftName}
+                                                            disabled={!canEditAiSettings}
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(slot.id, 'shiftName', e.target.value)
+                                                            }
+                                                            className="w-full sm:w-1/2 px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        >
+                                                            <option value="">Berlaku untuk semua shift</option>
+                                                            {aiSettings.shifts.map((sh) => (
+                                                                <option key={sh.id} value={sh.name}>
+                                                                    Shift: {sh.name} ({sh.start}–{sh.end})
+                                                                </option>
+                                                            ))}
+                                                        </select>
+                                                    </div>
+                                                )}
+
+                                                {slot.mode === 'custom' && (
+                                                    <textarea
+                                                        rows={2}
+                                                        value={slot.customText}
+                                                        disabled={!canEditAiSettings}
+                                                        maxLength={360}
+                                                        placeholder="Tulis pesan sapaan atau pengingat kustom untuk tim cabang..."
+                                                        onChange={(e) =>
+                                                            handleUpdateScheduleSlot(slot.id, 'customText', e.target.value)
+                                                        }
+                                                        className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md resize-none focus:outline-none focus:ring-2 focus:ring-sky-200 disabled:bg-gray-100"
+                                                    />
+                                                )}
+
+                                                <div className="flex flex-wrap items-center gap-1">
+                                                    <span className="text-[11px] text-gray-500 mr-1">Hari:</span>
+                                                    {DAY_OF_WEEK_OPTIONS.map((day) => {
+                                                        const active = slot.daysOfWeek.includes(day.value);
+                                                        return (
+                                                            <button
+                                                                key={day.value}
+                                                                type="button"
+                                                                disabled={!canEditAiSettings}
+                                                                onClick={() => handleToggleScheduleDay(slot.id, day.value)}
+                                                                className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                                                                    active
+                                                                        ? 'bg-sky-600 text-white border-sky-600'
+                                                                        : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
+                                                                } disabled:opacity-50`}
+                                                            >
+                                                                {day.short}
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        {/* Kolom Kanan (5 kolom): Asisten AI Interaktif (@nala.bot) */}
+                        <div className="xl:col-span-5 space-y-4">
+                            <div className="p-4 rounded-xl border border-violet-200 bg-violet-50/30 space-y-4">
+                                <div className="flex items-start justify-between gap-3">
+                                    <div className="min-w-0">
+                                        <h4 className="font-bold text-sm text-gray-800 flex items-center gap-1.5">
+                                            {!aiAccess.canUseInteractiveAi || aiAccess.isForceDisabled ? (
+                                                <LockClosedIcon className="h-4 w-4 text-amber-600 flex-shrink-0" />
+                                            ) : (
+                                                <SparklesIcon className="h-4 w-4 text-violet-600 flex-shrink-0" />
+                                            )}
+                                            Asisten AI Interaktif (@{sanitizeClientBotHandle(aiSettings.botHandle)})
+                                        </h4>
+                                        <p className="text-xs text-gray-600 mt-0.5">
+                                            Staf dapat menyebut <strong>@{sanitizeClientBotHandle(aiSettings.botHandle)}</strong> di Chat Tim untuk tanya cepat info order, piutang, produksi, atau stok cabang ini (1–4 baris ringkas).
+                                        </p>
+                                    </div>
+                                    <ToggleSwitch
+                                        name="aiEnabled"
+                                        accent="violet"
+                                        checked={aiAccess.canUseInteractiveAi && !aiAccess.isForceDisabled ? aiSettings.aiEnabled : false}
+                                        onChange={(e) => {
+                                            if (!canEditAiSettings || !aiAccess.canUseInteractiveAi || aiAccess.isForceDisabled) return;
+                                            setAiFeedback(null);
+                                            setAiSettings((prev) => ({ ...prev, aiEnabled: e.target.checked }));
+                                        }}
+                                        disabled={!canEditAiSettings || !aiAccess.canUseInteractiveAi || aiAccess.isForceDisabled}
+                                    />
+                                </div>
+
+                                {aiAccess.isForceDisabled ? (
+                                    <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-1">
+                                        <p className="font-semibold">Asisten AI Dinonaktifkan oleh Pengembang</p>
+                                        <p>{aiAccess.lockMessage || 'Layanan Asisten AI sedang dikunci sementara oleh pengembang. Mode Pengingat Otomatis tetap dapat berjalan normal.'}</p>
+                                    </div>
+                                ) : !aiAccess.canUseInteractiveAi ? (
+                                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-2">
+                                        <div className="flex items-center gap-1.5 font-semibold">
+                                            <LockClosedIcon className="h-4 w-4 text-amber-700 flex-shrink-0" />
+                                            <span>Eksklusif Paket Tertinggi (Enterprise)</span>
+                                        </div>
+                                        <p className="leading-relaxed">
+                                            {aiAccess.lockMessage ||
+                                                'Asisten AI pintar (@nala.bot) eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang.'}
+                                        </p>
+                                        <p className="text-[11px] text-amber-800">
+                                            Selama belum aktif, cabang tetap dapat menggunakan <strong>Mode Pengingat & Sapaan Otomatis</strong> di sebelah kiri tanpa batas.
+                                        </p>
+                                        {supportContact && (
+                                            <p className="text-[11px] font-semibold text-amber-900 pt-1 border-t border-amber-200/70">
+                                                Hubungi Pengembang / Upgrade: {supportContact}
+                                            </p>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <>
+                                        {aiAccess.accessSource === 'custom_granted' && aiAccess.customExpiresAt && (
+                                            <div className="rounded-lg border border-violet-200 bg-violet-100/60 px-3 py-2 text-[11px] text-violet-900">
+                                                Akses AI aktif melalui izin khusus pengembang hingga{' '}
+                                                <strong>{new Date(aiAccess.customExpiresAt).toLocaleDateString('id-ID')}</strong>.
+                                            </div>
+                                        )}
+
+                                        <div className={`space-y-3 ${!aiSettings.aiEnabled ? 'opacity-60' : ''}`}>
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                <div>
+                                                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                                        Nama Tampilan Bot
+                                                    </label>
+                                                    <input
+                                                        type="text"
+                                                        value={aiSettings.botName}
+                                                        disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                        maxLength={40}
+                                                        placeholder="Nala Bot"
+                                                        onChange={(e) => {
+                                                            setAiFeedback(null);
+                                                            setAiSettings((prev) => ({ ...prev, botName: e.target.value }));
+                                                        }}
+                                                        className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-violet-200 disabled:bg-gray-100"
+                                                    />
+                                                </div>
+                                                <div>
+                                                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                                        Panggilan Mention (@)
+                                                    </label>
+                                                    <div className="flex items-center">
+                                                        <span className="px-2 py-1.5 text-xs font-semibold bg-gray-100 border border-r-0 border-gray-300 rounded-l-md text-gray-600">
+                                                            @
+                                                        </span>
+                                                        <input
+                                                            type="text"
+                                                            value={aiSettings.botHandle}
+                                                            disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            maxLength={24}
+                                                            placeholder="nala.bot"
+                                                            onChange={(e) => {
+                                                                setAiFeedback(null);
+                                                                setAiSettings((prev) => ({
+                                                                    ...prev,
+                                                                    botHandle: e.target.value.replace(/^@+/, ''),
+                                                                }));
+                                                            }}
+                                                            onBlur={() =>
+                                                                setAiSettings((prev) => ({
+                                                                    ...prev,
+                                                                    botHandle: sanitizeClientBotHandle(prev.botHandle),
+                                                                }))
+                                                            }
+                                                            className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-r-md bg-white focus:outline-none focus:ring-2 focus:ring-violet-200 disabled:bg-gray-100"
+                                                        />
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            <div className="pt-1">
+                                                <h5 className="text-xs font-semibold text-gray-700 mb-2">
+                                                    Topik Data Cabang yang Boleh Dijawab AI
+                                                </h5>
+                                                <div className="space-y-2">
+                                                    {([
+                                                        {
+                                                            key: 'orders',
+                                                            title: 'Order & Nota Cabang',
+                                                            desc: 'Cek nomor nota, nama pelanggan, item cetak, dan status ambil.',
+                                                        },
+                                                        {
+                                                            key: 'receivables',
+                                                            title: 'Piutang & Status Pembayaran',
+                                                            desc: 'Cek status lunas/DP, sisa tagihan, dan jatuh tempo pelanggan.',
+                                                        },
+                                                        {
+                                                            key: 'production',
+                                                            title: 'Produksi & Antrian Cetak',
+                                                            desc: 'Ringkasan antrian, proses cetak, finishing, dan siap ambil.',
+                                                        },
+                                                        {
+                                                            key: 'inventory',
+                                                            title: 'Stok & Bahan Operasional',
+                                                            desc: 'Cek sisa stok bahan cabang dan peringatan stok menipis.',
+                                                        },
+                                                    ] as const).map((topic) => (
+                                                        <div
+                                                            key={topic.key}
+                                                            className="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 bg-white"
+                                                        >
+                                                            <div className="min-w-0">
+                                                                <p className="text-xs font-semibold text-gray-800">{topic.title}</p>
+                                                                <p className="text-[11px] text-gray-500">{topic.desc}</p>
+                                                            </div>
+                                                            <ToggleSwitch
+                                                                name={`topic_${topic.key}`}
+                                                                accent="violet"
+                                                                checked={aiSettings.allowedTopics[topic.key]}
+                                                                onChange={(e) => {
+                                                                    if (!canEditAiSettings || !aiSettings.aiEnabled) return;
+                                                                    setAiFeedback(null);
+                                                                    setAiSettings((prev) => ({
+                                                                        ...prev,
+                                                                        allowedTopics: {
+                                                                            ...prev.allowedTopics,
+                                                                            [topic.key]: e.target.checked,
+                                                                        },
+                                                                    }));
+                                                                }}
+                                                                disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            />
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </>
+                                )}
+
+                                <p className="text-[11px] text-gray-500 pt-2 border-t border-violet-200/70">
+                                    Privasi ketat: AI hanya membaca data milik <strong>{branchDisplayName}</strong> sesuai topik di atas, tanpa akses HPP/modal, gaji staf, maupun info internal sistem.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+
+                    {aiFeedback && (
+                        <div
+                            className={`mt-4 rounded-lg border px-3 py-2 text-xs font-medium ${
+                                aiFeedback.type === 'success'
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : 'border-red-200 bg-red-50 text-red-700'
+                            }`}
+                        >
+                            {aiFeedback.text}
+                        </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 mt-5 border-t pt-4">
+                        <span className="text-[11px] text-gray-500">
+                            Dapat diatur oleh <strong>Owner</strong> maupun <strong>Admin Cabang</strong> untuk {branchDisplayName}.
+                        </span>
+                        <button
+                            type="button"
+                            onClick={() => void handleSaveAiSettings()}
+                            disabled={!canEditAiSettings || isSavingAiSettings}
+                            className="bg-violet-600 text-white px-5 py-2 rounded-lg text-sm font-semibold hover:bg-violet-700 disabled:opacity-50 transition-colors"
+                        >
+                            {isSavingAiSettings ? 'Menyimpan...' : 'Simpan Pengaturan Pengingat & AI'}
+                        </button>
+                    </div>
+                </>
+            )}
+        </div>
         </div>
     );
 };
@@ -2602,6 +3503,9 @@ const Settings: React.FC<SettingsProps> = ({
                             activeBranch={activeBranch}
                             isDemoMode={isDemoMode}
                             isTenantSuspended={isSuspended}
+                            getAccessToken={getAccessToken}
+                            tenantPlan={tenantInfo?.plan}
+                            supportContact={platformBranding?.supportContact}
                         />
                     )}
 

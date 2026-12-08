@@ -352,6 +352,7 @@ const Header: React.FC<HeaderProps> = ({
           isTenantOwner={isTenantOwner}
           isDemoMode={isDemoMode}
           isTenantSuspended={isTenantSuspended}
+          plan={plan}
         />
 
         <div className="relative" ref={notificationRef}>

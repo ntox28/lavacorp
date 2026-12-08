@@ -28,6 +28,18 @@ import {
   coerceColumnValue,
 } from './shared/backupImportSchema.js';
 import { createNewTenantMenuPermissions } from './shared/menuPermissionKeys.js';
+import {
+  evaluateEffectiveAiAccess,
+  getSuperAdminAiControlsOverview,
+  handleBranchChatAiReply,
+  loadBranchChatAiSettings,
+  loadPlatformAiConfig,
+  loadTenantAiEntitlement,
+  processBranchScheduledDispatches,
+  saveBranchChatAiSettings,
+  updateSuperAdminPlatformAiConfig,
+  upsertSuperAdminTenantAiEntitlement,
+} from './server/services/branchChatAiService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -446,6 +458,83 @@ async function authenticateTenantAdmin(
     adminClient,
     callerUser: userData.user,
     callerProfile: { ...callerProfile, tenant_id: effectiveTenantId! },
+    tenant,
+    isOwner,
+  };
+}
+
+async function authenticateTenantMember(
+  req: Request,
+  res: Response,
+  options?: { allowSuspended?: boolean; requireAdminOrOwner?: boolean }
+) {
+  const { client: adminClient, reason } = getSupabaseAdmin();
+  if (!adminClient) {
+    res.status(503).json({
+      error: reason || 'Server belum terkonfigurasi untuk layanan AI & Pengingat cabang.',
+    });
+    return null;
+  }
+
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!token) {
+    res.status(401).json({ error: 'Token otentikasi tidak ditemukan. Silakan masuk ulang.' });
+    return null;
+  }
+
+  const { data: userData, error: userErr } = await adminClient.auth.getUser(token);
+  if (userErr || !userData?.user) {
+    res.status(401).json({ error: `Sesi login tidak valid atau telah berakhir (${userErr?.message || 'unauthorized'}).` });
+    return null;
+  }
+
+  const { data: callerProfile, error: profErr } = await adminClient
+    .from('profiles')
+    .select('id, uuid, tenant_id, branch_id, name, level')
+    .eq('uuid', userData.user.id)
+    .maybeSingle();
+
+  if (profErr || !callerProfile || !callerProfile.tenant_id) {
+    res.status(403).json({ error: 'Profil atau workspace pengguna tidak ditemukan.' });
+    return null;
+  }
+
+  const { data: tenant, error: tenantErr } = await adminClient
+    .from('tenants')
+    .select('id, name, owner_user_id, plan, status')
+    .eq('id', callerProfile.tenant_id)
+    .maybeSingle();
+
+  if (tenantErr || !tenant) {
+    res.status(403).json({ error: 'Workspace toko tidak ditemukan.' });
+    return null;
+  }
+
+  if (tenant.status === 'suspended' && !options?.allowSuspended) {
+    res.status(403).json({
+      error: 'Workspace sedang dinonaktifkan. Buka menu Paket & Langganan untuk mengaktifkan kembali.',
+    });
+    return null;
+  }
+
+  const isOwner = Boolean(
+    tenant.owner_user_id
+      ? tenant.owner_user_id === userData.user.id
+      : callerProfile.level === 'Admin'
+  );
+
+  if (options?.requireAdminOrOwner && !isOwner && callerProfile.level !== 'Admin') {
+    res.status(403).json({
+      error: 'Hanya Owner atau Admin Cabang yang dapat mengubah pengaturan ini.',
+    });
+    return null;
+  }
+
+  return {
+    adminClient,
+    callerUser: userData.user,
+    callerProfile: { ...callerProfile, tenant_id: String(callerProfile.tenant_id) },
     tenant,
     isOwner,
   };
@@ -6345,6 +6434,310 @@ export function createApiApp(): express.Express {
     } catch (err: unknown) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal memuat laporan gabungan semua cabang.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // ASISTEN AI CHAT TIM & PENGINGAT OTOMATIS PER CABANG (TENANT ENDPOINTS)
+  // ============================================================================
+  app.get('/api/branch-chat/ai-config', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const requestedBranchId =
+        typeof req.query?.branchId === 'string' ? req.query.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const [platformConfig, entitlement, settingsRes] = await Promise.all([
+        loadPlatformAiConfig(ctx.adminClient),
+        loadTenantAiEntitlement(ctx.adminClient, ctx.tenant.id),
+        loadBranchChatAiSettings(ctx.adminClient, ctx.tenant.id, branchRes.branch.id),
+      ]);
+
+      const access = evaluateEffectiveAiAccess({
+        tenantPlan: ctx.tenant.plan,
+        platformConfig,
+        entitlement,
+      });
+
+      return res.json({
+        ok: true,
+        schemaNotReady: settingsRes.schemaNotReady,
+        branch: branchRes.branch,
+        settings: settingsRes.settings,
+        access,
+        canEdit: ctx.isOwner || ctx.callerProfile.level === 'Admin',
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memuat pengaturan AI Chat Tim.',
+      });
+    }
+  });
+
+  app.put('/api/branch-chat/ai-config', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { requireAdminOrOwner: true });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const requestedBranchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const settingsInput =
+        body.settings && typeof body.settings === 'object'
+          ? (body.settings as Record<string, unknown>)
+          : body;
+
+      const saveRes = await saveBranchChatAiSettings({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        branchId: branchRes.branch.id,
+        tenantPlan: ctx.tenant.plan,
+        input: settingsInput,
+        actorUserId: ctx.callerUser.id,
+        actorName: ctx.callerProfile.name || (ctx.isOwner ? 'Owner' : 'Admin'),
+      });
+
+      if (saveRes.ok === false) {
+        return res.status(saveRes.status).json({ error: saveRes.error });
+      }
+
+      return res.json({
+        ok: true,
+        branch: branchRes.branch,
+        settings: saveRes.settings,
+        access: saveRes.access,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menyimpan pengaturan AI Chat Tim.',
+      });
+    }
+  });
+
+  app.post('/api/branch-chat/ai-reply', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res);
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const requestedBranchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const userMessage = typeof body.message === 'string' ? body.message : '';
+      const roomTag = typeof body.roomTag === 'string' ? body.roomTag.trim() : 'Semua';
+
+      const replyRes = await handleBranchChatAiReply({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        tenantPlan: ctx.tenant.plan,
+        branchId: branchRes.branch.id,
+        branchName: branchRes.branch.name,
+        callerUserId: ctx.callerUser.id,
+        callerName: ctx.callerProfile.name || (ctx.isOwner ? 'Owner' : 'Anggota Tim'),
+        roomTag,
+        userMessage,
+      });
+
+      if (replyRes.ok === false) {
+        return res.status(replyRes.status).json({
+          ok: false,
+          code: replyRes.code,
+          error: replyRes.error,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        chatMessage: replyRes.chatMessage,
+        fallbackUsed: Boolean(replyRes.fallbackUsed),
+      });
+    } catch (err: unknown) {
+      console.error('[API /api/branch-chat/ai-reply] Unexpected error:', err);
+      return res.status(500).json({
+        ok: false,
+        code: 'AI_REPLY_INTERNAL_ERROR',
+        error: 'Maaf, fitur Nala Bot belum diaktifkan.',
+      });
+    }
+  });
+
+  app.post('/api/branch-chat/ai-schedule-tick', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res);
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const requestedBranchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const tickRes = await processBranchScheduledDispatches({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        tenantPlan: ctx.tenant.plan,
+        branchId: branchRes.branch.id,
+        branchName: branchRes.branch.name,
+        callerUserId: ctx.callerUser.id,
+      });
+
+      return res.json(tickRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memeriksa jadwal pengingat cabang.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // KONTROL AI PENGEMBANG (KHUSUS SUPER ADMIN — SIAP PAKAI UNTUK /dev/admin)
+  // ============================================================================
+  app.get('/api/super-admin/ai-controls', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+
+      const overview = await getSuperAdminAiControlsOverview(ctx.adminClient);
+      return res.json(overview);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memuat kontrol AI pengembang.',
+      });
+    }
+  });
+
+  app.patch('/api/super-admin/ai-controls/platform', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+
+      const patch = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const updateRes = await updateSuperAdminPlatformAiConfig({
+        adminClient: ctx.adminClient,
+        patch,
+      });
+
+      if (updateRes.ok === false) {
+        return res.status(updateRes.status).json({ error: updateRes.error });
+      }
+
+      await writeAdminAuditLog(ctx.adminClient, {
+        actorUserId: ctx.callerUser.id,
+        actorEmail: ctx.callerEmail,
+        actorRole: ctx.callerRole,
+        action: 'ai_platform_config_updated',
+        targetType: 'platform_settings',
+        targetId: 'branch_chat_ai_platform_config',
+        afterData: {
+          globalKillSwitch: updateRes.platformConfig.globalKillSwitch,
+          globalKillSwitchReason: updateRes.platformConfig.globalKillSwitchReason,
+          defaultModel: updateRes.platformConfig.defaultModel,
+          defaultDailyLimitPerBranch: updateRes.platformConfig.defaultDailyLimitPerBranch,
+        },
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({
+        ok: true,
+        platformConfig: updateRes.platformConfig,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memperbarui kontrol global AI.',
+      });
+    }
+  });
+
+  app.patch('/api/super-admin/ai-controls/tenants/:tenantId', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+
+      const tenantId = String(req.params?.tenantId || '').trim();
+      if (!UUID_REGEX.test(tenantId)) {
+        return res.status(400).json({ error: 'ID tenant tidak valid.' });
+      }
+
+      const patch = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const upsertRes = await upsertSuperAdminTenantAiEntitlement({
+        adminClient: ctx.adminClient,
+        tenantId,
+        patch,
+        actorEmail: ctx.callerEmail,
+      });
+
+      if (upsertRes.ok === false) {
+        return res.status(upsertRes.status).json({ error: upsertRes.error });
+      }
+
+      await writeAdminAuditLog(ctx.adminClient, {
+        actorUserId: ctx.callerUser.id,
+        actorEmail: ctx.callerEmail,
+        actorRole: ctx.callerRole,
+        action: 'tenant_ai_entitlement_updated',
+        targetType: 'tenant',
+        targetId: tenantId,
+        afterData: {
+          accessMode: upsertRes.entitlement.accessMode,
+          forceDisabled: upsertRes.entitlement.forceDisabled,
+          forceDisabledReason: upsertRes.entitlement.forceDisabledReason,
+          modelOverride: upsertRes.entitlement.modelOverride,
+          dailyAiLimitOverride: upsertRes.entitlement.dailyAiLimitOverride,
+          customAgreementNote: upsertRes.entitlement.customAgreementNote,
+          customExpiresAt: upsertRes.entitlement.customExpiresAt,
+          effectiveModel: upsertRes.effectiveModel,
+        },
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({
+        ok: true,
+        entitlement: upsertRes.entitlement,
+        effectiveAccess: upsertRes.effectiveAccess,
+        effectiveModel: upsertRes.effectiveModel,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memperbarui izin AI tenant.',
       });
     }
   });

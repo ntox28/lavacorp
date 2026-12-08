@@ -60,6 +60,14 @@ export const normalizePlanCode = (plan?: string | null): SubscriptionPlanCode =>
 };
 
 /**
+ * Mengecek apakah konteks paket saat ini adalah Enterprise (atau Mode Demo untuk simulasi).
+ */
+export const isEnterprisePlan = (ctx: PlanAccessContext): boolean => {
+  if (ctx.isDemoMode) return true;
+  return normalizePlanCode(ctx.plan) === 'enterprise';
+};
+
+/**
  * Evaluasi izin akses menu utama berdasarkan prioritas:
  * 1. Jika isDemoMode === true -> gunakan aturan khusus Demo 1 Jam.
  * 2. Jika isDemoMode === false -> evaluasi berdasarkan tenantInfo.plan (fallback 'trial').

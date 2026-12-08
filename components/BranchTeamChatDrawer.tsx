@@ -32,8 +32,20 @@ import {
   ChatBubbleLeftRightIcon,
   PaperAirplaneIcon,
   PinIcon,
+  SparklesIcon,
   TrashIcon,
 } from './Icons';
+import {
+  BRANCH_CHAT_AI_CONFIG_EVENT,
+  buildDefaultBranchChatAiSettings,
+  buildLockedAccessFallback,
+  fetchBranchChatAiConfig,
+  hasAiBotMention,
+  requestBranchChatAiReply,
+  triggerBranchChatScheduleTick,
+  type BranchChatAiSettings,
+  type EffectiveAiAccessStatus,
+} from '../src/utils/branchChatAi';
 
 interface BranchTeamChatDrawerProps {
   currentUser: Profile;
@@ -41,6 +53,7 @@ interface BranchTeamChatDrawerProps {
   isTenantOwner?: boolean;
   isDemoMode?: boolean;
   isTenantSuspended?: boolean;
+  plan?: string | null;
 }
 
 interface IncomingToast {
@@ -55,6 +68,8 @@ const NEAR_BOTTOM_THRESHOLD_PX = 64;
 
 const getRoleBadgeClasses = (role: string): string => {
   const normalized = role.toLowerCase();
+  if (normalized === 'ai bot') return 'bg-violet-600 text-white';
+  if (normalized === 'pengingat') return 'bg-sky-600 text-white';
   if (normalized === 'owner') return 'bg-pink-600 text-white';
   if (normalized === 'admin') return 'bg-indigo-100 text-indigo-700';
   if (normalized === 'produksi') return 'bg-amber-100 text-amber-800';
@@ -78,6 +93,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   isTenantOwner = false,
   isDemoMode = false,
   isTenantSuspended = false,
+  plan = null,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [utcYmd, setUtcYmd] = useState<string>(() => getCurrentUtcDateYmd());
@@ -85,6 +101,14 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   const [chatSettings, setChatSettings] = useState<BranchChatSettings>(
     DEFAULT_BRANCH_CHAT_SETTINGS
   );
+  const [aiSettings, setAiSettings] = useState<BranchChatAiSettings>(() =>
+    buildDefaultBranchChatAiSettings()
+  );
+  const [aiAccess, setAiAccess] = useState<EffectiveAiAccessStatus>(() =>
+    buildLockedAccessFallback()
+  );
+  const [isAiThinking, setIsAiThinking] = useState(false);
+  const [aiInlineNotice, setAiInlineNotice] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [busyMessageId, setBusyMessageId] = useState<string | null>(null);
@@ -117,6 +141,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   const pendingScrollBehaviorRef = useRef<ScrollBehavior | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const aiRequestSeqRef = useRef<number>(0);
 
   useEffect(() => {
     isOpenRef.current = isOpen;
@@ -273,6 +298,98 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     };
   }, [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode]);
 
+  // Load per-branch AI & Automated Reminder configuration + listen for instant updates
+  useEffect(() => {
+    if (!canUseChat) {
+      setAiSettings(buildDefaultBranchChatAiSettings());
+      setAiAccess(buildLockedAccessFallback());
+      return;
+    }
+
+    let cancelled = false;
+    void fetchBranchChatAiConfig({
+      tenantId: effectiveTenantId,
+      branchId: effectiveBranchId,
+      isDemoMode,
+    }).then((res) => {
+      if (!cancelled) {
+        setAiSettings(res.settings);
+        setAiAccess(res.access);
+      }
+    });
+
+    const handleAiConfigEvent = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail;
+      if (!detail) return;
+      if (detail.tenantId === effectiveTenantId && detail.branchId === effectiveBranchId) {
+        if (detail.settings) setAiSettings(detail.settings);
+        if (detail.access) setAiAccess(detail.access);
+      }
+    };
+
+    window.addEventListener(BRANCH_CHAT_AI_CONFIG_EVENT, handleAiConfigEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(BRANCH_CHAT_AI_CONFIG_EVENT, handleAiConfigEvent);
+    };
+  }, [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode, plan]);
+
+  // Lightweight throttled scheduled reminder/greeting ticker (atomic anti-double handled in DB)
+  useEffect(() => {
+    if (!canUseChat || !chatSettings.enabled || !aiSettings.reminderEnabled || isReadOnly) {
+      return;
+    }
+    let cancelled = false;
+
+    const runTick = async () => {
+      if (cancelled || document.visibilityState === 'hidden') return;
+      const res = await triggerBranchChatScheduleTick({
+        branchId: effectiveBranchId,
+        isDemoMode,
+      });
+      if (cancelled || !res.ok || res.dispatched.length === 0) return;
+      setMessages((prev) => {
+        const next = [...prev];
+        let changed = false;
+        for (const msg of res.dispatched) {
+          if (!next.some((item) => item.id === msg.id)) {
+            next.push(msg);
+            changed = true;
+          }
+        }
+        return changed ? next.sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : prev;
+      });
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void runTick();
+    }, 3500);
+    const intervalId = window.setInterval(() => {
+      void runTick();
+    }, 60_000);
+
+    const handleVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void runTick();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisible);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisible);
+    };
+  }, [
+    canUseChat,
+    chatSettings.enabled,
+    aiSettings.reminderEnabled,
+    isReadOnly,
+    effectiveBranchId,
+    isDemoMode,
+  ]);
+
   // If branch chat is disabled, close drawer and clear toast cleanly
   useEffect(() => {
     if (!chatSettings.enabled) {
@@ -331,6 +448,9 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     setToast(null);
     setConfirmDeleteId(null);
     setActiveDivisionFilter('Semua');
+    aiRequestSeqRef.current += 1;
+    setIsAiThinking(false);
+    setAiInlineNotice(null);
     isNearBottomRef.current = true;
     setHasUnseenBelow(false);
 
@@ -452,6 +572,27 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
           if (rec.key === BRANCH_CHAT_SETTINGS_KEY) {
             setChatSettings(normalizeBranchChatSettings(rec.value));
           }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'branch_chat_ai_settings',
+          filter: `branch_id=eq.${effectiveBranchId}`,
+        },
+        () => {
+          void fetchBranchChatAiConfig({
+            tenantId: effectiveTenantId,
+            branchId: effectiveBranchId,
+            isDemoMode: false,
+          }).then((res) => {
+            if (res.ok) {
+              setAiSettings(res.settings);
+              setAiAccess(res.access);
+            }
+          });
         }
       )
       .subscribe();
@@ -587,6 +728,70 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
 
     // Trigger opportunistic cleanup once per UTC day after sending
     void runLazyExpiredChatCleanup(effectiveTenantId, effectiveBranchId, currentDay, isDemoMode);
+
+    // Deteksi panggilan mention @<botHandle> (atau default @nala.bot) dari pesan manusia
+    const mentionedConfiguredHandle = hasAiBotMention(text, aiSettings.botHandle);
+    const mentionedDefaultHandle =
+      aiSettings.botHandle !== 'nala.bot' && hasAiBotMention(text, 'nala.bot');
+    if (mentionedConfiguredHandle || mentionedDefaultHandle) {
+      const configuredBotName = (aiSettings.botName || '').trim() || 'Nala Bot';
+      const fallbackUnavailableText = `Maaf, fitur ${configuredBotName} belum diaktifkan.`;
+
+      if (!aiAccess.canUseInteractiveAi) {
+        setAiInlineNotice(aiAccess.lockMessage || fallbackUnavailableText);
+        if (isNearBottomRef.current) scrollToBottom('smooth');
+      } else if (!aiSettings.aiEnabled) {
+        setAiInlineNotice(fallbackUnavailableText);
+        if (isNearBottomRef.current) scrollToBottom('smooth');
+      } else {
+        const requestSeq = ++aiRequestSeqRef.current;
+        const reqBranchId = effectiveBranchId;
+        setAiInlineNotice(null);
+        setIsAiThinking(true);
+        if (isNearBottomRef.current) scrollToBottom('smooth');
+
+        void (async () => {
+          try {
+            const aiRes = await requestBranchChatAiReply({
+              branchId: reqBranchId,
+              roomTag: selectedDivisionTarget,
+              message: text,
+              isDemoMode,
+            });
+            if (aiRequestSeqRef.current !== requestSeq) return;
+
+            if (!aiRes.ok) {
+              setAiInlineNotice(aiRes.error || fallbackUnavailableText);
+              if (isNearBottomRef.current) scrollToBottom('smooth');
+              return;
+            }
+
+            if (aiRes.chatMessage) {
+              const botMsg = aiRes.chatMessage;
+              isNearBottomRef.current = true;
+              pendingScrollBehaviorRef.current = 'smooth';
+              setMessages((prev) => {
+                if (prev.some((item) => item.id === botMsg.id)) return prev;
+                return [...prev, botMsg].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+              });
+            } else {
+              // Defensive fallback if response succeeded without message payload
+              setAiInlineNotice(fallbackUnavailableText);
+              if (isNearBottomRef.current) scrollToBottom('smooth');
+              void loadChats();
+            }
+          } catch {
+            if (aiRequestSeqRef.current !== requestSeq) return;
+            setAiInlineNotice(fallbackUnavailableText);
+            if (isNearBottomRef.current) scrollToBottom('smooth');
+          } finally {
+            if (aiRequestSeqRef.current === requestSeq) {
+              setIsAiThinking(false);
+            }
+          }
+        })();
+      }
+    }
 
     window.requestAnimationFrame(() => {
       inputRef.current?.focus();
@@ -837,7 +1042,10 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
           ) : (
             filteredMessages.map((msg) => {
               const isOwn = msg.senderUserId === currentUser.id;
-              const isOwnerMsg = msg.senderRole.toLowerCase() === 'owner';
+              const normalizedRole = msg.senderRole.toLowerCase();
+              const isOwnerMsg = normalizedRole === 'owner';
+              const isAiBotMsg = normalizedRole === 'ai bot';
+              const isReminderMsg = normalizedRole === 'pengingat';
               const canPin =
                 !isReadOnly &&
                 canPinBranchChatMessage(msg, currentUser, isTenantOwner, chatSettings);
@@ -875,7 +1083,11 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
                 >
                   <div
                     className={`w-full max-w-[94%] rounded-xl border px-2.5 py-1.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)] ${
-                      isOwnerMsg
+                      isAiBotMsg
+                        ? 'bg-violet-50/85 border-violet-200'
+                        : isReminderMsg
+                        ? 'bg-sky-50/85 border-sky-200'
+                        : isOwnerMsg
                         ? 'bg-pink-50/70 border-pink-200'
                         : isOwn
                         ? 'bg-white border-pink-200/80'
@@ -987,6 +1199,28 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
               );
             })
           )}
+          {isAiThinking && (
+            <div className="flex items-start">
+              <div className="rounded-xl border border-violet-200 bg-violet-50/90 px-2.5 py-1.5 text-[11px] text-violet-800 inline-flex items-center gap-1.5">
+                <SparklesIcon className="h-3.5 w-3.5 text-violet-600 animate-pulse flex-shrink-0" />
+                <span>@{aiSettings.botHandle} sedang mengecek data cabang...</span>
+              </div>
+            </div>
+          )}
+
+          {aiInlineNotice && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 flex items-start justify-between gap-2">
+              <span>{aiInlineNotice}</span>
+              <button
+                type="button"
+                onClick={() => setAiInlineNotice(null)}
+                className="font-bold text-amber-700 hover:text-amber-900 flex-shrink-0"
+                aria-label="Tutup informasi AI"
+              >
+                &times;
+              </button>
+            </div>
+          )}
           <div ref={bottomAnchorRef} aria-hidden="true" className="h-px shrink-0" />
         </div>
 
@@ -1032,9 +1266,31 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
                   ))}
                 </select>
               </label>
-              <span className="text-[10px] text-gray-400 flex-shrink-0">
-                {draftMessage.length > 0 ? `${draftMessage.length}/1000` : 'Enter kirim'}
-              </span>
+
+              <div className="flex items-center gap-2 flex-shrink-0">
+                {aiAccess.canUseInteractiveAi && aiSettings.aiEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prefix = `@${aiSettings.botHandle} `;
+                      setDraftMessage((prev) =>
+                        prev.trim().toLowerCase().startsWith(prefix.trim().toLowerCase())
+                          ? prev
+                          : `${prefix}${prev}`
+                      );
+                      window.requestAnimationFrame(() => inputRef.current?.focus());
+                    }}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200 hover:bg-violet-100 text-[10px] font-semibold transition-colors"
+                    title={`Panggil asisten cabang @${aiSettings.botHandle}`}
+                  >
+                    <SparklesIcon className="h-3 w-3" />
+                    <span>@{aiSettings.botHandle}</span>
+                  </button>
+                )}
+                <span className="text-[10px] text-gray-400">
+                  {draftMessage.length > 0 ? `${draftMessage.length}/1000` : 'Enter kirim'}
+                </span>
+              </div>
             </div>
 
             <div className="flex items-end gap-2">
