@@ -952,7 +952,22 @@ function normalizeUserQuestion(rawMessage: string, botHandle: string): string {
 }
 
 const OPERATIONAL_INTENT_CUE_RE =
-  /\b(order|orderan|pesanan|nota|invoice|inv-|piutang|hutang|utang|tagihan|belum\s+lunas|lunas|sisa\s+bayar|tempo|dp|pembayaran|produksi|antrian|antrean|cetak|finishing|siap\s+ambil|belum\s+diproses|proses\s+cetak|stok|stock|bahan|inventaris|inventory|roll|tinta|kertas|habis|menipis|pelanggan|customer|klien|atas\s+nama|a\.?\s*n\.?)\b/i;
+  /\b(order|orderan|pesanan|nota|invoice|inv-|piutang|hutang|utang|tagihan|belum\s+lunas|lunas|sisa\s+bayar|tempo|dp|pembayaran|produksi|antrian|antrean|cetak|finishing|siap\s+ambil|belum\s+diproses|proses\s+cetak|workshop|stok|stock|bahan|inventaris|inventory|roll|tinta|kertas|habis|menipis|pelanggan|customer|klien|client|atas\s+nama|a\.?\s*n\.?|omzet|omset|transaksi|rekap|ringkasan|laporan)\b/i;
+
+const OPERATIONAL_ACTION_CUE_RE =
+  /\b(cek|info|informasi|cari|lihat|status|daftar|list|tampilkan)\b/i;
+
+const OPERATIONAL_TIME_FILTER_RE =
+  /\b(hari\s+ini|hr\s+ini|kemarin|minggu\s+ini|pekan\s+ini|bulan\s+ini|terbaru|terakhir|aktif|today)\b/i;
+
+function isPantunOrPoemRequest(normalizedQuestion: string): boolean {
+  return /\b(pantun|puisi|sajak|syair|tebak(?:-?tebakan)?|tebakan)\b/i.test(normalizedQuestion);
+}
+
+function hasElongatedExpressiveWord(cleaned: string): boolean {
+  // e.g. "anjayyy", "haaaai", "waaah", "wkwkwk", "yeeey" (3+ identical consecutive letters)
+  return /(?:^|\s)[a-z]*([a-z])\1{2,}[a-z]*(?=$|\s)/i.test(cleaned);
+}
 
 function isLightweightGreeting(normalizedQuestion: string, botName = ''): boolean {
   const cleaned = normalizedQuestion
@@ -975,10 +990,12 @@ function isLightweightGreeting(normalizedQuestion: string, botName = ''): boolea
       : cleaned;
 
   const greetingPatterns: RegExp[] = [
-    /^(halo+|hallo+|hello+|hai+|hi+|hey+|hei+|p|ping|tes+|test+|cek|permisi|punten|assalamu'?alaikum|salam)$/,
+    /^(halo+|hallo+|hello+|hai+|hi+|hey+|hei+|p+|ping|tes+|test+|cek|permisi|punten|assalamu'?alaikum|salam)$/,
     /^(selamat\s+)?(pagi|siang|sore|malam)$/,
-    /^(halo+|hai+|hi+|selamat\s+(pagi|siang|sore|malam))\s+(semua|tim|bot|min|admin|nala|bro|bos|gan|kak|guys|gaes)$/,
-    /^(apa\s+kabar|gimana\s+kabar|lagi\s+apa|bisa\s+bantu\s+apa|kamu\s+siapa|siapa\s+kamu|menu|help|bantuan)$/,
+    /^(halo+|hai+|hi+|selamat\s+(pagi|siang|sore|malam))\s+(semua|tim|bot|min|admin|nala|bro|bos|gan|kak|guys|gaes|cuy)$/,
+    /^(apa\s+kabar(?:mu|nya)?|gimana\s+kabar(?:mu|nya)?|bagaimana\s+kabar(?:mu|nya)?|kabar\s+gimana|lagi\s+apa|lagi\s+ngapain|kamu\s+lagi\s+(apa|ngapain)|bisa\s+bantu\s+apa|kamu\s+siapa|siapa\s+kamu|menu|help|bantuan)$/,
+    /^(udah|sudah|udh)\s+makan(\s+belum|\s+blm)?$/,
+    /^makan\s+(belum|blm|yuk|dulu)$/,
   ];
 
   return greetingPatterns.some((re) => re.test(withoutBotName));
@@ -987,8 +1004,10 @@ function isLightweightGreeting(normalizedQuestion: string, botName = ''): boolea
 function isCasualOrBanterMessage(normalizedQuestion: string, botName = ''): boolean {
   if (isLightweightGreeting(normalizedQuestion, botName)) return true;
 
-  // Never classify as casual banter if the message explicitly asks about operational data or invoice
-  if (OPERATIONAL_INTENT_CUE_RE.test(normalizedQuestion)) return false;
+  // Never classify as casual banter if the message explicitly mentions operational terms or invoice numbers
+  if (OPERATIONAL_INTENT_CUE_RE.test(normalizedQuestion) || extractInvoiceKeyword(normalizedQuestion)) {
+    return false;
+  }
 
   const cleaned = normalizedQuestion
     .toLowerCase()
@@ -1000,22 +1019,59 @@ function isCasualOrBanterMessage(normalizedQuestion: string, botName = ''): bool
 
   const casualExactPatterns: RegExp[] = [
     /^(terima\s*kasih|makasih|makasi|thanks|thx|tq|tengkyu|suwun|matur\s*nuwun)(\s+(ya|yah|banyak|bot|min|bro|kak|nala))?$/,
-    /^(mantap|mantul|keren|cakep|oke+|ok+|sip+|siap+|jos+|gaskeun|gas+|asik|asyik|nice|good\s*job)(\s+(ya|yah|bot|min|bro|bos|gan|kak|nala))?$/,
-    /^(wkwk+|haha+|hehe+|hihi+|xixi+|kwkw+|lol|lmao)(\s+.*)?$/,
+    /^(mantap+|mantul+|mantep+|keren+|cakep+|oke+|ok+|sip+|siap+|jos+|gaskeun|gas+|asik+|asyik+|asek+|nice|good\s*job|gokil+|gacor+)(\s+(ya|yah|bot|min|bro|bos|gan|kak|nala|cuy|bang|bre|ges|gaes))?$/,
+    /^(wkwk+|haha+|hehe+|hihi+|xixi+|kwkw+|awok+|lol+|lmao+)(\s+.*)?$/,
   ];
   if (casualExactPatterns.some((re) => re.test(cleaned))) return true;
 
-  const playfulCueRe =
-    /\b(pantun|bercanda|becanda|candaan|candain|jokes?|lawak|ngakak|lucu|tebak(?:-?tebakan)?|tebakan|semangat(?:in)?|motivasi|lembur|ngantuk|capek|cape|lelah|ngopi|kopi|makan\s*siang|lapar|laper|curhat|bosen|bosan|gabut|hibur|nyanyi|puisi|quotes?|wkwk+|haha+|hehe+|mantul|gaskeun|santuy|santai\s+dulu)\b/i;
+  const slangAndPlayfulCueRe =
+    /\b(pantun|bercanda|becanda|candaan|candain|jokes?|lawak|ngakak|lucu|tebak(?:-?tebakan)?|tebakan|semangat(?:in)?|motivasi|lembur|ngantuk|capek|cape|lelah|ngopi|kopi|makan(?:\s+siang|\s+malam|\s+belum|\s+blm)?|lapar|laper|haus|minum|tidur|curhat|bosen|bosan|gabut|hibur|nyanyi|puisi|sajak|quotes?|wkwk+|haha+|hehe+|hihi+|xixi+|kwkw+|awok+|mantul+|mantep+|mantap+|gaskeun|santuy|santay|santai\s+dulu|anjay+|anjir+|anjrit+|njir+|bjir+|jir+|buset+|waduh+|wadoh+|wew+|wow+|wuih+|wih+|wah+|weh+|cie+|asek+|asik+|asyik+|gokil+|slebew+|kuy|skuy|cuy|bre|gaes|guys|bestie|woi+|woy+|kabar(?:mu|nya)?|ngapain)\b/i;
 
-  return playfulCueRe.test(cleaned);
+  if (slangAndPlayfulCueRe.test(cleaned)) return true;
+
+  // Conversational self/interlocutor statements (e.g. "aku owner loh", "kamu siapa sih", "gue bos disini")
+  const conversationalPronounRe =
+    /\b(aku|gue|gw|gua|kamu|lu|lo|elu)\b/i;
+  const conversationalParticleRe =
+    /\b(loh|lho|sih|deh|kok|kan|dong|nih|banget|bgt|udah|udh|belum|blm|gimana|bagaimana|kenapa|knp)\b/i;
+
+  if (
+    conversationalPronounRe.test(cleaned) ||
+    (conversationalParticleRe.test(cleaned) && !OPERATIONAL_ACTION_CUE_RE.test(cleaned))
+  ) {
+    return true;
+  }
+
+  // Expressive elongated words without operational intent (e.g. "anjayyy", "waaah", "heeei")
+  if (hasElongatedExpressiveWord(cleaned) && !OPERATIONAL_ACTION_CUE_RE.test(cleaned)) {
+    return true;
+  }
+
+  return false;
+}
+
+function hasExplicitOperationalIntent(normalizedQuestion: string): boolean {
+  if (!normalizedQuestion) return false;
+  if (OPERATIONAL_INTENT_CUE_RE.test(normalizedQuestion)) return true;
+  if (extractInvoiceKeyword(normalizedQuestion)) return true;
+
+  if (OPERATIONAL_ACTION_CUE_RE.test(normalizedQuestion)) {
+    if (OPERATIONAL_TIME_FILTER_RE.test(normalizedQuestion)) return true;
+    const explicitCustomer = extractCustomerKeyword(normalizedQuestion, {
+      allowDirectBareName: false,
+    });
+    if (explicitCustomer) return true;
+  }
+
+  return false;
 }
 
 function sanitizeAiOutput(
   rawText: string,
-  options?: { allowCasual?: boolean }
+  options?: { allowCasual?: boolean; maxLines?: number }
 ): string {
   const allowCasual = Boolean(options?.allowCasual);
+  const maxLines = Math.max(1, Math.min(4, options?.maxLines ?? 4));
   const rawLines = String(rawText || '')
     .replace(/\r\n/g, '\n')
     .replace(/[*_`#]+/g, '')
@@ -1046,7 +1102,7 @@ function sanitizeAiOutput(
       .filter(Boolean);
   }
 
-  const joined = processedLines.slice(0, 4).join('\n').trim();
+  const joined = processedLines.slice(0, maxLines).join('\n').trim();
   if (!joined) {
     return '';
   }
@@ -1315,6 +1371,79 @@ const CUSTOMER_STOP_WORDS = new Set([
   'bos',
   'min',
   'bot',
+  'aku',
+  'saya',
+  'gue',
+  'gw',
+  'gua',
+  'kamu',
+  'km',
+  'lu',
+  'lo',
+  'elu',
+  'kita',
+  'kami',
+  'dia',
+  'owner',
+  'admin',
+  'kasir',
+  'staff',
+  'staf',
+  'karyawan',
+  'loh',
+  'lho',
+  'lah',
+  'kah',
+  'mah',
+  'tuh',
+  'tau',
+  'tahu',
+  'udah',
+  'udh',
+  'makan',
+  'minum',
+  'tidur',
+  'kabar',
+  'kabarmu',
+  'kabarnya',
+  'anjay',
+  'anjayyy',
+  'anjir',
+  'anjrit',
+  'buset',
+  'waduh',
+  'wadoh',
+  'gimana',
+  'bagaimana',
+  'kenapa',
+  'knp',
+  'ngapain',
+  'bisa',
+  'gak',
+  'ga',
+  'nggak',
+  'engga',
+  'tidak',
+  'bukan',
+  'jangan',
+  'mau',
+  'lagi',
+  'baru',
+  'masih',
+  'banget',
+  'bgt',
+  'amat',
+  'sekali',
+  'cuy',
+  'bre',
+  'ges',
+  'gaes',
+  'guys',
+  'kuy',
+  'santuy',
+  'gokil',
+  'parah',
+  'gila',
 ]);
 
 const CUSTOMER_HONORIFIC_WORDS = new Set([
@@ -1385,7 +1514,7 @@ function extractNameTokensFromFragment(fragment: string): string | null {
 
 function extractCustomerKeyword(
   normalizedQuestion: string,
-  options?: { wantsInventory?: boolean; botName?: string }
+  options?: { wantsInventory?: boolean; botName?: string; allowDirectBareName?: boolean }
 ): string | null {
   if (!normalizedQuestion || isCasualOrBanterMessage(normalizedQuestion, options?.botName)) {
     return null;
@@ -1420,9 +1549,11 @@ function extractCustomerKeyword(
   }
 
   // Pattern 3: Direct name-only mention (e.g. "@nala.bot adi wijaya", "@nala.bot Budi Santoso")
-  if (!options?.wantsInventory) {
+  // Kept strict (1-3 plausible tokens, no elongated slang) and caller probes DB before treating as order lookup
+  const allowDirectBareName = options?.allowDirectBareName ?? true;
+  if (allowDirectBareName && !options?.wantsInventory && !hasElongatedExpressiveWord(cleaned)) {
     const tokens = cleaned.split(/\s+/).filter(Boolean);
-    if (tokens.length >= 1 && tokens.length <= 4) {
+    if (tokens.length >= 1 && tokens.length <= 3) {
       const nonHonorificTokens = tokens.filter((t) => {
         const low = normalizeTokenAlphaNum(t);
         return low && !CUSTOMER_HONORIFIC_WORDS.has(low);
@@ -1533,7 +1664,42 @@ function detectRequestedTopics(question: string): {
 interface OperationalQueryOutcome {
   directReply?: string;
   isCasual?: boolean;
+  casualStyle?: 'banter' | 'pantun';
   contextText: string;
+}
+
+function buildCasualQueryOutcome(params: {
+  branchName: string;
+  cityRegion: string;
+  localTime: ReturnType<typeof getLocalDateParts>;
+  allowedTopics: BranchChatAiSettingsRecord['allowedTopics'];
+  question: string;
+}): OperationalQueryOutcome {
+  const activeTopicsList: string[] = [];
+  if (params.allowedTopics.orders) activeTopicsList.push('order/nota');
+  if (params.allowedTopics.receivables) activeTopicsList.push('piutang/pembayaran');
+  if (params.allowedTopics.production) activeTopicsList.push('produksi/antrian');
+  if (params.allowedTopics.inventory) activeTopicsList.push('stok/bahan');
+
+  const topicsSummary =
+    activeTopicsList.length > 0 ? activeTopicsList.join(', ') : 'belum ada topik aktif';
+  const casualStyle: 'banter' | 'pantun' = isPantunOrPoemRequest(params.question)
+    ? 'pantun'
+    : 'banter';
+
+  return {
+    isCasual: true,
+    casualStyle,
+    contextText: [
+      'Jenis Permintaan: Sapaan ringan, slang, obrolan santai, atau candaan/pantun dari anggota tim (BUKAN pencarian data order/pelanggan).',
+      `Cabang Aktif: ${params.branchName}${params.cityRegion ? ` (${params.cityRegion})` : ''}`,
+      `Waktu Lokal Cabang: ${params.localTime.ymd} ${params.localTime.hhmm} ${params.localTime.tzLabel}`,
+      `Topik Operasional Aktif: ${topicsSummary}`,
+      casualStyle === 'pantun'
+        ? 'Instruksi: Balas dengan pantun/candaan singkat yang segar dan sopan (maksimal 4 baris), lalu arahkan ringan ke bantuan operasional cabang bila relevan.'
+        : 'Instruksi: Balas secara luwes, santai, natural, dan sangat ringkas (1-2 kalimat saja, tidak kaku dan tidak menggurui). Boleh selipkan ajakan ringan untuk cek urusan cabang bila pas, tapi JANGAN pernah menyebut "tidak ditemukan data order/pelanggan" dan JANGAN menulis penutup panjang.',
+    ].join('\n'),
+  };
 }
 
 async function gatherBranchOperationalContext(params: {
@@ -1547,30 +1713,49 @@ async function gatherBranchOperationalContext(params: {
   const { allowedTopics } = params.settings;
   const localTime = getLocalDateParts(params.settings.timezone);
 
-  // Sapaan ringan, obrolan santai, pantun, atau candaan tim (BUKAN pencarian data pelanggan)
+  const buildCasual = () =>
+    buildCasualQueryOutcome({
+      branchName: params.branchName,
+      cityRegion: params.settings.cityRegion,
+      localTime,
+      allowedTopics,
+      question: params.question,
+    });
+
+  // 1. Sapaan ringan, slang, pernyataan santai, pantun, atau candaan tim (0 query DB)
   if (isCasualOrBanterMessage(params.question, params.settings.botName)) {
-    const activeTopicsList: string[] = [];
-    if (allowedTopics.orders) activeTopicsList.push('order/nota');
-    if (allowedTopics.receivables) activeTopicsList.push('piutang/pembayaran');
-    if (allowedTopics.production) activeTopicsList.push('produksi/antrian');
-    if (allowedTopics.inventory) activeTopicsList.push('stok/bahan');
-
-    const topicsSummary =
-      activeTopicsList.length > 0 ? activeTopicsList.join(', ') : 'belum ada topik aktif';
-
-    return {
-      isCasual: true,
-      contextText: [
-        'Jenis Permintaan: Sapaan ringan, obrolan santai, atau candaan/pantun dari anggota tim (BUKAN pencarian nama pelanggan).',
-        `Cabang Aktif: ${params.branchName}${params.settings.cityRegion ? ` (${params.settings.cityRegion})` : ''}`,
-        `Waktu Lokal Cabang: ${localTime.ymd} ${localTime.hhmm} ${localTime.tzLabel}`,
-        `Topik Operasional Aktif: ${topicsSummary}`,
-        'Instruksi: Balas ramah, luwes, natural, dan singkat (maksimal 1-4 baris). Jika diminta pantun atau candaan ringan, buat yang segar dan sopan sesuai suasana tim kerja lalu arahkan singkat ke bantuan operasional cabang bila relevan. Jangan menambahkan blok penutup panjang berulang (seperti alamat/jam buka).',
-      ].join('\n'),
-    };
+    return buildCasual();
   }
 
-  const topics = detectRequestedTopics(params.question);
+  // 2. Bedakan pertanyaan operasional eksplisit vs frasa bebas/nama pelanggan langsung
+  const explicitOperational = hasExplicitOperationalIntent(params.question);
+  const directBareCandidate = !explicitOperational
+    ? extractCustomerKeyword(params.question, {
+        wantsInventory: false,
+        botName: params.settings.botName,
+        allowDirectBareName: true,
+      })
+    : null;
+
+  // Jika tidak ada sinyal operasional DAN bukan kandidat nama pelanggan singkat -> perlakukan sebagai obrolan santai (0 query DB)
+  if (!explicitOperational && !directBareCandidate) {
+    return buildCasual();
+  }
+
+  // Jika frasa bebas berupa kandidat nama singkat namun topik order dimatikan, anggap obrolan biasa (jangan paksa tolak order)
+  if (!explicitOperational && directBareCandidate && !allowedTopics.orders) {
+    return buildCasual();
+  }
+
+  const topics = explicitOperational
+    ? detectRequestedTopics(params.question)
+    : {
+        wantsOrders: true,
+        wantsReceivables: false,
+        wantsProduction: false,
+        wantsInventory: false,
+        wantsTodayOnly: false,
+      };
 
   // Explicit refusal if user specifically asks for a topic that is turned OFF
   const explicitlyReceivablesOnly =
@@ -1624,10 +1809,13 @@ async function gatherBranchOperationalContext(params: {
   const invoiceKw = extractInvoiceKeyword(params.question);
   const customerKw = invoiceKw
     ? null
-    : extractCustomerKeyword(params.question, {
-        wantsInventory: topics.wantsInventory,
-        botName: params.settings.botName,
-      });
+    : explicitOperational
+      ? extractCustomerKeyword(params.question, {
+          wantsInventory: topics.wantsInventory,
+          botName: params.settings.botName,
+          allowDirectBareName: false,
+        })
+      : directBareCandidate;
 
   const lines: string[] = [
     `Cabang Aktif: ${params.branchName}${params.settings.cityRegion ? ` (${params.settings.cityRegion})` : ''}`,
@@ -1680,6 +1868,12 @@ async function gatherBranchOperationalContext(params: {
       customerKw && !invoiceKw
         ? refineRowsByCustomerMatch(rawOrders, customerKw)
         : rawOrders;
+
+    // Jika pesan TIDAK mengandung kata kunci operasional (hanya frasa singkat) dan tidak cocok dengan pelanggan aktif mana pun,
+    // jangan paksa balasan "Tidak ditemukan data order..." -> alihkan mulus ke mode obrolan santai
+    if (!explicitOperational && orders.length === 0) {
+      return buildCasual();
+    }
 
     // Disambiguation: multiple distinct customer names match a partial name query
     if (customerKw && !invoiceKw && orders.length > 0) {
@@ -2009,13 +2203,18 @@ export async function handleBranchChatAiReply(params: {
         finalReplyText = operational.directReply;
       } else {
         const activeModel = resolveEffectiveAiModel({ platformConfig, entitlement });
+        const isBanter = operational.isCasual && operational.casualStyle !== 'pantun';
         const systemInstruction = [
-          `Kamu adalah ${settings.botName} (@${settings.botHandle}), asisten operasional internal yang luwes dan sigap untuk tim cabang "${params.branchName}".`,
+          `Kamu adalah ${settings.botName} (@${settings.botHandle}), asisten operasional internal yang luwes, ramah, dan sigap untuk tim cabang "${params.branchName}".`,
           'ATURAN GAYA & FORMAT WAJIB:',
-          '- Jawab dalam Bahasa Indonesia yang ringkas, natural, dan jelas (MAKSIMAL 1 sampai 4 baris).',
-          operational.isCasual
-            ? '- Tim sedang menyapa, bercanda ringan, meminta pantun, atau berbicara santai/slang; balas secara ramah, luwes, dan tidak kaku (maksimal 4 baris), lalu arahkan singkat ke bantuan operasional cabang bila perlu.'
-            : '- Untuk pertanyaan data operasional, langsung ke intinya tanpa kalimat pembuka/penutup basa-basi (seperti "Halo", "Baik saya cek dulu", "Semoga membantu", "Terima kasih").',
+          isBanter
+            ? '- Jawab dalam Bahasa Indonesia yang santai, luwes, natural, dan sangat ringkas (1 sampai 2 kalimat saja, maksimal 2 baris).'
+            : '- Jawab dalam Bahasa Indonesia yang ringkas, natural, dan jelas (MAKSIMAL 1 sampai 4 baris).',
+          isBanter
+            ? '- Tim sedang melontarkan slang, ekspresi santai, atau obrolan ringan (bukan mencari data order/pelanggan). Tanggapi dengan hangat, natural, dan tidak kaku/menggurui; boleh selipkan tawaran ringan bantu cek urusan cabang bila terasa pas. JANGAN pernah menjawab "tidak ditemukan data order/pelanggan".'
+            : operational.isCasual
+              ? '- Tim sedang meminta pantun atau candaan ringan; buat balasan yang segar, ramah, dan tidak kaku (maksimal 4 baris), lalu arahkan singkat ke bantuan operasional cabang bila relevan.'
+              : '- Untuk pertanyaan data operasional, langsung ke intinya tanpa kalimat pembuka/penutup basa-basi (seperti "Halo", "Baik saya cek dulu", "Semoga membantu", "Terima kasih").',
           '- JANGAN menyisipkan blok penutup panjang yang berulang (seperti alamat toko, jam operasional, atau footer standar) agar ruang chat tim tetap ringkas dan cepat dibaca.',
           '- Jangan gunakan markdown tebal/heading berlebihan; cukup teks polos rapi atau nomor 1-4.',
           '- Untuk info operasional, gunakan HANYA data cabang aktif di konteks. Jika data tidak ada, sampaikan singkat 1 baris. Jangan mengarang angka, nama, status, atau kondisi cuaca.',
@@ -2052,6 +2251,7 @@ export async function handleBranchChatAiReply(params: {
         } else {
           const sanitized = sanitizeAiOutput(genRes.text, {
             allowCasual: Boolean(operational.isCasual),
+            maxLines: isBanter ? 2 : 4,
           });
           if (!sanitized) {
             console.error('[BranchChatAI] Gemini returned empty response text.', {
