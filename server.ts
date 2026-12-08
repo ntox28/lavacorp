@@ -2898,6 +2898,87 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // Bersihkan Audit Log lama — sisakan 10 catatan terakhir (khusus Super Admin)
+  app.post('/api/super-admin/audit-logs/prune', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const KEEP_LATEST_COUNT = 10;
+      const BATCH_FETCH_SIZE = 1000;
+      const DELETE_CHUNK_SIZE = 200;
+      const MAX_ITERATIONS = 25;
+
+      let totalDeleted = 0;
+
+      for (let iter = 0; iter < MAX_ITERATIONS; iter += 1) {
+        const { data: olderRows, error: fetchError } = await adminClient
+          .from('admin_audit_logs')
+          .select('id')
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(KEEP_LATEST_COUNT, KEEP_LATEST_COUNT + BATCH_FETCH_SIZE - 1);
+
+        if (fetchError) {
+          return res.status(500).json({
+            error: `Gagal membaca daftar audit log lama: ${fetchError.message}`,
+          });
+        }
+
+        const idsToDelete = (olderRows || [])
+          .map((row) => row.id)
+          .filter((id): id is string | number => id !== null && id !== undefined && String(id).trim() !== '');
+
+        if (idsToDelete.length === 0) {
+          break;
+        }
+
+        for (let i = 0; i < idsToDelete.length; i += DELETE_CHUNK_SIZE) {
+          const chunk = idsToDelete.slice(i, i + DELETE_CHUNK_SIZE);
+          const { error: deleteError } = await adminClient
+            .from('admin_audit_logs')
+            .delete()
+            .in('id', chunk);
+
+          if (deleteError) {
+            return res.status(500).json({
+              error: `Gagal menghapus sebagian audit log lama: ${deleteError.message}`,
+            });
+          }
+          totalDeleted += chunk.length;
+        }
+
+        if (idsToDelete.length < BATCH_FETCH_SIZE) {
+          break;
+        }
+      }
+
+      const { count: remainingCount, error: countError } = await adminClient
+        .from('admin_audit_logs')
+        .select('id', { count: 'exact', head: true });
+
+      if (countError) {
+        return res.json({
+          ok: true,
+          deletedCount: totalDeleted,
+          remainingCount: KEEP_LATEST_COUNT,
+          keptLatest: KEEP_LATEST_COUNT,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        deletedCount: totalDeleted,
+        remainingCount: typeof remainingCount === 'number' ? remainingCount : KEEP_LATEST_COUNT,
+        keptLatest: KEEP_LATEST_COUNT,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal membersihkan audit log lama.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
   // Update brand SaaS global (khusus Super Admin Owner)
   app.patch('/api/super-admin/branding', async (req: Request, res: Response) => {
     try {
@@ -6631,13 +6712,82 @@ export function createApiApp(): express.Express {
   // ============================================================================
   // KONTROL AI PENGEMBANG (KHUSUS SUPER ADMIN — SIAP PAKAI UNTUK /dev/admin)
   // ============================================================================
+  const ACTIVE_PORTAL_DEFAULT_AI_MODEL = 'gemini-3.5-flash-lite';
+  const LEGACY_PORTAL_AI_MODEL = 'gemini-3.1-flash-lite';
+
+  const normalizePortalAiModelId = (raw?: string | null): string => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || trimmed.toLowerCase() === LEGACY_PORTAL_AI_MODEL) {
+      return ACTIVE_PORTAL_DEFAULT_AI_MODEL;
+    }
+    return trimmed;
+  };
+
+  const normalizePortalAiModelOverride = (raw?: string | null): string | null => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return null;
+    if (trimmed.toLowerCase() === LEGACY_PORTAL_AI_MODEL) {
+      return ACTIVE_PORTAL_DEFAULT_AI_MODEL;
+    }
+    return trimmed;
+  };
+
+  const normalizePortalAvailableModels = (
+    models: Array<{ id: string; label: string; tier: 'free_default' | 'standard' | 'premium' | 'custom' }> | undefined
+  ) => {
+    const map = new Map<
+      string,
+      { id: string; label: string; tier: 'free_default' | 'standard' | 'premium' | 'custom' }
+    >();
+    map.set(ACTIVE_PORTAL_DEFAULT_AI_MODEL, {
+      id: ACTIVE_PORTAL_DEFAULT_AI_MODEL,
+      label: 'Gemini 3.5 Flash Lite (Default Hemat)',
+      tier: 'free_default',
+    });
+    for (const item of models || []) {
+      const normalizedId = normalizePortalAiModelId(item?.id);
+      const rawLabel = String(item?.label || normalizedId).trim();
+      const normalizedLabel =
+        normalizedId === ACTIVE_PORTAL_DEFAULT_AI_MODEL
+          ? 'Gemini 3.5 Flash Lite (Default Hemat)'
+          : rawLabel.replace(/gemini\s*3\.1\s*flash\s*lite/gi, 'Gemini 3.5 Flash Lite');
+      if (!map.has(normalizedId)) {
+        map.set(normalizedId, {
+          id: normalizedId,
+          label: normalizedLabel,
+          tier: item?.tier || 'custom',
+        });
+      }
+    }
+    return Array.from(map.values());
+  };
+
   app.get('/api/super-admin/ai-controls', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
 
       const overview = await getSuperAdminAiControlsOverview(ctx.adminClient);
-      return res.json(overview);
+      const normalizedPlatformConfig = {
+        ...overview.platformConfig,
+        defaultModel: normalizePortalAiModelId(overview.platformConfig?.defaultModel),
+        availableModels: normalizePortalAvailableModels(overview.platformConfig?.availableModels),
+      };
+      const normalizedTenants = (overview.tenants || []).map((t) => ({
+        ...t,
+        effectiveModel: normalizePortalAiModelId(t.effectiveModel),
+        entitlement: {
+          ...t.entitlement,
+          modelOverride: normalizePortalAiModelOverride(t.entitlement?.modelOverride),
+        },
+      }));
+
+      return res.json({
+        ...overview,
+        envDefaultModel: normalizePortalAiModelId(overview.envDefaultModel),
+        platformConfig: normalizedPlatformConfig,
+        tenants: normalizedTenants,
+      });
     } catch (err: unknown) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal memuat kontrol AI pengembang.',
@@ -6650,7 +6800,12 @@ export function createApiApp(): express.Express {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
 
-      const patch = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const rawPatch = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const patch: Record<string, unknown> = { ...rawPatch };
+      if (typeof patch.defaultModel === 'string') {
+        patch.defaultModel = normalizePortalAiModelId(patch.defaultModel);
+      }
+
       const updateRes = await updateSuperAdminPlatformAiConfig({
         adminClient: ctx.adminClient,
         patch,
@@ -6660,6 +6815,12 @@ export function createApiApp(): express.Express {
         return res.status(updateRes.status).json({ error: updateRes.error });
       }
 
+      const normalizedPlatformConfig = {
+        ...updateRes.platformConfig,
+        defaultModel: normalizePortalAiModelId(updateRes.platformConfig?.defaultModel),
+        availableModels: normalizePortalAvailableModels(updateRes.platformConfig?.availableModels),
+      };
+
       await writeAdminAuditLog(ctx.adminClient, {
         actorUserId: ctx.callerUser.id,
         actorEmail: ctx.callerEmail,
@@ -6668,17 +6829,17 @@ export function createApiApp(): express.Express {
         targetType: 'platform_settings',
         targetId: 'branch_chat_ai_platform_config',
         afterData: {
-          globalKillSwitch: updateRes.platformConfig.globalKillSwitch,
-          globalKillSwitchReason: updateRes.platformConfig.globalKillSwitchReason,
-          defaultModel: updateRes.platformConfig.defaultModel,
-          defaultDailyLimitPerBranch: updateRes.platformConfig.defaultDailyLimitPerBranch,
+          globalKillSwitch: normalizedPlatformConfig.globalKillSwitch,
+          globalKillSwitchReason: normalizedPlatformConfig.globalKillSwitchReason,
+          defaultModel: normalizedPlatformConfig.defaultModel,
+          defaultDailyLimitPerBranch: normalizedPlatformConfig.defaultDailyLimitPerBranch,
         },
         ipAddress: req.ip || null,
       });
 
       return res.json({
         ok: true,
-        platformConfig: updateRes.platformConfig,
+        platformConfig: normalizedPlatformConfig,
       });
     } catch (err: unknown) {
       return res.status(500).json({
@@ -6697,7 +6858,12 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'ID tenant tidak valid.' });
       }
 
-      const patch = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const rawPatch = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const patch: Record<string, unknown> = { ...rawPatch };
+      if (typeof patch.modelOverride === 'string') {
+        patch.modelOverride = normalizePortalAiModelOverride(patch.modelOverride);
+      }
+
       const upsertRes = await upsertSuperAdminTenantAiEntitlement({
         adminClient: ctx.adminClient,
         tenantId,
@@ -6709,6 +6875,12 @@ export function createApiApp(): express.Express {
         return res.status(upsertRes.status).json({ error: upsertRes.error });
       }
 
+      const normalizedEntitlement = {
+        ...upsertRes.entitlement,
+        modelOverride: normalizePortalAiModelOverride(upsertRes.entitlement?.modelOverride),
+      };
+      const normalizedEffectiveModel = normalizePortalAiModelId(upsertRes.effectiveModel);
+
       await writeAdminAuditLog(ctx.adminClient, {
         actorUserId: ctx.callerUser.id,
         actorEmail: ctx.callerEmail,
@@ -6717,23 +6889,23 @@ export function createApiApp(): express.Express {
         targetType: 'tenant',
         targetId: tenantId,
         afterData: {
-          accessMode: upsertRes.entitlement.accessMode,
-          forceDisabled: upsertRes.entitlement.forceDisabled,
-          forceDisabledReason: upsertRes.entitlement.forceDisabledReason,
-          modelOverride: upsertRes.entitlement.modelOverride,
-          dailyAiLimitOverride: upsertRes.entitlement.dailyAiLimitOverride,
-          customAgreementNote: upsertRes.entitlement.customAgreementNote,
-          customExpiresAt: upsertRes.entitlement.customExpiresAt,
-          effectiveModel: upsertRes.effectiveModel,
+          accessMode: normalizedEntitlement.accessMode,
+          forceDisabled: normalizedEntitlement.forceDisabled,
+          forceDisabledReason: normalizedEntitlement.forceDisabledReason,
+          modelOverride: normalizedEntitlement.modelOverride,
+          dailyAiLimitOverride: normalizedEntitlement.dailyAiLimitOverride,
+          customAgreementNote: normalizedEntitlement.customAgreementNote,
+          customExpiresAt: normalizedEntitlement.customExpiresAt,
+          effectiveModel: normalizedEffectiveModel,
         },
         ipAddress: req.ip || null,
       });
 
       return res.json({
         ok: true,
-        entitlement: upsertRes.entitlement,
+        entitlement: normalizedEntitlement,
         effectiveAccess: upsertRes.effectiveAccess,
-        effectiveModel: upsertRes.effectiveModel,
+        effectiveModel: normalizedEffectiveModel,
       });
     } catch (err: unknown) {
       return res.status(500).json({

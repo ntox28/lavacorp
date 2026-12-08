@@ -20,6 +20,7 @@ export type DeveloperPortalTab =
   | 'member_audit'
   | 'team'
   | 'plans'
+  | 'ai_controls'
   | 'shadow'
   | 'audit'
   | 'branding';
@@ -70,6 +71,7 @@ export const DEV_TAB_TITLES: Record<DeveloperPortalTab, string> = {
   member_audit: 'Audit Data Member',
   team: 'Tim Developer',
   plans: 'Paket & Rekening SaaS',
+  ai_controls: 'Kontrol AI',
   shadow: 'Shadow Mode',
   audit: 'Audit Log',
   branding: 'Brand Platform',
@@ -158,6 +160,14 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
       group: 'settings',
       icon: <Cog6ToothIcon className="h-5 w-5" />,
       visible: permissions.canManagePlansAndAccounts,
+    },
+    {
+      key: 'ai_controls',
+      label: 'Kontrol AI',
+      shortLabel: 'AI',
+      group: 'settings',
+      icon: <SparklesIcon className="h-5 w-5" />,
+      visible: permissions.isOwnerSuperAdmin && callerRole === 'super_admin',
     },
     {
       key: 'shadow',

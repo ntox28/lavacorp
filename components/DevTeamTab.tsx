@@ -8,6 +8,7 @@ import {
   PlusCircleIcon,
   TrashIcon,
 } from './Icons';
+import DevConfirmDialog from './DevConfirmDialog';
 
 const DEV_TEAM_SWR_TTL_MS = 30_000;
 
@@ -749,41 +750,33 @@ const DevTeamTab: React.FC<DevTeamTabProps> = ({
         </div>
       )}
 
-      {/* Modal Konfirmasi Hapus Anggota Tim */}
-      {deletingMember && (
-        <div
-          className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4"
-          onClick={() => !isSubmitting && setDeletingMember(null)}
-        >
-          <div
-            className="bg-white rounded-xl border border-gray-200 max-w-md w-full p-5 sm:p-6 space-y-4"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3 className="text-base sm:text-lg font-bold text-gray-900">Cabut Akses Tim Developer?</h3>
-            <p className="text-xs text-gray-600 leading-relaxed">
-              Anggota <strong>{deletingMember.fullName}</strong> ({deletingMember.email}) tidak lagi bisa masuk ke Portal Developer. Tindakan ini dicatat di Audit Log.
-            </p>
-            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2">
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => setDeletingMember(null)}
-                className="min-h-[42px] px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                disabled={isSubmitting}
-                onClick={() => void handleConfirmDelete()}
-                className="min-h-[42px] px-4 py-2 rounded-lg bg-red-600 text-white text-sm font-semibold hover:bg-red-700 disabled:opacity-50"
-              >
-                {isSubmitting ? 'Mencabut Akses...' : 'Ya, Cabut Akses'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Modal Konfirmasi Ganda (2 Langkah) Hapus Anggota Tim Developer */}
+      <DevConfirmDialog
+        isOpen={Boolean(deletingMember)}
+        title="Cabut Akses Tim Developer?"
+        description="Anggota tim ini akan langsung kehilangan akses masuk ke Portal Developer. Tindakan penghapusan ini dicatat di Audit Log."
+        details={
+          deletingMember
+            ? [
+                { label: 'Nama Anggota', value: deletingMember.fullName },
+                { label: 'Email', value: deletingMember.email },
+                {
+                  label: 'Peran',
+                  value: deletingMember.role === 'super_admin' ? 'Super Admin' : 'Admin Support',
+                },
+              ]
+            : []
+        }
+        tone="danger"
+        confirmLabel={isSubmitting ? 'Mencabut Akses...' : 'Ya, Cabut Akses'}
+        isBusy={isSubmitting}
+        requireDoubleConfirm
+        doubleConfirmLabel="Saya yakin ingin mencabut akses anggota Tim Developer ini secara permanen."
+        onCancel={() => {
+          if (!isSubmitting) setDeletingMember(null);
+        }}
+        onConfirm={() => void handleConfirmDelete()}
+      />
     </div>
   );
 };

@@ -32,9 +32,27 @@ import {
 import { isSafeImageUrl } from './storeBrandingUtils';
 import DevMemberAuditTab from './DevMemberAuditTab';
 import DevTeamTab from './DevTeamTab';
+import DevAiControlTab from './DevAiControlTab';
+import DevConfirmDialog, {
+  type DevConfirmDetailItem,
+  type DevConfirmTone,
+} from './DevConfirmDialog';
 import DevPortalNav, { type DeveloperPortalTab } from './DevPortalNav';
 import Pagination from './Pagination';
 import { normalizePlanCode, type SubscriptionPlanCode } from '../src/utils/planAccess';
+
+const canShowExtendTrialButton = (tenant: SuperAdminTenantItem): boolean => {
+  const plan = (tenant.plan || '').trim().toLowerCase();
+  const status = (tenant.status || '').trim().toLowerCase();
+  if (plan === 'trial' || status === 'trial' || status === 'past_due') {
+    return true;
+  }
+  const periodEndMs = tenant.currentPeriodEnd ? new Date(tenant.currentPeriodEnd).getTime() : NaN;
+  if (Number.isFinite(periodEndMs) && periodEndMs < Date.now()) {
+    return true;
+  }
+  return false;
+};
 
 const TENANTS_PAGE_SIZE = 10;
 const AUDIT_LOGS_PAGE_SIZE = 10;
@@ -315,6 +333,18 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [auditLogsPage, setAuditLogsPage] = useState<number>(1);
   const [auditLogsTotal, setAuditLogsTotal] = useState<number>(0);
   const [isLoadingAuditLogs, setIsLoadingAuditLogs] = useState<boolean>(false);
+  const [isPruningAuditLogs, setIsPruningAuditLogs] = useState<boolean>(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    description: string;
+    details: DevConfirmDetailItem[];
+    tone: DevConfirmTone;
+    confirmLabel: string;
+    requireDoubleConfirm?: boolean;
+    doubleConfirmLabel?: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [isConfirmDialogBusy, setIsConfirmDialogBusy] = useState<boolean>(false);
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
   const [busyInvoiceId, setBusyInvoiceId] = useState<string | null>(null);
   const [rejectModalInvoice, setRejectModalInvoice] = useState<SubscriptionInvoiceItem | null>(null);
@@ -957,12 +987,12 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   // Pastikan tab terlarang tidak pernah terbuka untuk Admin / Operator Support
   useEffect(() => {
     if (
-      !permissions.isOwnerSuperAdmin &&
-      ['password_requests', 'member_audit', 'team', 'plans', 'shadow', 'branding'].includes(activeTab)
+      (!permissions.isOwnerSuperAdmin || callerRole !== 'super_admin') &&
+      ['password_requests', 'member_audit', 'team', 'plans', 'ai_controls', 'shadow', 'branding'].includes(activeTab)
     ) {
       setActiveTab('tenants');
     }
-  }, [permissions.isOwnerSuperAdmin, activeTab]);
+  }, [permissions.isOwnerSuperAdmin, callerRole, activeTab]);
 
   const patchTenant = async (
     tenantId: string,
@@ -1013,7 +1043,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
-  const handleExtendTrial1Day = async (tenant: SuperAdminTenantItem) => {
+  const executeExtendTrial1Day = async (tenant: SuperAdminTenantItem) => {
     setErrorMsg('');
     setSuccessMsg('');
     setBusyTenantId(tenant.id);
@@ -1038,6 +1068,21 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     } finally {
       setBusyTenantId(null);
     }
+  };
+
+  const handleExtendTrial1Day = (tenant: SuperAdminTenantItem) => {
+    setConfirmDialog({
+      title: 'Perpanjang Masa Trial +1 Hari?',
+      description: 'Masa uji coba toko ini akan ditambah 1 hari dan dicatat di Audit Log.',
+      details: [
+        { label: 'Toko', value: tenant.name || tenant.id },
+        { label: 'Paket Saat Ini', value: (tenant.plan || 'trial').toUpperCase() },
+        { label: 'Tindakan', value: 'Tambah +1 Hari Trial' },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Tambah +1 Hari',
+      onConfirm: () => executeExtendTrial1Day(tenant),
+    });
   };
 
   const openEditModal = (tenant: SuperAdminTenantItem) => {
@@ -1166,7 +1211,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
-  const handleQuickExtend30Days = async (tenant: SuperAdminTenantItem) => {
+  const executeQuickExtend30Days = async (tenant: SuperAdminTenantItem) => {
     const nextExpiry = addDaysToDateString(tenant.currentPeriodEnd || tenant.trialEndsAt, 30);
     await patchTenant(
       tenant.id,
@@ -1180,7 +1225,25 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     );
   };
 
-  const handleToggleSuspend = async (tenant: SuperAdminTenantItem) => {
+  const handleQuickExtend30Days = (tenant: SuperAdminTenantItem) => {
+    const nextExpiry = addDaysToDateString(tenant.currentPeriodEnd || tenant.trialEndsAt, 30);
+    const targetPlan = tenant.plan === 'trial' ? 'basic' : tenant.plan;
+    setConfirmDialog({
+      title: 'Perpanjang Masa Aktif +30 Hari?',
+      description:
+        'Status toko akan disetel ke Aktif dan masa langganannya diperpanjang 30 hari dari periode terakhir.',
+      details: [
+        { label: 'Toko', value: tenant.name || tenant.id },
+        { label: 'Paket Berlaku', value: (targetPlan || 'basic').toUpperCase() },
+        { label: 'Aktif Hingga', value: formatDateId(nextExpiry) },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Perpanjang +30 Hari',
+      onConfirm: () => executeQuickExtend30Days(tenant),
+    });
+  };
+
+  const executeToggleSuspend = async (tenant: SuperAdminTenantItem) => {
     const isCurrentlySuspended = tenant.status === 'suspended';
     const nextStatus = isCurrentlySuspended ? 'active' : 'suspended';
     await patchTenant(
@@ -1195,7 +1258,25 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     );
   };
 
-  const handleQuickSwitchPlan = async (tenant: SuperAdminTenantItem, targetPlan: SubscriptionPlanCode) => {
+  const handleToggleSuspend = (tenant: SuperAdminTenantItem) => {
+    const isCurrentlySuspended = tenant.status === 'suspended';
+    setConfirmDialog({
+      title: isCurrentlySuspended ? 'Aktifkan Kembali Toko Ini?' : 'Suspend (Tangguhkan) Toko Ini?',
+      description: isCurrentlySuspended
+        ? 'Akses pengguna toko ini akan dipulihkan kembali ke status Aktif.'
+        : 'Seluruh pengguna toko ini tidak akan dapat mengakses operasional aplikasi sampai diaktifkan kembali.',
+      details: [
+        { label: 'Toko', value: tenant.name || tenant.id },
+        { label: 'Status Saat Ini', value: isCurrentlySuspended ? 'Disuspend' : (tenant.status || 'aktif').toUpperCase() },
+        { label: 'Status Baru', value: isCurrentlySuspended ? 'Aktif' : 'Disuspend' },
+      ],
+      tone: isCurrentlySuspended ? 'primary' : 'danger',
+      confirmLabel: isCurrentlySuspended ? 'Ya, Aktifkan Toko' : 'Ya, Suspend Toko',
+      onConfirm: () => executeToggleSuspend(tenant),
+    });
+  };
+
+  const executeQuickSwitchPlan = async (tenant: SuperAdminTenantItem, targetPlan: SubscriptionPlanCode) => {
     const currentPlan = (tenant.plan || '').toLowerCase();
     if (currentPlan === targetPlan) return;
     const isSuspended = (tenant.status || '').toLowerCase() === 'suspended';
@@ -1222,6 +1303,25 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       payload,
       `Paket "${tenant.name}" diubah ke ${targetPlan.toUpperCase()} (status: ${nextStatus}).`
     );
+  };
+
+  const handleQuickSwitchPlan = (tenant: SuperAdminTenantItem, targetPlan: SubscriptionPlanCode) => {
+    const currentPlan = (tenant.plan || '').toLowerCase();
+    if (currentPlan === targetPlan) return;
+    const isSuspended = (tenant.status || '').toLowerCase() === 'suspended';
+    const nextStatus = isSuspended ? 'suspended' : targetPlan === 'trial' ? 'trial' : 'active';
+    setConfirmDialog({
+      title: `Ubah Paket Toko ke ${targetPlan.toUpperCase()}?`,
+      description: 'Hak akses fitur dan kuota paket toko ini akan langsung disesuaikan dengan paket tujuan.',
+      details: [
+        { label: 'Toko', value: tenant.name || tenant.id },
+        { label: 'Perubahan Paket', value: `${(currentPlan || 'trial').toUpperCase()} → ${targetPlan.toUpperCase()}` },
+        { label: 'Status Setelah Diubah', value: nextStatus.toUpperCase() },
+      ],
+      tone: 'warning',
+      confirmLabel: `Ya, Ubah ke ${targetPlan.toUpperCase()}`,
+      onConfirm: () => executeQuickSwitchPlan(tenant, targetPlan),
+    });
   };
 
   const handleApplyTestPreset = (targetPlan: SubscriptionPlanCode) => {
@@ -1253,14 +1353,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   };
 
   // --- Invoice Approval / Rejection ---
-  const handleApproveInvoice = async (invoice: SubscriptionInvoiceItem) => {
-    if (
-      !window.confirm(
-        `Setujui pembayaran ${invoice.invoiceNumber} (${formatIdr(invoice.amount)}) dan aktifkan paket ${invoice.planCode.toUpperCase()} untuk "${invoice.tenantName || invoice.tenantId}"?`
-      )
-    ) {
-      return;
-    }
+  const executeApproveInvoice = async (invoice: SubscriptionInvoiceItem) => {
     setErrorMsg('');
     setSuccessMsg('');
     setBusyInvoiceId(invoice.id);
@@ -1289,6 +1382,23 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     } finally {
       setBusyInvoiceId(null);
     }
+  };
+
+  const handleApproveInvoice = (invoice: SubscriptionInvoiceItem) => {
+    setConfirmDialog({
+      title: 'Setujui Pembayaran & Aktifkan Paket?',
+      description:
+        'Tagihan akan ditandai lunas dan paket langganan toko langsung diaktifkan sesuai bukti pembayaran yang diverifikasi.',
+      details: [
+        { label: 'No. Tagihan', value: invoice.invoiceNumber },
+        { label: 'Toko', value: invoice.tenantName || invoice.tenantId },
+        { label: 'Nominal', value: formatIdr(invoice.amount) },
+        { label: 'Paket Tujuan', value: invoice.planCode.toUpperCase() },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Setujui Pembayaran',
+      onConfirm: () => executeApproveInvoice(invoice),
+    });
   };
 
   const handleConfirmRejectInvoice = async (e: React.FormEvent) => {
@@ -1327,7 +1437,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   };
 
   // --- Plans & Platform Bank Accounts ---
-  const handleSavePlan = async (code: string) => {
+  const executeSavePlan = async (code: string) => {
     const draft = planDrafts[code];
     if (!draft) return;
     setErrorMsg('');
@@ -1364,6 +1474,24 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
+  const handleSavePlan = (code: string) => {
+    const draft = planDrafts[code];
+    if (!draft) return;
+    setConfirmDialog({
+      title: `Simpan Perubahan Paket ${draft.name}?`,
+      description: 'Perubahan harga, kuota cabang, dan kuota pengguna paket ini akan langsung disimpan ke konfigurasi SaaS.',
+      details: [
+        { label: 'Paket', value: `${draft.name} (${code.toUpperCase()})` },
+        { label: 'Harga Bulanan', value: formatIdr(Number(draft.priceMonthly || 0)) },
+        { label: 'Maks Cabang / User', value: `${draft.maxBranches} cabang · ${draft.maxUsersPerBranch} user/cabang` },
+        { label: 'Status Paket', value: draft.isActive ? 'Aktif' : 'Nonaktif' },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Simpan Paket',
+      onConfirm: () => executeSavePlan(code),
+    });
+  };
+
   const handleAddBankAccountRow = () => {
     const newAcc: BillingBankAccount = {
       id: `bank-${Date.now()}`,
@@ -1380,10 +1508,37 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   };
 
   const handleRemoveBankAccountRow = (id: string) => {
-    setBillingAccounts((prev) => ({
-      ...prev,
-      accounts: prev.accounts.filter((a) => a.id !== id),
-    }));
+    const target = (billingAccounts.accounts || []).find((a) => a.id === id);
+    const hasContent = Boolean(
+      target && (target.bankName.trim() || target.accountNumber.trim() || target.accountHolder.trim())
+    );
+    if (!hasContent) {
+      setBillingAccounts((prev) => ({
+        ...prev,
+        accounts: prev.accounts.filter((a) => a.id !== id),
+      }));
+      return;
+    }
+    setConfirmDialog({
+      title: 'Hapus Rekening Bank Tujuan?',
+      description:
+        'Rekening ini akan dihapus dari daftar rekening transfer langganan. Jangan lupa klik "Simpan Rekening & QRIS" setelahnya untuk menerapkan ke server.',
+      details: [
+        { label: 'Nama Bank', value: target?.bankName || '-' },
+        { label: 'No. Rekening', value: target?.accountNumber || '-' },
+        { label: 'Atas Nama', value: target?.accountHolder || '-' },
+      ],
+      tone: 'danger',
+      confirmLabel: 'Ya, Hapus Rekening',
+      requireDoubleConfirm: true,
+      doubleConfirmLabel: 'Saya yakin ingin menghapus rekening tujuan pembayaran ini dari daftar.',
+      onConfirm: () => {
+        setBillingAccounts((prev) => ({
+          ...prev,
+          accounts: prev.accounts.filter((a) => a.id !== id),
+        }));
+      },
+    });
   };
 
   const handleQrisFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1398,8 +1553,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
-  const handleSaveBillingAccounts = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeSaveBillingAccounts = async () => {
     setErrorMsg('');
     setSuccessMsg('');
     setIsSavingBillingConfig(true);
@@ -1428,7 +1582,23 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
-  const handleEvaluateShadow = async () => {
+  const handleSaveBillingAccounts = (e: React.FormEvent) => {
+    e.preventDefault();
+    const activeCount = (billingAccounts.accounts || []).filter((a) => a.isActive).length;
+    setConfirmDialog({
+      title: 'Simpan Rekening Transfer & QRIS Platform?',
+      description: 'Informasi rekening pembayaran dan gambar QRIS ini akan langsung ditampilkan pada halaman tagihan seluruh toko.',
+      details: [
+        { label: 'Total Rekening', value: `${(billingAccounts.accounts || []).length} rekening (${activeCount} aktif)` },
+        { label: 'Gambar QRIS', value: billingAccounts.qrisImageUrl ? 'Terpasang' : 'Tidak dipasang' },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Simpan Rekening & QRIS',
+      onConfirm: () => executeSaveBillingAccounts(),
+    });
+  };
+
+  const executeEvaluateShadow = async () => {
     setErrorMsg('');
     setSuccessMsg('');
     setIsRunningShadow(true);
@@ -1453,6 +1623,21 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
+  const handleEvaluateShadow = () => {
+    setConfirmDialog({
+      title: 'Jalankan Evaluasi Shadow Lifecycle?',
+      description:
+        'Sistem akan memindai seluruh toko dan mencatat kandidat perubahan status pada log Shadow tanpa mengubah status operasional toko secara langsung.',
+      details: [
+        { label: 'Mode', value: 'Shadow Evaluation (Read-Only Status)' },
+        { label: 'Cakupan', value: 'Seluruh Tenant Terdaftar' },
+      ],
+      tone: 'warning',
+      confirmLabel: 'Ya, Jalankan Evaluasi',
+      onConfirm: () => executeEvaluateShadow(),
+    });
+  };
+
   const handleBrandingFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -1466,21 +1651,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
-  const handleSaveBranding = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg('');
-    setSuccessMsg('');
-
-    const name = brandingForm.platformName.trim();
-    if (!name) {
-      setErrorMsg('Nama platform SaaS wajib diisi.');
-      return;
-    }
-    if (brandingForm.platformLogoUrl && !isSafeImageUrl(brandingForm.platformLogoUrl)) {
-      setErrorMsg('URL logo platform tidak valid. Gunakan HTTPS, path /, atau upload gambar.');
-      return;
-    }
-
+  const executeSaveBranding = async (name: string) => {
     setIsSavingBranding(true);
     try {
       const token = await getAccessToken();
@@ -1512,6 +1683,35 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     } finally {
       setIsSavingBranding(false);
     }
+  };
+
+  const handleSaveBranding = (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+
+    const name = brandingForm.platformName.trim();
+    if (!name) {
+      setErrorMsg('Nama platform SaaS wajib diisi.');
+      return;
+    }
+    if (brandingForm.platformLogoUrl && !isSafeImageUrl(brandingForm.platformLogoUrl)) {
+      setErrorMsg('URL logo platform tidak valid. Gunakan HTTPS, path /, atau upload gambar.');
+      return;
+    }
+
+    setConfirmDialog({
+      title: 'Simpan Brand Platform Global?',
+      description: 'Perubahan nama, slogan, logo, dan kontak bantuan ini akan langsung diterapkan di seluruh tampilan aplikasi SaaS.',
+      details: [
+        { label: 'Nama Platform', value: name },
+        { label: 'Slogan', value: brandingForm.platformSlogan.trim() || '-' },
+        { label: 'Kontak Support', value: (brandingForm.supportContact || '').trim() || '-' },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Simpan Brand Platform',
+      onConfirm: () => executeSaveBranding(name),
+    });
   };
 
   const handleConfirmResetOwnerPassword = async () => {
@@ -1557,7 +1757,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
-  const handleApprovePasswordRequest = async (reqItem: PasswordChangeRequestItem) => {
+  const executeApprovePasswordRequest = async (reqItem: PasswordChangeRequestItem) => {
     setErrorMsg('');
     setSuccessMsg('');
     setBusyPasswordReqId(reqItem.id);
@@ -1593,6 +1793,71 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     } finally {
       setBusyPasswordReqId(null);
     }
+  };
+
+  const handleApprovePasswordRequest = (reqItem: PasswordChangeRequestItem) => {
+    setConfirmDialog({
+      title: 'Setujui Permintaan Ganti Password?',
+      description: 'Akun pemohon akan diberikan izin sekali pakai untuk mengganti password dalam 24 jam ke depan.',
+      details: [
+        { label: 'Nama Akun', value: reqItem.user_name },
+        { label: 'Toko', value: reqItem.tenant_name },
+        { label: 'Masa Berlaku Izin', value: '1x pakai · 24 jam' },
+      ],
+      tone: 'warning',
+      confirmLabel: 'Ya, Setujui Permintaan',
+      onConfirm: () => executeApprovePasswordRequest(reqItem),
+    });
+  };
+
+  const executePruneAuditLogs = async () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setIsPruningAuditLogs(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch('/api/super-admin/audit-logs/prune', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal membersihkan audit log lama (HTTP ${res.status}).`);
+      }
+
+      const deletedCount = Number(json.deletedCount ?? 0);
+      const remainingCount = Number(json.remainingCount ?? 10);
+      setSuccessMsg(
+        deletedCount > 0
+          ? `Audit Log berhasil dibersihkan: ${deletedCount} catatan lama dihapus, menyisakan ${remainingCount} catatan terbaru.`
+          : `Tidak ada log lama yang perlu dihapus (tersisa ${remainingCount} catatan terbaru).`
+      );
+      setAuditLogsPage(1);
+      await loadAuditLogsPageData(1, false);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal membersihkan audit log lama.');
+    } finally {
+      setIsPruningAuditLogs(false);
+    }
+  };
+
+  const handlePruneAuditLogs = () => {
+    const removableCount = Math.max(0, auditLogsTotal - 10);
+    setConfirmDialog({
+      title: 'Bersihkan Audit Log Lama?',
+      description:
+        'Catatan Audit Log yang lebih lama akan dihapus permanen dan sistem akan tetap menyisakan 10 catatan log terbaru.',
+      details: [
+        { label: 'Total Catatan Saat Ini', value: `${auditLogsTotal} catatan` },
+        { label: 'Akan Disisakan', value: '10 catatan terbaru' },
+        { label: 'Perkiraan Dihapus', value: `${removableCount} catatan lama` },
+      ],
+      tone: 'warning',
+      confirmLabel: 'Ya, Hapus Log Lama',
+      onConfirm: () => executePruneAuditLogs(),
+    });
   };
 
   const handleConfirmRejectPasswordRequest = async (e: React.FormEvent) => {
@@ -2017,9 +2282,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                         </div>
                       )}
 
-                      {(permissions.canExtendTrial || permissions.canManageTenants) && (
+                      {((permissions.canExtendTrial && canShowExtendTrialButton(tenant)) || permissions.canManageTenants) && (
                         <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-2 pt-1">
-                          {permissions.canExtendTrial && (
+                          {permissions.canExtendTrial && canShowExtendTrialButton(tenant) && (
                             <button
                               type="button"
                               disabled={isBusy}
@@ -2165,7 +2430,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           </td>
                           <td className="px-4 py-3 align-top text-right">
                             <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                              {permissions.canExtendTrial && (
+                              {permissions.canExtendTrial && canShowExtendTrialButton(tenant) && (
                                 <button
                                   type="button"
                                   disabled={isBusy}
@@ -2221,9 +2486,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                                   )}
                                 </>
                               )}
-                              {!permissions.canExtendTrial && !permissions.canManageTenants && (
-                                <span className="text-xs text-gray-400">Hanya Lihat</span>
-                              )}
+                              {!(permissions.canExtendTrial && canShowExtendTrialButton(tenant)) &&
+                                !permissions.canManageTenants && (
+                                  <span className="text-xs text-gray-400">Hanya Lihat</span>
+                                )}
                             </div>
                           </td>
                         </tr>
@@ -2278,6 +2544,18 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
             isActive={activeTab === 'team'}
             refreshTrigger={childRefreshSignal}
             onTeamChanged={() => void loadAllSuperAdminData(true)}
+          />
+        </div>
+      )}
+
+      {/* Tab Kontrol AI Pengembang (Super Admin Only) - Keep-Alive setelah kunjungan pertama */}
+      {visitedTabs.has('ai_controls') && permissions.isOwnerSuperAdmin && callerRole === 'super_admin' && (
+        <div className={activeTab === 'ai_controls' ? '' : 'hidden'}>
+          <DevAiControlTab
+            getAccessToken={getAccessToken}
+            isActive={activeTab === 'ai_controls'}
+            refreshTrigger={childRefreshSignal}
+            onControlsChanged={() => void loadAllSuperAdminData(true)}
           />
         </div>
       )}
@@ -3143,16 +3421,36 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       {/* Tab 5: Audit Log */}
       {activeTab === 'audit' && (
         <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
-          <div className="p-4 sm:p-5 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="p-4 sm:p-5 border-b border-gray-200 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-base sm:text-lg font-bold text-gray-900">Audit Log Tindakan Administratif</h3>
               <p className="text-xs text-gray-500 mt-0.5">
                 Seluruh perubahan paket, approval/penolakan pembayaran, edit tenant, pembersihan Audit Data Member, dan pengelolaan Tim Developer tercatat permanen beserta akun pelakunya.
               </p>
             </div>
-            <span className="text-xs font-semibold px-2.5 py-1 rounded-lg bg-gray-100 text-gray-700 border border-gray-200 tabular-nums">
-              Total {auditLogsTotal} catatan
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-gray-100 text-gray-700 border border-gray-200 tabular-nums">
+                Total {auditLogsTotal} catatan
+              </span>
+              {permissions.isOwnerSuperAdmin && callerRole === 'super_admin' && (
+                <button
+                  type="button"
+                  disabled={isPruningAuditLogs || isLoadingAuditLogs || auditLogsTotal <= 10}
+                  onClick={handlePruneAuditLogs}
+                  title={
+                    auditLogsTotal <= 10
+                      ? 'Minimal 10 catatan terbaru selalu dipertahankan'
+                      : 'Hapus log lama dan sisakan 10 catatan terbaru'
+                  }
+                  className="inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
+                >
+                  <TrashIcon className="h-3.5 w-3.5" />
+                  <span>
+                    {isPruningAuditLogs ? 'Membersihkan...' : 'Hapus Log Lama (Sisakan 10)'}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
           {isLoadingAuditLogs && auditLogs.length === 0 ? (
             <div className="p-10 text-center text-sm text-gray-500">Memuat catatan audit log...</div>
@@ -4086,6 +4384,30 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           </div>
         </div>
       )}
+      {/* Dialog Konfirmasi In-Frame untuk Seluruh Aksi Sensitif Portal Developer */}
+      <DevConfirmDialog
+        isOpen={Boolean(confirmDialog)}
+        title={confirmDialog?.title || ''}
+        description={confirmDialog?.description || ''}
+        details={confirmDialog?.details || []}
+        tone={confirmDialog?.tone || 'primary'}
+        confirmLabel={confirmDialog?.confirmLabel || 'Ya, Lanjutkan'}
+        isBusy={isConfirmDialogBusy}
+        requireDoubleConfirm={Boolean(confirmDialog?.requireDoubleConfirm)}
+        doubleConfirmLabel={confirmDialog?.doubleConfirmLabel}
+        onCancel={() => {
+          if (!isConfirmDialogBusy) setConfirmDialog(null);
+        }}
+        onConfirm={() => {
+          if (!confirmDialog || isConfirmDialogBusy) return;
+          const action = confirmDialog.onConfirm;
+          setIsConfirmDialogBusy(true);
+          void Promise.resolve(action()).finally(() => {
+            setIsConfirmDialogBusy(false);
+            setConfirmDialog(null);
+          });
+        }}
+      />
       </div>
     </DevPortalNav>
   );
