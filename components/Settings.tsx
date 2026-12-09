@@ -10,13 +10,14 @@ import {
     type TenantInfo,
     type PlatformBranding,
     type BranchItem,
+    type TenantMenuOverrides,
 } from '../types';
 import { PencilIcon, TrashIcon, PlusCircleIcon, EyeIcon, EyeSlashIcon, SwatchIcon, PhotoIcon, KeyIcon, ShieldCheckIcon, SparklesIcon, UsersIcon, LockClosedIcon } from './Icons';
 import BranchesManager from './BranchesManager';
 import TenantBillingPanel from './TenantBillingPanel';
 import BackupImportPanel from './BackupImportPanel';
 import { ALL_MENU_ITEMS } from '../constants';
-import { isTabAllowed, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
+import { isTabAllowed, isMenuHiddenByDeveloper, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 import {
     THEME_PRESETS,
     DEFAULT_THEME_SETTINGS,
@@ -587,12 +588,22 @@ const allUserLevels: UserLevel[] = ['Kasir', 'Office', 'Produksi', 'Admin'];
 const MenuAccessManager: React.FC<{
     permissions: MenuPermissions;
     onSave: (newPermissions: MenuPermissions) => void;
-}> = ({ permissions, onSave }) => {
+    menuOverrides?: TenantMenuOverrides;
+    isDemoMode?: boolean;
+}> = ({ permissions, onSave, menuOverrides, isDemoMode = false }) => {
     const [localPermissions, setLocalPermissions] = useState<MenuPermissions>(permissions);
 
     useEffect(() => {
         setLocalPermissions(permissions);
     }, [permissions]);
+
+    const visibleMenuItems = useMemo(
+        () =>
+            isDemoMode
+                ? ALL_MENU_ITEMS
+                : ALL_MENU_ITEMS.filter((menu) => !isMenuHiddenByDeveloper(menu.key, { isDemoMode, menuOverrides })),
+        [isDemoMode, menuOverrides]
+    );
 
     const handlePermissionChange = (level: UserLevel, permissionKey: string, isChecked: boolean) => {
         if (level === 'Admin') return;
@@ -653,7 +664,7 @@ const MenuAccessManager: React.FC<{
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-200">
-                        {ALL_MENU_ITEMS.map(menu => (
+                        {visibleMenuItems.map(menu => (
                             <React.Fragment key={menu.key}>
                                 <tr className="bg-gray-50/50">
                                     <td className="py-3 px-4 whitespace-nowrap text-sm font-bold text-gray-800">{menu.label}</td>
@@ -2431,8 +2442,8 @@ const Settings: React.FC<SettingsProps> = ({
     const effectiveIsOwner = isDemoMode ? true : Boolean(isTenantOwner);
     const isSuspended = (tenantInfo?.status || '').toLowerCase() === 'suspended';
     const accessCtx = useMemo(
-        () => ({ isDemoMode, plan: tenantInfo?.plan, isSuspended }),
-        [isDemoMode, tenantInfo?.plan, isSuspended]
+        () => ({ isDemoMode, plan: tenantInfo?.plan, isSuspended, menuOverrides: tenantInfo?.menuOverrides }),
+        [isDemoMode, tenantInfo?.plan, isSuspended, tenantInfo?.menuOverrides]
     );
     const rawTabs = useMemo(() => {
         if (currentUserLevel !== 'Admin') return TABS_USER;
@@ -3428,7 +3439,12 @@ const Settings: React.FC<SettingsProps> = ({
                                                 isDemoMode={isDemoMode}
                                                 supportContact={platformBranding?.supportContact}
                                             />
-                                            <MenuAccessManager permissions={menuPermissions} onSave={onUpdateMenuPermissions} />
+                                            <MenuAccessManager
+                                                permissions={menuPermissions}
+                                                onSave={onUpdateMenuPermissions}
+                                                menuOverrides={tenantInfo?.menuOverrides}
+                                                isDemoMode={isDemoMode}
+                                            />
                                         </>
                                     )}
                                 </>

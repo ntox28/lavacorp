@@ -25,8 +25,11 @@ import {
   type CashDrawerLog,
   type CashTransferRecord,
   type AccountBalanceMeta,
+  type ServerCashBalancesPayload,
+  type OwnerServerMonthlySummaryPayload,
+  type OwnerServerMonthlySummaryRow,
 } from '../types';
-import { computeStoreCashSnapshot, type StoreCashSnapshot } from './cashFlowUtils';
+import { computeStoreCashSnapshot, mergeServerCashSnapshot, type StoreCashSnapshot } from './cashFlowUtils';
 import { resolveLockedOrderItemTotals, resolveOrderItemUnitCost } from './reportUtils';
 import { computeBankMonthlyCommitmentSummary } from './bankInstallmentUtils';
 
@@ -294,6 +297,8 @@ export interface OwnerAnalyticsInput {
   cashDrawerLogs: CashDrawerLog[];
   cashTransfers: CashTransferRecord[];
   accountBalancesMeta: Record<string, AccountBalanceMeta>;
+  serverCashBalances?: ServerCashBalancesPayload | null;
+  serverMonthlySummary?: OwnerServerMonthlySummaryPayload | null;
   assets: AssetItem[];
   debts: DebtItem[];
   ownerTransactions: OwnerTransaction[];
@@ -1242,19 +1247,22 @@ export const computeCurrentBalancesSummary = (
   ownerObligations: number;
   totalAllDebts: number;
 } => {
-  const cashSnapshot = computeStoreCashSnapshot({
-    paymentMethods: input.paymentMethods,
-    cashDrawerState: input.cashDrawerState,
-    cashDrawerLogs: input.cashDrawerLogs,
-    cashTransfers: input.cashTransfers,
-    accountBalancesMeta: input.accountBalancesMeta,
-    receivables: input.receivables,
-    expenses: input.expenses,
-    expenseMetadata: input.expenseMetadata,
-    supplierBills: input.supplierBills,
-    bankInstallments: input.bankInstallments,
-    privateExpenses: input.privateExpenses,
-  });
+  const cashSnapshot = mergeServerCashSnapshot(
+    computeStoreCashSnapshot({
+      paymentMethods: input.paymentMethods,
+      cashDrawerState: input.cashDrawerState,
+      cashDrawerLogs: input.cashDrawerLogs,
+      cashTransfers: input.cashTransfers,
+      accountBalancesMeta: input.accountBalancesMeta,
+      receivables: input.receivables,
+      expenses: input.expenses,
+      expenseMetadata: input.expenseMetadata,
+      supplierBills: input.supplierBills,
+      bankInstallments: input.bankInstallments,
+      privateExpenses: input.privateExpenses,
+    }),
+    input.serverCashBalances
+  );
 
   const ordersMap = new Map<string, SavedOrder>();
   input.allOrders.forEach(o => ordersMap.set(o.id, o));
@@ -1380,13 +1388,37 @@ export const computeOwnerExecutiveSummary = (
 ): OwnerExecutiveSummaryResult => {
   const now = input.now || new Date();
   const todayYmd = getBusinessTodayYmd(now);
-  const earliestActivityYmd = findEarliestActivityYmd({
+  const serverMonthMap = new Map<string, OwnerServerMonthlySummaryRow>();
+  if (input.serverMonthlySummary?.ok && Array.isArray(input.serverMonthlySummary.months)) {
+    input.serverMonthlySummary.months.forEach(row => {
+      if (row && typeof row.month === 'string' && /^\d{4}-\d{2}$/.test(row.month)) {
+        serverMonthMap.set(row.month, row);
+      }
+    });
+  }
+
+  let earliestActivityYmd = findEarliestActivityYmd({
     allOrders: input.allOrders,
     expenses: input.expenses,
     legacyMonthlyIncomes: input.legacyMonthlyIncomes,
     legacyMonthlyExpenses: input.legacyMonthlyExpenses,
     receivables: input.receivables,
   });
+  if (serverMonthMap.size > 0) {
+    serverMonthMap.forEach((row, ym) => {
+      const hasRowAct =
+        Number(row.systemRevenue || 0) > 0 ||
+        Number(row.legacyRevenue || 0) > 0 ||
+        Number(row.otherOperationalExpenses || 0) > 0 ||
+        Number(row.lunasMaterialPurchases || 0) > 0 ||
+        Number(row.legacyExpense || 0) > 0;
+      if (!hasRowAct) return;
+      const cand = `${ym}-01`;
+      if (!earliestActivityYmd || cand < earliestActivityYmd) {
+        earliestActivityYmd = cand;
+      }
+    });
+  }
 
   const period = resolveBusinessPeriodRange({
     ...options,
@@ -1396,14 +1428,145 @@ export const computeOwnerExecutiveSummary = (
 
   const maps = buildAnalyticsMaps(input);
 
+  const buildRangeFromServerMonths = (
+    monthsList: string[],
+    includeLegacy: boolean
+  ): RangePerfMetrics | null => {
+    if (serverMonthMap.size === 0 || monthsList.length === 0) return null;
+    let matchedAny = false;
+    let systemRevenue = 0;
+    let legacyRevenue = 0;
+    let orderCount = 0;
+    let lunasMaterialPurchases = 0;
+    let creditSupplierInvoices = 0;
+    let otherOperationalExpenses = 0;
+    let recognizedOwnerSalary = 0;
+    let bankInterest = 0;
+    let legacyExpense = 0;
+    let privateStoreExpenses = 0;
+    let refundExpenses = 0;
+    let cashInflow = 0;
+    let cashOutflow = 0;
+    let receivablesCollected = 0;
+    let debtPaidOut = 0;
+
+    monthsList.forEach(ym => {
+      const row = serverMonthMap.get(ym);
+      if (!row) return;
+      matchedAny = true;
+      const sRev = Number(row.systemRevenue || 0);
+      const lRev = includeLegacy ? Number(row.legacyRevenue || 0) : 0;
+      const lunasMat = Number(row.lunasMaterialPurchases || 0);
+      const creditSup = Number(row.creditSupplierInvoices || 0);
+      const otherOp = Number(row.otherOperationalExpenses || 0);
+      const paidSal = Number(row.ownerSalaryExpenses || 0);
+      const salMeta = maps.salaryMonthsByMonth.get(ym) || { paid: 0, accrued: 0 };
+      const accruedTarget =
+        salMeta.accrued > 0 ? Math.max(salMeta.accrued, input.targetMonthlyOwnerSalary || 0) : 0;
+      const recSal = salMeta.accrued > 0 ? Math.max(paidSal, accruedTarget) : paidSal;
+      const bInt = Number(row.bankInterest || 0);
+      const bPrin = Number(row.bankPrincipal || 0);
+      const supPaid = Number(row.supplierPayments || 0);
+      const privStore = Number(row.privateStoreExpenses || 0);
+      const refExp = Number(row.refundExpense || 0);
+      const lExp = includeLegacy ? Number(row.legacyExpense || 0) : 0;
+      const cashPay = Number(row.cashOrderPayments || 0);
+
+      systemRevenue += sRev;
+      legacyRevenue += lRev;
+      orderCount += Number(row.orderCount || 0);
+      lunasMaterialPurchases += lunasMat;
+      creditSupplierInvoices += creditSup;
+      otherOperationalExpenses += otherOp;
+      recognizedOwnerSalary += recSal;
+      bankInterest += bInt;
+      privateStoreExpenses += privStore;
+      refundExpenses += refExp;
+      legacyExpense += lExp;
+      cashInflow += cashPay;
+      cashOutflow += lunasMat + otherOp + paidSal + refExp + supPaid + bInt + bPrin + privStore;
+      receivablesCollected += cashPay;
+      debtPaidOut += supPaid + bPrin;
+    });
+
+    if (!matchedAny) return null;
+
+    const totalRevenue = systemRevenue + legacyRevenue;
+    const totalSystemCosts =
+      lunasMaterialPurchases +
+      creditSupplierInvoices +
+      otherOperationalExpenses +
+      recognizedOwnerSalary +
+      bankInterest;
+    const totalCosts = totalSystemCosts + legacyExpense;
+    const systemEstimatedProfit = systemRevenue - totalSystemCosts;
+    const legacyNetProfit = legacyRevenue - legacyExpense;
+    const estimatedNetProfit = totalRevenue - totalCosts;
+
+    return {
+      systemRevenue,
+      legacyRevenue,
+      totalRevenue,
+      orderCount,
+      itemCount: 0,
+      systemHpp: 0,
+      lunasMaterialPurchases,
+      creditSupplierInvoices,
+      otherOperationalExpenses,
+      ownerSalaryCost: recognizedOwnerSalary,
+      bankInterestCost: bankInterest,
+      privateStoreExpenses,
+      refundExpenses,
+      legacyExpense,
+      totalSystemCosts,
+      totalCosts,
+      systemEstimatedProfit,
+      legacyNetProfit,
+      estimatedNetProfit,
+      cashInflow,
+      cashOutflow,
+      netCashMutation: cashInflow - cashOutflow,
+      receivablesIssued: systemRevenue,
+      receivablesCollected,
+      debtPaidOut,
+      hasAnyActivity: totalRevenue > 0 || totalCosts > 0 || cashInflow > 0 || cashOutflow > 0,
+      snapshotHppRevenue: 0,
+      masterFallbackHppRevenue: 0,
+      missingHppProducts: new Set<string>(),
+    };
+  };
+
   // Metrik utama periode dipilih
-  const primary = computeMetricsForDateRange(
+  const clientPrimary = computeMetricsForDateRange(
     input,
     period.startYmd,
     period.endYmd,
     period.fullCoveredMonths,
     maps
   );
+  const canUseServerForRange = (scope: SummaryPeriodScope, startYmd: string, endYmd: string) => {
+    if (serverMonthMap.size === 0) return false;
+    if (scope === 'selected_month' || scope === 'selected_year' || scope === 'all_time') {
+      return startYmd.endsWith('-01') && (endYmd === todayYmd || endYmd === getMonthLastYmd(endYmd.slice(0, 7)));
+    }
+    return false;
+  };
+  const serverPrimary = canUseServerForRange(period.scope, period.startYmd, period.endYmd)
+    ? buildRangeFromServerMonths(
+        listMonthsInclusive(period.startYmd.slice(0, 7), period.endYmd.slice(0, 7)),
+        true
+      )
+    : null;
+  const primary: RangePerfMetrics = serverPrimary
+    ? {
+        ...serverPrimary,
+        systemHpp: clientPrimary.systemHpp,
+        itemCount: clientPrimary.itemCount,
+        snapshotHppRevenue: clientPrimary.snapshotHppRevenue,
+        masterFallbackHppRevenue: clientPrimary.masterFallbackHppRevenue,
+        missingHppProducts: clientPrimary.missingHppProducts,
+      }
+    : clientPrimary;
 
   // Metrik pembanding dengan durasi yang sama
   let compMetrics: RangePerfMetrics | null = null;
@@ -1434,13 +1597,26 @@ export const computeOwnerExecutiveSummary = (
         period.comparisonRange.endYmd.slice(0, 7)
       ).forEach(m => compLegacyMonths.add(m));
     }
-    compMetrics = computeMetricsForDateRange(
-      input,
-      period.comparisonRange.startYmd,
-      period.comparisonRange.endYmd,
-      compLegacyMonths,
-      maps
+    const compMonthsList = listMonthsInclusive(
+      period.comparisonRange.startYmd.slice(0, 7),
+      period.comparisonRange.endYmd.slice(0, 7)
     );
+    const compIsFullMonth =
+      period.comparisonRange.startYmd.endsWith('-01') &&
+      period.comparisonRange.endYmd === getMonthLastYmd(period.comparisonRange.endYmd.slice(0, 7));
+    const serverComp =
+      serverMonthMap.size > 0 && compIsFullMonth
+        ? buildRangeFromServerMonths(compMonthsList, true)
+        : null;
+    compMetrics =
+      serverComp ||
+      computeMetricsForDateRange(
+        input,
+        period.comparisonRange.startYmd,
+        period.comparisonRange.endYmd,
+        compLegacyMonths,
+        maps
+      );
   }
 
   const hasValidComp = Boolean(
@@ -1501,68 +1677,82 @@ export const computeOwnerExecutiveSummary = (
     });
   }
 
-  input.allOrders.forEach(order => {
-    const oYmd = extractBusinessYmd(order.orderDate);
-    if (!oYmd || oYmd < period.startYmd || oYmd > period.endYmd) return;
-    const rec = maps.receivablesMap.get(order.id);
-    const fin = computeOrderFinancials(order as DefensiveOrder, rec as DefensiveReceivable | undefined);
-    if (fin.cancelled) return;
-    const ym = oYmd.slice(0, 7);
-    if (isLegacyConvertedOrderId(order.id) && maps.legacyIncomeMonths.has(ym)) return;
-
-    const bucketKey = miniGranularity === 'daily' ? oYmd : ym;
-    const pt = miniPointsMap.get(bucketKey);
-    if (pt) {
-      pt.systemRevenue += fin.netSales;
-      pt.totalRevenue += fin.netSales;
-      pt.estimatedProfit += fin.netSales;
-      pt.orderCount += 1;
-    }
-  });
-
-  if (miniGranularity === 'monthly') {
-    input.legacyMonthlyIncomes.forEach(inc => {
-      const ym = extractBusinessYmd(inc.month_date).slice(0, 7);
-      if (!ym || !period.fullCoveredMonths.has(ym)) return;
-      const pt = miniPointsMap.get(ym);
-      if (pt) {
-        const amt = Number(inc.amount || 0);
-        pt.legacyRevenue += amt;
-        pt.totalRevenue += amt;
-        pt.estimatedProfit += amt;
-      }
-    });
-    input.expenses.forEach(e => {
-      const ymd = extractBusinessYmd(e.date);
-      if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
-      const pt = miniPointsMap.get(ymd.slice(0, 7));
-      if (pt) pt.estimatedProfit -= Number(e.amount || 0);
-    });
-    input.supplierBills.forEach(b => {
-      const ymd = extractBusinessYmd(b.date);
-      if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
-      const pt = miniPointsMap.get(ymd.slice(0, 7));
-      if (pt) pt.estimatedProfit -= Number(b.totalAmount || 0);
-    });
-    input.legacyMonthlyExpenses.forEach(e => {
-      const ym = extractBusinessYmd(e.month_date).slice(0, 7);
-      if (!ym || !period.fullCoveredMonths.has(ym)) return;
-      const pt = miniPointsMap.get(ym);
-      if (pt) pt.estimatedProfit -= Number(e.amount || 0);
+  if (miniGranularity === 'monthly' && serverMonthMap.size > 0) {
+    miniPointsMap.forEach((pt, ym) => {
+      const row = serverMonthMap.get(ym);
+      if (!row) return;
+      const mPerf = buildRangeFromServerMonths([ym], period.fullCoveredMonths.has(ym));
+      if (!mPerf) return;
+      pt.systemRevenue = mPerf.systemRevenue;
+      pt.legacyRevenue = mPerf.legacyRevenue;
+      pt.totalRevenue = mPerf.totalRevenue;
+      pt.estimatedProfit = mPerf.estimatedNetProfit;
+      pt.orderCount = mPerf.orderCount;
     });
   } else {
-    input.expenses.forEach(e => {
-      const ymd = extractBusinessYmd(e.date);
-      if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
-      const pt = miniPointsMap.get(ymd);
-      if (pt) pt.estimatedProfit -= Number(e.amount || 0);
+    input.allOrders.forEach(order => {
+      const oYmd = extractBusinessYmd(order.orderDate);
+      if (!oYmd || oYmd < period.startYmd || oYmd > period.endYmd) return;
+      const rec = maps.receivablesMap.get(order.id);
+      const fin = computeOrderFinancials(order as DefensiveOrder, rec as DefensiveReceivable | undefined);
+      if (fin.cancelled) return;
+      const ym = oYmd.slice(0, 7);
+      if (isLegacyConvertedOrderId(order.id) && maps.legacyIncomeMonths.has(ym)) return;
+
+      const bucketKey = miniGranularity === 'daily' ? oYmd : ym;
+      const pt = miniPointsMap.get(bucketKey);
+      if (pt) {
+        pt.systemRevenue += fin.netSales;
+        pt.totalRevenue += fin.netSales;
+        pt.estimatedProfit += fin.netSales;
+        pt.orderCount += 1;
+      }
     });
-    input.supplierBills.forEach(b => {
-      const ymd = extractBusinessYmd(b.date);
-      if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
-      const pt = miniPointsMap.get(ymd);
-      if (pt) pt.estimatedProfit -= Number(b.totalAmount || 0);
-    });
+
+    if (miniGranularity === 'monthly') {
+      input.legacyMonthlyIncomes.forEach(inc => {
+        const ym = extractBusinessYmd(inc.month_date).slice(0, 7);
+        if (!ym || !period.fullCoveredMonths.has(ym)) return;
+        const pt = miniPointsMap.get(ym);
+        if (pt) {
+          const amt = Number(inc.amount || 0);
+          pt.legacyRevenue += amt;
+          pt.totalRevenue += amt;
+          pt.estimatedProfit += amt;
+        }
+      });
+      input.expenses.forEach(e => {
+        const ymd = extractBusinessYmd(e.date);
+        if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
+        const pt = miniPointsMap.get(ymd.slice(0, 7));
+        if (pt) pt.estimatedProfit -= Number(e.amount || 0);
+      });
+      input.supplierBills.forEach(b => {
+        const ymd = extractBusinessYmd(b.date);
+        if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
+        const pt = miniPointsMap.get(ymd.slice(0, 7));
+        if (pt) pt.estimatedProfit -= Number(b.totalAmount || 0);
+      });
+      input.legacyMonthlyExpenses.forEach(e => {
+        const ym = extractBusinessYmd(e.month_date).slice(0, 7);
+        if (!ym || !period.fullCoveredMonths.has(ym)) return;
+        const pt = miniPointsMap.get(ym);
+        if (pt) pt.estimatedProfit -= Number(e.amount || 0);
+      });
+    } else {
+      input.expenses.forEach(e => {
+        const ymd = extractBusinessYmd(e.date);
+        if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
+        const pt = miniPointsMap.get(ymd);
+        if (pt) pt.estimatedProfit -= Number(e.amount || 0);
+      });
+      input.supplierBills.forEach(b => {
+        const ymd = extractBusinessYmd(b.date);
+        if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
+        const pt = miniPointsMap.get(ymd);
+        if (pt) pt.estimatedProfit -= Number(b.totalAmount || 0);
+      });
+    }
   }
 
   // Status Closing Terakhir
@@ -1576,6 +1766,11 @@ export const computeOwnerExecutiveSummary = (
   input.allOrders.forEach(o => {
     const ym = extractBusinessYmd(o.orderDate).slice(0, 7);
     if (ym && ym < currentBusinessMonth) activeMonthsSet.add(ym);
+  });
+  serverMonthMap.forEach((row, ym) => {
+    if (ym < currentBusinessMonth && (Number(row.systemRevenue || 0) > 0 || Number(row.orderCount || 0) > 0)) {
+      activeMonthsSet.add(ym);
+    }
   });
   const unclosedCompletedMonths = Array.from(activeMonthsSet)
     .filter(ym => !closedMonthSet.has(ym))
@@ -1772,23 +1967,107 @@ export const computeOwnerBusinessAnalysis = (
   const startMonth = shiftYm(anchorMonth, -(options.windowMonths - 1));
   const windowMonthList = listMonthsInclusive(startMonth, anchorMonth);
 
-  const earliestActivityYmd = findEarliestActivityYmd({
+  const serverMonthMap = new Map<string, OwnerServerMonthlySummaryRow>();
+  if (input.serverMonthlySummary?.ok && Array.isArray(input.serverMonthlySummary.months)) {
+    input.serverMonthlySummary.months.forEach(row => {
+      if (row && typeof row.month === 'string' && /^\d{4}-\d{2}$/.test(row.month)) {
+        serverMonthMap.set(row.month, row);
+      }
+    });
+  }
+
+  let earliestActivityYmd = findEarliestActivityYmd({
     allOrders: input.allOrders,
     expenses: input.expenses,
     legacyMonthlyIncomes: input.legacyMonthlyIncomes,
     legacyMonthlyExpenses: input.legacyMonthlyExpenses,
     receivables: input.receivables,
   });
+  if (serverMonthMap.size > 0) {
+    serverMonthMap.forEach((row, ym) => {
+      const hasRowAct =
+        Number(row.systemRevenue || 0) > 0 ||
+        Number(row.legacyRevenue || 0) > 0 ||
+        Number(row.otherOperationalExpenses || 0) > 0 ||
+        Number(row.lunasMaterialPurchases || 0) > 0 ||
+        Number(row.legacyExpense || 0) > 0;
+      if (!hasRowAct) return;
+      const cand = `${ym}-01`;
+      if (!earliestActivityYmd || cand < earliestActivityYmd) {
+        earliestActivityYmd = cand;
+      }
+    });
+  }
 
   const maps = buildAnalyticsMaps(input);
   const balances = computeCurrentBalancesSummary(input, todayYmd);
+
+  const computeMonthPerfHydrated = (ym: string, mStart: string, mEnd: string): RangePerfMetrics => {
+    const legacySet = options.includeLegacy ? new Set([ym]) : new Set<string>();
+    const clientPerf = computeMetricsForDateRange(input, mStart, mEnd, legacySet, maps);
+    const row = serverMonthMap.get(ym);
+    const isFullMonthCoverage = mStart.endsWith('-01') && (mEnd === todayYmd || mEnd === getMonthLastYmd(ym));
+    if (!row || !isFullMonthCoverage) {
+      return clientPerf;
+    }
+
+    const sRev = Number(row.systemRevenue || 0);
+    const lRev = options.includeLegacy ? Number(row.legacyRevenue || 0) : 0;
+    const lunasMat = Number(row.lunasMaterialPurchases || 0);
+    const creditSup = Number(row.creditSupplierInvoices || 0);
+    const otherOp = Number(row.otherOperationalExpenses || 0);
+    const paidSal = Number(row.ownerSalaryExpenses || 0);
+    const salMeta = maps.salaryMonthsByMonth.get(ym) || { paid: 0, accrued: 0 };
+    const accruedTarget =
+      salMeta.accrued > 0 ? Math.max(salMeta.accrued, input.targetMonthlyOwnerSalary || 0) : 0;
+    const recSal = salMeta.accrued > 0 ? Math.max(paidSal, accruedTarget) : paidSal;
+    const bInt = Number(row.bankInterest || 0);
+    const bPrin = Number(row.bankPrincipal || 0);
+    const supPaid = Number(row.supplierPayments || 0);
+    const privStore = Number(row.privateStoreExpenses || 0);
+    const refExp = Number(row.refundExpense || 0);
+    const lExp = options.includeLegacy ? Number(row.legacyExpense || 0) : 0;
+    const cashPay = Number(row.cashOrderPayments || 0);
+
+    const totalRevenue = sRev + lRev;
+    const totalSystemCosts = lunasMat + creditSup + otherOp + recSal + bInt;
+    const totalCosts = totalSystemCosts + lExp;
+    const cashOutflow = lunasMat + otherOp + paidSal + refExp + supPaid + bInt + bPrin + privStore;
+
+    return {
+      ...clientPerf,
+      systemRevenue: sRev,
+      legacyRevenue: lRev,
+      totalRevenue,
+      orderCount: Number(row.orderCount || 0),
+      lunasMaterialPurchases: lunasMat,
+      creditSupplierInvoices: creditSup,
+      otherOperationalExpenses: otherOp,
+      ownerSalaryCost: recSal,
+      bankInterestCost: bInt,
+      privateStoreExpenses: privStore,
+      refundExpenses: refExp,
+      legacyExpense: lExp,
+      totalSystemCosts,
+      totalCosts,
+      systemEstimatedProfit: sRev - totalSystemCosts,
+      legacyNetProfit: lRev - lExp,
+      estimatedNetProfit: totalRevenue - totalCosts,
+      cashInflow: cashPay,
+      cashOutflow,
+      netCashMutation: cashPay - cashOutflow,
+      receivablesIssued: sRev,
+      receivablesCollected: cashPay,
+      debtPaidOut: supPaid + bPrin,
+      hasAnyActivity: totalRevenue > 0 || totalCosts > 0 || cashPay > 0 || cashOutflow > 0,
+    };
+  };
 
   // Bangun seri bulanan dalam window
   const monthlySeries: MonthlyBusinessSeriesPoint[] = windowMonthList.map(ym => {
     const mStart = `${ym}-01`;
     const mEnd = ym === currentYm ? todayYmd : getMonthLastYmd(ym);
-    const legacySet = options.includeLegacy ? new Set([ym]) : new Set<string>();
-    const perf = computeMetricsForDateRange(input, mStart, mEnd, legacySet, maps);
+    const perf = computeMonthPerfHydrated(ym, mStart, mEnd);
     const grossProfit = perf.systemRevenue - perf.systemHpp;
     const grossMarginPct = perf.systemRevenue > 0 ? (grossProfit / perf.systemRevenue) * 100 : 0;
     const netMarginPct = perf.totalRevenue > 0 ? (perf.estimatedNetProfit / perf.totalRevenue) * 100 : 0;
@@ -1824,7 +2103,7 @@ export const computeOwnerBusinessAnalysis = (
     };
   });
 
-  // Bandingkan Anchor Month (Apple-to-apple bila anchorMonth === currentYm)
+  // Bandingkan Anchor Month (gunakan server summary penuh saat bulan lengkap; MTD saat bulan berjalan)
   const latestIsOngoing = anchorMonth === currentYm;
   const anchorDayCap = latestIsOngoing ? Number(todayYmd.slice(8, 10)) : getMonthLastDayNum(anchorMonth);
   const anchorStart = `${anchorMonth}-01`;
@@ -1840,27 +2119,27 @@ export const computeOwnerBusinessAnalysis = (
   const yoyStart = `${yoyMonth}-01`;
   const yoyEnd = `${yoyMonth}-${String(yoyCap).padStart(2, '0')}`;
 
-  const anchorPerf = computeMetricsForDateRange(
-    input,
-    anchorStart,
-    anchorEnd,
-    options.includeLegacy ? new Set([anchorMonth]) : new Set<string>(),
-    maps
-  );
-  const momPerf = computeMetricsForDateRange(
-    input,
-    momStart,
-    momEnd,
-    options.includeLegacy ? new Set([momMonth]) : new Set<string>(),
-    maps
-  );
-  const yoyPerf = computeMetricsForDateRange(
-    input,
-    yoyStart,
-    yoyEnd,
-    options.includeLegacy ? new Set([yoyMonth]) : new Set<string>(),
-    maps
-  );
+  const anchorPerf = computeMonthPerfHydrated(anchorMonth, anchorStart, anchorEnd);
+  const momPerf =
+    serverMonthMap.has(momMonth) && (!latestIsOngoing || computeMetricsForDateRange(input, momStart, momEnd, options.includeLegacy ? new Set([momMonth]) : new Set<string>(), maps).hasAnyActivity === false)
+      ? computeMonthPerfHydrated(momMonth, `${momMonth}-01`, getMonthLastYmd(momMonth))
+      : computeMetricsForDateRange(
+          input,
+          momStart,
+          momEnd,
+          options.includeLegacy ? new Set([momMonth]) : new Set<string>(),
+          maps
+        );
+  const yoyPerf =
+    serverMonthMap.has(yoyMonth) && (!latestIsOngoing || computeMetricsForDateRange(input, yoyStart, yoyEnd, options.includeLegacy ? new Set([yoyMonth]) : new Set<string>(), maps).hasAnyActivity === false)
+      ? computeMonthPerfHydrated(yoyMonth, `${yoyMonth}-01`, getMonthLastYmd(yoyMonth))
+      : computeMetricsForDateRange(
+          input,
+          yoyStart,
+          yoyEnd,
+          options.includeLegacy ? new Set([yoyMonth]) : new Set<string>(),
+          maps
+        );
 
   const momAvail = Boolean(earliestActivityYmd && momEnd >= earliestActivityYmd && momPerf.hasAnyActivity);
   const yoyAvail = Boolean(earliestActivityYmd && yoyEnd >= earliestActivityYmd && yoyPerf.hasAnyActivity);

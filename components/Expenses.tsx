@@ -15,6 +15,7 @@ import {
   type PrivateFundingSource,
   type PaymentMethod,
   type StoreInfo,
+  type TenantMenuOverrides,
 } from '../types';
 import {
   MagnifyingGlassIcon,
@@ -224,6 +225,7 @@ interface ExpensesProps {
     limit?: number;
   }) => Promise<HistorySearchSummary>;
   plan?: string | null;
+  menuOverrides?: TenantMenuOverrides;
 }
 
 const Expenses: React.FC<ExpensesProps> = ({
@@ -263,6 +265,7 @@ const Expenses: React.FC<ExpensesProps> = ({
   isFullHistoryLoaded = false,
   onSearchExpensesHistory,
   plan,
+  menuOverrides,
 }) => {
   const today = getLocalToday();
   const todayWib = getTodayWibYmd();
@@ -364,7 +367,7 @@ const Expenses: React.FC<ExpensesProps> = ({
     }
   };
 
-  const accessCtx = useMemo(() => ({ isDemoMode, plan }), [isDemoMode, plan]);
+  const accessCtx = useMemo(() => ({ isDemoMode, plan, menuOverrides }), [isDemoMode, plan, menuOverrides]);
 
   const roleTabs = useMemo(() => {
     if (isDemoMode) {

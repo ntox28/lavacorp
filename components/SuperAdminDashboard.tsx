@@ -14,6 +14,8 @@ import {
   type SuperAdminStats,
   type SuperAdminTenantItem,
   type TenantInfo,
+  type TenantMenuOverrides,
+  type MenuKey,
 } from '../types';
 import {
   MagnifyingGlassIcon,
@@ -28,6 +30,7 @@ import {
   BriefcaseIcon,
   ChartBarIcon,
   KeyIcon,
+  LockClosedIcon,
 } from './Icons';
 import { isSafeImageUrl } from './storeBrandingUtils';
 import DevMemberAuditTab from './DevMemberAuditTab';
@@ -39,7 +42,38 @@ import DevConfirmDialog, {
 } from './DevConfirmDialog';
 import DevPortalNav, { type DeveloperPortalTab } from './DevPortalNav';
 import Pagination from './Pagination';
-import { normalizePlanCode, type SubscriptionPlanCode } from '../src/utils/planAccess';
+import {
+  isMenuAllowedByPlanDefault,
+  normalizePlanCode,
+  type SubscriptionPlanCode,
+} from '../src/utils/planAccess';
+import {
+  ALL_BRANCHES_REPORT_MENU_ITEM,
+  MENU_ITEMS,
+  SETTINGS_MENU_ITEM,
+} from '../constants';
+import {
+  PROTECTED_TENANT_MENU_KEY_SET,
+  sanitizeTenantMenuOverrides,
+} from '../shared/menuPermissionKeys';
+
+const CONTROLLABLE_TENANT_MENUS: Array<{ key: MenuKey; label: string; hint?: string }> = [
+  ...MENU_ITEMS.map((item) => ({
+    key: item.key,
+    label: item.label,
+    hint: item.key === 'ownerFinance' ? 'Khusus Owner tenant' : undefined,
+  })),
+  {
+    key: ALL_BRANCHES_REPORT_MENU_ITEM.key,
+    label: ALL_BRANCHES_REPORT_MENU_ITEM.label,
+    hint: 'Khusus Owner tenant (multi-cabang)',
+  },
+  {
+    key: SETTINGS_MENU_ITEM.key,
+    label: SETTINGS_MENU_ITEM.label,
+    hint: 'Dilindungi — tidak dapat dinonaktifkan agar profil & billing tetap terbuka',
+  },
+];
 
 const canShowExtendTrialButton = (tenant: SuperAdminTenantItem): boolean => {
   const plan = (tenant.plan || '').trim().toLowerCase();
@@ -417,7 +451,18 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 
   // Edit Tenant Modal
   const [editingTenant, setEditingTenant] = useState<SuperAdminTenantItem | null>(null);
-  const [editForm, setEditForm] = useState({
+  const [editModalTab, setEditModalTab] = useState<'profile' | 'menus'>('profile');
+  const [editForm, setEditForm] = useState<{
+    name: string;
+    plan: string;
+    status: string;
+    maxUsers: string;
+    maxBranches: string;
+    trialEndsAt: string;
+    currentPeriodEnd: string;
+    reason: string;
+    menuOverrides: TenantMenuOverrides;
+  }>({
     name: '',
     plan: 'trial',
     status: 'trial',
@@ -426,6 +471,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     trialEndsAt: '',
     currentPeriodEnd: '',
     reason: '',
+    menuOverrides: {},
   });
   const [isSavingTenant, setIsSavingTenant] = useState(false);
 
@@ -1004,6 +1050,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       maxBranches?: number;
       trialEndsAt?: string | null;
       currentPeriodEnd?: string | null;
+      menuOverrides?: TenantMenuOverrides;
       reason?: string;
     },
     feedbackLabel: string
@@ -1085,8 +1132,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     });
   };
 
-  const openEditModal = (tenant: SuperAdminTenantItem) => {
+  const openEditModal = (tenant: SuperAdminTenantItem, initialTab: 'profile' | 'menus' = 'profile') => {
     setEditingTenant(tenant);
+    setEditModalTab(initialTab);
     setEditForm({
       name: tenant.name || '',
       plan: (tenant.plan || 'trial').toLowerCase(),
@@ -1096,6 +1144,22 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       trialEndsAt: toDateInputValue(tenant.trialEndsAt),
       currentPeriodEnd: toDateInputValue(tenant.currentPeriodEnd),
       reason: '',
+      menuOverrides: sanitizeTenantMenuOverrides(tenant.menuOverrides),
+    });
+  };
+
+  const handleSetMenuOverrideMode = (menuKey: MenuKey, mode: 'default' | 'allow' | 'disable') => {
+    if (mode === 'disable' && PROTECTED_TENANT_MENU_KEY_SET.has(menuKey)) return;
+    setEditForm((prev) => {
+      const nextOverrides: TenantMenuOverrides = { ...prev.menuOverrides };
+      if (mode === 'default') {
+        delete nextOverrides[menuKey];
+      } else if (mode === 'allow') {
+        nextOverrides[menuKey] = true;
+      } else {
+        nextOverrides[menuKey] = false;
+      }
+      return { ...prev, menuOverrides: nextOverrides };
     });
   };
 
@@ -1112,6 +1176,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       setErrorMsg('Kuota cabang harus minimal 1.');
       return;
     }
+    const sanitizedOverrides = sanitizeTenantMenuOverrides(editForm.menuOverrides);
     setIsSavingTenant(true);
     const ok = await patchTenant(
       editingTenant.id,
@@ -1123,6 +1188,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         maxBranches: maxBranchesNum,
         trialEndsAt: editForm.trialEndsAt || null,
         currentPeriodEnd: editForm.currentPeriodEnd || null,
+        menuOverrides: sanitizedOverrides,
         ...(editForm.reason.trim() ? { reason: editForm.reason.trim() } : {}),
       },
       `Pengaturan toko "${editForm.name.trim()}" berhasil diperbarui.`
@@ -2253,6 +2319,16 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           <p className="text-gray-500">Masa Berlaku</p>
                           <p className="font-semibold text-gray-900 mt-0.5">{formatDateId(expiryDate)}</p>
                           <p className="text-[11px] text-gray-500">Daftar {formatDateId(tenant.createdAt)}</p>
+                          {Object.keys(tenant.menuOverrides || {}).length > 0 && (
+                            <button
+                              type="button"
+                              disabled={!permissions.canManageTenants || isBusy}
+                              onClick={() => permissions.canManageTenants && openEditModal(tenant, 'menus')}
+                              className="mt-1 inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-semibold hover:bg-indigo-100 disabled:cursor-default"
+                            >
+                              {Object.keys(tenant.menuOverrides || {}).length} menu kustom
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -2392,6 +2468,17 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           <td className="px-4 py-3 align-top text-xs">
                             <p className={`font-bold ${planMeta.tone}`}>{planMeta.label}</p>
                             <p className={`font-semibold mt-0.5 ${statusMeta.tone}`}>{statusMeta.label}</p>
+                            {Object.keys(tenant.menuOverrides || {}).length > 0 && (
+                              <button
+                                type="button"
+                                disabled={!permissions.canManageTenants || isBusy}
+                                onClick={() => permissions.canManageTenants && openEditModal(tenant, 'menus')}
+                                title="Klik untuk melihat/mengatur izin menu khusus tenant ini"
+                                className="mt-1 inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-semibold hover:bg-indigo-100 disabled:cursor-default"
+                              >
+                                {Object.keys(tenant.menuOverrides || {}).length} menu kustom
+                              </button>
+                            )}
                             {permissions.canManageTenants && (
                               <div className="flex flex-wrap gap-1 mt-2" role="group" aria-label={`Ganti paket cepat ${tenant.name}`}>
                                 {TEST_PLAN_OPTIONS.map((opt) => {
@@ -3963,202 +4050,381 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       )}
 
       {/* Modal Edit Tenant */}
-      {editingTenant && (
-        <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl border border-gray-200 max-w-lg w-full overflow-hidden">
-            <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-              <h3 className="text-lg font-bold text-gray-900">Kelola Toko / Paket SaaS</h3>
-              <button
-                type="button"
-                onClick={() => setEditingTenant(null)}
-                className="text-gray-400 hover:text-gray-600 text-xl font-bold"
-                aria-label="Tutup modal"
-              >
-                &times;
-              </button>
-            </div>
-            <form onSubmit={handleSaveEditModal} className="p-6 space-y-4">
-              {currentTenantId && editingTenant.id === currentTenantId && (
-                <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg p-3 text-xs">
-                  Ini adalah workspace yang sedang Anda gunakan. Jika diubah menjadi <strong>Suspended</strong>, menu operasional dikunci namun Billing, Ekspor Data, dan Developer SaaS tetap terbuka.
+      {editingTenant && (() => {
+        const overrideKeys = Object.keys(editForm.menuOverrides || {});
+        const overrideCount = overrideKeys.length;
+        const enabledOverrideCount = overrideKeys.filter(
+          (k) => editForm.menuOverrides[k as MenuKey] === true
+        ).length;
+        const disabledOverrideCount = overrideKeys.filter(
+          (k) => editForm.menuOverrides[k as MenuKey] === false
+        ).length;
+
+        return (
+          <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+            <div className="bg-white rounded-xl border border-gray-200 max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+              <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between shrink-0">
+                <div className="min-w-0">
+                  <h3 className="text-lg font-bold text-gray-900 truncate">Kelola Toko / Paket SaaS</h3>
+                  <p className="text-xs text-gray-500 truncate mt-0.5">
+                    {editingTenant.name} · Paket {getTestPlanMeta(editForm.plan).label}
+                  </p>
                 </div>
-              )}
-
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-1">Nama Toko</label>
-                <input
-                  type="text"
-                  required
-                  maxLength={100}
-                  value={editForm.name}
-                  onChange={(e) => setEditForm((p) => ({ ...p, name: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-gray-700">Pilih Cepat Paket Uji</label>
-                <div className="grid grid-cols-4 gap-2">
-                  {TEST_PLAN_OPTIONS.map((opt) => {
-                    const isSelected = editForm.plan === opt.code;
-                    return (
-                      <button
-                        key={opt.code}
-                        type="button"
-                        onClick={() =>
-                          setEditForm((p) => ({
-                            ...p,
-                            plan: opt.code,
-                            status:
-                              p.status === 'suspended'
-                                ? 'suspended'
-                                : opt.code === 'trial'
-                                  ? 'trial'
-                                  : p.status === 'trial'
-                                    ? 'active'
-                                    : p.status,
-                          }))
-                        }
-                        className={`min-h-[36px] px-2 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
-                          isSelected
-                            ? opt.activeClass
-                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <p className="text-[11px] text-gray-600 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 leading-relaxed">
-                  <strong className="text-gray-800">Cakupan Menu {getTestPlanMeta(editForm.plan).label}:</strong>{' '}
-                  {getTestPlanMeta(editForm.plan).accessSummary}
-                </p>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Paket</label>
-                  <select
-                    value={editForm.plan}
-                    onChange={(e) => {
-                      const nextPlan = e.target.value;
-                      setEditForm((p) => ({
-                        ...p,
-                        plan: nextPlan,
-                        status:
-                          p.status === 'suspended'
-                            ? 'suspended'
-                            : nextPlan === 'trial'
-                              ? 'trial'
-                              : p.status === 'trial'
-                                ? 'active'
-                                : p.status,
-                      }));
-                    }}
-                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
-                  >
-                    <option value="trial">Trial</option>
-                    <option value="basic">Basic</option>
-                    <option value="pro">Pro</option>
-                    <option value="enterprise">Enterprise</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Status</label>
-                  <select
-                    value={editForm.status}
-                    onChange={(e) => setEditForm((p) => ({ ...p, status: e.target.value }))}
-                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
-                  >
-                    <option value="trial">Trial</option>
-                    <option value="active">Aktif</option>
-                    <option value="past_due">Menunggu Bayar</option>
-                    <option value="suspended">Suspended</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Maks Akun</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={1000}
-                    required
-                    value={editForm.maxUsers}
-                    onChange={(e) => setEditForm((p) => ({ ...p, maxUsers: e.target.value }))}
-                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg tabular-nums"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Maks Cabang</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
-                    required
-                    value={editForm.maxBranches}
-                    onChange={(e) => setEditForm((p) => ({ ...p, maxBranches: e.target.value }))}
-                    className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Akhir Masa Trial</label>
-                  <input
-                    type="date"
-                    value={editForm.trialEndsAt}
-                    onChange={(e) => setEditForm((p) => ({ ...p, trialEndsAt: e.target.value }))}
-                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">Akhir Periode Aktif</label>
-                  <input
-                    type="date"
-                    value={editForm.currentPeriodEnd}
-                    onChange={(e) => setEditForm((p) => ({ ...p, currentPeriodEnd: e.target.value }))}
-                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan Audit (Opsional)</label>
-                <input
-                  type="text"
-                  maxLength={300}
-                  value={editForm.reason}
-                  onChange={(e) => setEditForm((p) => ({ ...p, reason: e.target.value }))}
-                  placeholder="Alasan perubahan manual"
-                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
-                />
-              </div>
-
-              <div className="pt-4 border-t border-gray-200 flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setEditingTenant(null)}
-                  className="px-4 py-2 rounded-lg border border-gray-300 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                  className="text-gray-400 hover:text-gray-600 text-xl font-bold px-2"
+                  aria-label="Tutup modal"
                 >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSavingTenant}
-                  className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50"
-                >
-                  {isSavingTenant ? 'Menyimpan...' : 'Simpan Perubahan'}
+                  &times;
                 </button>
               </div>
-            </form>
+
+              {/* Sub-tab Navigasi Modal */}
+              <div className="px-6 pt-3 border-b border-gray-200 bg-gray-50/70 flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setEditModalTab('profile')}
+                  className={`px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors -mb-px ${
+                    editModalTab === 'profile'
+                      ? 'border-pink-600 text-pink-700 bg-white rounded-t-lg'
+                      : 'border-transparent text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  Profil &amp; Paket SaaS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditModalTab('menus')}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border-b-2 transition-colors -mb-px ${
+                    editModalTab === 'menus'
+                      ? 'border-pink-600 text-pink-700 bg-white rounded-t-lg'
+                      : 'border-transparent text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  <span>Akses Menu Tenant</span>
+                  {overrideCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700 text-[10px] font-bold tabular-nums">
+                      {overrideCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveEditModal} className="flex flex-col flex-1 min-h-0">
+                <div className="p-6 space-y-4 overflow-y-auto flex-1">
+                  {editModalTab === 'profile' ? (
+                    <>
+                      {currentTenantId && editingTenant.id === currentTenantId && (
+                        <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg p-3 text-xs">
+                          Ini adalah workspace yang sedang Anda gunakan. Jika diubah menjadi <strong>Suspended</strong>, menu operasional dikunci namun Billing, Ekspor Data, dan Developer SaaS tetap terbuka.
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-sm font-semibold text-gray-700 mb-1">Nama Toko</label>
+                        <input
+                          type="text"
+                          required
+                          maxLength={100}
+                          value={editForm.name}
+                          onChange={(e) => setEditForm((p) => ({ ...p, name: e.target.value }))}
+                          className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                        />
+                      </div>
+
+                      <div className="space-y-2">
+                        <label className="block text-xs font-semibold text-gray-700">Pilih Cepat Paket Uji</label>
+                        <div className="grid grid-cols-4 gap-2">
+                          {TEST_PLAN_OPTIONS.map((opt) => {
+                            const isSelected = editForm.plan === opt.code;
+                            return (
+                              <button
+                                key={opt.code}
+                                type="button"
+                                onClick={() =>
+                                  setEditForm((p) => ({
+                                    ...p,
+                                    plan: opt.code,
+                                    status:
+                                      p.status === 'suspended'
+                                        ? 'suspended'
+                                        : opt.code === 'trial'
+                                          ? 'trial'
+                                          : p.status === 'trial'
+                                            ? 'active'
+                                            : p.status,
+                                  }))
+                                }
+                                className={`min-h-[36px] px-2 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                                  isSelected
+                                    ? opt.activeClass
+                                    : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-[11px] text-gray-600 bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 leading-relaxed">
+                          <strong className="text-gray-800">Cakupan Menu {getTestPlanMeta(editForm.plan).label}:</strong>{' '}
+                          {getTestPlanMeta(editForm.plan).accessSummary}
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">Paket</label>
+                          <select
+                            value={editForm.plan}
+                            onChange={(e) => {
+                              const nextPlan = e.target.value;
+                              setEditForm((p) => ({
+                                ...p,
+                                plan: nextPlan,
+                                status:
+                                  p.status === 'suspended'
+                                    ? 'suspended'
+                                    : nextPlan === 'trial'
+                                      ? 'trial'
+                                      : p.status === 'trial'
+                                        ? 'active'
+                                        : p.status,
+                              }));
+                            }}
+                            className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                          >
+                            <option value="trial">Trial</option>
+                            <option value="basic">Basic</option>
+                            <option value="pro">Pro</option>
+                            <option value="enterprise">Enterprise</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">Status</label>
+                          <select
+                            value={editForm.status}
+                            onChange={(e) => setEditForm((p) => ({ ...p, status: e.target.value }))}
+                            className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg bg-white"
+                          >
+                            <option value="trial">Trial</option>
+                            <option value="active">Aktif</option>
+                            <option value="past_due">Menunggu Bayar</option>
+                            <option value="suspended">Suspended</option>
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">Maks Akun</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={1000}
+                            required
+                            value={editForm.maxUsers}
+                            onChange={(e) => setEditForm((p) => ({ ...p, maxUsers: e.target.value }))}
+                            className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg tabular-nums"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">Maks Cabang</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            required
+                            value={editForm.maxBranches}
+                            onChange={(e) => setEditForm((p) => ({ ...p, maxBranches: e.target.value }))}
+                            className="w-full px-2.5 py-2 text-sm border border-gray-300 rounded-lg tabular-nums"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">Akhir Masa Trial</label>
+                          <input
+                            type="date"
+                            value={editForm.trialEndsAt}
+                            onChange={(e) => setEditForm((p) => ({ ...p, trialEndsAt: e.target.value }))}
+                            className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 mb-1">Akhir Periode Aktif</label>
+                          <input
+                            type="date"
+                            value={editForm.currentPeriodEnd}
+                            onChange={(e) => setEditForm((p) => ({ ...p, currentPeriodEnd: e.target.value }))}
+                            className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan Audit (Opsional)</label>
+                        <input
+                          type="text"
+                          maxLength={300}
+                          value={editForm.reason}
+                          onChange={(e) => setEditForm((p) => ({ ...p, reason: e.target.value }))}
+                          placeholder="Alasan perubahan manual"
+                          className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-lg px-3.5 py-2.5">
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-800">
+                            Kontrol Menu Khusus Tenant (Paket {getTestPlanMeta(editForm.plan).label})
+                          </p>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {overrideCount === 0
+                              ? 'Semua menu mengikuti aturan bawaan paket.'
+                              : `${overrideCount} menu kustom (${enabledOverrideCount} dibuka paksa, ${disabledOverrideCount} dinonaktifkan).`}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={overrideCount === 0}
+                          onClick={() => setEditForm((p) => ({ ...p, menuOverrides: {} }))}
+                          className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-gray-300 bg-white text-gray-700 hover:bg-gray-100 disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                        >
+                          Reset ke Default Paket
+                        </button>
+                      </div>
+
+                      <div className="divide-y divide-gray-200 border border-gray-200 rounded-lg overflow-hidden">
+                        {CONTROLLABLE_TENANT_MENUS.map((menu) => {
+                          const isProtected = PROTECTED_TENANT_MENU_KEY_SET.has(menu.key);
+                          const planDefaultAllowed = isMenuAllowedByPlanDefault(menu.key, editForm.plan);
+                          const overrideVal = editForm.menuOverrides?.[menu.key];
+                          const currentMode: 'default' | 'allow' | 'disable' =
+                            overrideVal === true
+                              ? 'allow'
+                              : overrideVal === false && !isProtected
+                                ? 'disable'
+                                : 'default';
+
+                          return (
+                            <div
+                              key={menu.key}
+                              className="px-3.5 py-2.5 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-sm font-semibold text-gray-900">{menu.label}</span>
+                                  <span
+                                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                      planDefaultAllowed
+                                        ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                        : 'bg-gray-100 text-gray-600 border border-gray-200'
+                                    }`}
+                                  >
+                                    Bawaan: {planDefaultAllowed ? 'Aktif' : 'Terkunci'}
+                                  </span>
+                                  {isProtected && (
+                                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold">
+                                      <LockClosedIcon className="h-2.5 w-2.5" />
+                                      Dilindungi
+                                    </span>
+                                  )}
+                                </div>
+                                {menu.hint && (
+                                  <p className="text-[11px] text-gray-500 mt-0.5">{menu.hint}</p>
+                                )}
+                              </div>
+
+                              <div
+                                className="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 shrink-0 self-start sm:self-center"
+                                role="group"
+                                aria-label={`Akses menu ${menu.label}`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => handleSetMenuOverrideMode(menu.key, 'default')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                                    currentMode === 'default'
+                                      ? 'bg-white text-gray-900 shadow-sm border border-gray-200'
+                                      : 'text-gray-600 hover:text-gray-900'
+                                  }`}
+                                >
+                                  Ikuti Paket
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSetMenuOverrideMode(menu.key, 'allow')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                                    currentMode === 'allow'
+                                      ? 'bg-emerald-600 text-white shadow-sm'
+                                      : 'text-gray-600 hover:text-emerald-700'
+                                  }`}
+                                >
+                                  Aktif
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isProtected}
+                                  title={
+                                    isProtected
+                                      ? 'Menu Pengaturan dilindungi agar tenant tidak terkunci dari profil & langganan'
+                                      : `Nonaktifkan & sembunyikan menu ${menu.label}`
+                                  }
+                                  onClick={() => handleSetMenuOverrideMode(menu.key, 'disable')}
+                                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                                    currentMode === 'disable'
+                                      ? 'bg-red-600 text-white shadow-sm'
+                                      : isProtected
+                                        ? 'text-gray-300 cursor-not-allowed'
+                                        : 'text-gray-600 hover:text-red-700'
+                                  }`}
+                                >
+                                  Nonaktif
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <p className="text-[11px] text-gray-500 leading-relaxed">
+                        <strong>Catatan:</strong> Menu berstatus <strong>Nonaktif</strong> disembunyikan total dari navigasi dan diblokir di route tanpa menghapus pengaturan role milik tenant. Mode Demo tetap terisolasi penuh.
+                      </p>
+                    </>
+                  )}
+                </div>
+
+                <div className="px-6 py-4 border-t border-gray-200 bg-gray-50/70 flex items-center justify-between gap-3 shrink-0">
+                  <span className="text-[11px] text-gray-500 hidden sm:inline">
+                    Perubahan dicatat di Audit Log Super Admin.
+                  </span>
+                  <div className="flex items-center gap-2 ml-auto">
+                    <button
+                      type="button"
+                      onClick={() => setEditingTenant(null)}
+                      className="px-4 py-2 rounded-lg border border-gray-300 bg-white text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSavingTenant}
+                      className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:opacity-50"
+                    >
+                      {isSavingTenant ? 'Menyimpan...' : 'Simpan Perubahan'}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
       {/* Modal Buat Tenant / Akun Trial Baru */}
       {showCreateTenantModal && (
         <div

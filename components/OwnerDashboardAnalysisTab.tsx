@@ -84,16 +84,16 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ a
     productView === 'top' ? analysis.topProducts : analysis.lowMarginOrMissingHppProducts;
 
   return (
-    <div className="space-y-6">
+    <div id="owner-analysis-section" className="space-y-6">
       {/* Control Bar Analisis Bisnis */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-bold text-slate-900">
-              Analisis Bisnis ({analysis.windowMonths} Bulan s/d {formatMonthLongId(analysis.latestMonth)})
+              Analisis Tren &amp; Margin ({analysis.windowMonths} Bulan s/d {formatMonthLongId(analysis.latestMonth)})
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Membaca arah pertumbuhan, kesehatan margin, arus kas riil, working capital, performa produk, dan struktur biaya.
+              Gross Margin berbasis Est. HPP Nota · Net Margin &amp; Laba Bersih berbasis Belanja Bahan &amp; Beban Riil.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -129,16 +129,10 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ a
                 onChange={e => setIncludeLegacy(e.target.checked)}
                 className="rounded border-slate-300 text-pink-600 focus:ring-pink-500"
               />
-              <span>Gabungkan Data Legacy (Omzet &amp; Biaya)</span>
+              <span>Gabungkan Data Legacy</span>
             </label>
           </div>
         </div>
-
-        <p className="text-[11px] text-slate-500 border-t border-slate-100 pt-2.5">
-          Label sumber data: Grafik Omzet &amp; Laba memisahkan <strong>Transaksi Sistem</strong> dan{' '}
-          <strong>Rekap Bulanan Legacy</strong> (tanpa double counting nota legacy terkonversi). Metrik detail
-          (Jumlah Order, AOV, Gross Margin Produk, dan Arus Kas) dihitung murni dari <strong>Transaksi Sistem</strong>.
-        </p>
       </div>
 
       {/* 4 Kartu Pertumbuhan, Margin & Order */}
@@ -178,14 +172,14 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ a
         {/* Gross Margin & Net Margin */}
         <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2.5">
           <p className="text-xs font-semibold text-slate-500">
-            Gross Margin &amp; Net Margin ({analysis.windowMonths} Bln)
+            Gross Margin (HPP) vs Net Margin ({analysis.windowMonths} Bln)
           </p>
           <div className="flex items-baseline justify-between gap-2">
             <div>
               <span className="text-2xl font-bold text-slate-900 tabular-nums">
                 {analysis.margins.grossMarginPct.toFixed(1)}%
               </span>
-              <span className="text-xs text-slate-500 ml-1.5">Gross</span>
+              <span className="text-xs text-slate-500 ml-1.5">Gross (HPP)</span>
             </div>
             <div className="text-right">
               <span
@@ -195,7 +189,7 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ a
               >
                 {analysis.margins.netMarginCombinedPct.toFixed(1)}%
               </span>
-              <span className="text-xs text-slate-500 ml-1">Net</span>
+              <span className="text-xs text-slate-500 ml-1">Net (Riil)</span>
             </div>
           </div>
           <div className="space-y-1 pt-2 border-t border-slate-100 text-[11px] text-slate-600 tabular-nums">

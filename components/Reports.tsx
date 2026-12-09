@@ -16,13 +16,8 @@ const ITEMS_PER_PAGE = 20;
 const formatCurrency = (value: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(value);
 const formatDate = (dateString: string) => formatSafeDateId(dateString);
 
-const getCurrentLocalDateStr = (): string => {
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = String(now.getMonth() + 1).padStart(2, '0');
-    const d = String(now.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-};
+// Cut-off hari bisnis 07:00 WIB (00:00 UTC) untuk operasional toko 08:00-01:00 WIB
+const getCurrentLocalDateStr = (): string => new Date().toISOString().slice(0, 10);
 
 const getCurrentLocalMonthStr = (): string => getCurrentLocalDateStr().slice(0, 7);
 
@@ -156,7 +151,6 @@ const ProminentStatCard: React.FC<{ icon: React.ReactElement<{ className?: strin
 const ReportStatCard = ProminentStatCard;
 
 const TABS = [
-    { key: 'finalRecap', label: 'Final Rekapitulasi' },
     { key: 'profitAndLoss', label: 'Laba Rugi' },
     { key: 'sales', label: 'Penjualan' },
     { key: 'categorySales', label: 'Penjualan per Kategori' },
@@ -168,8 +162,7 @@ const TABS = [
 ];
 
 const REPORT_TAB_DESCRIPTIONS: Record<string, string> = {
-    finalRecap: 'Ringkasan menyeluruh akumulasi keuangan dan transaksi usaha.',
-    profitAndLoss: 'Pantau pendapatan, beban, dan estimasi laba/rugi pada periode terpilih.',
+    profitAndLoss: 'Pantau pendapatan, beban, dan estimasi laba/rugi pada periode terpilih (cut-off 07:00 WIB).',
     sales: 'Tinjau rekapitulasi transaksi penjualan pada periode yang dipilih.',
     categorySales: 'Lihat sebaran nilai dan volume penjualan berdasarkan kategori produk.',
     receivables: 'Pantau daftar sisa tagihan pelanggan yang masih berjalan atau belum lunas.',
@@ -623,6 +616,9 @@ const AssetsAndDebts: React.FC<{
                                 <span className="text-gray-600">Piutang Pelanggan Aktif (Baru + Lama)</span>
                                 <span className="font-semibold text-amber-700">{formatCurrency(totalReceivablesAsset)}</span>
                             </div>
+                            <p className="text-[10px] text-gray-400 pt-0.5">
+                                Belum termasuk nilai stok bahan di gudang (dikelola manual).
+                            </p>
                         </div>
                     </div>
 
@@ -936,7 +932,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
     onAddLegacyMonthlyIncome, onUpdateLegacyMonthlyIncome, onDeleteLegacyMonthlyIncome,
     onAddLegacyMonthlyExpense, onUpdateLegacyMonthlyExpense, onDeleteLegacyMonthlyExpense,
     onAddLegacyReceivable, onUpdateLegacyReceivable, onDeleteLegacyReceivable,
-    isDemoMode = false, plan,
+    isDemoMode = false, plan, menuOverrides,
     isFullHistoryLoaded = true,
     loadedCutoffYmd = '',
     loadedHistoryRanges = [],
@@ -1039,7 +1035,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
         return map;
     }, [finishings]);
 
-    const accessCtx = useMemo(() => ({ isDemoMode, plan }), [isDemoMode, plan]);
+    const accessCtx = useMemo(() => ({ isDemoMode, plan, menuOverrides }), [isDemoMode, plan, menuOverrides]);
     const roleTabs = useMemo(() => TABS.filter(tab => menuPermissions.includes(`reports/${tab.key}`)), [menuPermissions]);
     const accessibleTabs = useMemo(
         () => roleTabs.filter(tab => isTabAllowed(`reports/${tab.key}`, accessCtx)),
@@ -3369,8 +3365,8 @@ const Reports: React.FC<ReportsProps> = (props) => {
                     </div>
                     <p className="text-xs text-gray-500">
                         {pnlMode === 'cash'
-                            ? 'Basis Kas menghitung uang masuk & keluar riil pada periode terpilih.'
-                            : 'Basis Nota menghitung omzet order terbit (Lunas + Tempo) dikurangi beban periode termasuk faktur pembelian kredit & bunga bank — selaras dengan Tutup Buku Owner Dashboard.'}
+                            ? 'Basis Kas: hanya menghitung uang masuk & keluar riil pada periode terpilih (Suntik Modal adalah pendanaan, bukan omzet).'
+                            : 'Basis Nota: omzet nota terbit dikurangi belanja bahan (lunas + kredit), beban operasional, gaji owner & bunga bank.'}
                     </p>
                 </div>
                 <ProminentStatCard 
@@ -4379,31 +4375,31 @@ const Reports: React.FC<ReportsProps> = (props) => {
 
             {!isDemoMode &&
                 (!isFullHistoryLoaded || isLoadingReportPeriod || isLoadingFullReportHistory || reportPeriodNotice) &&
-                ['finalRecap', 'profitAndLoss', 'sales', 'categorySales', 'assetsDebts'].includes(activeTab) && (
-                <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 text-slate-700">
+                ['profitAndLoss', 'sales', 'categorySales', 'assetsDebts'].includes(activeTab) && (
+                <div className="mb-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 text-slate-700 min-w-0">
                         {(isLoadingReportPeriod || isLoadingFullReportHistory) && (
-                            <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block" aria-hidden="true" />
+                            <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block shrink-0" aria-hidden="true" />
                         )}
-                        <span>
+                        <span className="truncate">
                             {isLoadingFullReportHistory
-                                ? 'Memuat seluruh riwayat transaksi untuk rekapitulasi penuh...'
+                                ? 'Memuat seluruh riwayat transaksi...'
                                 : isLoadingReportPeriod
-                                    ? `Memuat data laporan periode ${activeReportPeriod?.label || ''}...`
+                                    ? `Memuat data laporan ${activeReportPeriod?.label || ''}...`
                                     : reportPeriodNotice
                                         ? reportPeriodNotice
                                         : activeReportPeriod && !isActiveReportPeriodCovered
-                                            ? `Periode ${activeReportPeriod.label} berada di luar jendela cepat (${loadedCutoffYmd || '30 hari terakhir'}). Klik "Muat Periode Ini" agar angka periode lengkap.`
-                                            : `Mode cepat aktif (memuat sejak ${loadedCutoffYmd || '30 hari terakhir'} + periode pilihan). Klik "Muat Seluruh Riwayat" jika membutuhkan rekap lintas tahun.`}
+                                            ? `Periode ${activeReportPeriod.label} di luar jendela 30 hari (${loadedCutoffYmd || 'default'}). Klik "Muat Periode" agar lengkap.`
+                                            : `Mode hemat aktif (sejak ${loadedCutoffYmd || '30 hari terakhir'}).`}
                         </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1.5 shrink-0">
                         {activeReportPeriod && !isActiveReportPeriodCovered && onLoadHistoryPeriod && (
                             <button
                                 type="button"
                                 disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
                                 onClick={() => void handleLoadActiveReportPeriod()}
-                                className="px-3 py-1.5 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300"
+                                className="px-2.5 py-1 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
                             >
                                 {isLoadingReportPeriod ? 'Memuat...' : `Muat Periode (${activeReportPeriod.label})`}
                             </button>
@@ -4413,9 +4409,9 @@ const Reports: React.FC<ReportsProps> = (props) => {
                                 type="button"
                                 disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
                                 onClick={() => void handleLoadFullReportHistory()}
-                                className="px-3 py-1.5 rounded-md bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-50"
+                                className="px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
                             >
-                                {isLoadingFullReportHistory ? 'Memuat Riwayat...' : 'Muat Seluruh Riwayat'}
+                                {isLoadingFullReportHistory ? 'Memuat...' : 'Muat Riwayat Penuh'}
                             </button>
                         )}
                     </div>
@@ -4430,7 +4426,6 @@ const Reports: React.FC<ReportsProps> = (props) => {
                         <p className="text-sm">Upgrade paket langganan Anda untuk membuka akses laporan lengkap.</p>
                     </div>
                 )}
-                {activeTab === 'finalRecap' && renderFinalRecap()}
                 {activeTab === 'profitAndLoss' && renderProfitAndLoss()}
                 {activeTab === 'sales' && renderSales()}
                 {activeTab === 'categorySales' && renderCategorySales()}

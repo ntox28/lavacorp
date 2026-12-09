@@ -236,7 +236,7 @@ const CashTransferModal: React.FC<{
                             <select value={transferType} onChange={e => setTransferType(e.target.value as CashTransferType)} className="w-full p-2 border rounded-lg text-sm bg-white">
                                 <option value="Pindah Akun">Pindah Antar Akun Toko</option>
                                 <option value="Suntik Modal">Suntik Modal / Tambah Saldo</option>
-                                <option value="Tarik Owner">Tarik Dana Owner (Prive)</option>
+                                <option value="Tarik Owner">Prive / Tarik Dana Owner</option>
                             </select>
                         </div>
                         <div>
@@ -2014,29 +2014,29 @@ const CashFlow: React.FC<CashFlowProps> = ({
 
                     {!isDemoMode && (!isFullHistoryLoaded || isLoadingPeriod || isLoadingFullHistory || periodNotice) && (
                         <div className="pt-2 border-t border-gray-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                            <div className="flex items-center gap-2 text-gray-600">
+                            <div className="flex items-center gap-2 text-gray-600 min-w-0">
                                 {(isLoadingPeriod || isLoadingFullHistory) && (
-                                    <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block" aria-hidden="true" />
+                                    <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block shrink-0" aria-hidden="true" />
                                 )}
-                                <span>
+                                <span className="truncate">
                                     {isLoadingFullHistory
-                                        ? 'Memuat seluruh riwayat transaksi untuk saldo akumulatif penuh...'
+                                        ? 'Memuat seluruh riwayat transaksi...'
                                         : isLoadingPeriod
-                                            ? `Memuat data arus kas periode ${cashFlowStartDate} s/d ${cashFlowEndDate}...`
+                                            ? `Memuat buku kas ${cashFlowStartDate} s/d ${cashFlowEndDate}...`
                                             : periodNotice
                                                 ? periodNotice
                                                 : !isCurrentPeriodCovered
-                                                    ? `Periode ${cashFlowStartDate} s/d ${cashFlowEndDate} melampaui jendela default (${loadedCutoffYmd || '30 hari terakhir'}).`
-                                                    : `Mode hemat aktif: memuat data sejak ${loadedCutoffYmd || '30 hari terakhir'} sesuai periode pilihan. Klik 'Muat Seluruh Riwayat' bila perlu melihat riwayat penuh.`}
+                                                    ? `Periode ${cashFlowStartDate} s/d ${cashFlowEndDate} di luar jendela 30 hari (${loadedCutoffYmd || 'default'}).`
+                                                    : `Mode hemat aktif (sejak ${loadedCutoffYmd || '30 hari terakhir'}) · saldo rekening tetap sinkron server.`}
                                 </span>
                             </div>
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex items-center gap-1.5 shrink-0">
                                 {!isCurrentPeriodCovered && onLoadHistoryPeriod && (
                                     <button
                                         type="button"
                                         disabled={isLoadingPeriod || isLoadingFullHistory}
                                         onClick={() => void handleLoadSelectedPeriod()}
-                                        className="px-3 py-1.5 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300"
+                                        className="px-2.5 py-1 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
                                     >
                                         {isLoadingPeriod ? 'Memuat...' : 'Muat Periode Ini'}
                                     </button>
@@ -2046,9 +2046,9 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                         type="button"
                                         disabled={isLoadingPeriod || isLoadingFullHistory}
                                         onClick={() => void handleLoadFullHistoryClick()}
-                                        className="px-3 py-1.5 rounded-md bg-white border border-gray-300 text-gray-700 font-semibold hover:bg-gray-100 disabled:opacity-50"
+                                        className="px-2.5 py-1 rounded-md bg-white border border-gray-300 text-gray-700 font-semibold hover:bg-gray-100 disabled:opacity-50 whitespace-nowrap"
                                     >
-                                        {isLoadingFullHistory ? 'Memuat Riwayat...' : 'Muat Seluruh Riwayat'}
+                                        {isLoadingFullHistory ? 'Memuat...' : 'Muat Riwayat Penuh'}
                                     </button>
                                 )}
                             </div>
@@ -2056,15 +2056,13 @@ const CashFlow: React.FC<CashFlowProps> = ({
                     )}
                 </div>
 
-                {/* Rekap Saldo Akhir Kas (Estimasi) Sinkron Final Rekapitulasi */}
-                <div className="bg-gradient-to-r from-cyan-50 via-blue-50 to-indigo-50 border border-cyan-200 rounded-xl p-4 space-y-3">
+                {/* Ringkasan Saldo & Mutasi Buku Kas */}
+                <div className="bg-gradient-to-r from-cyan-50 via-blue-50 to-indigo-50 border border-cyan-200 rounded-xl p-3.5 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                            <h4 className="font-bold text-sm text-cyan-950">Rekap Saldo Akhir Kas Keseluruhan (Sinkron Final Rekapitulasi)</h4>
-                            <p className="text-xs text-cyan-800">
-                                Menggabungkan akumulasi sejak Data Lama, Order, Operasional, Pemasok, Cicilan Bank, Non-Opr Kas Toko, serta Setor/Tarik Owner dan Suntik Modal.
-                            </p>
-                        </div>
+                        <h4 className="font-bold text-sm text-cyan-950">Ringkasan Mutasi &amp; Saldo Buku Kas</h4>
+                        <p className="text-xs text-cyan-800">
+                            Akumulasi menyeluruh (Operasional, Hutang/Cicilan, Modal &amp; Prive/Tarik Owner) · Cut-off 07:00 WIB.
+                        </p>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                         <div className="bg-white/90 border border-cyan-100 rounded-lg p-3" title="Posisi saldo sebelum tanggal awal periode yang dipilih">
@@ -2085,10 +2083,10 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                 {formatCurrency(cashFlowCumulativeBridge.endingAtPeriodEnd)}
                             </p>
                         </div>
-                        <div className="bg-gradient-to-br from-cyan-600 to-blue-600 text-white rounded-lg p-3 shadow-sm" title="Estimasi saldo menyeluruh yang selaras dengan Final Rekapitulasi">
-                            <p className="text-[11px] font-medium text-white/90">Saldo Akhir (Estimasi Keseluruhan)</p>
+                        <div className="bg-gradient-to-br from-cyan-600 to-blue-600 text-white rounded-lg p-3 shadow-sm" title="Estimasi saldo kas akumulatif sistem hingga hari bisnis berjalan">
+                            <p className="text-[11px] font-medium text-white/90">Estimasi Saldo Akhir Sistem</p>
                             <p className="text-lg font-extrabold mt-1">{formatCurrency(cashFlowCumulativeBridge.endingGlobalToday)}</p>
-                            <p className="text-[10px] text-white/80 mt-0.5">= Sama dengan Final Rekapitulasi</p>
+                            <p className="text-[10px] text-white/80 mt-0.5">Cocokkan dengan kartu rekening di bawah</p>
                         </div>
                     </div>
                 </div>

@@ -83,8 +83,7 @@ type OwnerDashboardTabKey =
   | 'transactions';
 
 const OWNER_DASHBOARD_TABS: { key: OwnerDashboardTabKey; label: string }[] = [
-  { key: 'overview', label: 'Ringkasan' },
-  { key: 'analytics', label: 'Analisis Bisnis' },
+  { key: 'overview', label: 'Ringkasan & Analisis' },
   { key: 'summary', label: 'Gaji, Bonus & Kas' },
   { key: 'closing', label: 'Tutup Buku & Pos Alokasi' },
   { key: 'assetsDebts', label: 'Aset, Modal & Hutang' },
@@ -110,6 +109,13 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   cashTransfers,
   accountBalancesMeta,
   serverCashBalances = null,
+  serverMonthlySummary = null,
+  isLoadingServerMonthlySummary = false,
+  onRefreshServerMonthlySummary,
+  isDemoMode = false,
+  isFullHistoryLoaded = true,
+  loadedCutoffYmd = '',
+  onNavigateMenu,
   payrollRecords = [],
   assets = [],
   debts = [],
@@ -147,7 +153,12 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     if (!hasExplicitSubPerm && (menuPermissions.length === 0 || menuPermissions.includes('ownerFinance'))) {
       return OWNER_DASHBOARD_TABS;
     }
-    return OWNER_DASHBOARD_TABS.filter(tab => menuPermissions.includes(`ownerFinance/${tab.key}`));
+    return OWNER_DASHBOARD_TABS.filter(tab => {
+      if (tab.key === 'overview') {
+        return menuPermissions.includes('ownerFinance/overview') || menuPermissions.includes('ownerFinance/analytics');
+      }
+      return menuPermissions.includes(`ownerFinance/${tab.key}`);
+    });
   }, [menuPermissions]);
 
   const [activeTab, setActiveTab] = useState<OwnerDashboardTabKey>(() => accessibleTabs[0]?.key || 'overview');
@@ -612,7 +623,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
           id: 'owner_salary',
           status: 'warn',
           title: 'Gaji Owner bulan ini belum dicatat',
-          detail: `Target gaji ${formatCurrency(config.monthlySalary)} belum dibayar maupun dicatat terhutang. Sistem tetap menghitung cadangan target gaji di Laba/Rugi akrual, namun sebaiknya dicatat resmi sebelum kunci tutup buku.`,
+          detail: `Target gaji ${formatCurrency(config.monthlySalary)} belum dicatat (Rp 0 di Laba/Rugi akrual) — bayar atau catat terhutang sebelum Tutup Buku.`,
           action: 'pay_salary',
         });
       } else {
@@ -867,6 +878,66 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     ]
   );
 
+  const cumulativeRecap = useMemo(() => {
+    const totalCapitalInjected =
+      !isDemoMode && serverMonthlySummary?.ok
+        ? Number(serverMonthlySummary.cumulative?.totalSuntikModalAll || 0)
+        : cashTransfers
+            .filter(t => t.transferType === 'Suntik Modal')
+            .reduce((s, t) => s + Number(t.netAmount ?? t.amount ?? 0), 0);
+
+    const totalOwnerBonusAndPrive =
+      !isDemoMode && serverMonthlySummary?.ok
+        ? Number(serverMonthlySummary.cumulative?.totalOwnerTarikAll || 0) +
+          Number(serverMonthlySummary.cumulative?.totalSetorPriveAll || 0)
+        : transactions
+            .filter(tx => tx.type === 'bonus_payout' || tx.type === 'prive')
+            .reduce((s, tx) => s + Number(tx.amount || 0), 0);
+
+    const totalFixedAssets = assets.reduce((sum, a) => sum + Number(a.value || 0), 0);
+    const totalLegacyRec = legacyReceivables.reduce((sum, r) => sum + Number(r.amount || 0), 0);
+    const totalAllAssets =
+      cashSnapshot.totalStoreLiquidCash + cashSnapshot.unpaidCustomerReceivables + totalLegacyRec + totalFixedAssets;
+
+    const totalManualDebts = debts.reduce((sum, d) => sum + Number(d.value || 0), 0);
+    const totalSupplierDebt = supplierBills.reduce((sum, bill) => {
+      if (bill.status !== 'Belum Lunas') return sum;
+      const paid = (bill.payments || []).reduce((ps, p) => ps + Number(p.amount || 0), 0);
+      return sum + Math.max(0, Number(bill.totalAmount || 0) - paid);
+    }, 0);
+    const totalOwnerObligations = totalPendingAccruedSalary + Math.max(0, bucketStats.bonus.balance);
+    const totalAllDebts = totalManualDebts + totalSupplierDebt + totalOwnerObligations;
+
+    return {
+      totalCapitalInjected,
+      totalOwnerBonusAndPrive,
+      totalStoreLiquidCash: cashSnapshot.totalStoreLiquidCash,
+      totalAllAssets,
+      totalAllDebts,
+      netWorth: totalAllAssets - totalAllDebts,
+    };
+  }, [
+    isDemoMode,
+    serverMonthlySummary,
+    cashTransfers,
+    transactions,
+    assets,
+    legacyReceivables,
+    cashSnapshot.totalStoreLiquidCash,
+    cashSnapshot.unpaidCustomerReceivables,
+    debts,
+    supplierBills,
+    totalPendingAccruedSalary,
+    bucketStats.bonus.balance,
+  ]);
+
+  const ownerDataSourceLabel = useMemo(() => {
+    if (isDemoMode) return 'Mode Demo';
+    if (serverMonthlySummary?.ok) return `Rekap Server Ringan (${serverMonthlySummary.monthsBack} Bln)`;
+    if (isFullHistoryLoaded) return 'Riwayat Penuh';
+    return `Mode Hemat 30 Hari${loadedCutoffYmd ? ` (sejak ${loadedCutoffYmd})` : ''}`;
+  }, [isDemoMode, serverMonthlySummary, isFullHistoryLoaded, loadedCutoffYmd]);
+
   const analyticsInput = useMemo<OwnerAnalyticsInput>(
     () => ({
       allOrders,
@@ -883,6 +954,8 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       cashDrawerLogs,
       cashTransfers,
       accountBalancesMeta,
+      serverCashBalances,
+      serverMonthlySummary: isDemoMode ? null : serverMonthlySummary,
       assets,
       debts,
       ownerTransactions: transactions,
@@ -913,6 +986,9 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       cashDrawerLogs,
       cashTransfers,
       accountBalancesMeta,
+      serverCashBalances,
+      serverMonthlySummary,
+      isDemoMode,
       assets,
       debts,
       transactions,
@@ -1514,20 +1590,25 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
         </div>
       )}
 
-      {/* TAB 1: RINGKASAN (EXECUTIVE OVERVIEW) */}
-      {accessibleTabs.length > 0 && activeTab === 'overview' && (
-        <OwnerDashboardOverviewTab
-          analyticsInput={analyticsInput}
-          selectedMonth={selectedMonth}
-          onChangeSelectedMonth={setSelectedMonth}
-          accessibleTabKeys={accessibleTabs.map(t => t.key)}
-          onNavigateTab={setActiveTab}
-        />
-      )}
-
-      {/* TAB 2: ANALISIS BISNIS */}
-      {accessibleTabs.length > 0 && activeTab === 'analytics' && (
-        <OwnerDashboardAnalysisTab analyticsInput={analyticsInput} />
+      {/* TAB 1: RINGKASAN & ANALISIS TERPADU (EXECUTIVE OVERVIEW + REKAP KUMULATIF + ANALISIS BISNIS) */}
+      {accessibleTabs.length > 0 && (activeTab === 'overview' || activeTab === 'analytics') && (
+        <div className="space-y-8">
+          <OwnerDashboardOverviewTab
+            analyticsInput={analyticsInput}
+            selectedMonth={selectedMonth}
+            onChangeSelectedMonth={setSelectedMonth}
+            accessibleTabKeys={accessibleTabs.map(t => t.key)}
+            onNavigateTab={setActiveTab}
+            onNavigateToCashFlow={onNavigateMenu ? () => onNavigateMenu('cashFlow') : undefined}
+            cumulativeRecap={cumulativeRecap}
+            dataSourceLabel={ownerDataSourceLabel}
+            isLoadingServerSummary={isLoadingServerMonthlySummary}
+            onRefreshServerSummary={!isDemoMode ? onRefreshServerMonthlySummary : undefined}
+          />
+          <div className="border-t border-slate-200 pt-6">
+            <OwnerDashboardAnalysisTab analyticsInput={analyticsInput} />
+          </div>
+        </div>
       )}
 
       {/* TAB 3: GAJI, BONUS & KAS */}
@@ -3449,9 +3530,9 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                 <p className="text-xs text-slate-500 pl-5">
                   {useRecordExpense
                     ? useBucket === 'equipment'
-                      ? 'Centang jika pembelian mesin/peralatan baru belum diinput di Pengeluaran. (Catatan: jika ingin mesin hanya tercatat sebagai Aset Tetap tanpa membebani Laba Rugi 1 bulan penuh, Anda dapat tidak mencentang opsi ini dan mencatat kas keluarnya di Aset Tetap/Arus Kas).'
-                      : 'Centang jika ini pembelian/biaya baru yang belum dicatat di menu Pengeluaran atau Barang Masuk.'
-                    : 'Tidak dicentang: hanya memotong saldo kantong virtual (aman agar tidak double hitung jika sudah diinput di menu Pengeluaran/Barang Masuk).'}
+                      ? 'Catatan: Masuk Pengeluaran Operasional akan langsung mengurangi Laba Bersih bulan ini (hapus centang jika ingin dicatat sebagai Aset Tetap saja).'
+                      : 'Centang jika ini biaya baru yang belum diinput di Pengeluaran atau Barang Masuk.'
+                    : 'Tidak dicentang: hanya memotong saldo kantong virtual (aman agar tidak dobel jika sudah diinput di Pengeluaran).'}
                 </p>
               </div>
 

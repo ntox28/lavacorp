@@ -371,6 +371,8 @@ export interface PlatformBranding {
   supportContact?: string;
 }
 
+export type TenantMenuOverrides = Partial<Record<MenuKey, boolean>>;
+
 export interface TenantInfo {
   id: string;
   name: string;
@@ -386,6 +388,7 @@ export interface TenantInfo {
   autoRenew?: boolean;
   cancelledAt?: string | null;
   cancelAtPeriodEnd?: boolean;
+  menuOverrides?: TenantMenuOverrides;
   createdAt?: string | null;
 }
 
@@ -1029,12 +1032,61 @@ export interface OwnerFinanceProps {
   onDeleteTransaction: (txId: string) => Promise<void>;
   onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
   serverCashBalances?: ServerCashBalancesPayload | null;
+  serverMonthlySummary?: OwnerServerMonthlySummaryPayload | null;
+  isLoadingServerMonthlySummary?: boolean;
+  onRefreshServerMonthlySummary?: () => void;
+  isDemoMode?: boolean;
+  isFullHistoryLoaded?: boolean;
+  loadedCutoffYmd?: string;
+  onNavigateMenu?: (menu: MenuKey) => void;
   onAddAsset: (data: Omit<AssetItem, 'id'>) => Promise<void> | void;
   onUpdateAsset: (data: AssetItem) => Promise<void> | void;
   onDeleteAsset: (id: number) => Promise<void> | void;
   onAddDebt: (data: Omit<DebtItem, 'id'>) => Promise<void> | void;
   onUpdateDebt: (data: DebtItem) => Promise<void> | void;
   onDeleteDebt: (id: number) => Promise<void> | void;
+}
+
+export interface OwnerServerMonthlySummaryRow {
+  month: string; // YYYY-MM
+  systemRevenue: number;
+  legacyRevenue: number;
+  orderCount: number;
+  cashOrderPayments: number;
+  lunasMaterialPurchases: number;
+  creditSupplierInvoices: number;
+  otherOperationalExpenses: number;
+  ownerSalaryExpenses: number;
+  legacyExpense: number;
+  bankInterest: number;
+  bankPrincipal: number;
+  supplierPayments: number;
+  privateStoreExpenses: number;
+  refundExpense: number;
+  ownerTarik: number;
+  suntikModal: number;
+}
+
+export interface OwnerServerMonthlySummaryCumulative {
+  totalSalesAll: number;
+  totalLegacyIncomeAll: number;
+  totalExpensesAll: number;
+  totalLegacyExpenseAll: number;
+  totalSuntikModalAll: number;
+  totalOwnerTarikAll: number;
+  totalSetorPriveAll: number;
+  totalSupplierPaidAll: number;
+  totalBankPaidAll: number;
+  totalPrivateStoreAll: number;
+}
+
+export interface OwnerServerMonthlySummaryPayload {
+  ok: boolean;
+  todayYmd: string;
+  monthsBack: number;
+  months: OwnerServerMonthlySummaryRow[];
+  cumulative: OwnerServerMonthlySummaryCumulative;
+  computedAt?: string;
 }
 
 export interface ReportsProps {
@@ -1083,6 +1135,7 @@ export interface ReportsProps {
   onDeleteLegacyReceivable: (id: number) => void;
   isDemoMode?: boolean;
   plan?: string | null;
+  menuOverrides?: TenantMenuOverrides;
   isFullHistoryLoaded?: boolean;
   loadedCutoffYmd?: string;
   loadedHistoryRanges?: Array<{ startDate: string; endDate: string }>;

@@ -800,12 +800,46 @@ const BulkPaymentModal: React.FC<{
     );
 };
 
+export type CashDrawerInitialResolutionType =
+  | 'suntik_modal'
+  | 'transfer_from_account'
+  | 'owner_hold'
+  | 'bank_account'
+  | 'owner_prive'
+  | 'return_owner_capital'
+  | 'operational_expense'
+  | 'correction_only';
+
+export interface CashDrawerInitialAdjustmentResolution {
+  type: CashDrawerInitialResolutionType;
+  delta: number;
+  syncToPhysicalNow?: boolean;
+  sourceAccountId?: string;
+  sourceAccountName?: string;
+  targetAccountId?: string;
+  targetAccountName?: string;
+  recipient?: string;
+  expenseName?: string;
+  expenseCategory?: string;
+}
+
+const ADJUSTMENT_EXPENSE_CATEGORIES = [
+  'Operasional Lainnya',
+  'Bahan Baku',
+  'Listrik, Air & Internet',
+  'Perawatan & Service Mesin',
+  'Transport & Pengiriman',
+  'Konsumsi & Kebersihan',
+  'Gaji Karyawan',
+];
+
 const InitialCashModal: React.FC<{
   currentAmount: number;
   currentStartDate: string;
   today: string;
   expectedCash: number;
   periodNetChange: number;
+  nonCashAccounts: PaymentMethod[];
   rawTodayMetrics: {
     rawCashInToday: number;
     rawCashOutToday: number;
@@ -822,22 +856,60 @@ const InitialCashModal: React.FC<{
       rawCashOutToday: number;
       rawTransferInToday: number;
       rawTransferOutToday: number;
-    }
-  ) => void;
-}> = ({ currentAmount, currentStartDate, today, expectedCash, periodNetChange, rawTodayMetrics, onClose, onSave }) => {
+    },
+    resolution?: CashDrawerInitialAdjustmentResolution
+  ) => Promise<boolean | void> | boolean | void;
+}> = ({
+  currentAmount,
+  currentStartDate,
+  today,
+  expectedCash,
+  periodNetChange,
+  nonCashAccounts,
+  rawTodayMetrics,
+  onClose,
+  onSave,
+}) => {
   const [amount, setAmount] = useState(currentAmount.toString());
   const [periodStartDate, setPeriodStartDate] = useState(currentStartDate);
   const [notes, setNotes] = useState('');
   const [syncToPhysicalNow, setSyncToPhysicalNow] = useState(false);
+  const [increaseResolution, setIncreaseResolution] = useState<'suntik_modal' | 'transfer_from_account' | 'correction_only'>('suntik_modal');
+  const [decreaseResolution, setDecreaseResolution] = useState<
+    'owner_hold' | 'bank_account' | 'owner_prive' | 'return_owner_capital' | 'operational_expense' | 'correction_only'
+  >('owner_hold');
+  const [sourceAccountId, setSourceAccountId] = useState<string>(OWNER_HOLD_ACCOUNT_ID);
+  const [targetAccountId, setTargetAccountId] = useState<string>(nonCashAccounts[0]?.id || '');
+  const [recipient, setRecipient] = useState<string>('Owner');
+  const [expenseName, setExpenseName] = useState<string>('');
+  const [expenseCategory, setExpenseCategory] = useState<string>('Operasional Lainnya');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   const numericAmount = parseFloat(amount);
-  const validAmount = !isNaN(numericAmount) && numericAmount >= 0 ? numericAmount : 0;
+  const hasValidNumber = !isNaN(numericAmount) && numericAmount >= 0;
+  const validAmount = hasValidNumber ? numericAmount : 0;
+
+  const baseReference = syncToPhysicalNow ? expectedCash : currentAmount;
+  const delta = hasValidNumber ? validAmount - baseReference : 0;
+  const absDelta = Math.abs(delta);
+  const activeResolutionType: CashDrawerInitialResolutionType | null =
+    delta > 0 ? increaseResolution : delta < 0 ? decreaseResolution : null;
 
   const projectedEndingCash = syncToPhysicalNow
     ? validAmount
     : periodStartDate === currentStartDate
       ? validAmount + periodNetChange
       : validAmount;
+
+  const isNotesMandatory = delta !== 0 && activeResolutionType === 'correction_only';
+
+  const sourceAccountsList = useMemo(
+    () => [
+      { id: OWNER_HOLD_ACCOUNT_ID, name: OWNER_HOLD_ACCOUNT_NAME },
+      ...nonCashAccounts.map(acc => ({ id: acc.id, name: `${acc.name} (${acc.type})` })),
+    ],
+    [nonCashAccounts]
+  );
 
   const handleToggleSyncNow = () => {
     setSyncToPhysicalNow(true);
@@ -852,23 +924,98 @@ const InitialCashModal: React.FC<{
     }
   };
 
-  const handleSave = () => {
-    if (!isNaN(numericAmount) && numericAmount >= 0 && periodStartDate) {
-      onSave(
+  const handleSave = async () => {
+    if (!hasValidNumber || !periodStartDate) {
+      alert('Masukkan jumlah kas awal / uang fisik dan tanggal mulai periode yang valid.');
+      return;
+    }
+
+    let resolution: CashDrawerInitialAdjustmentResolution | undefined;
+    if (delta !== 0 && activeResolutionType) {
+      if (activeResolutionType === 'correction_only' && !notes.trim()) {
+        alert('Keterangan wajib diisi untuk opsi Koreksi Saldo Awal Saja agar tercatat di riwayat audit.');
+        return;
+      }
+      if (activeResolutionType === 'transfer_from_account') {
+        const pickedSource = sourceAccountsList.find(a => a.id === sourceAccountId);
+        if (!pickedSource) {
+          alert('Pilih akun asal dana (Kas Dipegang Owner / Rekening Bank) terlebih dahulu.');
+          return;
+        }
+        resolution = {
+          type: 'transfer_from_account',
+          delta,
+          syncToPhysicalNow,
+          sourceAccountId: pickedSource.id,
+          sourceAccountName: pickedSource.id === OWNER_HOLD_ACCOUNT_ID
+            ? OWNER_HOLD_ACCOUNT_NAME
+            : (nonCashAccounts.find(a => a.id === pickedSource.id)?.name || pickedSource.name),
+        };
+      } else if (activeResolutionType === 'bank_account') {
+        const pickedTarget = nonCashAccounts.find(a => a.id === targetAccountId);
+        if (!pickedTarget) {
+          alert('Pilih rekening bank tujuan setoran terlebih dahulu.');
+          return;
+        }
+        resolution = {
+          type: 'bank_account',
+          delta,
+          syncToPhysicalNow,
+          targetAccountId: pickedTarget.id,
+          targetAccountName: pickedTarget.name,
+          recipient: recipient.trim() || pickedTarget.name,
+        };
+      } else if (activeResolutionType === 'owner_hold' || activeResolutionType === 'owner_prive') {
+        resolution = {
+          type: activeResolutionType,
+          delta,
+          syncToPhysicalNow,
+          recipient: recipient.trim() || 'Owner',
+          ...(activeResolutionType === 'owner_hold'
+            ? { targetAccountId: OWNER_HOLD_ACCOUNT_ID, targetAccountName: OWNER_HOLD_ACCOUNT_NAME }
+            : {}),
+        };
+      } else if (activeResolutionType === 'operational_expense') {
+        if (!expenseName.trim()) {
+          alert('Isi nama / keperluan pengeluaran operasional terlebih dahulu.');
+          return;
+        }
+        resolution = {
+          type: 'operational_expense',
+          delta,
+          syncToPhysicalNow,
+          expenseName: expenseName.trim(),
+          expenseCategory: expenseCategory.trim() || 'Operasional Lainnya',
+        };
+      } else {
+        resolution = {
+          type: activeResolutionType,
+          delta,
+          syncToPhysicalNow,
+        };
+      }
+    }
+
+    setIsSubmitting(true);
+    try {
+      const result = await onSave(
         numericAmount,
         syncToPhysicalNow ? today : periodStartDate,
         notes.trim() || undefined,
-        syncToPhysicalNow ? rawTodayMetrics : undefined
+        syncToPhysicalNow ? rawTodayMetrics : undefined,
+        resolution
       );
-      onClose();
-    } else {
-      alert('Masukkan jumlah kas awal / uang fisik dan tanggal mulai periode yang valid.');
+      if (result !== false) {
+        onClose();
+      }
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4" onClick={onClose}>
-      <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-lg max-h-[92vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+      <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-xl max-h-[92vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
         <div className="flex justify-between items-center border-b pb-3 mb-4">
           <h3 className="text-xl font-bold text-gray-800">Atur &amp; Koreksi Kas Laci</h3>
           <button onClick={onClose} className="text-gray-500 hover:text-gray-800 text-2xl leading-none">&times;</button>
@@ -879,7 +1026,7 @@ const InitialCashModal: React.FC<{
           }`}>
             <div>
               <p className="font-semibold">Kas Akhir (Laci) Sistem Saat Ini</p>
-              <p className="text-xs opacity-80">Periode sejak {formatDate(currentStartDate)}</p>
+              <p className="text-xs opacity-80">Periode sejak {formatDate(currentStartDate)} • Kas Awal: {formatCurrency(currentAmount)}</p>
             </div>
             <p className={`text-lg font-bold ${expectedCash < 0 ? 'text-red-700' : 'text-purple-700'}`}>
               {formatCurrency(expectedCash)}
@@ -913,8 +1060,8 @@ const InitialCashModal: React.FC<{
             </div>
             <p className="text-[11px] text-sky-800">
               {syncToPhysicalNow
-                ? 'Mode Koreksi Cepat aktif: masukkan uang fisik yang benar-benar ada di laci saat ini. Transaksi sebelum jam koreksi hari ini otomatis di-offset tanpa menghapus riwayat pengeluaran/pembayaran lama.'
-                : 'Klik tombol di atas jika laci terlanjur minus (misal baru mencatat pengeluaran lama) atau salah hitung, agar saldo laci langsung disamakan dengan uang fisik saat ini.'}
+                ? 'Mode Koreksi Cepat aktif: selisih dihitung terhadap Kas Akhir Sistem saat ini tanpa menghapus riwayat transaksi lama.'
+                : 'Gunakan saat penyelarasan akhir hari/setup awal agar saldo laci selalu cocok dengan uang fisik.'}
             </p>
           </div>
 
@@ -931,6 +1078,166 @@ const InitialCashModal: React.FC<{
               placeholder="e.g., 200000"
             />
           </div>
+
+          {delta > 0 && (
+            <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-emerald-900">
+                  Selisih Naik +{formatCurrency(absDelta)} — Dari mana sumber dana tambahan ini?
+                </p>
+              </div>
+              <div className="space-y-1.5 text-xs">
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${increaseResolution === 'suntik_modal' ? 'bg-white border-emerald-400 ring-1 ring-emerald-300' : 'bg-white/70 border-emerald-200'}`}>
+                  <input type="radio" name="incRes" checked={increaseResolution === 'suntik_modal'} onChange={() => setIncreaseResolution('suntik_modal')} className="mt-0.5 text-emerald-600" />
+                  <div>
+                    <div className="font-bold text-gray-900">Suntik Modal Owner</div>
+                    <p className="text-[11px] text-gray-600">Otomatis dicatat sebagai mutasi Suntik Modal ke Kas Laci &amp; masuk Rekap Modal Owner.</p>
+                  </div>
+                </label>
+
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${increaseResolution === 'transfer_from_account' ? 'bg-white border-emerald-400 ring-1 ring-emerald-300' : 'bg-white/70 border-emerald-200'}`}>
+                  <input type="radio" name="incRes" checked={increaseResolution === 'transfer_from_account'} onChange={() => setIncreaseResolution('transfer_from_account')} className="mt-0.5 text-emerald-600" />
+                  <div className="flex-1">
+                    <div className="font-bold text-gray-900">Pindah Dana dari Rekening Bank / Kas Dipegang Owner</div>
+                    <p className="text-[11px] text-gray-600">Saldo akun asal berkurang {formatCurrency(absDelta)}, Kas Laci bertambah (Total Kas Toko tetap utuh).</p>
+                  </div>
+                </label>
+
+                {increaseResolution === 'transfer_from_account' && (
+                  <div className="pl-6 pt-1">
+                    <select
+                      value={sourceAccountId}
+                      onChange={e => setSourceAccountId(e.target.value)}
+                      className="w-full p-2 border border-emerald-300 rounded-md bg-white text-xs font-medium"
+                    >
+                      {sourceAccountsList.map(acc => (
+                        <option key={acc.id} value={acc.id}>{acc.name}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${increaseResolution === 'correction_only' ? 'bg-white border-emerald-400 ring-1 ring-emerald-300' : 'bg-white/70 border-emerald-200'}`}>
+                  <input type="radio" name="incRes" checked={increaseResolution === 'correction_only'} onChange={() => setIncreaseResolution('correction_only')} className="mt-0.5 text-emerald-600" />
+                  <div>
+                    <div className="font-bold text-gray-900">Setup Awal / Koreksi Saldo Awal Saja</div>
+                    <p className="text-[11px] text-gray-600">Hanya ubah Kas Awal &amp; catat log penyesuaian (tanpa mutasi baru; keterangan wajib diisi).</p>
+                  </div>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {delta < 0 && (
+            <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-bold text-amber-900">
+                  Selisih Kurang -{formatCurrency(absDelta)} — Kemana perginya selisih dana ini?
+                </p>
+              </div>
+              <div className="space-y-1.5 text-xs">
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${decreaseResolution === 'owner_hold' ? 'bg-white border-purple-400 ring-1 ring-purple-300' : 'bg-white/70 border-amber-200'}`}>
+                  <input type="radio" name="decRes" checked={decreaseResolution === 'owner_hold'} onChange={() => setDecreaseResolution('owner_hold')} className="mt-0.5 text-purple-600" />
+                  <div>
+                    <div className="font-bold text-gray-900">Dibawa / Titip Owner (Masih Uang Toko)</div>
+                    <p className="text-[11px] text-gray-600">Otomatis buat log Setor → saldo pindah ke Kas Dipegang Owner (Total Kas Toko tetap utuh).</p>
+                  </div>
+                </label>
+
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${decreaseResolution === 'bank_account' ? 'bg-white border-sky-400 ring-1 ring-sky-300' : 'bg-white/70 border-amber-200'}`}>
+                  <input type="radio" name="decRes" checked={decreaseResolution === 'bank_account'} onChange={() => setDecreaseResolution('bank_account')} className="mt-0.5 text-sky-600" />
+                  <div>
+                    <div className="font-bold text-gray-900">Setor ke Rekening Bank Toko</div>
+                    <p className="text-[11px] text-gray-600">Otomatis buat log Setor → saldo pindah menambah Rekening Bank pilihan.</p>
+                  </div>
+                </label>
+
+                {decreaseResolution === 'bank_account' && (
+                  <div className="pl-6 pt-1">
+                    {nonCashAccounts.length > 0 ? (
+                      <select
+                        value={targetAccountId}
+                        onChange={e => setTargetAccountId(e.target.value)}
+                        className="w-full p-2 border border-sky-300 rounded-md bg-white text-xs font-medium"
+                      >
+                        {nonCashAccounts.map(acc => (
+                          <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <p className="text-[11px] text-red-600">Belum ada rekening bank aktif di Pengaturan Pembayaran.</p>
+                    )}
+                  </div>
+                )}
+
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${decreaseResolution === 'owner_prive' ? 'bg-white border-rose-400 ring-1 ring-rose-300' : 'bg-white/70 border-amber-200'}`}>
+                  <input type="radio" name="decRes" checked={decreaseResolution === 'owner_prive'} onChange={() => setDecreaseResolution('owner_prive')} className="mt-0.5 text-rose-600" />
+                  <div>
+                    <div className="font-bold text-gray-900">Diambil Permanen Owner (Prive / Keluar Usaha)</div>
+                    <p className="text-[11px] text-gray-600">Otomatis buat log Setor Prive &amp; tercatat di Arus Kas / Owner Dashboard.</p>
+                  </div>
+                </label>
+
+                {(decreaseResolution === 'owner_hold' || decreaseResolution === 'owner_prive') && (
+                  <div className="pl-6 pt-0.5">
+                    <input
+                      type="text"
+                      value={recipient}
+                      onChange={e => setRecipient(e.target.value)}
+                      placeholder="Nama penerima (default: Owner)"
+                      className="w-full p-1.5 border border-gray-300 rounded-md bg-white text-xs"
+                    />
+                  </div>
+                )}
+
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${decreaseResolution === 'return_owner_capital' ? 'bg-white border-amber-500 ring-1 ring-amber-300' : 'bg-white/70 border-amber-200'}`}>
+                  <input type="radio" name="decRes" checked={decreaseResolution === 'return_owner_capital'} onChange={() => setDecreaseResolution('return_owner_capital')} className="mt-0.5 text-amber-600" />
+                  <div>
+                    <div className="font-bold text-gray-900">Mengembalikan Modal Owner (Kurangi Dana Talangan / Suntik Modal)</div>
+                    <p className="text-[11px] text-gray-600">Turunkan Kas Awal &amp; catat mutasi Tarik Owner tanpa memotong saldo laci 2x.</p>
+                  </div>
+                </label>
+
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${decreaseResolution === 'operational_expense' ? 'bg-white border-orange-400 ring-1 ring-orange-300' : 'bg-white/70 border-amber-200'}`}>
+                  <input type="radio" name="decRes" checked={decreaseResolution === 'operational_expense'} onChange={() => setDecreaseResolution('operational_expense')} className="mt-0.5 text-orange-600" />
+                  <div>
+                    <div className="font-bold text-gray-900">Pengeluaran Operasional (Lupa Dicatat)</div>
+                    <p className="text-[11px] text-gray-600">Catat otomatis ke Pengeluaran dari Kas Laci sebesar {formatCurrency(absDelta)} &amp; masuk Laba Rugi.</p>
+                  </div>
+                </label>
+
+                {decreaseResolution === 'operational_expense' && (
+                  <div className="pl-6 pt-1 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={expenseName}
+                      onChange={e => setExpenseName(e.target.value)}
+                      placeholder="Nama pengeluaran (wajib)..."
+                      className="w-full p-1.5 border border-orange-300 rounded-md bg-white text-xs"
+                    />
+                    <select
+                      value={expenseCategory}
+                      onChange={e => setExpenseCategory(e.target.value)}
+                      className="w-full p-1.5 border border-orange-300 rounded-md bg-white text-xs"
+                    >
+                      {ADJUSTMENT_EXPENSE_CATEGORIES.map(cat => (
+                        <option key={cat} value={cat}>{cat}</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <label className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${decreaseResolution === 'correction_only' ? 'bg-white border-gray-400 ring-1 ring-gray-300' : 'bg-white/70 border-amber-200'}`}>
+                  <input type="radio" name="decRes" checked={decreaseResolution === 'correction_only'} onChange={() => setDecreaseResolution('correction_only')} className="mt-0.5 text-gray-600" />
+                  <div>
+                    <div className="font-bold text-gray-900">Koreksi Salah Input Awal Saja</div>
+                    <p className="text-[11px] text-gray-600">Hanya ubah Kas Awal &amp; catat log penyesuaian (keterangan wajib diisi untuk audit).</p>
+                  </div>
+                </label>
+              </div>
+            </div>
+          )}
+
           <div>
             <label htmlFor="period-start-date" className="block text-sm font-medium text-gray-700">Mulai Hitung Akumulasi Dari Tanggal</label>
             <input
@@ -949,14 +1256,16 @@ const InitialCashModal: React.FC<{
             </p>
           </div>
           <div>
-            <label htmlFor="initial-cash-notes" className="block text-sm font-medium text-gray-700">Keterangan (Opsional)</label>
+            <label htmlFor="initial-cash-notes" className="block text-sm font-medium text-gray-700">
+              Keterangan {isNotesMandatory ? <span className="text-red-600 font-bold">(Wajib untuk Audit)</span> : '(Opsional)'}
+            </label>
             <input
               type="text"
               id="initial-cash-notes"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              className="mt-1 w-full p-2 border border-gray-300 rounded-md text-sm"
-              placeholder="Contoh: Tambah pecahan kembalian / koreksi saldo fisik laci"
+              className={`mt-1 w-full p-2 border rounded-md text-sm ${isNotesMandatory && !notes.trim() ? 'border-red-400 bg-red-50/40' : 'border-gray-300'}`}
+              placeholder={isNotesMandatory ? 'Wajib jelaskan alasan koreksi saldo awal...' : 'Contoh: Tambah pecahan kembalian / penyelarasan laci'}
             />
           </div>
           <div className="bg-purple-50 border border-purple-200 rounded-lg px-3 py-2 flex justify-between items-center text-xs">
@@ -967,11 +1276,11 @@ const InitialCashModal: React.FC<{
           </div>
         </div>
         <div className="mt-6 flex justify-end space-x-3 border-t pt-4">
-          <button onClick={onClose} className="bg-gray-200 text-gray-700 px-4 py-2 rounded-lg font-semibold text-sm hover:bg-gray-300">
+          <button type="button" onClick={onClose} disabled={isSubmitting} className="bg-gray-200 text-gray-700 px-4 py-2 rounded-lg font-semibold text-sm hover:bg-gray-300 disabled:opacity-50">
             Batal
           </button>
-          <button onClick={handleSave} className="bg-pink-600 text-white px-4 py-2 rounded-lg font-bold text-sm hover:bg-pink-700">
-            Simpan
+          <button type="button" onClick={() => void handleSave()} disabled={isSubmitting} className="bg-pink-600 text-white px-4 py-2 rounded-lg font-bold text-sm hover:bg-pink-700 disabled:opacity-50">
+            {isSubmitting ? 'Menyimpan...' : 'Simpan'}
           </button>
         </div>
       </div>
@@ -1904,8 +2213,9 @@ interface ReceivablesProps {
       rawCashOutToday: number;
       rawTransferInToday: number;
       rawTransferOutToday: number;
-    }
-  ) => Promise<void>;
+    },
+    resolution?: CashDrawerInitialAdjustmentResolution
+  ) => Promise<boolean | void>;
   onSetorCash: (payload: {
     depositAmount: number;
     physicalCash?: number;
@@ -4058,6 +4368,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
             today={today}
             expectedCash={finalCash}
             periodNetChange={cashDrawerMetrics.cashInPeriod - cashDrawerMetrics.cashOutPeriod + cashDrawerMetrics.cashTransferNetPeriod}
+            nonCashAccounts={nonCashAccounts}
             rawTodayMetrics={{
               rawCashInToday: cashDrawerMetrics.rawCashInToday,
               rawCashOutToday: cashDrawerMetrics.rawCashOutToday,
@@ -4065,9 +4376,8 @@ const Receivables: React.FC<ReceivablesProps> = ({
               rawTransferOutToday: cashDrawerMetrics.rawTransferOutToday,
             }}
             onClose={() => setInitialCashModalOpen(false)}
-            onSave={(amount, startDate, notes, settledOverride) => {
-              onUpdateInitialCash(amount);
-              onUpdateCashDrawerInitial(amount, startDate, notes, settledOverride);
+            onSave={async (amount, startDate, notes, settledOverride, resolution) => {
+              return await onUpdateCashDrawerInitial(amount, startDate, notes, settledOverride, resolution);
             }}
         />
     )}

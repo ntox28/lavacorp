@@ -1,4 +1,5 @@
-import type { MenuKey } from '../../types';
+import type { MenuKey, TenantMenuOverrides } from '../../types';
+import { PROTECTED_TENANT_MENU_KEY_SET } from '../../shared/menuPermissionKeys';
 import {
   isMenuAllowedInDemo,
   isTabAllowedInDemo,
@@ -10,6 +11,7 @@ export interface PlanAccessContext {
   isDemoMode?: boolean;
   plan?: string | null;
   isSuspended?: boolean;
+  menuOverrides?: TenantMenuOverrides | null;
 }
 
 const TRIAL_ALLOWED_MENUS = new Set<string>([
@@ -68,25 +70,20 @@ export const isEnterprisePlan = (ctx: PlanAccessContext): boolean => {
 };
 
 /**
- * Evaluasi izin akses menu utama berdasarkan prioritas:
- * 1. Jika isDemoMode === true -> gunakan aturan khusus Demo 1 Jam.
- * 2. Jika isDemoMode === false -> evaluasi berdasarkan tenantInfo.plan (fallback 'trial').
+ * Mengecek aturan bawaan paket saja (tanpa override developer & tanpa mode demo).
+ * Berguna untuk menampilkan status default paket di Panel Developer maupun fallback evaluator.
  */
-export const isMenuAllowed = (
+export const isMenuAllowedByPlanDefault = (
   menuKey: MenuKey | string,
-  ctx: PlanAccessContext
+  plan?: string | null
 ): boolean => {
-  if (ctx.isDemoMode) {
-    return isMenuAllowedInDemo(menuKey);
-  }
-
   const key = String(menuKey);
   if (key === 'allBranchesReport') {
     return true;
   }
-  const plan = normalizePlanCode(ctx.plan);
+  const normalizedPlan = normalizePlanCode(plan);
 
-  switch (plan) {
+  switch (normalizedPlan) {
     case 'enterprise':
       return true;
     case 'pro':
@@ -97,6 +94,61 @@ export const isMenuAllowed = (
     default:
       return TRIAL_ALLOWED_MENUS.has(key);
   }
+};
+
+/**
+ * Mengecek apakah menu dinonaktifkan secara eksplisit oleh Developer untuk tenant ini.
+ * Menu yang dinonaktifkan developer disembunyikan total (berbeda dari kunci upsell paket).
+ * Mode Demo selalu terisolasi (selalu false) dan menu terproteksi (settings) tidak bisa dimatikan.
+ */
+export const isMenuHiddenByDeveloper = (
+  menuKey: MenuKey | string,
+  ctx: PlanAccessContext
+): boolean => {
+  if (ctx.isDemoMode) return false;
+  const key = String(menuKey) as MenuKey;
+  if (PROTECTED_TENANT_MENU_KEY_SET.has(key)) return false;
+  if (!ctx.menuOverrides || typeof ctx.menuOverrides !== 'object') return false;
+  return ctx.menuOverrides[key] === false;
+};
+
+/**
+ * Mengecek apakah menu dibuka secara eksplisit (force-enable) oleh Developer untuk tenant ini.
+ */
+export const isMenuForceEnabledByDeveloper = (
+  menuKey: MenuKey | string,
+  ctx: PlanAccessContext
+): boolean => {
+  if (ctx.isDemoMode) return false;
+  const key = String(menuKey) as MenuKey;
+  if (!ctx.menuOverrides || typeof ctx.menuOverrides !== 'object') return false;
+  return ctx.menuOverrides[key] === true;
+};
+
+/**
+ * Evaluasi izin akses menu utama berdasarkan prioritas:
+ * 1. Jika isDemoMode === true -> gunakan aturan khusus Demo 1 Jam (terisolasi penuh).
+ * 2. Jika dinonaktifkan developer (override === false, selain menu terproteksi) -> false.
+ * 3. Jika diaktifkan developer (override === true) -> true.
+ * 4. Jika tidak ada override -> evaluasi berdasarkan tenantInfo.plan (fallback 'trial').
+ */
+export const isMenuAllowed = (
+  menuKey: MenuKey | string,
+  ctx: PlanAccessContext
+): boolean => {
+  if (ctx.isDemoMode) {
+    return isMenuAllowedInDemo(menuKey);
+  }
+
+  const key = String(menuKey);
+  if (isMenuHiddenByDeveloper(key, ctx)) {
+    return false;
+  }
+  if (isMenuForceEnabledByDeveloper(key, ctx)) {
+    return true;
+  }
+
+  return isMenuAllowedByPlanDefault(key, ctx.plan);
 };
 
 /**
@@ -126,6 +178,12 @@ export const isTabAllowed = (
   }
 
   if (!subPart) {
+    return true;
+  }
+
+  // Jika developer secara eksplisit mengaktifkan (force-enable) menu induk ini,
+  // seluruh sub-tab di bawahnya dibuka dari batas paket (tetap menghormati izin role tenant).
+  if (isMenuForceEnabledByDeveloper(menuPart, ctx)) {
     return true;
   }
 

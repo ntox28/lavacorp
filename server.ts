@@ -27,7 +27,11 @@ import {
   RESET_ORDER_TABLES,
   coerceColumnValue,
 } from './shared/backupImportSchema.js';
-import { createNewTenantMenuPermissions } from './shared/menuPermissionKeys.js';
+import {
+  createNewTenantMenuPermissions,
+  sanitizeTenantMenuOverrides,
+  validateTenantMenuOverridesPayload,
+} from './shared/menuPermissionKeys.js';
 import {
   evaluateEffectiveAiAccess,
   getSuperAdminAiControlsOverview,
@@ -2610,35 +2614,42 @@ export function createApiApp(): express.Express {
         }
       }
 
-      let tenantsQuery = adminClient
-        .from('tenants')
-        .select(
-          'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, data_retention_status, data_retention_note, storage_purged_at, storage_purged_by, created_at',
-          { count: 'exact' }
-        );
+      const baseTenantSelectColumns =
+        'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, data_retention_status, data_retention_note, storage_purged_at, storage_purged_by, created_at';
+      const buildTenantsListQuery = (includeMenuOverrides: boolean) => {
+        let q = adminClient
+          .from('tenants')
+          .select(
+            includeMenuOverrides
+              ? `${baseTenantSelectColumns}, menu_permissions_override`
+              : baseTenantSelectColumns,
+            { count: 'exact' }
+          );
 
-      if (allowedStatuses.has(statusParam)) {
-        tenantsQuery = tenantsQuery.eq('status', statusParam);
-      }
-      if (allowedPlans.has(planParam)) {
-        tenantsQuery = tenantsQuery.eq('plan', planParam);
-      }
-      if (safeSearch) {
-        const orClauses: string[] = [`name.ilike.%${safeSearch}%`];
-        if (UUID_PATTERN.test(rawSearch)) {
-          orClauses.push(`id.eq.${rawSearch}`);
+        if (allowedStatuses.has(statusParam)) {
+          q = q.eq('status', statusParam);
         }
-        if (matchedTenantIdsFromProfiles.length > 0) {
-          orClauses.push(`id.in.(${matchedTenantIdsFromProfiles.join(',')})`);
+        if (allowedPlans.has(planParam)) {
+          q = q.eq('plan', planParam);
         }
-        if (matchedOwnerUuidsFromProfiles.length > 0) {
-          orClauses.push(`owner_user_id.in.(${matchedOwnerUuidsFromProfiles.join(',')})`);
+        if (safeSearch) {
+          const orClauses: string[] = [`name.ilike.%${safeSearch}%`];
+          if (UUID_PATTERN.test(rawSearch)) {
+            orClauses.push(`id.eq.${rawSearch}`);
+          }
+          if (matchedTenantIdsFromProfiles.length > 0) {
+            orClauses.push(`id.in.(${matchedTenantIdsFromProfiles.join(',')})`);
+          }
+          if (matchedOwnerUuidsFromProfiles.length > 0) {
+            orClauses.push(`owner_user_id.in.(${matchedOwnerUuidsFromProfiles.join(',')})`);
+          }
+          q = q.or(orClauses.join(','));
         }
-        tenantsQuery = tenantsQuery.or(orClauses.join(','));
-      }
+        return q.order('created_at', { ascending: false }).range(from, to);
+      };
 
       const [
-        tenantsRes,
+        initialTenantsRes,
         totalTenantsRes,
         activeTenantsRes,
         trialTenantsRes,
@@ -2649,7 +2660,7 @@ export function createApiApp(): express.Express {
         auditLogsCountRes,
         brandingRes,
       ] = await Promise.all([
-        tenantsQuery.order('created_at', { ascending: false }).range(from, to),
+        buildTenantsListQuery(true),
         adminClient.from('tenants').select('id', { count: 'exact', head: true }),
         adminClient.from('tenants').select('id', { count: 'exact', head: true }).eq('status', 'active'),
         adminClient.from('tenants').select('id', { count: 'exact', head: true }).eq('status', 'trial'),
@@ -2664,6 +2675,15 @@ export function createApiApp(): express.Express {
           .eq('key', 'branding')
           .maybeSingle(),
       ]);
+
+      let tenantsRes: { data: Array<Record<string, any>> | null; count: number | null; error: { message?: string } | null } =
+        initialTenantsRes;
+      if (
+        tenantsRes.error &&
+        String(tenantsRes.error.message || '').toLowerCase().includes('menu_permissions_override')
+      ) {
+        tenantsRes = await buildTenantsListQuery(false);
+      }
 
       if (tenantsRes.error) {
         return res.status(500).json({ error: `Gagal memuat daftar tenant: ${tenantsRes.error.message}` });
@@ -2770,6 +2790,7 @@ export function createApiApp(): express.Express {
           dataRetentionNote: t.data_retention_note || null,
           storagePurgedAt: t.storage_purged_at || null,
           storagePurgedBy: t.storage_purged_by || null,
+          menuOverrides: sanitizeTenantMenuOverrides(t.menu_permissions_override),
           createdAt: t.created_at,
           ownerUserId: t.owner_user_id,
           ownerName: ownerFromUid?.name || ownerFallback?.name || null,
@@ -3124,22 +3145,55 @@ export function createApiApp(): express.Express {
         updates.current_period_end = parsedPeriod.value;
       }
 
+      if (req.body?.menuOverrides !== undefined) {
+        const validatedOverrides = validateTenantMenuOverridesPayload(req.body.menuOverrides);
+        if (validatedOverrides.ok === false) {
+          return res.status(400).json({ error: validatedOverrides.error });
+        }
+        updates.menu_permissions_override = validatedOverrides.value;
+      }
+
       if (Object.keys(updates).length === 0) {
         return res.status(400).json({ error: 'Tidak ada perubahan data tenant yang dikirim.' });
       }
 
-      const { data: updatedTenant, error: updateErr } = await adminClient
-        .from('tenants')
-        .update(updates)
-        .eq('id', tenantId)
-        .select(
-          'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at'
-        )
-        .single();
+      const patchBaseColumns =
+        'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at';
+      let updateRes: { data: Record<string, any> | null; error: { message?: string } | null } =
+        await adminClient
+          .from('tenants')
+          .update(updates)
+          .eq('id', tenantId)
+          .select(`${patchBaseColumns}, menu_permissions_override`)
+          .single();
+
+      if (
+        updateRes.error &&
+        String(updateRes.error.message || '').toLowerCase().includes('menu_permissions_override')
+      ) {
+        if (updates.menu_permissions_override !== undefined) {
+          return res.status(500).json({
+            error:
+              'Kolom menu_permissions_override belum tersedia di database. Jalankan migrasi supabase_stage3_17_tenant_menu_permissions.sql di Supabase SQL Editor terlebih dahulu.',
+          });
+        }
+        updateRes = await adminClient
+          .from('tenants')
+          .update(updates)
+          .eq('id', tenantId)
+          .select(patchBaseColumns)
+          .single();
+      }
+
+      const updatedTenant = updateRes.data;
+      const updateErr = updateRes.error;
 
       if (updateErr || !updatedTenant) {
         return res.status(500).json({ error: `Gagal memperbarui data tenant: ${updateErr?.message || 'unknown error'}` });
       }
+
+      const beforeMenuOverrides = sanitizeTenantMenuOverrides(beforeTenant.menu_permissions_override);
+      const afterMenuOverrides = sanitizeTenantMenuOverrides(updatedTenant.menu_permissions_override);
 
       const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 300) : '';
 
@@ -3169,6 +3223,7 @@ export function createApiApp(): express.Express {
             maxBranches: beforeTenant.max_branches,
             trialEndsAt: beforeTenant.trial_ends_at,
             currentPeriodEnd: beforeTenant.current_period_end,
+            menuOverrides: beforeMenuOverrides,
           },
           afterData: {
             plan: updatedTenant.plan,
@@ -3177,6 +3232,7 @@ export function createApiApp(): express.Express {
             maxBranches: updatedTenant.max_branches,
             trialEndsAt: updatedTenant.trial_ends_at,
             currentPeriodEnd: updatedTenant.current_period_end,
+            menuOverrides: afterMenuOverrides,
           },
           reason: reason || null,
           ipAddress: req.ip || null,
@@ -3187,6 +3243,7 @@ export function createApiApp(): express.Express {
         tenant: {
           id: updatedTenant.id,
           name: updatedTenant.name,
+          ownerUserId: updatedTenant.owner_user_id || null,
           plan: updatedTenant.plan,
           status: updatedTenant.status,
           trialEndsAt: updatedTenant.trial_ends_at,
@@ -3198,6 +3255,7 @@ export function createApiApp(): express.Express {
           autoRenew: Boolean(updatedTenant.auto_renew),
           cancelledAt: updatedTenant.cancelled_at,
           cancelAtPeriodEnd: Boolean(updatedTenant.cancel_at_period_end),
+          menuOverrides: afterMenuOverrides,
           createdAt: updatedTenant.created_at,
         },
       });
@@ -6400,7 +6458,8 @@ export function createApiApp(): express.Express {
       type FallbackReceivable = {
         id: string;
         amount?: number | null;
-        paid?: number | null;
+        discount?: number | null;
+        payments?: Array<{ amount?: number | string | null }> | null;
         paymentStatus?: string | null;
         productionStatus?: string | null;
       };
@@ -6419,7 +6478,7 @@ export function createApiApp(): express.Express {
             sliceGroup.map((ids) =>
               adminClient
                 .from('receivables')
-                .select('id, amount, paid, "paymentStatus", "productionStatus"')
+                .select('id, amount, discount, payments, "paymentStatus", "productionStatus"')
                 .eq('tenant_id', tenantId)
                 .in('id', ids)
             )
@@ -6448,8 +6507,12 @@ export function createApiApp(): express.Express {
         if (!agg) continue;
 
         const rec = receivableById.get(o.id);
-        const orderTotal = Number(rec?.amount ?? o.totalPrice ?? 0) || 0;
-        const paid = Number(rec?.paid ?? 0) || 0;
+        const grossTotal = Number(rec?.amount ?? o.totalPrice ?? 0) || 0;
+        const discount = Math.max(0, Number(rec?.discount ?? 0) || 0);
+        const orderTotal = Math.max(0, grossTotal - discount);
+        const paid = Array.isArray(rec?.payments)
+          ? rec.payments.reduce((sum, p) => sum + (Number(p?.amount ?? 0) || 0), 0)
+          : 0;
         const remaining = Math.max(0, orderTotal - paid);
         const prodStatus = String(rec?.productionStatus || 'Belum Diproses');
         const payStatus = rec

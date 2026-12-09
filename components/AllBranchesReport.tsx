@@ -401,11 +401,11 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             </div>
 
             <div
-              title="Perkiraan selisih pendapatan dan pengeluaran gabungan seluruh cabang"
+              title="Omzet dikurangi pengeluaran operasional seluruh cabang (belum termasuk tagihan kredit pemasok & cicilan bank)"
               className="bg-white rounded-xl border border-gray-200 p-4 shadow-sm"
             >
               <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
-                Estimasi Laba Bersih
+                Laba Operasional (Est.)
               </p>
               <p
                 className={`mt-1 text-xl font-extrabold tabular-nums ${
@@ -415,7 +415,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
                 {formatRupiah(totals.netProfit)}
               </p>
               <p className="mt-1 text-xs text-gray-500">
-                {totals.teamCount} akun tim • {totals.customerCount} pelanggan
+                Omzet − pengeluaran opr · {totals.teamCount} tim • {totals.customerCount} pelanggan
               </p>
             </div>
           </div>
@@ -442,7 +442,7 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
                     <th className="px-4 py-3 text-right font-semibold">Terbayar</th>
                     <th className="px-4 py-3 text-right font-semibold">Piutang</th>
                     <th className="px-4 py-3 text-right font-semibold">Pengeluaran</th>
-                    <th className="px-4 py-3 text-right font-semibold">Laba Bersih</th>
+                    <th className="px-4 py-3 text-right font-semibold">Laba Opr. (Est.)</th>
                     <th className="px-4 py-3 text-center font-semibold">Tim / Produk</th>
                     <th className="px-4 py-3 text-right font-semibold">Aksi</th>
                   </tr>

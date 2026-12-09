@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { ArrowPathIcon, BellIcon, BuildingStorefrontIcon, ChartBarIcon, Cog6ToothIcon, LockClosedIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
-import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem, type NotificationItem, type StoreInfo } from '../types';
+import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem, type NotificationItem, type StoreInfo, type TenantMenuOverrides } from '../types';
 import CommandPalette from './CommandPalette';
 import { resolveStoreBranding } from './storeBrandingUtils';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
-import { getLockedTooltip, isMenuAllowed } from '../src/utils/planAccess';
+import { getLockedTooltip, isMenuAllowed, isMenuHiddenByDeveloper } from '../src/utils/planAccess';
 import BranchTeamChatDrawer from './BranchTeamChatDrawer';
 
 // --- Notification Pop-up Component ---
@@ -114,6 +114,7 @@ interface HeaderProps {
   isDemoMode?: boolean;
   activeMenu?: MenuKey;
   plan?: string | null;
+  menuOverrides?: TenantMenuOverrides;
   canSeeSettings?: boolean;
   isTenantSuspended?: boolean;
 }
@@ -133,7 +134,7 @@ const Header: React.FC<HeaderProps> = ({
     notifications, onDismissNotification, storeInfo, resolvedLogoUrl,
     branches = [], activeBranch = null, isTenantOwner = false, isSwitchingBranch = false,
     isSyncingWorkspace = false, onSwitchBranch, onSyncWorkspace, isDemoMode = false,
-    activeMenu, plan, canSeeSettings, isTenantSuspended = false
+    activeMenu, plan, menuOverrides, canSeeSettings, isTenantSuspended = false
 }) => {
   const [isNotificationsOpen, setNotificationsOpen] = useState(false);
   const [isProfileOpen, setProfileOpen] = useState(false);
@@ -173,8 +174,9 @@ const Header: React.FC<HeaderProps> = ({
   const brandTitle = resolvedBranding.displayShortTitle;
   const effectiveLogoUrl = resolvedLogoUrl || resolvedBranding.logoUrl;
   const storeInitials = getInitials(brandTitle, 'TC');
-  const accessCtx = { isDemoMode, plan };
-  const showAllBranchesReport = isTenantOwner && !isDemoMode;
+  const accessCtx = { isDemoMode, plan, menuOverrides };
+  const showAllBranchesReport =
+    isTenantOwner && !isDemoMode && !isMenuHiddenByDeveloper('allBranchesReport', accessCtx);
   const showSettingsShortcut = canSeeSettings ?? (isDemoMode || menuPermissions.includes('settings'));
   const isSettingsLocked = !isMenuAllowed('settings', accessCtx);
   const settingsLockTooltip = isSettingsLocked ? getLockedTooltip('settings', accessCtx) : 'Pengaturan';

@@ -643,6 +643,9 @@ const OwnerAssetsDebtsPanel: React.FC<OwnerAssetsDebtsPanelProps> = ({
                   <span className="text-slate-600">Piutang Pelanggan Aktif (Baru + Lama)</span>
                   <span className="font-semibold text-amber-700">{formatCurrency(totalReceivablesAsset)}</span>
                 </div>
+                <p className="text-[10px] text-slate-400 pt-0.5">
+                  Belum termasuk nilai stok bahan di gudang (dikelola manual).
+                </p>
               </div>
             </div>
 

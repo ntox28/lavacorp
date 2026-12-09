@@ -625,7 +625,7 @@ const Payroll: React.FC<PayrollProps> = ({
     
     const PAYROLL_TAB_DESCRIPTIONS: Record<string, string> = {
         attendance: 'Pantau dan perbarui jam kerja reguler serta lembur tiap karyawan per divisi.',
-        summary: 'Tinjau rekapitulasi perhitungan gaji karyawan berdasarkan jam kerja dan ketentuan yang berlaku.',
+        summary: 'Khusus hitung & cetak slip gaji — catat pembayarannya di menu Pengeluaran (kategori "Gaji Karyawan") agar masuk Arus Kas & Tutup Buku.',
     };
 
     // UI RENDER METHODS

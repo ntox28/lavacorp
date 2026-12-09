@@ -21,8 +21,7 @@ export const MENU_ITEMS: MenuItem[] = [
     label: 'Owner Dashboard', 
     icon: <BriefcaseIcon />,
     tabs: [
-      { key: 'overview', label: 'Ringkasan' },
-      { key: 'analytics', label: 'Analisis Bisnis' },
+      { key: 'overview', label: 'Ringkasan & Analisis' },
       { key: 'summary', label: 'Gaji, Bonus & Kas' },
       { key: 'closing', label: 'Tutup Buku & Pos Alokasi' },
       { key: 'assetsDebts', label: 'Aset, Modal & Hutang' },
@@ -90,7 +89,6 @@ export const MENU_ITEMS: MenuItem[] = [
     label: 'Laporan', 
     icon: <ChartBarIcon />,
     tabs: [
-      { key: 'finalRecap', label: 'Final Rekapitulasi' },
       { key: 'profitAndLoss', label: 'Laba Rugi' },
       { key: 'sales', label: 'Penjualan' },
       { key: 'categorySales', label: 'Penjualan per Kategori' },

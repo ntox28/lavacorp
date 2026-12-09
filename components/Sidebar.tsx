@@ -1,12 +1,13 @@
 import React from 'react';
 import { MENU_ITEMS } from '../constants';
-import { type BranchItem, type MenuKey, type Profile, type MenuPermissions, type StoreInfo } from '../types';
+import { type BranchItem, type MenuKey, type Profile, type MenuPermissions, type StoreInfo, type TenantMenuOverrides } from '../types';
 import { resolveStoreBranding } from './storeBrandingUtils';
 import { BuildingStorefrontIcon, LockClosedIcon } from './Icons';
 import {
   getLockedBadgeLabel,
   getLockedTooltip,
   isMenuAllowed,
+  isMenuHiddenByDeveloper,
 } from '../src/utils/planAccess';
 
 interface SidebarProps {
@@ -20,6 +21,7 @@ interface SidebarProps {
   resolvedLogoUrl?: string;
   isDemoMode?: boolean;
   plan?: string | null;
+  menuOverrides?: TenantMenuOverrides;
   isTenantOwner?: boolean;
   activeBranch?: BranchItem | null;
   branchesCount?: number;
@@ -43,6 +45,8 @@ const Sidebar: React.FC<SidebarProps> = ({
   resolvedLogoUrl,
   isDemoMode = false,
   plan,
+  menuOverrides,
+  isTenantOwner = false,
   activeBranch = null,
   branchesCount = 0,
 }) => {
@@ -52,13 +56,18 @@ const Sidebar: React.FC<SidebarProps> = ({
     return null; // Don't render sidebar if no user
   }
 
-  const accessCtx = { isDemoMode, plan };
+  const accessCtx = { isDemoMode, plan, menuOverrides };
   const currentUserLevel = currentUser.level;
   const accessibleMenuKeys = menuPermissions[currentUserLevel] || [];
-  // Pada mode demo, tampilkan seluruh menu; pada akun reguler tampilkan menu sesuai role dan kunci menu di luar paket
+  // Pada mode demo, tampilkan seluruh menu; pada akun reguler sembunyikan menu yang dinonaktifkan developer,
+  // filter sesuai role tenant, dan kunci Owner Dashboard khusus Admin Owner
   const accessibleMenuItems = isDemoMode
     ? MENU_ITEMS
-    : MENU_ITEMS.filter(item => accessibleMenuKeys.includes(item.key));
+    : MENU_ITEMS.filter(item => {
+        if (isMenuHiddenByDeveloper(item.key, accessCtx)) return false;
+        if (item.key === 'ownerFinance' && !isTenantOwner) return false;
+        return accessibleMenuKeys.includes(item.key);
+      });
 
   const resolvedBranding = resolveStoreBranding(storeInfo);
   const brandTitle = resolvedBranding.displayShortTitle;

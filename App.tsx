@@ -4,7 +4,7 @@ import React, { Suspense, useState, useCallback, useEffect, useMemo } from 'reac
 import Sidebar from './components/Sidebar';
 import Dashboard from './components/Dashboard';
 import Sales from './components/Sales';
-import Receivables from './components/Receivables';
+import Receivables, { type CashDrawerInitialAdjustmentResolution } from './components/Receivables';
 import Expenses from './components/Expenses';
 import MasterData from './components/MasterData';
 import Management from './components/Management';
@@ -72,7 +72,8 @@ import {
   getDemoSession,
   isDemoSessionActive,
 } from './src/demo/demoSessionManager';
-import { isMenuAllowed, isTabAllowed } from './src/utils/planAccess';
+import { isMenuAllowed, isMenuHiddenByDeveloper, isTabAllowed } from './src/utils/planAccess';
+import { sanitizeTenantMenuOverrides } from './shared/menuPermissionKeys';
 import { applyThemeToDocument, DEFAULT_THEME_SETTINGS } from './components/themeUtils';
 import {
   buildWorkspaceCacheKey,
@@ -189,7 +190,7 @@ import {
   DEFAULT_STORE_SLOGAN,
 } from './components/storeBrandingUtils';
 // @FIX: The 'Session' type is not exported in older versions of '@supabase/supabase-js'. It's removed to prevent type errors.
-import { type MenuKey, type KanbanData, type SavedOrder, type ReceivableItem, type BulkReceivableAllocation, type ProductionStatus, type ProductionStatusDisplay, type ProductData, type ProductCostMeta, type ProductCostGroup, type CategoryData, type FinishingData, type Payment, type CustomerData, type ExpenseItem, type ExpenseMetadata, type ExpenseFundingSource, type PurchaseRecord, type PurchaseItem, type SupplierBill, type BillPayment, type InstallmentFundingSource, type BankInstallment, type BankInstallmentType, type PrivateExpenseItem, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type OwnerFinanceConfig, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type InventoryCheckStatus, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type StockUsageRecord, type MenuPermissions, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type NotificationSettings, type Profile, type UserLevel, type PaymentStatus, type Bonus, type Deduction, type StoreInfo, type PaymentMethod, type OrderItemData, type NotificationItem, type FinishingSpaceRule, type ThemeSettings, type PlatformBranding, type TenantInfo, type BranchItem, CardData } from './types';
+import { type MenuKey, type KanbanData, type SavedOrder, type ReceivableItem, type BulkReceivableAllocation, type ProductionStatus, type ProductionStatusDisplay, type ProductData, type ProductCostMeta, type ProductCostGroup, type CategoryData, type FinishingData, type Payment, type CustomerData, type ExpenseItem, type ExpenseMetadata, type ExpenseFundingSource, type PurchaseRecord, type PurchaseItem, type SupplierBill, type BillPayment, type InstallmentFundingSource, type BankInstallment, type BankInstallmentType, type PrivateExpenseItem, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type OwnerFinanceConfig, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket, type OwnerServerMonthlySummaryPayload, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type InventoryCheckStatus, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type StockUsageRecord, type MenuPermissions, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type NotificationSettings, type Profile, type UserLevel, type PaymentStatus, type Bonus, type Deduction, type StoreInfo, type PaymentMethod, type OrderItemData, type NotificationItem, type FinishingSpaceRule, type ThemeSettings, type PlatformBranding, type TenantInfo, type BranchItem, CardData } from './types';
 
 const getLocalToday = () => {
     return new Date().toISOString().substring(0, 10);
@@ -484,7 +485,7 @@ const MENU_LAZY_MODULES: Partial<Record<MenuKey, LazyModuleGroup[]>> = {
   purchases: ['procurement', 'financeDetail', 'inventoryMeta'],
   inventory: ['inventoryMeta', 'procurement'],
   cashFlow: ['financeDetail', 'procurement', 'inventoryMeta', 'archiveAssets'],
-  ownerFinance: ['fullHistory', 'hrPayroll', 'procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
+  ownerFinance: ['hrPayroll', 'procurement', 'financeDetail', 'inventoryMeta', 'archiveAssets'],
   payroll: ['hrPayroll'],
   masterData: ['hrPayroll', 'procurement', 'inventoryMeta'],
   managementData: ['hrPayroll', 'procurement', 'inventoryMeta'],
@@ -860,6 +861,9 @@ const App: React.FC = () => {
   const [ownerMonthlyClosings, setOwnerMonthlyClosings] = useState<OwnerMonthlyClosing[]>([]);
   const [finishingSpaceRules, setFinishingSpaceRules] = useState<FinishingSpaceRule[]>(DEFAULT_FINISHING_SPACE_RULES);
   const [serverCashBalances, setServerCashBalances] = useState<ServerCashBalancesPayload | null>(null);
+  const [serverOwnerMonthlySummary, setServerOwnerMonthlySummary] = useState<OwnerServerMonthlySummaryPayload | null>(null);
+  const [isLoadingServerOwnerMonthlySummary, setIsLoadingServerOwnerMonthlySummary] = useState<boolean>(false);
+  const serverOwnerSummaryCacheRef = React.useRef<Map<string, { payload: OwnerServerMonthlySummaryPayload; fetchedAt: number }>>(new Map());
 
   const fetchServerCashBalances = useCallback(async (branchIdOverride?: string | null): Promise<ServerCashBalancesPayload | null> => {
     if (isDemoMode || !isSupabaseConfigured || !prodSupabase) {
@@ -880,6 +884,41 @@ const App: React.FC = () => {
       return payload;
     } catch {
       return null;
+    }
+  }, [isDemoMode]);
+
+  const fetchServerOwnerMonthlySummary = useCallback(async (
+    force = false,
+    branchIdOverride?: string | null
+  ): Promise<OwnerServerMonthlySummaryPayload | null> => {
+    if (isDemoMode || !isSupabaseConfigured || !prodSupabase) {
+      setServerOwnerMonthlySummary(null);
+      return null;
+    }
+    const effectiveBranchId = branchIdOverride !== undefined ? branchIdOverride : (activeBranchIdRef.current ?? null);
+    const cacheKey = effectiveBranchId || '__default__';
+    const cached = serverOwnerSummaryCacheRef.current.get(cacheKey);
+    if (!force && cached && Date.now() - cached.fetchedAt < 60_000) {
+      setServerOwnerMonthlySummary(cached.payload);
+      return cached.payload;
+    }
+    setIsLoadingServerOwnerMonthlySummary(true);
+    try {
+      const { data, error } = await prodSupabase.rpc('get_owner_monthly_summary', {
+        p_branch_id: effectiveBranchId,
+        p_months_back: 24,
+      });
+      if (error || !data || typeof data !== 'object' || !(data as any).ok || !Array.isArray((data as any).months)) {
+        return null;
+      }
+      const payload = data as OwnerServerMonthlySummaryPayload;
+      serverOwnerSummaryCacheRef.current.set(cacheKey, { payload, fetchedAt: Date.now() });
+      setServerOwnerMonthlySummary(payload);
+      return payload;
+    } catch {
+      return null;
+    } finally {
+      setIsLoadingServerOwnerMonthlySummary(false);
     }
   }, [isDemoMode]);
 
@@ -925,7 +964,10 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (!hasLoadedInitialData || isDemoMode) {
-      if (isDemoMode) setServerCashBalances(null);
+      if (isDemoMode) {
+        setServerCashBalances(null);
+        setServerOwnerMonthlySummary(null);
+      }
       return;
     }
     if (
@@ -938,7 +980,10 @@ const App: React.FC = () => {
     ) {
       void fetchServerCashBalances();
     }
-  }, [hasLoadedInitialData, isDemoMode, activeBranchId, activeMenu, fetchServerCashBalances]);
+    if (activeMenu === 'ownerFinance') {
+      void fetchServerOwnerMonthlySummary(false);
+    }
+  }, [hasLoadedInitialData, isDemoMode, activeBranchId, activeMenu, fetchServerCashBalances, fetchServerOwnerMonthlySummary]);
 
   const cashMethodIds = useMemo(
     () => new Set(paymentMethods.filter(m => m.type === 'Tunai').map(m => m.id)),
@@ -993,6 +1038,8 @@ const App: React.FC = () => {
     setLoadingLazyModules([]);
     setLazyModuleError(null);
     setServerCashBalances(null);
+    setServerOwnerMonthlySummary(null);
+    serverOwnerSummaryCacheRef.current.clear();
     setCoreLoadedCutoffYmd('');
     setLoadedHistoryRanges([]);
     setPurchasesLoadedCutoffYmd('');
@@ -1105,11 +1152,24 @@ const App: React.FC = () => {
     if (isDemoMode) return;
     const activeTenantId = tenantIdRef.current;
     if (!activeTenantId || !prodSupabase) return;
-    const { data: tenantRow } = await prodSupabase
+    const baseSelect =
+      'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at';
+    let tenantRes: { data: Record<string, any> | null; error: { message?: string } | null } = await prodSupabase
       .from('tenants')
-      .select('id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
+      .select(`${baseSelect}, menu_permissions_override`)
       .eq('id', activeTenantId)
       .single();
+    if (
+      tenantRes.error &&
+      String(tenantRes.error.message || '').toLowerCase().includes('menu_permissions_override')
+    ) {
+      tenantRes = await prodSupabase
+        .from('tenants')
+        .select(baseSelect)
+        .eq('id', activeTenantId)
+        .single();
+    }
+    const tenantRow = tenantRes.data;
     if (tenantRow) {
       setTenantInfo({
         id: tenantRow.id,
@@ -1126,6 +1186,7 @@ const App: React.FC = () => {
         autoRenew: tenantRow.auto_renew,
         cancelledAt: tenantRow.cancelled_at,
         cancelAtPeriodEnd: tenantRow.cancel_at_period_end,
+        menuOverrides: sanitizeTenantMenuOverrides(tenantRow.menu_permissions_override),
         createdAt: tenantRow.created_at,
       });
     }
@@ -3495,11 +3556,24 @@ const App: React.FC = () => {
 
             let resolvedOwnerFlag = false;
             if (userProfile.tenant_id) {
-              const { data: tenantRow } = await prodSupabase
+              const baseSelect =
+                'id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at';
+              let tenantRes: { data: Record<string, any> | null; error: { message?: string } | null } = await prodSupabase
                 .from('tenants')
-                .select('id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, max_users, max_branches, auto_renew, cancelled_at, cancel_at_period_end, created_at')
+                .select(`${baseSelect}, menu_permissions_override`)
                 .eq('id', userProfile.tenant_id)
                 .single();
+              if (
+                tenantRes.error &&
+                String(tenantRes.error.message || '').toLowerCase().includes('menu_permissions_override')
+              ) {
+                tenantRes = await prodSupabase
+                  .from('tenants')
+                  .select(baseSelect)
+                  .eq('id', userProfile.tenant_id)
+                  .single();
+              }
+              const tenantRow = tenantRes.data;
               if (runId !== sessionInitRunIdRef.current) return;
               if (tenantRow) {
                 resolvedOwnerFlag = Boolean(
@@ -3523,6 +3597,7 @@ const App: React.FC = () => {
                   autoRenew: tenantRow.auto_renew,
                   cancelledAt: tenantRow.cancelled_at,
                   cancelAtPeriodEnd: tenantRow.cancel_at_period_end,
+                  menuOverrides: sanitizeTenantMenuOverrides(tenantRow.menu_permissions_override),
                   createdAt: tenantRow.created_at,
                 });
               }
@@ -4032,7 +4107,22 @@ const App: React.FC = () => {
 
   // --- Notification Generation ---
   // This section generates notifications based on current app state and user settings.
-  const navigateTo = useCallback((menu: MenuKey) => setActiveMenu(menu), []);
+  const navigateTo = useCallback(
+    (menu: MenuKey) => {
+      const ctx = {
+        isDemoMode,
+        plan: tenantInfo?.plan,
+        menuOverrides: tenantInfo?.menuOverrides,
+      };
+      if (!isMenuAllowed(menu, ctx)) return;
+      if (!isDemoMode && profile) {
+        const rolePerms = menuPermissions[profile.level] || [];
+        if (menu !== 'allBranchesReport' && !rolePerms.includes(menu)) return;
+      }
+      setActiveMenu(menu);
+    },
+    [isDemoMode, tenantInfo?.plan, tenantInfo?.menuOverrides, profile, menuPermissions]
+  );
 
   useEffect(() => {
       if (!profile) return;
@@ -4449,12 +4539,19 @@ const App: React.FC = () => {
       rawCashOutToday: number;
       rawTransferInToday: number;
       rawTransferOutToday: number;
-    }
-  ) => {
-    const startDate = periodStartDate || cashDrawerState.periodStartDate || getLocalToday();
+    },
+    resolution?: CashDrawerInitialAdjustmentResolution
+  ): Promise<boolean> => {
+    const todayLocal = getLocalToday();
+    const startDate = periodStartDate || cashDrawerState.periodStartDate || todayLocal;
     const isStartDateChanged = startDate !== cashDrawerState.periodStartDate;
     const prevSnapshot: CashDrawerState = { ...cashDrawerState };
-    const nextState: CashDrawerState = {
+    const absDelta = resolution ? Math.abs(Number(resolution.delta || 0)) : 0;
+    const primaryCashMethod = paymentMethods.find(m => m.type === 'Tunai');
+    const primaryCashId = primaryCashMethod?.id || 'cash-default';
+    const primaryCashName = primaryCashMethod?.name || 'Kas Laci';
+
+    const buildNextDrawerState = (extraSettledCashOut = 0): CashDrawerState => ({
       periodStartDate: startDate,
       periodStartAt: new Date().toISOString(),
       openingCash: amount,
@@ -4462,22 +4559,313 @@ const App: React.FC = () => {
         ? settledOverride.rawCashInToday
         : isStartDateChanged ? 0 : (cashDrawerState.settledCashInOnStartDate || 0),
       settledCashOutOnStartDate: settledOverride
-        ? settledOverride.rawCashOutToday
-        : isStartDateChanged ? 0 : (cashDrawerState.settledCashOutOnStartDate || 0),
+        ? settledOverride.rawCashOutToday + extraSettledCashOut
+        : isStartDateChanged ? extraSettledCashOut : (cashDrawerState.settledCashOutOnStartDate || 0) + extraSettledCashOut,
       settledCashTransferInOnStartDate: settledOverride
         ? settledOverride.rawTransferInToday
         : isStartDateChanged ? 0 : (cashDrawerState.settledCashTransferInOnStartDate || 0),
       settledCashTransferOutOnStartDate: settledOverride
         ? settledOverride.rawTransferOutToday
         : isStartDateChanged ? 0 : (cashDrawerState.settledCashTransferOutOnStartDate || 0),
+    });
+
+    const finalizeRefresh = () => {
+      void fetchServerCashBalances();
+      serverOwnerSummaryCacheRef.current.clear();
     };
 
+    // 1. SELISIH NAIK (+): Suntik Modal Owner atau Pindah dari Rekening Bank / Kas Dipegang Owner
+    if (resolution && absDelta > 0 && (resolution.type === 'suntik_modal' || resolution.type === 'transfer_from_account')) {
+      const isTransferFromAccount = resolution.type === 'transfer_from_account';
+      if (isTransferFromAccount && resolution.sourceAccountId) {
+        const allowed = await ensureTransferOutAllowed(
+          resolution.sourceAccountId,
+          absDelta,
+          resolution.sourceAccountName
+        );
+        if (!allowed) return false;
+      }
+
+      const keepDrawerStateIntact = !settledOverride && !isStartDateChanged;
+      const newTransfer: CashTransferRecord = {
+        id: `TRF-ADJ-${Date.now()}`,
+        date: todayLocal,
+        timestamp: new Date().toISOString(),
+        transferType: isTransferFromAccount ? 'Pindah Akun' : 'Suntik Modal',
+        fromAccountId: isTransferFromAccount ? resolution.sourceAccountId : undefined,
+        fromAccountName: isTransferFromAccount ? (resolution.sourceAccountName || 'Rekening Usaha') : (ownerFinanceConfig.ownerName || 'Owner'),
+        // Jika state kas awal tetap utuh, dana masuk via transferIn ke Kas Laci.
+        // Jika openingCash langsung di-set ke amount (mode cepat / ubah tanggal), kosongkan toAccountId agar tidak terhitung 2x di laci.
+        toAccountId: keepDrawerStateIntact ? primaryCashId : undefined,
+        toAccountName: keepDrawerStateIntact ? primaryCashName : `${primaryCashName} (Penyesuaian Kas Awal)`,
+        amount: absDelta,
+        adminFee: 0,
+        netAmount: absDelta,
+        notes: notes || (isTransferFromAccount
+          ? `Tambah kas laci dari ${resolution.sourceAccountName || 'akun lain'}`
+          : 'Suntik modal owner ke kas laci'),
+        createdBy: profile?.name,
+      };
+
+      const { error: trfErr } = await supabase.from('cash_transfers').insert(newTransfer);
+      if (trfErr) {
+        alert(`Gagal mencatat mutasi penambahan kas laci: ${trfErr.message}`);
+        return false;
+      }
+      setCashTransfers(prev => (prev.some(t => t.id === newTransfer.id) ? prev : [newTransfer, ...prev]));
+
+      if (!keepDrawerStateIntact) {
+        const nextState = buildNextDrawerState();
+        const newLog: CashDrawerLog = {
+          id: `LOG-${Date.now()}`,
+          type: 'Penyesuaian Kas Awal',
+          timestamp: new Date().toISOString(),
+          periodStartDate: startDate,
+          periodEndDate: todayLocal,
+          openingCash: amount,
+          cashInTotal: 0,
+          cashOutTotal: 0,
+          nonCashTotal: 0,
+          expectedCash: amount,
+          depositAmount: 0,
+          remainingCash: amount,
+          operator: profile?.name,
+          notes: newTransfer.notes,
+          previousState: prevSnapshot,
+        };
+        const [res1, res2, res3] = await Promise.all([
+          upsertAppSettingRow('cashDrawerState', nextState),
+          supabase.from('cash_drawer_logs').insert(newLog),
+          upsertAppSettingRow('initialCash', amount),
+        ]);
+        if (res1.error || res2.error || res3.error) {
+          alert(`Mutasi tercatat, tetapi gagal memperbarui kas laci: ${res1.error?.message || res2.error?.message || res3.error?.message}`);
+          return false;
+        }
+        setCashDrawerState(nextState);
+        setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
+        setInitialCash(amount);
+      }
+
+      finalizeRefresh();
+      alert(
+        isTransferFromAccount
+          ? `Dana Rp ${absDelta.toLocaleString('id-ID')} berhasil dipindahkan dari ${resolution.sourceAccountName} ke Kas Laci.`
+          : `Suntik Modal Rp ${absDelta.toLocaleString('id-ID')} berhasil dicatat ke Kas Laci & Arus Kas.`
+      );
+      return true;
+    }
+
+    // 2. SELISIH KURANG (-): Dibawa/Titip Owner, Setor ke Bank, atau Prive -> otomatis buat log Setor (anti double-cut)
+    if (
+      resolution &&
+      absDelta > 0 &&
+      (resolution.type === 'owner_hold' || resolution.type === 'bank_account' || resolution.type === 'owner_prive')
+    ) {
+      const nextState = buildNextDrawerState();
+      const baseOpeningBefore = settledOverride ? amount + absDelta : cashDrawerState.openingCash;
+      const newLog: CashDrawerLog = {
+        id: `SETOR-ADJ-${Date.now()}`,
+        type: 'Setor',
+        timestamp: new Date().toISOString(),
+        periodStartDate: startDate,
+        periodEndDate: todayLocal,
+        openingCash: baseOpeningBefore,
+        cashInTotal: 0,
+        cashOutTotal: 0,
+        nonCashTotal: 0,
+        expectedCash: baseOpeningBefore,
+        depositAmount: absDelta,
+        remainingCash: amount,
+        recipient: resolution.recipient || (resolution.type === 'bank_account' ? (resolution.targetAccountName || 'Rekening Bank') : 'Owner'),
+        depositMode: resolution.type,
+        depositToAccountId: resolution.type === 'owner_hold'
+          ? OWNER_HOLD_ACCOUNT_ID
+          : resolution.type === 'bank_account'
+            ? resolution.targetAccountId
+            : undefined,
+        depositToAccountName: resolution.type === 'owner_hold'
+          ? OWNER_HOLD_ACCOUNT_NAME
+          : resolution.type === 'bank_account'
+            ? resolution.targetAccountName
+            : undefined,
+        operator: profile?.name,
+        notes: notes || (
+          resolution.type === 'owner_hold'
+            ? 'Penyesuaian kas awal laci → Dibawa / Titip Owner (Kas Dipegang Owner)'
+            : resolution.type === 'bank_account'
+              ? `Penyesuaian kas awal laci → Setor ke ${resolution.targetAccountName || 'Rekening Bank'}`
+              : 'Penyesuaian kas awal laci → Diambil Permanen Owner (Prive)'
+        ),
+        previousState: prevSnapshot,
+      };
+
+      const [res1, res2, res3] = await Promise.all([
+        upsertAppSettingRow('cashDrawerState', nextState),
+        supabase.from('cash_drawer_logs').insert(newLog),
+        upsertAppSettingRow('initialCash', amount),
+      ]);
+      if (res1.error || res2.error || res3.error) {
+        alert(`Gagal menyimpan log penyesuaian setor kas: ${res1.error?.message || res2.error?.message || res3.error?.message}`);
+        return false;
+      }
+      setCashDrawerState(nextState);
+      setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
+      setInitialCash(amount);
+      finalizeRefresh();
+      const targetDesc = resolution.type === 'owner_hold'
+        ? 'masuk ke Kas Dipegang Owner (tetap aset toko)'
+        : resolution.type === 'bank_account'
+          ? `masuk ke rekening ${resolution.targetAccountName || 'Bank'}`
+          : 'dicatat sebagai Prive / Keluar Usaha';
+      alert(`Kas laci diperbarui & selisih Rp ${absDelta.toLocaleString('id-ID')} otomatis dicatat ke log Setor (${targetDesc}).`);
+      return true;
+    }
+
+    // 3. SELISIH KURANG (-): Mengembalikan Modal Owner (kurangi dana talangan / suntik modal, tanpa potong laci 2x)
+    if (resolution && absDelta > 0 && resolution.type === 'return_owner_capital') {
+      const nextState = buildNextDrawerState();
+      const newLog: CashDrawerLog = {
+        id: `LOG-${Date.now()}`,
+        type: 'Penyesuaian Kas Awal',
+        timestamp: new Date().toISOString(),
+        periodStartDate: startDate,
+        periodEndDate: todayLocal,
+        openingCash: amount,
+        cashInTotal: 0,
+        cashOutTotal: 0,
+        nonCashTotal: 0,
+        expectedCash: amount,
+        depositAmount: 0,
+        remainingCash: amount,
+        operator: profile?.name,
+        notes: notes || `Pengembalian modal / dana talangan owner sebesar Rp ${absDelta.toLocaleString('id-ID')}`,
+        previousState: prevSnapshot,
+      };
+      const newTransfer: CashTransferRecord = {
+        id: `TRF-RET-${Date.now()}`,
+        date: todayLocal,
+        timestamp: new Date().toISOString(),
+        transferType: 'Tarik Owner',
+        // fromAccountId dikosongkan karena pengurangan saldo laci sudah tercermin di penurunan openingCash (anti double-cut)
+        fromAccountName: 'Penyesuaian Kas Laci (Pengembalian Modal)',
+        toAccountName: ownerFinanceConfig.ownerName || 'Owner',
+        amount: absDelta,
+        adminFee: 0,
+        netAmount: absDelta,
+        notes: notes || 'Pengembalian modal / dana talangan owner dari selisih kas awal laci',
+        createdBy: profile?.name,
+      };
+
+      const [res1, res2, res3, res4] = await Promise.all([
+        upsertAppSettingRow('cashDrawerState', nextState),
+        supabase.from('cash_drawer_logs').insert(newLog),
+        upsertAppSettingRow('initialCash', amount),
+        supabase.from('cash_transfers').insert(newTransfer),
+      ]);
+      if (res1.error || res2.error || res3.error || res4.error) {
+        alert(`Gagal mencatat pengembalian modal owner: ${res1.error?.message || res2.error?.message || res3.error?.message || res4.error?.message}`);
+        return false;
+      }
+      setCashDrawerState(nextState);
+      setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
+      setInitialCash(amount);
+      setCashTransfers(prev => (prev.some(t => t.id === newTransfer.id) ? prev : [newTransfer, ...prev]));
+      finalizeRefresh();
+      alert(`Kas laci diperbarui & pengembalian modal owner Rp ${absDelta.toLocaleString('id-ID')} berhasil dicatat.`);
+      return true;
+    }
+
+    // 4. SELISIH KURANG (-): Pengeluaran Operasional (lupa dicatat) -> catat ke expenses dari Kas Laci (anti double-cut)
+    if (resolution && absDelta > 0 && resolution.type === 'operational_expense') {
+      const keepDrawerStateIntact = !settledOverride && !isStartDateChanged;
+      const expenseDate = keepDrawerStateIntact ? todayLocal : startDate;
+      const expensePayload = {
+        name: resolution.expenseName || 'Pengeluaran Operasional (Penyesuaian Kas Laci)',
+        category: resolution.expenseCategory || 'Operasional Lainnya',
+        amount: absDelta,
+        date: expenseDate,
+      };
+
+      const { data: expData, error: expErr } = await supabase
+        .from('expenses')
+        .insert(expensePayload)
+        .select()
+        .single();
+      if (expErr || !expData) {
+        alert(`Gagal mencatat pengeluaran operasional dari selisih kas laci: ${expErr?.message || 'Unknown error'}`);
+        return false;
+      }
+
+      const metaObj: ExpenseMetadata = {
+        fundingSource: 'Kas Laci',
+        notes: notes || 'Dicatat otomatis dari penyelarasan selisih kas laci',
+        createdBy: profile?.name,
+      };
+      const tenantId = tenantIdRef.current;
+      const metaRow = {
+        expenseId: expData.id,
+        fundingSource: metaObj.fundingSource,
+        fundingAccountId: null,
+        fundingAccountName: null,
+        purchaseId: null,
+        ownerTxId: null,
+        notes: metaObj.notes || null,
+        createdBy: metaObj.createdBy || null,
+        ...(tenantId ? { tenant_id: tenantId } : {}),
+      };
+      const conflictTarget = tenantId ? 'tenant_id,expenseId' : 'expenseId';
+      await supabase.from('expense_metadata').upsert(metaRow, { onConflict: conflictTarget });
+      setExpenseMetadata(prev => ({ ...prev, [expData.id]: metaObj }));
+      setExpenses(prev => (prev.some(e => e.id === expData.id) ? prev : [expData as ExpenseItem, ...prev]));
+
+      if (!keepDrawerStateIntact) {
+        // Karena openingCash langsung disesuaikan ke `amount`, offset pengeluaran baru pada startDate agar tidak terpotong 2x
+        const nextState = buildNextDrawerState(absDelta);
+        const newLog: CashDrawerLog = {
+          id: `LOG-${Date.now()}`,
+          type: 'Penyesuaian Kas Awal',
+          timestamp: new Date().toISOString(),
+          periodStartDate: startDate,
+          periodEndDate: todayLocal,
+          openingCash: amount,
+          cashInTotal: 0,
+          cashOutTotal: 0,
+          nonCashTotal: 0,
+          expectedCash: amount,
+          depositAmount: 0,
+          remainingCash: amount,
+          operator: profile?.name,
+          notes: notes || `Penyelarasan kas laci → Pengeluaran: ${expensePayload.name} (Rp ${absDelta.toLocaleString('id-ID')})`,
+          previousState: prevSnapshot,
+        };
+        const [res1, res2, res3] = await Promise.all([
+          upsertAppSettingRow('cashDrawerState', nextState),
+          supabase.from('cash_drawer_logs').insert(newLog),
+          upsertAppSettingRow('initialCash', amount),
+        ]);
+        if (res1.error || res2.error || res3.error) {
+          alert(`Pengeluaran tercatat, tetapi gagal memperbarui kas laci: ${res1.error?.message || res2.error?.message || res3.error?.message}`);
+          return false;
+        }
+        setCashDrawerState(nextState);
+        setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
+        setInitialCash(amount);
+      }
+
+      finalizeRefresh();
+      alert(`Pengeluaran "${expensePayload.name}" sebesar Rp ${absDelta.toLocaleString('id-ID')} otomatis tercatat dari Kas Laci & saldo laci terselaraskan.`);
+      return true;
+    }
+
+    // 5. Default / Setup Awal / Koreksi Saldo Awal Saja
+    const nextState = buildNextDrawerState();
     const newLog: CashDrawerLog = {
       id: `LOG-${Date.now()}`,
       type: 'Penyesuaian Kas Awal',
       timestamp: new Date().toISOString(),
       periodStartDate: startDate,
-      periodEndDate: getLocalToday(),
+      periodEndDate: todayLocal,
       openingCash: amount,
       cashInTotal: 0,
       cashOutTotal: 0,
@@ -4501,14 +4889,16 @@ const App: React.FC = () => {
     ]);
     if (res1.error || res2.error || res3.error) {
       alert(`Gagal menyimpan log kas awal: ${res1.error?.message || res2.error?.message || res3.error?.message}`);
+      return false;
     } else {
       setCashDrawerState(nextState);
       setCashDrawerLogs(prev => (prev.some(l => l.id === newLog.id) ? prev : [newLog, ...prev]));
       setInitialCash(amount);
-      void fetchServerCashBalances();
+      finalizeRefresh();
       alert("Kas awal laci berhasil diperbarui dan dicatat ke log.");
+      return true;
     }
-  }, [cashDrawerState, profile, upsertAppSettingRow, fetchServerCashBalances]);
+  }, [cashDrawerState, paymentMethods, ownerFinanceConfig.ownerName, profile, upsertAppSettingRow, ensureTransferOutAllowed, fetchServerCashBalances]);
 
   const handleSetorCash = useCallback(async (payload: {
     depositAmount: number;
@@ -6236,6 +6626,7 @@ const App: React.FC = () => {
     }
     setCashTransfers(prev => (prev.some(t => t.id === newTransfer.id) ? prev : [newTransfer, ...prev]));
     void fetchServerCashBalances();
+    serverOwnerSummaryCacheRef.current.clear();
     alert('Mutasi dana berhasil dicatat.');
     return true;
   }, [profile, ensureTransferOutAllowed, fetchServerCashBalances]);
@@ -6260,6 +6651,7 @@ const App: React.FC = () => {
       setOwnerTransactions(prev => prev.filter(tx => tx.linkedTransferId !== id));
     }
     void fetchServerCashBalances();
+    serverOwnerSummaryCacheRef.current.clear();
   }, [ownerTransactions, fetchServerCashBalances]);
 
   const handleSaveAccountBalanceMeta = useCallback(async (methodId: string, meta: AccountBalanceMeta) => {
@@ -6360,9 +6752,10 @@ const App: React.FC = () => {
     }
     setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
     void fetchServerCashBalances();
+    void fetchServerOwnerMonthlySummary(true);
     alert('Gaji Owner berhasil dibayarkan & otomatis tercatat di Pengeluaran Operasional.');
     return true;
-  }, [profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances]);
+  }, [profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances, fetchServerOwnerMonthlySummary]);
 
   const handleAccrueOwnerSalary = useCallback(async (payload: {
     month: string;
@@ -6535,9 +6928,10 @@ const App: React.FC = () => {
     }
     setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
     void fetchServerCashBalances();
+    void fetchServerOwnerMonthlySummary(true);
     alert('Pencairan Bonus Owner berhasil dicatat & otomatis sinkron ke mutasi Arus Kas.');
     return true;
-  }, [paymentMethods, ownerFinanceConfig.ownerName, profile, ensureCashOutAllowed, fetchServerCashBalances]);
+  }, [paymentMethods, ownerFinanceConfig.ownerName, profile, ensureCashOutAllowed, fetchServerCashBalances, fetchServerOwnerMonthlySummary]);
 
   // --- Keuangan Owner (Paket 3: Penarikan Prive Darurat) ---
   const handleWithdrawOwnerPrive = useCallback(async (payload: {
@@ -6621,9 +7015,10 @@ const App: React.FC = () => {
     }
     setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
     void fetchServerCashBalances();
+    void fetchServerOwnerMonthlySummary(true);
     alert('Penarikan Prive Darurat berhasil dicatat & otomatis sinkron sebagai Tarik Owner di Arus Kas.');
     return true;
-  }, [paymentMethods, ownerFinanceConfig.ownerName, profile, ensureCashOutAllowed, fetchServerCashBalances]);
+  }, [paymentMethods, ownerFinanceConfig.ownerName, profile, ensureCashOutAllowed, fetchServerCashBalances, fetchServerOwnerMonthlySummary]);
 
   const handleUseOwnerAllocationBucket = useCallback(async (payload: {
     bucket: Exclude<OwnerAllocationBucket, 'bonus'>;
@@ -6741,6 +7136,7 @@ const App: React.FC = () => {
     setOwnerTransactions(prev => (prev.some(t => t.id === newTx.id) ? prev : [newTx, ...prev]));
     if (payload.recordOperationalExpense) {
       void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
     }
     alert(
       payload.recordOperationalExpense
@@ -6748,7 +7144,7 @@ const App: React.FC = () => {
         : `Pemakaian pos ${bucketLabelMap[payload.bucket]} berhasil dicatat pada saldo kantong alokasi${assetAddedMsg}.`
     );
     return true;
-  }, [profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances]);
+  }, [profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances, fetchServerOwnerMonthlySummary]);
   
   const handleProductionMove = useCallback(async (orderId: string, from: ProductionStatus, to: ProductionStatus) => {
     const statusMap: Record<ProductionStatus, ProductionStatusDisplay> = { queue: 'Dalam Antrian', printing: 'Proses Cetak', warehouse: 'Siap Ambil', delivered: 'Telah Dikirim' };
@@ -7874,8 +8270,25 @@ const App: React.FC = () => {
   
   const handleToggleSidebar = () => setSidebarOpen(prev => !prev);
   const handleMenuClick = (menu: MenuKey) => {
-    if (!isMenuAllowed(menu, { isDemoMode, plan: tenantInfo?.plan })) {
+    const accessCtx = {
+      isDemoMode,
+      plan: tenantInfo?.plan,
+      menuOverrides: tenantInfo?.menuOverrides,
+    };
+    if (!isMenuAllowed(menu, accessCtx)) {
       return;
+    }
+    if (menu === 'allBranchesReport' && (isDemoMode || !isTenantOwner)) {
+      return;
+    }
+    if (menu === 'ownerFinance' && !isDemoMode && !isTenantOwner) {
+      return;
+    }
+    if (!isDemoMode && profile && menu !== 'allBranchesReport') {
+      const userPerms = menuPermissions[profile.level] || [];
+      if (!userPerms.includes(menu)) {
+        return;
+      }
     }
     setShowSuspendedExport(false);
     if (menu !== 'settings') {
@@ -7985,30 +8398,90 @@ const App: React.FC = () => {
     }
   }, []);
 
+  const resolveFirstAccessibleMenu = useCallback((): MenuKey | null => {
+    if (!profile) return null;
+    const accessCtx = {
+      isDemoMode,
+      plan: tenantInfo?.plan,
+      menuOverrides: tenantInfo?.menuOverrides,
+    };
+    const userPerms = menuPermissions[profile.level] || [];
+
+    const firstMain = MENU_ITEMS.find(
+      item =>
+        (item.key !== 'ownerFinance' || isDemoMode || isTenantOwner) &&
+        isMenuAllowed(item.key, accessCtx) &&
+        (isDemoMode || userPerms.includes(item.key))
+    );
+    if (firstMain) return firstMain.key;
+
+    if (
+      !isDemoMode &&
+      isTenantOwner &&
+      !isMenuHiddenByDeveloper('allBranchesReport', accessCtx) &&
+      isMenuAllowed('allBranchesReport', accessCtx)
+    ) {
+      return 'allBranchesReport';
+    }
+
+    if (isMenuAllowed('settings', accessCtx) && (isDemoMode || userPerms.includes('settings'))) {
+      return 'settings';
+    }
+
+    return null;
+  }, [isDemoMode, isTenantOwner, menuPermissions, profile, tenantInfo?.menuOverrides, tenantInfo?.plan]);
+
+  const isMenuAccessibleForCurrentUser = useCallback(
+    (menu: MenuKey): boolean => {
+      if (!profile) return false;
+      const accessCtx = {
+        isDemoMode,
+        plan: tenantInfo?.plan,
+        menuOverrides: tenantInfo?.menuOverrides,
+      };
+      if (menu === 'allBranchesReport') {
+        return (
+          !isDemoMode &&
+          isTenantOwner &&
+          !isMenuHiddenByDeveloper('allBranchesReport', accessCtx) &&
+          isMenuAllowed('allBranchesReport', accessCtx)
+        );
+      }
+      if (menu === 'ownerFinance' && !isDemoMode && !isTenantOwner) {
+        return false;
+      }
+      const userPerms = menuPermissions[profile.level] || [];
+      return isMenuAllowed(menu, accessCtx) && (isDemoMode || userPerms.includes(menu));
+    },
+    [isDemoMode, isTenantOwner, menuPermissions, profile, tenantInfo?.menuOverrides, tenantInfo?.plan]
+  );
+
   useEffect(() => {
     if (!profile) return;
-    if (activeMenu === 'allBranchesReport') {
-      if (!isTenantOwner || isDemoMode) {
-        setActiveMenu('dashboard');
-      }
-      return;
+    if (isMenuAccessibleForCurrentUser(activeMenu)) return;
+    const fallbackMenu = resolveFirstAccessibleMenu();
+    if (fallbackMenu && fallbackMenu !== activeMenu) {
+      setActiveMenu(fallbackMenu);
     }
-    const accessCtx = { isDemoMode, plan: tenantInfo?.plan };
-    const userPerms = menuPermissions[profile.level] || [];
-    const allowed = isMenuAllowed(activeMenu, accessCtx) && (isDemoMode || userPerms.includes(activeMenu));
-    if (!allowed) {
-      const firstAccessible = MENU_ITEMS.find(
-        item => isMenuAllowed(item.key, accessCtx) && (isDemoMode || userPerms.includes(item.key))
-      );
-      setActiveMenu(firstAccessible ? firstAccessible.key : 'dashboard');
-    }
-  }, [activeMenu, isDemoMode, isTenantOwner, tenantInfo?.plan, profile, menuPermissions]);
+  }, [activeMenu, isMenuAccessibleForCurrentUser, profile, resolveFirstAccessibleMenu]);
 
   const renderContent = () => {
-    if (activeMenu === 'allBranchesReport') {
-      if (!isTenantOwner || isDemoMode) {
+    if (!isMenuAccessibleForCurrentUser(activeMenu)) {
+      const fallbackMenu = resolveFirstAccessibleMenu();
+      if (fallbackMenu && fallbackMenu !== activeMenu) {
         return <div>Mengalihkan...</div>;
       }
+      return (
+        <div className="max-w-lg mx-auto my-12 bg-white border border-gray-200 rounded-xl shadow-sm p-6 text-center space-y-3">
+          <h2 className="text-lg font-bold text-gray-900">Belum Ada Modul Aktif</h2>
+          <p className="text-sm text-gray-600">
+            Seluruh menu untuk akun atau workspace Anda sedang dinonaktifkan sementara. Silakan hubungi Admin/Owner toko atau layanan dukungan platform.
+          </p>
+        </div>
+      );
+    }
+
+    if (activeMenu === 'allBranchesReport') {
       return (
         <AllBranchesReport
           getAccessToken={getAccessToken}
@@ -8021,16 +8494,6 @@ const App: React.FC = () => {
     }
 
     const userPermissions = profile ? menuPermissions[profile.level] : [];
-    const accessCtx = { isDemoMode, plan: tenantInfo?.plan };
-    const canAccessCurrentMenu =
-      isMenuAllowed(activeMenu, accessCtx) && (isDemoMode || userPermissions.includes(activeMenu));
-    if (!canAccessCurrentMenu) {
-        const firstAccessible = MENU_ITEMS.find(
-          item => isMenuAllowed(item.key, accessCtx) && (isDemoMode || userPermissions.includes(item.key))
-        );
-        if (firstAccessible && firstAccessible.key !== activeMenu) setActiveMenu(firstAccessible.key);
-        return <div>Mengalihkan...</div>;
-    }
     const requiredLazyGroups = MENU_LAZY_MODULES[activeMenu] || [];
     const pendingLazyGroups = requiredLazyGroups.filter((group) => !loadedLazyModules.includes(group));
     if (pendingLazyGroups.length > 0) {
@@ -8053,10 +8516,10 @@ const App: React.FC = () => {
     switch (activeMenu) {
       case 'dashboard': return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
       case 'cashFlow': return <CashFlow receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
-      case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
+      case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} serverMonthlySummary={serverOwnerMonthlySummary} isLoadingServerMonthlySummary={isLoadingServerOwnerMonthlySummary} onRefreshServerMonthlySummary={() => void fetchServerOwnerMonthlySummary(true)} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} onNavigateMenu={handleMenuClick} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} />;
       case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} />;
-      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
+      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
       case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
       case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
@@ -8064,7 +8527,7 @@ const App: React.FC = () => {
       case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
-      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
+      case 'reports': return <Reports allOrders={allOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
       case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
       default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
     }
@@ -8489,6 +8952,7 @@ const App: React.FC = () => {
         resolvedLogoUrl={resolvedLogoUrl}
         isDemoMode={isDemoMode}
         plan={tenantInfo?.plan}
+        menuOverrides={tenantInfo?.menuOverrides}
         isTenantOwner={isTenantOwner}
         activeBranch={activeBranch}
         branchesCount={branches.length}
@@ -8523,6 +8987,9 @@ const App: React.FC = () => {
           currentUser={profile}
           onLogout={handleLogout}
           onNavigateToSettings={() => {
+            if (!isMenuAllowed('settings', { isDemoMode, plan: tenantInfo?.plan, menuOverrides: tenantInfo?.menuOverrides })) {
+              return;
+            }
             setShowSuspendedExport(false);
             setSettingsInitialTab(undefined);
             setActiveMenu('settings');
@@ -8541,9 +9008,15 @@ const App: React.FC = () => {
           isSearchDataLoading={isGlobalSearchDataLoading}
           menuPermissions={
             profile
-              ? (menuPermissions[profile.level] || []).filter(perm =>
-                  isMenuAllowed(perm.split('/')[0], { isDemoMode, plan: tenantInfo?.plan })
-                )
+              ? (menuPermissions[profile.level] || []).filter(perm => {
+                  const mainKey = perm.split('/')[0];
+                  if (mainKey === 'ownerFinance' && !isDemoMode && !isTenantOwner) return false;
+                  return isMenuAllowed(mainKey, {
+                    isDemoMode,
+                    plan: tenantInfo?.plan,
+                    menuOverrides: tenantInfo?.menuOverrides,
+                  });
+                })
               : []
           }
           notifications={notifications}
@@ -8560,6 +9033,7 @@ const App: React.FC = () => {
           isDemoMode={isDemoMode}
           activeMenu={activeMenu}
           plan={tenantInfo?.plan}
+          menuOverrides={tenantInfo?.menuOverrides}
           canSeeSettings={
             isDemoMode
               ? true
@@ -8576,6 +9050,7 @@ const App: React.FC = () => {
               {isTabAllowed('settings/subscription', {
                 isDemoMode,
                 plan: tenantInfo?.plan,
+                menuOverrides: tenantInfo?.menuOverrides,
                 isSuspended: (tenantInfo?.status || '').toLowerCase() === 'suspended',
               }) && (
                 <button
@@ -8705,6 +9180,7 @@ const App: React.FC = () => {
         resolvedLogoUrl={resolvedLogoUrl}
         isDemoMode={isDemoMode}
         plan={tenantInfo?.plan}
+        menuOverrides={tenantInfo?.menuOverrides}
         isTenantOwner={isTenantOwner}
         branches={branches}
         activeBranch={activeBranch}

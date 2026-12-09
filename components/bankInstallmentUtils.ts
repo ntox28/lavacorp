@@ -93,17 +93,12 @@ export interface BankMonthlyCommitmentSummary {
 
 const MONTH_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 
+// Cut-off hari bisnis seragam 07:00 WIB (= 00:00 UTC) untuk operasional toko 08:00-01:00 WIB
 export const getTodayWibYmd = (now: Date = new Date()): string => {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Jakarta',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(now);
-  const y = parts.find(p => p.type === 'year')?.value || '2026';
-  const m = parts.find(p => p.type === 'month')?.value || '01';
-  const d = parts.find(p => p.type === 'day')?.value || '01';
-  return `${y}-${m}-${d}`;
+  if (Number.isNaN(now.getTime())) {
+    return new Date().toISOString().slice(0, 10);
+  }
+  return now.toISOString().slice(0, 10);
 };
 
 export const formatYmShortId = (ym: string): string => {

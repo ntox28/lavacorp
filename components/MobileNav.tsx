@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ALL_BRANCHES_REPORT_MENU_ITEM, MENU_ITEMS, SETTINGS_MENU_ITEM } from '../constants';
-import { type BranchItem, type MenuItem, type MenuKey, type MenuPermissions, type Profile, type StoreInfo } from '../types';
+import { type BranchItem, type MenuItem, type MenuKey, type MenuPermissions, type Profile, type StoreInfo, type TenantMenuOverrides } from '../types';
 import {
   ArrowPathIcon,
   BuildingStorefrontIcon,
@@ -17,6 +17,7 @@ import {
   getLockedBadgeLabel,
   getLockedTooltip,
   isMenuAllowed,
+  isMenuHiddenByDeveloper,
 } from '../src/utils/planAccess';
 
 interface MobileNavProps {
@@ -29,6 +30,7 @@ interface MobileNavProps {
   resolvedLogoUrl?: string;
   isDemoMode?: boolean;
   plan?: string | null;
+  menuOverrides?: TenantMenuOverrides;
   isTenantOwner?: boolean;
   branches?: BranchItem[];
   activeBranch?: BranchItem | null;
@@ -78,6 +80,7 @@ const MobileNav: React.FC<MobileNavProps> = ({
   resolvedLogoUrl,
   isDemoMode = false,
   plan,
+  menuOverrides,
   isTenantOwner = false,
   branches = [],
   activeBranch = null,
@@ -89,7 +92,7 @@ const MobileNav: React.FC<MobileNavProps> = ({
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [menuSearch, setMenuSearch] = useState('');
 
-  const accessCtx = useMemo(() => ({ isDemoMode, plan }), [isDemoMode, plan]);
+  const accessCtx = useMemo(() => ({ isDemoMode, plan, menuOverrides }), [isDemoMode, plan, menuOverrides]);
 
   useEffect(() => {
     if (!isDrawerOpen) return;
@@ -109,22 +112,29 @@ const MobileNav: React.FC<MobileNavProps> = ({
   );
 
   const accessibleMenuItems = useMemo(
-    () => (isDemoMode ? MENU_ITEMS : MENU_ITEMS.filter((item) => accessibleMenuKeys.includes(item.key))),
-    [accessibleMenuKeys, isDemoMode]
+    () =>
+      isDemoMode
+        ? MENU_ITEMS
+        : MENU_ITEMS.filter((item) => {
+            if (isMenuHiddenByDeveloper(item.key, accessCtx)) return false;
+            if (item.key === 'ownerFinance' && !isTenantOwner) return false;
+            return accessibleMenuKeys.includes(item.key);
+          }),
+    [accessibleMenuKeys, accessCtx, isDemoMode, isTenantOwner]
   );
 
   const canSeeSettings = isDemoMode ? true : accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
 
   const allDrawerItems = useMemo<MenuItem[]>(() => {
     const items = [...accessibleMenuItems];
-    if (isTenantOwner && !isDemoMode) {
+    if (isTenantOwner && !isDemoMode && !isMenuHiddenByDeveloper('allBranchesReport', accessCtx)) {
       items.push(ALL_BRANCHES_REPORT_MENU_ITEM);
     }
     if (canSeeSettings) {
       items.push(SETTINGS_MENU_ITEM);
     }
     return items;
-  }, [accessibleMenuItems, canSeeSettings, isTenantOwner, isDemoMode]);
+  }, [accessibleMenuItems, accessCtx, canSeeSettings, isTenantOwner, isDemoMode]);
 
   const primaryBottomItems = useMemo(() => {
     const items: Array<{ key: MenuKey; label: string; icon: React.ReactNode }> = [];
@@ -155,6 +165,7 @@ const MobileNav: React.FC<MobileNavProps> = ({
   const quickShortcuts = useMemo(() => {
     const list: MenuItem[] = [];
     for (const key of SHORTCUT_KEYS_ORDER) {
+      if (key === 'ownerFinance' && !isDemoMode && !isTenantOwner) continue;
       if (!isMenuAllowed(key, accessCtx)) continue;
       if (!isDemoMode && !accessibleMenuKeys.includes(key)) continue;
       if (primaryBottomKeySet.has(key)) continue;
@@ -163,7 +174,7 @@ const MobileNav: React.FC<MobileNavProps> = ({
       if (list.length >= 6) break;
     }
     return list;
-  }, [accessibleMenuKeys, accessCtx, isDemoMode, primaryBottomKeySet]);
+  }, [accessibleMenuKeys, accessCtx, isDemoMode, isTenantOwner, primaryBottomKeySet]);
 
   const normalizedQuery = menuSearch.trim().toLowerCase();
 

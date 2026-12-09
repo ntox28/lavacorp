@@ -19,24 +19,13 @@ import {
 export const OWNER_HOLD_ACCOUNT_ID = 'owner-hold-cash';
 export const OWNER_HOLD_ACCOUNT_NAME = 'Kas Dipegang Owner (Titipan Toko)';
 
+// Cut-off hari bisnis seragam 07:00 WIB (= 00:00 UTC) untuk operasional toko 08:00-01:00 WIB.
+// Transaksi pukul 00:00-06:59 WIB tetap masuk hari bisnis kemarin, dan hari baru dimulai pukul 07:00 WIB.
 export const getLocalDateStr = (date: Date = new Date()): string => {
-    try {
-        const formatted = new Intl.DateTimeFormat('en-CA', {
-            timeZone: 'Asia/Jakarta',
-            year: 'numeric',
-            month: '2-digit',
-            day: '2-digit',
-        }).format(date);
-        if (/^\d{4}-\d{2}-\d{2}$/.test(formatted)) {
-            return formatted;
-        }
-    } catch {
-        // Fallback ke waktu lokal browser jika Intl timezone tidak tersedia
+    if (Number.isNaN(date.getTime())) {
+        return new Date().toISOString().slice(0, 10);
     }
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, '0');
-    const d = String(date.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
+    return date.toISOString().slice(0, 10);
 };
 
 export const getUtcDateStr = (date: Date = new Date()): string => {
@@ -44,10 +33,10 @@ export const getUtcDateStr = (date: Date = new Date()): string => {
 };
 
 export const getUtcMonthDateRange = () => {
-    const todayStr = getLocalDateStr();
+    const todayStr = getUtcDateStr();
     const [yearStr, monthStr] = todayStr.split('-');
-    const year = Number(yearStr) || new Date().getFullYear();
-    const month = Number(monthStr) || (new Date().getMonth() + 1);
+    const year = Number(yearStr) || new Date().getUTCFullYear();
+    const month = Number(monthStr) || (new Date().getUTCMonth() + 1);
     const lastDayNum = new Date(Date.UTC(year, month, 0)).getUTCDate();
     const firstDay = `${year}-${String(month).padStart(2, '0')}-01`;
     const lastDay = `${year}-${String(month).padStart(2, '0')}-${String(lastDayNum).padStart(2, '0')}`;
