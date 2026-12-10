@@ -2379,6 +2379,48 @@ const NotificationSettingsManager: React.FC<{
                                                 </p>
                                             </div>
 
+                                            {/* Hiburan & Pencair Suasana (Lagu & Info Viral) */}
+                                            <div className="p-3 rounded-lg border border-violet-200/80 bg-white">
+                                                <label className="flex items-start justify-between gap-3 cursor-pointer">
+                                                    <div className="min-w-0">
+                                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                                            <span className="text-xs font-semibold text-gray-800">
+                                                                Hiburan &amp; Pencair Suasana (Lagu &amp; Info Viral)
+                                                            </span>
+                                                            <span
+                                                                className={`text-[10px] font-medium px-1.5 py-0.5 rounded border ${
+                                                                    activeChatPrefs.entertainmentEnabled
+                                                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                                                        : 'bg-gray-100 text-gray-600 border-gray-200'
+                                                                }`}
+                                                            >
+                                                                {activeChatPrefs.entertainmentEnabled ? 'Aktif' : 'Nonaktif'}
+                                                            </span>
+                                                        </div>
+                                                        <p className="text-[10px] text-gray-500 mt-0.5 leading-snug">
+                                                            Izinkan asisten menanggapi obrolan lagu viral, info hiburan ringan, pantun, dan candaan tim tanpa mengubah akses data cabang.
+                                                        </p>
+                                                    </div>
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={activeChatPrefs.entertainmentEnabled}
+                                                        disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                        onChange={(e) => {
+                                                            setAiFeedback(null);
+                                                            const checked = e.target.checked;
+                                                            setAiSettings((prev) => ({
+                                                                ...prev,
+                                                                chatPreferences: {
+                                                                    ...normalizeClientChatPreferences(prev.chatPreferences),
+                                                                    entertainmentEnabled: checked,
+                                                                },
+                                                            }));
+                                                        }}
+                                                        className="mt-0.5 w-4 h-4 rounded border-gray-300 text-violet-600 focus:ring-violet-500 shrink-0 disabled:opacity-50"
+                                                    />
+                                                </label>
+                                            </div>
+
                                             {/* Batas Panggilan Mention (@) & Panjang Pesan */}
                                             <div className="p-3 rounded-lg border border-gray-200 bg-white space-y-2.5">
                                                 <div>

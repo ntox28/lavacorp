@@ -60,6 +60,7 @@ export interface BranchAiChatPreferences {
   limitReplyVariant: BranchAiLimitReplyVariant;
   limitReplyCustomText: string;
   weatherEnabled: boolean;
+  entertainmentEnabled: boolean;
 }
 
 export interface BranchWorkHours {
@@ -328,6 +329,7 @@ export const buildDefaultBranchAiChatPreferences = (): BranchAiChatPreferences =
   limitReplyVariant: 'santai_gaul',
   limitReplyCustomText: '',
   weatherEnabled: true,
+  entertainmentEnabled: true,
 });
 
 const VALID_LANGUAGE_STYLES = new Set<BranchAiLanguageStyle>([
@@ -383,6 +385,10 @@ export const normalizeClientChatPreferences = (
         : '',
     weatherEnabled:
       typeof raw.weatherEnabled === 'boolean' ? raw.weatherEnabled : defaults.weatherEnabled,
+    entertainmentEnabled:
+      typeof raw.entertainmentEnabled === 'boolean'
+        ? raw.entertainmentEnabled
+        : defaults.entertainmentEnabled,
   };
 };
 
@@ -415,8 +421,23 @@ export const normalizeClientScheduleSlot = (
   };
 };
 
+export const stripRawHtmlTags = (text: string): string =>
+  String(text || '')
+    .replace(/<\s*(script|style)\b[^>]*>[\s\S]*?<\s*\/\s*\1\s*>/gi, ' ')
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/\s*(p|div|li|h[1-6]|tr)\s*>/gi, '\n')
+    .replace(/<\/?[a-z][a-z0-9]*(?:\s+[^<>]*)?\/?>/gi, '')
+    .replace(/<\/?[a-z][a-z0-9]*(?:\s+[^<>]*)?$/gi, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
 const stripTechnicalClientText = (text: string): string =>
-  text
+  stripRawHtmlTags(text)
     .replace(/\b(gemini|supabase|token|quota|sql|postgres|api[_\s-]?key|open-?meteo)\b/gi, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
@@ -576,7 +597,7 @@ export const buildLocalSchedulePreviewText = (params: {
     if (cleanNote) parts.push(cleanNote);
   }
 
-  return parts.join(' ').replace(/\s{2,}/g, ' ').trim().slice(0, 500);
+  return stripRawHtmlTags(parts.join(' ').replace(/\s{2,}/g, ' ').trim()).slice(0, 500);
 };
 
 /**
@@ -597,15 +618,14 @@ export const buildMentionLimitReplyPreview = (params: {
   const maxIn = params.maxInputChars ?? DEFAULT_BRANCH_AI_MENTION_LIMITS.maxInputChars;
 
   if (params.variant === 'custom' && params.customText && params.customText.trim()) {
-    const cleanCustom = params.customText
-      .trim()
-      .replace(/\{bot\}/gi, bot)
-      .replace(/\{nama\}/gi, caller)
-      .replace(/\b(gemini|supabase|token|quota|sql|postgres|api[_\s-]?key)\b/gi, '')
-      .replace(/\s{2,}/g, ' ')
-      .trim();
+    const cleanCustom = stripTechnicalClientText(
+      params.customText
+        .trim()
+        .replace(/\{bot\}/gi, bot)
+        .replace(/\{nama\}/gi, caller)
+    );
     if (cleanCustom) {
-      return cleanCustom.slice(0, 240);
+      return stripRawHtmlTags(cleanCustom.slice(0, 240));
     }
   }
 
@@ -1061,6 +1081,45 @@ const simulateDemoAiReplyText = (message: string, settings: BranchChatAiSettings
     return 'Ringkasan Cabang Demo hari ini: 4 order aktif (2 antrian, 1 proses cetak, 1 siap ambil).';
   }
 
+  const isEntertainmentQuery =
+    /\b(pantun|puisi|sajak|syair|tebak(?:-?tebakan)?|tebakan|lagu(?:\s+viral)?|musik|music|lirik|nyanyi|penyanyi|band|album|playlist|sound\s+viral|lagi\s+viral|yang\s+viral|trending|fyp|tiktok|spotify|youtube|hiburan|film|drakor|series|nonton|gosip|artis|seleb|komedi|stand\s*up|meme|bercanda|becanda|candaan|candain|jokes?|lawak|hibur)\b/i.test(
+      low
+    );
+
+  if (isEntertainmentQuery) {
+    if (!settings.chatPreferences.entertainmentEnabled) {
+      if (lang === 'id_jawa') {
+        return 'Mode hiburan & lagu viral lagi dinonaktifkan di pengaturan cabang ini, jadi kita fokus obrolan kerja dulu ya Mas/Mbak.';
+      }
+      if (lang === 'id_sunda') {
+        return 'Mode hiburan & lagu viral nuju dinonaktipkeun di pangaturan cabang ieu, janten urang fokus obrolan kerja heula nya Kang/Teh.';
+      }
+      if (lang === 'id_betawi') {
+        return 'Mode hiburan & lagu viral lagi dimatiin di pengaturan cabang ini, kita fokus obrolan kerja dulu ya Bang/Mpok.';
+      }
+      return 'Mode hiburan & lagu viral sedang dinonaktifkan di pengaturan cabang ini, jadi kita fokus ke obrolan kerja dulu ya.';
+    }
+
+    if (/\b(pantun|puisi|sajak|syair|tebak(?:-?tebakan)?|tebakan)\b/i.test(low)) {
+      return 'Beli tinta ke pasar lama,\nSpanduk rapi pelanggan ceria.\nKerja bareng penuh irama,\nRezeki lancar sepanjang masa!';
+    }
+
+    if (/\b(lagu|musik|music|lirik|nyanyi|playlist|sound\s+viral|viral|trending|fyp|tiktok|spotify)\b/i.test(low)) {
+      if (lang === 'id_jawa') {
+        return 'Wah aku belum punya daftar lagu viral terbaru hari ini Mas/Mbak, jadi gak berani ngarang hehe. Putar playlist pop santai atau akustik biasanya pas tenan buat nemenin cetak!';
+      }
+      if (lang === 'id_sunda') {
+        return 'Wah abdi teu acan gaduh daptar lagu viral panganyarna dinten ieu Kang/Teh, janten moal ngarang hehe. Putar playlist pop santai atanapi akustik biasana cocok pisan kanggo marengan cetak!';
+      }
+      if (lang === 'id_betawi') {
+        return 'Wah saya belum punya daftar lagu viral terbaru hari ini Bang/Mpok, jadi gak berani ngarang hehe. Putar playlist pop santai atau akustik biasanya mantap banget buat nemenin cetak!';
+      }
+      return 'Wah saya belum punya daftar tangga lagu viral terbaru hari ini jadi gak berani ngarang hehe. Kalau mau suasana kerja makin asyik, playlist pop santai atau akustik biasanya pas banget buat nemenin cetak!';
+    }
+
+    return 'Hahaha siap, biar kerja gak tegang boleh banget diselingi obrolan ringan bentar—tetap semangat gas terus ya tim!';
+  }
+
   // Obrolan santai / gaul tanpa menawarkan topik data cabang secara memaksa
   if (lang === 'id_jawa') {
     return 'Siap, lanjut gas terus ya! Suasana tim lagi mantap tenan nih!';
@@ -1280,12 +1339,13 @@ export const requestBranchChatAiReply = async (params: {
         maxInputChars: limits.maxInputChars,
       });
     } else {
-      replyText = simulateDemoAiReplyText(params.message, settings);
-      const lines = replyText.split('\n').slice(0, limits.maxReplyLines).join('\n');
-      replyText =
+      const cleanSimulated = stripRawHtmlTags(simulateDemoAiReplyText(params.message, settings));
+      const lines = cleanSimulated.split('\n').slice(0, limits.maxReplyLines).join('\n');
+      replyText = stripRawHtmlTags(
         lines.length > limits.maxReplyChars
           ? `${lines.slice(0, Math.max(20, limits.maxReplyChars - 3))}...`
-          : lines;
+          : lines
+      );
       writeDemoMentionTimestamps(utcYmd, [...timestamps, nowMs]);
     }
 
