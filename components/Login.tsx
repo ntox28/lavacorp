@@ -10,6 +10,7 @@ import {
   sanitizeTenantLogoUrl,
   type SelectedTenant,
 } from '../src/utils/tenantSelection';
+import LoginBackgroundShell from './LoginBackgroundShell';
 
 interface LoginProps {
   selectedTenant: SelectedTenant;
@@ -39,11 +40,13 @@ const Login: React.FC<LoginProps> = ({
     setLogoLoadFailed(false);
   }, [selectedTenant.id, selectedTenant.logo_url]);
 
+  const showPlatformLogo = platformBranding?.visibility?.showPlatformLogo !== false;
   const rawPlatformLogo = platformBranding?.platformLogoUrl?.trim() || '';
-  const defaultPlatformLogoUrl =
-    Boolean(rawPlatformLogo) && isSafeImageUrl(rawPlatformLogo)
+  const defaultPlatformLogoUrl = showPlatformLogo
+    ? Boolean(rawPlatformLogo) && isSafeImageUrl(rawPlatformLogo)
       ? rawPlatformLogo
-      : '/logo-full.svg';
+      : '/logo-full.svg'
+    : '';
 
   const safeTenantLogo = sanitizeTenantLogoUrl(selectedTenant.logo_url);
   const displayedLogoUrl =
@@ -129,9 +132,16 @@ const Login: React.FC<LoginProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-gray-100 flex flex-col justify-center items-center p-4">
-      <div className="w-full max-w-md">
-        <div className="bg-white rounded-xl shadow-lg border border-gray-200 p-6 sm:p-8 space-y-6">
+    <LoginBackgroundShell loginBackground={platformBranding?.loginBackground}>
+      {({ hasBackgroundImage }) => (
+        <div className="w-full max-w-md">
+          <div
+            className={`bg-white rounded-xl border p-6 sm:p-8 space-y-6 ${
+              hasBackgroundImage
+                ? 'shadow-2xl border-white/80'
+                : 'shadow-lg border-gray-200'
+            }`}
+          >
           <div className="flex items-center justify-start">
             <button
               type="button"
@@ -143,13 +153,15 @@ const Login: React.FC<LoginProps> = ({
           </div>
 
           <div className="flex flex-col items-center text-center space-y-2">
-            <img
-              src={displayedLogoUrl}
-              alt={selectedTenant.name}
-              referrerPolicy="no-referrer"
-              onError={() => setLogoLoadFailed(true)}
-              className="h-16 max-w-[240px] w-auto object-contain"
-            />
+            {displayedLogoUrl && (
+              <img
+                src={displayedLogoUrl}
+                alt={selectedTenant.name}
+                referrerPolicy="no-referrer"
+                onError={() => setLogoLoadFailed(true)}
+                className="h-16 max-w-[240px] w-auto object-contain"
+              />
+            )}
             <div>
               <h1 className="text-xl font-bold text-gray-900">
                 {selectedTenant.name}
@@ -246,7 +258,8 @@ const Login: React.FC<LoginProps> = ({
           </form>
         </div>
       </div>
-    </div>
+      )}
+    </LoginBackgroundShell>
   );
 };
 

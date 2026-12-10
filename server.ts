@@ -33,6 +33,16 @@ import {
   validateTenantMenuOverridesPayload,
 } from './shared/menuPermissionKeys.js';
 import {
+  DEFAULT_LOGIN_BACKGROUND_CONFIG,
+  LOGIN_BACKGROUND_MAX_GIF_FINAL_BYTES,
+  LOGIN_BACKGROUND_MAX_STATIC_FINAL_BYTES,
+  LOGIN_BACKGROUND_STORAGE_BUCKET,
+  LOGIN_BACKGROUND_STORAGE_PREFIX,
+  isSafeLoginBackgroundStoragePath,
+  sanitizeLoginBackgroundConfig,
+  validateLoginBackgroundConfigPayload,
+} from './shared/loginBackgroundConfig.js';
+import {
   evaluateEffectiveAiAccess,
   getSuperAdminAiControlsOverview,
   handleBranchChatAiReply,
@@ -95,12 +105,66 @@ const ALLOWED_ROLES = new Set(['Kasir', 'Office', 'Produksi', 'Admin']);
 const ALLOWED_TENANT_PLANS = new Set(['trial', 'basic', 'pro', 'enterprise']);
 const ALLOWED_TENANT_STATUSES = new Set(['trial', 'active', 'past_due', 'suspended']);
 const DEFAULT_SUPER_ADMIN_EMAILS = ['antokbosok@gmail.com'];
+const DEFAULT_PLATFORM_BRANDING_VISIBILITY = {
+  showPlatformName: true,
+  showSupportContact: true,
+  showPlatformSlogan: true,
+  showPlatformLogo: true,
+};
 const DEFAULT_PLATFORM_BRANDING = {
   platformName: 'Aplikasi Digital Printing',
   platformSlogan: 'Sistem POS & Produksi Percetakan',
   platformLogoUrl: '',
   supportContact: '',
+  visibility: { ...DEFAULT_PLATFORM_BRANDING_VISIBILITY },
 };
+
+function sanitizePlatformBrandingVisibility(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_PLATFORM_BRANDING_VISIBILITY };
+  }
+  const src = raw as Record<string, unknown>;
+  return {
+    showPlatformName: src.showPlatformName !== false,
+    showSupportContact: src.showSupportContact !== false,
+    showPlatformSlogan: src.showPlatformSlogan !== false,
+    showPlatformLogo: src.showPlatformLogo !== false,
+  };
+}
+
+function validatePlatformBrandingVisibilityPayload(
+  raw: unknown
+):
+  | { ok: true; value: typeof DEFAULT_PLATFORM_BRANDING_VISIBILITY }
+  | { ok: false; error: string } {
+  if (raw === null || raw === undefined) {
+    return { ok: true, value: { ...DEFAULT_PLATFORM_BRANDING_VISIBILITY } };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Format pengaturan tampilan identitas platform tidak valid.' };
+  }
+  const src = raw as Record<string, unknown>;
+  const keys = [
+    'showPlatformName',
+    'showSupportContact',
+    'showPlatformSlogan',
+    'showPlatformLogo',
+  ] as const;
+  for (const key of keys) {
+    if (src[key] !== undefined && typeof src[key] !== 'boolean') {
+      return { ok: false, error: 'Status aktif/nonaktif elemen identitas harus berupa ya/tidak.' };
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      showPlatformName: src.showPlatformName !== false,
+      showSupportContact: src.showSupportContact !== false,
+      showPlatformSlogan: src.showPlatformSlogan !== false,
+      showPlatformLogo: src.showPlatformLogo !== false,
+    },
+  };
+}
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -147,6 +211,59 @@ function isSafePlatformLogoUrl(value: string): boolean {
     return true;
   }
   return false;
+}
+
+function detectSafeLoginBackgroundImageType(
+  buf: Buffer
+): { mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif'; ext: 'jpg' | 'png' | 'webp' | 'gif' } | null {
+  if (!buf || buf.length < 12) return null;
+
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: 'jpg' };
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { mimeType: 'image/png', ext: 'png' };
+  }
+
+  // WEBP: RIFF....WEBP
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return { mimeType: 'image/webp', ext: 'webp' };
+  }
+
+  // GIF: GIF87a atau GIF89a
+  if (
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return { mimeType: 'image/gif', ext: 'gif' };
+  }
+
+  return null;
 }
 
 function parseOptionalIsoTimestamp(value: unknown): { ok: true; value: string | null } | { ok: false; error: string } {
@@ -2858,6 +2975,8 @@ export function createApiApp(): express.Express {
           : DEFAULT_PLATFORM_BRANDING.platformSlogan,
         platformLogoUrl: typeof rawBranding.platformLogoUrl === 'string' ? rawBranding.platformLogoUrl.trim() : '',
         supportContact: typeof rawBranding.supportContact === 'string' ? rawBranding.supportContact.trim() : '',
+        visibility: sanitizePlatformBrandingVisibility(rawBranding.visibility),
+        loginBackground: sanitizeLoginBackgroundConfig(rawBranding.loginBackground),
       };
 
       return res.json({
@@ -3035,20 +3154,58 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Update brand SaaS global (khusus Super Admin Owner)
+  // Update brand SaaS global & latar belakang layar login (khusus Super Admin Owner)
   app.patch('/api/super-admin/branding', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
       const { adminClient, callerUser, callerEmail, callerRole } = ctx;
 
-      const platformName = typeof req.body?.platformName === 'string' ? req.body.platformName.trim() : '';
-      const platformSlogan = typeof req.body?.platformSlogan === 'string' ? req.body.platformSlogan.trim() : '';
-      const platformLogoUrl = typeof req.body?.platformLogoUrl === 'string' ? req.body.platformLogoUrl.trim() : '';
-      const supportContact = typeof req.body?.supportContact === 'string' ? req.body.supportContact.trim() : '';
+      const { data: existingRow } = await adminClient
+        .from('platform_settings')
+        .select('value')
+        .eq('key', 'branding')
+        .maybeSingle();
 
-      if (!platformName || platformName.length > 60) {
-        return res.status(400).json({ error: 'Nama platform SaaS wajib diisi (maks 60 karakter).' });
+      const existingBranding = (existingRow?.value || {}) as Record<string, unknown>;
+      const existingLoginBg = sanitizeLoginBackgroundConfig(existingBranding.loginBackground);
+      const existingVisibility = sanitizePlatformBrandingVisibility(existingBranding.visibility);
+
+      let nextVisibility = existingVisibility;
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'visibility')) {
+        const visValidation = validatePlatformBrandingVisibilityPayload(req.body.visibility);
+        if ('error' in visValidation) {
+          return res.status(400).json({ error: visValidation.error });
+        }
+        nextVisibility = visValidation.value;
+      }
+
+      const platformName = typeof req.body?.platformName === 'string'
+        ? req.body.platformName.trim()
+        : typeof existingBranding.platformName === 'string' && existingBranding.platformName.trim()
+          ? existingBranding.platformName.trim()
+          : DEFAULT_PLATFORM_BRANDING.platformName;
+      const platformSlogan = typeof req.body?.platformSlogan === 'string'
+        ? req.body.platformSlogan.trim()
+        : typeof existingBranding.platformSlogan === 'string'
+          ? existingBranding.platformSlogan.trim()
+          : DEFAULT_PLATFORM_BRANDING.platformSlogan;
+      const platformLogoUrl = typeof req.body?.platformLogoUrl === 'string'
+        ? req.body.platformLogoUrl.trim()
+        : typeof existingBranding.platformLogoUrl === 'string'
+          ? existingBranding.platformLogoUrl.trim()
+          : '';
+      const supportContact = typeof req.body?.supportContact === 'string'
+        ? req.body.supportContact.trim()
+        : typeof existingBranding.supportContact === 'string'
+          ? existingBranding.supportContact.trim()
+          : '';
+
+      if (nextVisibility.showPlatformName && !platformName) {
+        return res.status(400).json({ error: 'Nama platform SaaS wajib diisi saat status tampilan aktif (maks 60 karakter).' });
+      }
+      if (platformName.length > 60) {
+        return res.status(400).json({ error: 'Nama platform SaaS maksimal 60 karakter.' });
       }
       if (platformSlogan.length > 120) {
         return res.status(400).json({ error: 'Slogan platform maksimal 120 karakter.' });
@@ -3060,11 +3217,22 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'URL atau data gambar logo platform tidak valid atau melebihi batas ukuran.' });
       }
 
+      let nextLoginBackground = existingLoginBg;
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'loginBackground')) {
+        const bgValidation = validateLoginBackgroundConfigPayload(req.body.loginBackground);
+        if ('error' in bgValidation) {
+          return res.status(400).json({ error: bgValidation.error });
+        }
+        nextLoginBackground = bgValidation.value;
+      }
+
       const nextBranding = {
         platformName,
         platformSlogan,
         platformLogoUrl,
         supportContact,
+        visibility: nextVisibility,
+        loginBackground: nextLoginBackground || DEFAULT_LOGIN_BACKGROUND_CONFIG,
       };
 
       const { error: upsertErr } = await adminClient
@@ -3082,6 +3250,41 @@ export function createApiApp(): express.Express {
         return res.status(500).json({ error: `Gagal menyimpan brand platform: ${upsertErr.message}` });
       }
 
+      // Bersihkan file unggahan latar login yang sudah dihapus agar tidak menyisakan file yatim
+      const activeStoragePaths = new Set(
+        nextBranding.loginBackground.items
+          .map((item) => item.storagePath)
+          .filter((p): p is string => isSafeLoginBackgroundStoragePath(p))
+      );
+      const candidatesToCleanup = new Set<string>();
+      for (const prevItem of existingLoginBg.items) {
+        if (
+          isSafeLoginBackgroundStoragePath(prevItem.storagePath) &&
+          !activeStoragePaths.has(prevItem.storagePath)
+        ) {
+          candidatesToCleanup.add(prevItem.storagePath);
+        }
+      }
+      if (Array.isArray(req.body?.discardedStoragePaths)) {
+        for (const rawPath of req.body.discardedStoragePaths) {
+          if (
+            isSafeLoginBackgroundStoragePath(rawPath) &&
+            !activeStoragePaths.has(rawPath)
+          ) {
+            candidatesToCleanup.add(rawPath);
+          }
+        }
+      }
+      if (candidatesToCleanup.size > 0) {
+        try {
+          await adminClient.storage
+            .from(LOGIN_BACKGROUND_STORAGE_BUCKET)
+            .remove(Array.from(candidatesToCleanup));
+        } catch {
+          // Pembersihan file lama bersifat best-effort agar tidak menggagalkan penyimpanan utama
+        }
+      }
+
       await writeAdminAuditLog(adminClient, {
         actorUserId: callerUser.id,
         actorEmail: callerEmail,
@@ -3089,13 +3292,112 @@ export function createApiApp(): express.Express {
         action: 'platform_branding_updated',
         targetType: 'platform_settings',
         targetId: 'branding',
-        afterData: { platformName, platformSlogan, supportContact, hasLogo: Boolean(platformLogoUrl) },
+        afterData: {
+          platformName,
+          platformSlogan,
+          supportContact,
+          hasLogo: Boolean(platformLogoUrl),
+          visibility: nextVisibility,
+          loginBackgroundMode: nextBranding.loginBackground.mode,
+          loginBackgroundTotal: nextBranding.loginBackground.items.length,
+          loginBackgroundActive: nextBranding.loginBackground.items.filter((i) => i.isActive).length,
+        },
         ipAddress: req.ip || null,
       });
 
       return res.json({ platformBranding: nextBranding });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Terjadi kesalahan server.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Unggah file gambar/animasi latar belakang layar login global (khusus Super Admin Owner)
+  app.post('/api/super-admin/login-backgrounds/upload', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const rawBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64.trim() : '';
+      if (!rawBase64) {
+        return res.status(400).json({ error: 'File latar belakang tidak ditemukan.' });
+      }
+
+      const strippedBase64 = rawBase64.includes(',')
+        ? rawBase64.slice(rawBase64.indexOf(',') + 1).trim()
+        : rawBase64;
+
+      // Batas string base64 maks ~2,3 MB (cukup untuk GIF 1,5 MB setelah encoding base64 ~2,0 MB)
+      if (!strippedBase64 || strippedBase64.length > 2_350_000) {
+        return res.status(400).json({
+          error: 'Ukuran file terlalu besar. Maksimal 450 KB untuk gambar statis atau 1,5 MB untuk animasi GIF.',
+        });
+      }
+
+      const buffer = Buffer.from(strippedBase64, 'base64');
+      if (!buffer.length) {
+        return res.status(400).json({ error: 'Isi file latar belakang tidak valid.' });
+      }
+
+      const detected = detectSafeLoginBackgroundImageType(buffer);
+      if (!detected) {
+        return res.status(400).json({
+          error: 'Format file tidak didukung atau rusak. Gunakan gambar JPEG, PNG, WEBP, atau animasi GIF.',
+        });
+      }
+
+      if (detected.mimeType === 'image/gif') {
+        if (buffer.length > LOGIN_BACKGROUND_MAX_GIF_FINAL_BYTES) {
+          return res.status(400).json({
+            error: 'Ukuran animasi GIF melebihi batas maksimal 1,5 MB.',
+          });
+        }
+      } else if (buffer.length > LOGIN_BACKGROUND_MAX_STATIC_FINAL_BYTES) {
+        return res.status(400).json({
+          error: 'Ukuran gambar statis melebihi batas maksimal 450 KB setelah kompresi.',
+        });
+      }
+
+      const storagePath = `${LOGIN_BACKGROUND_STORAGE_PREFIX}${Date.now()}-${crypto.randomUUID()}.${detected.ext}`;
+
+      const { error: uploadError } = await adminClient.storage
+        .from(LOGIN_BACKGROUND_STORAGE_BUCKET)
+        .upload(storagePath, buffer, {
+          contentType: detected.mimeType,
+          cacheControl: '31536000',
+          upsert: false,
+        });
+
+      if (uploadError) {
+        const lowerMsg = String(uploadError.message || '').toLowerCase();
+        if (lowerMsg.includes('bucket') && lowerMsg.includes('not found')) {
+          return res.status(503).json({
+            error: 'Penyimpanan aset publik belum siap. Pastikan penyimpanan aset halaman utama sudah aktif atau gunakan opsi tautan URL statis.',
+          });
+        }
+        return res.status(500).json({
+          error: `Gagal mengunggah latar belakang: ${uploadError.message}`,
+        });
+      }
+
+      const { data: publicUrlData } = adminClient.storage
+        .from(LOGIN_BACKGROUND_STORAGE_BUCKET)
+        .getPublicUrl(storagePath);
+
+      const publicUrl = publicUrlData?.publicUrl || '';
+      if (!publicUrl) {
+        return res.status(500).json({ error: 'Gagal membuat tautan publik untuk file yang diunggah.' });
+      }
+
+      return res.json({
+        url: publicUrl,
+        storagePath,
+        mimeType: detected.mimeType,
+        sizeBytes: buffer.length,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal memproses unggahan latar belakang.';
       return res.status(500).json({ error: msg });
     }
   });

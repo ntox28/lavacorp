@@ -4135,7 +4135,11 @@ const Settings: React.FC<SettingsProps> = ({
                                                 getAccessToken={getAccessToken}
                                                 currentUser={currentUser}
                                                 isDemoMode={isDemoMode}
-                                                supportContact={platformBranding?.supportContact}
+                                                supportContact={
+                                                    platformBranding?.visibility?.showSupportContact !== false
+                                                        ? platformBranding?.supportContact
+                                                        : ''
+                                                }
                                             />
                                             <MenuAccessManager
                                                 permissions={menuPermissions}
@@ -4219,7 +4223,11 @@ const Settings: React.FC<SettingsProps> = ({
                             isTenantSuspended={isSuspended}
                             getAccessToken={getAccessToken}
                             tenantPlan={tenantInfo?.plan}
-                            supportContact={platformBranding?.supportContact}
+                            supportContact={
+                                platformBranding?.visibility?.showSupportContact !== false
+                                    ? platformBranding?.supportContact
+                                    : ''
+                            }
                         />
                     )}
 

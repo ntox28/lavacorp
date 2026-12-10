@@ -13,6 +13,7 @@ import {
   saveSelectedTenant,
   type SelectedTenant,
 } from '../src/utils/tenantSelection';
+import LoginBackgroundShell from './LoginBackgroundShell';
 
 interface TenantSelectorProps {
   platformBranding?: PlatformBranding;
@@ -31,6 +32,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  const showPlatformLogo = platformBranding?.visibility?.showPlatformLogo !== false;
   const brandName = platformBranding?.platformName?.trim() || 'Aplikasi Digital Printing';
   const rawCustomLogo = platformBranding?.platformLogoUrl?.trim() || '';
   const hasCustomLogo = Boolean(rawCustomLogo) && isSafeImageUrl(rawCustomLogo);
@@ -90,18 +92,29 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-gray-100 flex flex-col justify-center items-center p-4">
-      <div className="w-full max-w-md">
-        <div className="flex flex-col items-center mb-6">
-          <img
-            src={brandLogoUrl}
-            alt={brandName}
-            referrerPolicy="no-referrer"
-            className="h-16 max-w-[240px] w-auto object-contain"
-          />
-        </div>
+    <LoginBackgroundShell loginBackground={platformBranding?.loginBackground}>
+      {({ hasBackgroundImage }) => (
+        <div className="w-full max-w-md">
+          {showPlatformLogo && (
+            <div className="flex flex-col items-center mb-6">
+              <img
+                src={brandLogoUrl}
+                alt={brandName}
+                referrerPolicy="no-referrer"
+                className={`h-16 max-w-[240px] w-auto object-contain transition-all duration-300 ${
+                  hasBackgroundImage ? 'drop-shadow-[0_2px_8px_rgba(0,0,0,0.45)]' : ''
+                }`}
+              />
+            </div>
+          )}
 
-        <div className="bg-white rounded-xl shadow-lg border border-gray-200 p-6 sm:p-8 space-y-6">
+          <div
+            className={`bg-white rounded-xl border p-6 sm:p-8 space-y-6 ${
+              hasBackgroundImage
+                ? 'shadow-2xl border-white/80'
+                : 'shadow-lg border-gray-200'
+            }`}
+          >
           <div>
             <h1 className="text-xl font-bold text-center text-gray-900 mb-1">
               Masuk Aplikasi Printing Digital
@@ -176,7 +189,8 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
           </div>
         </div>
       </div>
-    </div>
+      )}
+    </LoginBackgroundShell>
   );
 };
 

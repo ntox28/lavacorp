@@ -432,11 +432,20 @@ export interface ThemeSettings {
   presetId?: string;
 }
 
+export interface PlatformBrandingVisibility {
+  showPlatformName: boolean;
+  showSupportContact: boolean;
+  showPlatformSlogan: boolean;
+  showPlatformLogo: boolean;
+}
+
 export interface PlatformBranding {
   platformName: string;
   platformSlogan: string;
   platformLogoUrl?: string;
   supportContact?: string;
+  visibility?: PlatformBrandingVisibility;
+  loginBackground?: import('./shared/loginBackgroundConfig').LoginBackgroundConfig;
 }
 
 export type TenantMenuOverrides = Partial<Record<MenuKey, boolean>>;

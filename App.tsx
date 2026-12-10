@@ -284,6 +284,21 @@ const DEFAULT_PLATFORM_BRANDING: PlatformBranding = {
     platformSlogan: "Sistem POS & Produksi Percetakan",
     platformLogoUrl: "",
     supportContact: "",
+    visibility: {
+        showPlatformName: true,
+        showSupportContact: true,
+        showPlatformSlogan: true,
+        showPlatformLogo: true,
+    },
+};
+
+const formatPlatformDocumentTitle = (branding: PlatformBranding): string => {
+    const showName = branding.visibility?.showPlatformName !== false;
+    const showSlogan = branding.visibility?.showPlatformSlogan !== false;
+    const parts: string[] = [];
+    if (showName && branding.platformName?.trim()) parts.push(branding.platformName.trim());
+    if (showSlogan && branding.platformSlogan?.trim()) parts.push(branding.platformSlogan.trim());
+    return parts.length > 0 ? parts.join(' - ') : 'Aplikasi Digital Printing';
 };
 
 const prepareLogoBlob = async (file: File): Promise<{ blob: Blob; ext: string; contentType: string; dataUriFallback?: string }> => {
@@ -744,10 +759,17 @@ const App: React.FC = () => {
           .eq('key', 'branding')
           .maybeSingle();
         if (cancelled || !data?.value) return;
-        const merged: PlatformBranding = { ...DEFAULT_PLATFORM_BRANDING, ...(data.value as Partial<PlatformBranding>) };
+        const merged: PlatformBranding = {
+          ...DEFAULT_PLATFORM_BRANDING,
+          ...(data.value as Partial<PlatformBranding>),
+          visibility: {
+            ...DEFAULT_PLATFORM_BRANDING.visibility!,
+            ...((data.value as Partial<PlatformBranding>)?.visibility || {}),
+          },
+        };
         setPlatformBranding(merged);
         if (typeof document !== 'undefined') {
-          document.title = `${merged.platformName} - ${merged.platformSlogan}`;
+          document.title = formatPlatformDocumentTitle(merged);
         }
       } catch {
         // Fallback silently to DEFAULT_PLATFORM_BRANDING if table not created yet
@@ -8791,10 +8813,17 @@ const App: React.FC = () => {
   }, [fetchBranches, getAccessToken, isDemoMode]);
 
   const handlePlatformBrandingUpdated = useCallback((nextBranding: PlatformBranding) => {
-    const merged: PlatformBranding = { ...DEFAULT_PLATFORM_BRANDING, ...nextBranding };
+    const merged: PlatformBranding = {
+      ...DEFAULT_PLATFORM_BRANDING,
+      ...nextBranding,
+      visibility: {
+        ...DEFAULT_PLATFORM_BRANDING.visibility!,
+        ...(nextBranding?.visibility || {}),
+      },
+    };
     setPlatformBranding(merged);
     if (typeof document !== 'undefined') {
-      document.title = `${merged.platformName} - ${merged.platformSlogan}`;
+      document.title = formatPlatformDocumentTitle(merged);
     }
   }, []);
 
@@ -9083,9 +9112,11 @@ const App: React.FC = () => {
     return (
       <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
         <div className="bg-white rounded-xl shadow-lg max-w-lg w-full p-6 sm:p-8 space-y-4 text-center">
-          <div className="flex justify-center">
-            <img src={platformBranding.platformLogoUrl || '/logo-full.svg'} alt={`${platformBranding.platformName} Logo`} className="h-14 w-auto" />
-          </div>
+          {platformBranding.visibility?.showPlatformLogo !== false && (
+            <div className="flex justify-center">
+              <img src={platformBranding.platformLogoUrl || '/logo-full.svg'} alt={`${platformBranding.platformName} Logo`} className="h-14 w-auto" />
+            </div>
+          )}
           <h1 className="text-xl font-bold text-gray-800">
             Layanan Aplikasi Belum Siap
           </h1>

@@ -8,6 +8,7 @@ import {
   type DeveloperRole,
   type PaymentTransactionItem,
   type PlatformBranding,
+  type PlatformBrandingVisibility,
   type SubscriptionInvoiceItem,
   type SubscriptionPlanItem,
   type SubscriptionShadowLogItem,
@@ -56,6 +57,18 @@ import {
   PROTECTED_TENANT_MENU_KEY_SET,
   sanitizeTenantMenuOverrides,
 } from '../shared/menuPermissionKeys';
+import {
+  LOGIN_BACKGROUND_MAX_ITEMS,
+  isSafeLoginBackgroundUrl,
+  sanitizeLoginBackgroundConfig,
+  type LoginBackgroundConfig,
+  type LoginBackgroundItem,
+  type LoginBackgroundMode,
+} from '../shared/loginBackgroundConfig';
+import {
+  formatFileSizeShort,
+  processLoginBackgroundFile,
+} from '../src/utils/loginBackgroundImage';
 
 const CONTROLLABLE_TENANT_MENUS: Array<{ key: MenuKey; label: string; hint?: string }> = [
   ...MENU_ITEMS.map((item) => ({
@@ -259,6 +272,15 @@ const addDaysToDateString = (baseIso: string | null | undefined, days: number): 
   const target = new Date(startMs + days * 24 * 60 * 60 * 1000);
   return target.toISOString().slice(0, 10);
 };
+
+const normalizeBrandingVisibility = (
+  raw?: Partial<PlatformBrandingVisibility> | null
+): PlatformBrandingVisibility => ({
+  showPlatformName: raw?.showPlatformName !== false,
+  showSupportContact: raw?.showSupportContact !== false,
+  showPlatformSlogan: raw?.showPlatformSlogan !== false,
+  showPlatformLogo: raw?.showPlatformLogo !== false,
+});
 
 const compressImageFile = async (file: File, maxDim = 256): Promise<string> => {
   if (file.type === 'image/svg+xml') {
@@ -520,16 +542,36 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     platformSlogan: platformBranding.platformSlogan || '',
     platformLogoUrl: platformBranding.platformLogoUrl || '',
     supportContact: platformBranding.supportContact || '',
+    visibility: normalizeBrandingVisibility(platformBranding.visibility),
+    loginBackground: sanitizeLoginBackgroundConfig(platformBranding.loginBackground),
   });
   const [isSavingBranding, setIsSavingBranding] = useState(false);
 
+  // Global Login Background Form (dikelola di dalam tab Brand Platform)
+  const [loginBgForm, setLoginBgForm] = useState<LoginBackgroundConfig>(() =>
+    sanitizeLoginBackgroundConfig(platformBranding.loginBackground)
+  );
+  const [loginBgUrlInput, setLoginBgUrlInput] = useState('');
+  const [loginBgLabelInput, setLoginBgLabelInput] = useState('');
+  const [isUploadingLoginBg, setIsUploadingLoginBg] = useState(false);
+  const [loginBgUploadNotice, setLoginBgUploadNotice] = useState('');
+  const [isSavingLoginBg, setIsSavingLoginBg] = useState(false);
+  const [discardedLoginBgPaths, setDiscardedLoginBgPaths] = useState<string[]>([]);
+  const [loginBgPreviewIndex, setLoginBgPreviewIndex] = useState(0);
+  const [loginBgHasUnsavedChanges, setLoginBgHasUnsavedChanges] = useState(false);
+
   useEffect(() => {
+    const nextLoginBg = sanitizeLoginBackgroundConfig(platformBranding.loginBackground);
     setBrandingForm({
       platformName: platformBranding.platformName || 'PrintSaaS',
       platformSlogan: platformBranding.platformSlogan || '',
       platformLogoUrl: platformBranding.platformLogoUrl || '',
       supportContact: platformBranding.supportContact || '',
+      visibility: normalizeBrandingVisibility(platformBranding.visibility),
+      loginBackground: nextLoginBg,
     });
+    setLoginBgForm(nextLoginBg);
+    setLoginBgHasUnsavedChanges(false);
   }, [platformBranding]);
 
   const buildOverviewUrl = useCallback(
@@ -572,12 +614,17 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       setAuditLogsTotal(overviewJson.auditLogsTotal);
     }
     if (overviewJson.platformBranding) {
+      const nextLoginBg = sanitizeLoginBackgroundConfig(overviewJson.platformBranding.loginBackground);
       setBrandingForm({
         platformName: overviewJson.platformBranding.platformName || 'PrintSaaS',
         platformSlogan: overviewJson.platformBranding.platformSlogan || '',
         platformLogoUrl: overviewJson.platformBranding.platformLogoUrl || '',
         supportContact: overviewJson.platformBranding.supportContact || '',
+        visibility: normalizeBrandingVisibility(overviewJson.platformBranding.visibility),
+        loginBackground: nextLoginBg,
       });
+      setLoginBgForm(nextLoginBg);
+      setLoginBgHasUnsavedChanges(false);
     }
   }, []);
 
@@ -1717,12 +1764,26 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
+  const handleToggleBrandingVisibility = (key: keyof PlatformBrandingVisibility) => {
+    setBrandingForm((prev) => {
+      const current = normalizeBrandingVisibility(prev.visibility);
+      return {
+        ...prev,
+        visibility: {
+          ...current,
+          [key]: !current[key],
+        },
+      };
+    });
+  };
+
   const executeSaveBranding = async (name: string) => {
     setIsSavingBranding(true);
     try {
       const token = await getAccessToken();
       if (!token) throw new Error('Sesi login tidak ditemukan.');
 
+      const nextVisibility = normalizeBrandingVisibility(brandingForm.visibility);
       const res = await fetch('/api/super-admin/branding', {
         method: 'PATCH',
         headers: {
@@ -1734,6 +1795,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           platformSlogan: brandingForm.platformSlogan.trim(),
           platformLogoUrl: (brandingForm.platformLogoUrl || '').trim(),
           supportContact: (brandingForm.supportContact || '').trim(),
+          visibility: nextVisibility,
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -1756,27 +1818,292 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setErrorMsg('');
     setSuccessMsg('');
 
+    const visibility = normalizeBrandingVisibility(brandingForm.visibility);
     const name = brandingForm.platformName.trim();
-    if (!name) {
-      setErrorMsg('Nama platform SaaS wajib diisi.');
+    if (visibility.showPlatformName && !name) {
+      setErrorMsg('Nama platform SaaS wajib diisi saat status tampilan aktif.');
       return;
     }
     if (brandingForm.platformLogoUrl && !isSafeImageUrl(brandingForm.platformLogoUrl)) {
-      setErrorMsg('URL logo platform tidak valid. Gunakan HTTPS, path /, atau upload gambar.');
+      setErrorMsg('URL logo platform tidak valid. Gunakan HTTPS, jalur /, atau unggah gambar.');
       return;
     }
 
     setConfirmDialog({
       title: 'Simpan Brand Platform Global?',
-      description: 'Perubahan nama, slogan, logo, dan kontak bantuan ini akan langsung diterapkan di seluruh tampilan aplikasi SaaS.',
+      description: 'Perubahan identitas dan status tampil/sembunyi ini akan langsung diterapkan di seluruh tampilan aplikasi SaaS.',
       details: [
-        { label: 'Nama Platform', value: name },
-        { label: 'Slogan', value: brandingForm.platformSlogan.trim() || '-' },
-        { label: 'Kontak Support', value: (brandingForm.supportContact || '').trim() || '-' },
+        {
+          label: 'Nama Platform',
+          value: visibility.showPlatformName ? name || '-' : 'Disembunyikan',
+        },
+        {
+          label: 'Slogan',
+          value: visibility.showPlatformSlogan ? brandingForm.platformSlogan.trim() || '-' : 'Disembunyikan',
+        },
+        {
+          label: 'Kontak Dukungan',
+          value: visibility.showSupportContact ? (brandingForm.supportContact || '').trim() || '-' : 'Disembunyikan',
+        },
+        {
+          label: 'Logo Platform',
+          value: visibility.showPlatformLogo ? 'Aktif (Ditampilkan)' : 'Disembunyikan',
+        },
       ],
       tone: 'primary',
       confirmLabel: 'Ya, Simpan Brand Platform',
       onConfirm: () => executeSaveBranding(name),
+    });
+  };
+
+  const handleLoginBgModeChange = (mode: LoginBackgroundMode) => {
+    setLoginBgForm((prev) => ({ ...prev, mode }));
+    setLoginBgHasUnsavedChanges(true);
+  };
+
+  const handleLoginBgFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setErrorMsg('');
+    setSuccessMsg('');
+    setLoginBgUploadNotice('');
+
+    if (loginBgForm.items.length >= LOGIN_BACKGROUND_MAX_ITEMS) {
+      setErrorMsg(`Daftar latar belakang sudah mencapai batas maksimal ${LOGIN_BACKGROUND_MAX_ITEMS} item.`);
+      return;
+    }
+
+    setIsUploadingLoginBg(true);
+    try {
+      const processed = await processLoginBackgroundFile(file);
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch('/api/super-admin/login-backgrounds/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          fileBase64: processed.base64,
+          mimeType: processed.mimeType,
+          originalName: file.name,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal mengunggah latar belakang (HTTP ${res.status}).`);
+      }
+
+      const newItem: LoginBackgroundItem = {
+        id: `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        url: String(json.url || ''),
+        label: processed.suggestedLabel,
+        source: 'upload',
+        storagePath: typeof json.storagePath === 'string' ? json.storagePath : undefined,
+        mimeType: typeof json.mimeType === 'string' ? json.mimeType : processed.mimeType,
+        sizeBytes: typeof json.sizeBytes === 'number' ? json.sizeBytes : processed.sizeBytes,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+
+      setLoginBgForm((prev) => {
+        const nextItems = [...prev.items, newItem].slice(0, LOGIN_BACKGROUND_MAX_ITEMS);
+        const nextSelected = prev.selectedItemId || newItem.id;
+        return {
+          ...prev,
+          selectedItemId: nextSelected,
+          items: nextItems,
+        };
+      });
+      setLoginBgHasUnsavedChanges(true);
+
+      const dimNote =
+        processed.width && processed.height ? `, ${processed.width}×${processed.height} px` : '';
+      const compressionSummary =
+        processed.mimeType === 'image/gif'
+          ? `Animasi GIF siap pakai (${formatFileSizeShort(processed.sizeBytes)}). Klik "Simpan Latar Login" untuk menerapkan.`
+          : `Berhasil dioptimalkan: ${formatFileSizeShort(processed.originalSizeBytes)} → ${formatFileSizeShort(processed.sizeBytes)} (${processed.formatLabel}${dimNote}). Klik "Simpan Latar Login" untuk menerapkan.`;
+      setLoginBgUploadNotice(compressionSummary);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal memproses file latar belakang.');
+    } finally {
+      setIsUploadingLoginBg(false);
+    }
+  };
+
+  const handleAddLoginBgUrl = () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setLoginBgUploadNotice('');
+
+    if (loginBgForm.items.length >= LOGIN_BACKGROUND_MAX_ITEMS) {
+      setErrorMsg(`Daftar latar belakang sudah mencapai batas maksimal ${LOGIN_BACKGROUND_MAX_ITEMS} item.`);
+      return;
+    }
+
+    const trimmedUrl = loginBgUrlInput.trim();
+    if (!trimmedUrl) {
+      setErrorMsg('Masukkan tautan gambar terlebih dahulu.');
+      return;
+    }
+    if (!isSafeLoginBackgroundUrl(trimmedUrl)) {
+      setErrorMsg('Tautan tidak valid. Gunakan alamat https:// atau jalur aset lokal yang diawali /.');
+      return;
+    }
+
+    const derivedLabel =
+      loginBgLabelInput.trim() ||
+      (() => {
+        const cleanPath = trimmedUrl.split('?')[0].split('#')[0];
+        const segment = cleanPath.split('/').filter(Boolean).pop() || 'Latar Tautan';
+        return segment.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 60) || 'Latar Tautan';
+      })();
+
+    const newItem: LoginBackgroundItem = {
+      id: `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      url: trimmedUrl,
+      label: derivedLabel,
+      source: 'url',
+      isActive: true,
+      createdAt: new Date().toISOString(),
+    };
+
+    setLoginBgForm((prev) => ({
+      ...prev,
+      selectedItemId: prev.selectedItemId || newItem.id,
+      items: [...prev.items, newItem].slice(0, LOGIN_BACKGROUND_MAX_ITEMS),
+    }));
+    setLoginBgUrlInput('');
+    setLoginBgLabelInput('');
+    setLoginBgHasUnsavedChanges(true);
+    setLoginBgUploadNotice('Tautan latar ditambahkan ke daftar. Klik "Simpan Latar Login" untuk menerapkan.');
+  };
+
+  const handleToggleLoginBgItem = (itemId: string) => {
+    setLoginBgForm((prev) => {
+      const nextItems = prev.items.map((item) =>
+        item.id === itemId ? { ...item, isActive: !item.isActive } : item
+      );
+      let nextSelected = prev.selectedItemId || null;
+      if (nextSelected === itemId) {
+        const toggled = nextItems.find((i) => i.id === itemId);
+        if (toggled && !toggled.isActive) {
+          nextSelected = nextItems.find((i) => i.isActive)?.id || null;
+        }
+      } else if (!nextSelected) {
+        nextSelected = nextItems.find((i) => i.isActive)?.id || null;
+      }
+      return {
+        ...prev,
+        selectedItemId: nextSelected,
+        items: nextItems,
+      };
+    });
+    setLoginBgHasUnsavedChanges(true);
+  };
+
+  const handleSelectPrimaryLoginBgItem = (itemId: string) => {
+    setLoginBgForm((prev) => ({
+      ...prev,
+      selectedItemId: itemId,
+      items: prev.items.map((item) =>
+        item.id === itemId ? { ...item, isActive: true } : item
+      ),
+    }));
+    setLoginBgHasUnsavedChanges(true);
+  };
+
+  const handleRemoveLoginBgItem = (item: LoginBackgroundItem) => {
+    if (item.storagePath) {
+      setDiscardedLoginBgPaths((prev) =>
+        prev.includes(item.storagePath!) ? prev : [...prev, item.storagePath!]
+      );
+    }
+    setLoginBgForm((prev) => {
+      const nextItems = prev.items.filter((entry) => entry.id !== item.id);
+      const nextSelected =
+        prev.selectedItemId === item.id
+          ? nextItems.find((entry) => entry.isActive)?.id || nextItems[0]?.id || null
+          : prev.selectedItemId || null;
+      return {
+        ...prev,
+        selectedItemId: nextSelected,
+        items: nextItems,
+      };
+    });
+    setLoginBgHasUnsavedChanges(true);
+  };
+
+  const executeSaveLoginBackground = async () => {
+    setIsSavingLoginBg(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const sanitizedBg = sanitizeLoginBackgroundConfig(loginBgForm);
+      const res = await fetch('/api/super-admin/branding', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          platformName: brandingForm.platformName.trim() || platformBranding.platformName || 'PrintSaaS',
+          platformSlogan: brandingForm.platformSlogan.trim(),
+          platformLogoUrl: (brandingForm.platformLogoUrl || '').trim(),
+          supportContact: (brandingForm.supportContact || '').trim(),
+          loginBackground: sanitizedBg,
+          discardedStoragePaths: discardedLoginBgPaths,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal menyimpan latar belakang login (HTTP ${res.status}).`);
+      }
+
+      if (json.platformBranding) {
+        onPlatformBrandingUpdated(json.platformBranding);
+      }
+      setDiscardedLoginBgPaths([]);
+      setLoginBgUploadNotice('');
+      setLoginBgHasUnsavedChanges(false);
+      setSuccessMsg('Pengaturan latar belakang layar login global berhasil disimpan.');
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan latar belakang layar login.');
+    } finally {
+      setIsSavingLoginBg(false);
+    }
+  };
+
+  const handleSaveLoginBackground = () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    const activeCount = loginBgForm.items.filter((item) => item.isActive).length;
+    setConfirmDialog({
+      title: 'Simpan Latar Belakang Layar Login?',
+      description:
+        activeCount === 0
+          ? 'Tidak ada latar yang aktif, sehingga layar Login Nama Toko dan Login Akun akan menampilkan latar polos bawaan.'
+          : 'Pengaturan latar belakang ini akan langsung diterapkan pada layar Login Nama Toko dan Login Akun untuk seluruh pengguna.',
+      details: [
+        {
+          label: 'Mode Tampilan',
+          value: loginBgForm.mode === 'random' ? 'Acak (Dari Daftar Aktif)' : 'Tunggal / Tetap',
+        },
+        {
+          label: 'Daftar Latar',
+          value: `${activeCount} aktif dari ${loginBgForm.items.length} tersimpan`,
+        },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Simpan Latar Login',
+      onConfirm: () => executeSaveLoginBackground(),
     });
   };
 
@@ -3650,131 +3977,521 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       )}
 
       {/* Tab 6: Brand Platform SaaS (Super Admin Owner Only) */}
-      {activeTab === 'branding' && permissions.canManageBranding && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <form
-            onSubmit={handleSaveBranding}
-            className="lg:col-span-2 bg-white rounded-xl border border-gray-200 p-6 space-y-5"
-          >
-            <div>
-              <h3 className="text-lg font-bold text-gray-900">Identitas Global Platform SaaS</h3>
-              <p className="text-xs text-gray-500 mt-1">
-                Perubahan ini langsung tampil di halaman Login, judul tab browser, dan info layanan platform bagi semua tenant.
-              </p>
-            </div>
+      {activeTab === 'branding' && permissions.canManageBranding && (() => {
+        const activeLoginBgs = loginBgForm.items.filter((item) => item.isActive);
+        const previewLoginBgItem =
+          activeLoginBgs.length === 0
+            ? null
+            : loginBgForm.mode === 'single'
+              ? activeLoginBgs.find((item) => item.id === loginBgForm.selectedItemId) || activeLoginBgs[0]
+              : activeLoginBgs[loginBgPreviewIndex % activeLoginBgs.length] || activeLoginBgs[0];
+        const isAtMaxLoginBgs = loginBgForm.items.length >= LOGIN_BACKGROUND_MAX_ITEMS;
+        const brandingVisibility = normalizeBrandingVisibility(brandingForm.visibility);
+        const hasAnyVisibleIdentityPreview =
+          brandingVisibility.showPlatformLogo ||
+          brandingVisibility.showPlatformName ||
+          brandingVisibility.showPlatformSlogan ||
+          (brandingVisibility.showSupportContact && Boolean(brandingForm.supportContact?.trim()));
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-1">Nama Platform SaaS *</label>
-                <input
-                  type="text"
-                  maxLength={60}
-                  required
-                  value={brandingForm.platformName}
-                  onChange={(e) => setBrandingForm((p) => ({ ...p, platformName: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label className="block text-sm font-semibold text-gray-700 mb-1">Kontak Dukungan (Opsional)</label>
-                <input
-                  type="text"
-                  maxLength={100}
-                  value={brandingForm.supportContact || ''}
-                  onChange={(e) => setBrandingForm((p) => ({ ...p, supportContact: e.target.value }))}
-                  placeholder="WhatsApp / Email CS SaaS"
-                  className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1">Slogan Platform</label>
-              <input
-                type="text"
-                maxLength={120}
-                value={brandingForm.platformSlogan}
-                onChange={(e) => setBrandingForm((p) => ({ ...p, platformSlogan: e.target.value }))}
-                className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1">Logo Platform</label>
-              <div className="flex flex-col sm:flex-row gap-3">
-                <input
-                  type="text"
-                  value={brandingForm.platformLogoUrl || ''}
-                  onChange={(e) => setBrandingForm((p) => ({ ...p, platformLogoUrl: e.target.value }))}
-                  placeholder="Kosongkan untuk logo default, atau isi https://..."
-                  className="flex-1 px-3 py-2 text-sm border border-gray-300 rounded-lg"
-                />
-                <label className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-800 text-sm font-semibold cursor-pointer border border-gray-300">
-                  <PhotoIcon className="h-4 w-4" />
-                  Upload Logo
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp,image/svg+xml"
-                    onChange={handleBrandingFileChange}
-                    className="hidden"
-                  />
-                </label>
-                {brandingForm.platformLogoUrl && (
-                  <button
-                    type="button"
-                    onClick={() => setBrandingForm((p) => ({ ...p, platformLogoUrl: '' }))}
-                    className="px-3 py-2 rounded-lg border border-gray-300 text-xs font-semibold text-gray-600 hover:bg-gray-50"
-                  >
-                    Reset Default
-                  </button>
-                )}
-              </div>
-              <p className="text-[11px] text-gray-500 mt-1.5 leading-relaxed">
-                Disarankan format PNG, SVG, atau WebP transparan dengan rasio horizontal (mis. 400&times;120 px) atau persegi (512&times;512 px), ukuran file maks 200 KB agar tampil tajam di Halaman Login &amp; Registrasi.
-              </p>
-            </div>
-
-            <div className="pt-2 flex justify-end">
-              <button
-                type="submit"
-                disabled={isSavingBranding}
-                className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50"
+        const renderVisibilityToggle = (
+          key: keyof PlatformBrandingVisibility,
+          label: string
+        ) => {
+          const isOn = brandingVisibility[key];
+          return (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={isOn}
+              aria-label={`Atur tampilan ${label}`}
+              onClick={() => handleToggleBrandingVisibility(key)}
+              className="inline-flex items-center gap-1.5 text-[11px] font-semibold focus:outline-none"
+            >
+              <span className={isOn ? 'text-emerald-700' : 'text-gray-400'}>
+                {isOn ? 'Aktif' : 'Nonaktif'}
+              </span>
+              <span
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                  isOn ? 'bg-emerald-500' : 'bg-gray-300'
+                }`}
               >
-                {isSavingBranding ? 'Menyimpan...' : 'Simpan Brand Platform'}
-              </button>
-            </div>
-          </form>
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                    isOn ? 'translate-x-4' : 'translate-x-1'
+                  }`}
+                />
+              </span>
+            </button>
+          );
+        };
 
-          <div className="bg-white rounded-xl border border-gray-200 p-6 flex flex-col justify-between">
-            <div>
-              <p className="text-xs font-bold uppercase tracking-wider text-gray-400">Pratinjau Halaman Login</p>
-              <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-6 text-center space-y-3">
-                <div className="h-16 flex items-center justify-center">
-                  <img
-                    src={previewLogoUrl}
-                    alt={brandingForm.platformName || 'Platform Logo'}
-                    referrerPolicy="no-referrer"
-                    className="max-h-16 max-w-full w-auto mx-auto object-contain"
+        return (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <form
+                onSubmit={handleSaveBranding}
+                className="lg:col-span-2 bg-white rounded-xl border border-gray-200 p-6 space-y-5"
+              >
+                <div>
+                  <h3 className="text-lg font-bold text-gray-900">Identitas Global Platform SaaS</h3>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Atur isi sekaligus aktif/nonaktifkan tampilan masing-masing elemen identitas pada halaman Login, registrasi, judul tab browser, dan info layanan.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className={brandingVisibility.showPlatformName ? '' : 'opacity-70'}>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-sm font-semibold text-gray-700">
+                        Nama Platform SaaS {brandingVisibility.showPlatformName ? '*' : ''}
+                      </label>
+                      {renderVisibilityToggle('showPlatformName', 'Nama Platform SaaS')}
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={60}
+                      required={brandingVisibility.showPlatformName}
+                      value={brandingForm.platformName}
+                      onChange={(e) => setBrandingForm((p) => ({ ...p, platformName: e.target.value }))}
+                      className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                    />
+                  </div>
+
+                  <div className={brandingVisibility.showSupportContact ? '' : 'opacity-70'}>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-sm font-semibold text-gray-700">Kontak Dukungan (Opsional)</label>
+                      {renderVisibilityToggle('showSupportContact', 'Kontak Dukungan')}
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={100}
+                      value={brandingForm.supportContact || ''}
+                      onChange={(e) => setBrandingForm((p) => ({ ...p, supportContact: e.target.value }))}
+                      placeholder="WhatsApp / Email CS SaaS"
+                      className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className={brandingVisibility.showPlatformSlogan ? '' : 'opacity-70'}>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-sm font-semibold text-gray-700">Slogan Platform</label>
+                    {renderVisibilityToggle('showPlatformSlogan', 'Slogan Platform')}
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={brandingForm.platformSlogan}
+                    onChange={(e) => setBrandingForm((p) => ({ ...p, platformSlogan: e.target.value }))}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
                   />
                 </div>
-                <h4 className="text-xl font-extrabold text-gray-900">{brandingForm.platformName || 'PrintSaaS'}</h4>
-                <p className="text-xs text-gray-600">
-                  {brandingForm.platformSlogan || 'Sistem POS & Produksi Percetakan'}
-                </p>
-                {brandingForm.supportContact && (
-                  <p className="text-[11px] text-pink-700 font-medium pt-2 border-t border-gray-200">
-                    Dukungan: {brandingForm.supportContact}
+
+                <div className={brandingVisibility.showPlatformLogo ? '' : 'opacity-70'}>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-sm font-semibold text-gray-700">Logo Platform</label>
+                    {renderVisibilityToggle('showPlatformLogo', 'Logo Platform')}
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-3">
+                    <input
+                      type="text"
+                      value={brandingForm.platformLogoUrl || ''}
+                      onChange={(e) => setBrandingForm((p) => ({ ...p, platformLogoUrl: e.target.value }))}
+                      placeholder="Kosongkan untuk logo default, atau isi https://..."
+                      className="flex-1 px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                    />
+                    <label className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-800 text-sm font-semibold cursor-pointer border border-gray-300">
+                      <PhotoIcon className="h-4 w-4" />
+                      Upload Logo
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                        onChange={handleBrandingFileChange}
+                        className="hidden"
+                      />
+                    </label>
+                    {brandingForm.platformLogoUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setBrandingForm((p) => ({ ...p, platformLogoUrl: '' }))}
+                        className="px-3 py-2 rounded-lg border border-gray-300 text-xs font-semibold text-gray-600 hover:bg-gray-50"
+                      >
+                        Reset Default
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-gray-500 mt-1.5 leading-relaxed">
+                    Disarankan format PNG, SVG, atau WebP transparan dengan rasio horizontal (mis. 400&times;120 px) atau persegi (512&times;512 px), ukuran file maks 200 KB agar tampil tajam di Halaman Login &amp; Registrasi.
                   </p>
-                )}
+                </div>
+
+                <div className="pt-2 flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={isSavingBranding}
+                    className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50"
+                  >
+                    {isSavingBranding ? 'Menyimpan...' : 'Simpan Brand Platform'}
+                  </button>
+                </div>
+              </form>
+
+              <div className="bg-white rounded-xl border border-gray-200 p-6 flex flex-col justify-between">
+                <div>
+                  <p className="text-xs font-bold uppercase tracking-wider text-gray-400">Pratinjau Identitas</p>
+                  <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-6 text-center space-y-3">
+                    {brandingVisibility.showPlatformLogo && (
+                      <div className="h-16 flex items-center justify-center">
+                        <img
+                          src={previewLogoUrl}
+                          alt={brandingForm.platformName || 'Platform Logo'}
+                          referrerPolicy="no-referrer"
+                          className="max-h-16 max-w-full w-auto mx-auto object-contain"
+                        />
+                      </div>
+                    )}
+                    {brandingVisibility.showPlatformName && (
+                      <h4 className="text-xl font-extrabold text-gray-900">
+                        {brandingForm.platformName || 'PrintSaaS'}
+                      </h4>
+                    )}
+                    {brandingVisibility.showPlatformSlogan && (
+                      <p className="text-xs text-gray-600">
+                        {brandingForm.platformSlogan || 'Sistem POS & Produksi Percetakan'}
+                      </p>
+                    )}
+                    {brandingVisibility.showSupportContact && brandingForm.supportContact && (
+                      <p className="text-[11px] text-pink-700 font-medium pt-2 border-t border-gray-200">
+                        Dukungan: {brandingForm.supportContact}
+                      </p>
+                    )}
+                    {!hasAnyVisibleIdentityPreview && (
+                      <p className="text-xs text-gray-400 italic py-4">
+                        Seluruh elemen identitas sedang disembunyikan.
+                      </p>
+                    )}
+                  </div>
+                </div>
+                <p className="text-[11px] text-gray-500 mt-4">
+                  Catatan: Branding tiap toko tetap diatur oleh Owner di Pengaturan &rarr; Toko &amp; Tema Warna.
+                </p>
               </div>
             </div>
-            <p className="text-[11px] text-gray-500 mt-4">
-              Catatan: Branding tiap toko tetap diatur oleh Owner di Pengaturan &rarr; Toko &amp; Tema Warna.
-            </p>
+
+            {/* Kartu Pengaturan Latar Belakang Layar Login Global */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="lg:col-span-2 bg-white rounded-xl border border-gray-200 p-6 space-y-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-lg font-bold text-gray-900">Latar Belakang Layar Login Global</h3>
+                    <p className="text-xs text-gray-500 mt-1">
+                      Berlaku untuk layar Login Nama Toko dan Login Akun Pengguna. Jika tidak ada latar yang aktif atau gambar gagal dimuat, tampilan otomatis kembali ke latar polos bawaan.
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                    {loginBgForm.items.length} / {LOGIN_BACKGROUND_MAX_ITEMS} latar &middot; {activeLoginBgs.length} aktif
+                  </span>
+                </div>
+
+                {/* Mode Tampilan */}
+                <div className="space-y-2">
+                  <label className="block text-sm font-semibold text-gray-700">Mode Tampilan</label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => handleLoginBgModeChange('single')}
+                      className={`text-left p-3.5 rounded-xl border transition-colors ${
+                        loginBgForm.mode === 'single'
+                          ? 'border-pink-500 bg-pink-50/60 ring-1 ring-pink-500/30'
+                          : 'border-gray-200 bg-white hover:bg-gray-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-gray-900">Tunggal / Tetap</span>
+                        {loginBgForm.mode === 'single' && (
+                          <span className="text-[11px] font-semibold text-pink-700">Dipilih</span>
+                        )}
+                      </div>
+                      <p className="text-xs text-gray-500 mt-1">
+                        Menampilkan 1 latar utama yang sama di layar Login Nama Toko dan Login Akun.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleLoginBgModeChange('random')}
+                      className={`text-left p-3.5 rounded-xl border transition-colors ${
+                        loginBgForm.mode === 'random'
+                          ? 'border-pink-500 bg-pink-50/60 ring-1 ring-pink-500/30'
+                          : 'border-gray-200 bg-white hover:bg-gray-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-gray-900">Acak (Dari Daftar Aktif)</span>
+                        {loginBgForm.mode === 'random' && (
+                          <span className="text-[11px] font-semibold text-pink-700">Dipilih</span>
+                        )}
+                      </div>
+                      <p className="text-xs text-gray-500 mt-1">
+                        Memilih 1 latar secara acak dan menguncinya selama sesi kunjungan agar tidak berkedip saat mengetik.
+                      </p>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Tambah Latar via Unggah File atau Tautan URL */}
+                <div className="rounded-xl border border-gray-200 bg-gray-50/70 p-4 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-semibold text-gray-800">Tambah Latar Belakang</p>
+                      <p className="text-[11px] text-gray-500 mt-0.5 leading-relaxed">
+                        Gambar JPEG, PNG, atau WEBP (maks 8 MB) otomatis diperkecil hingga lebar 1600 px &amp; dikompresi ringan &le; 450 KB. Animasi GIF maksimal 1,5 MB.
+                      </p>
+                    </div>
+                    <label
+                      className={`inline-flex shrink-0 items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition-colors ${
+                        isAtMaxLoginBgs || isUploadingLoginBg
+                          ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
+                          : 'bg-white hover:bg-pink-50 text-pink-700 border-pink-300 cursor-pointer shadow-sm'
+                      }`}
+                    >
+                      <PhotoIcon className="h-4 w-4" />
+                      <span>{isUploadingLoginBg ? 'Mengompresi & Mengunggah...' : 'Unggah Gambar / GIF'}</span>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        disabled={isAtMaxLoginBgs || isUploadingLoginBg}
+                        onChange={handleLoginBgFileChange}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="pt-3 border-t border-gray-200 space-y-2">
+                    <p className="text-xs font-semibold text-gray-700">Atau tambah dari tautan gambar statis</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                      <input
+                        type="text"
+                        value={loginBgUrlInput}
+                        disabled={isAtMaxLoginBgs || isUploadingLoginBg}
+                        onChange={(e) => setLoginBgUrlInput(e.target.value)}
+                        placeholder="https://contoh.com/latar.webp atau /latar-login.webp"
+                        className="sm:col-span-6 px-3 py-2 text-sm bg-white border border-gray-300 rounded-lg disabled:bg-gray-100"
+                      />
+                      <input
+                        type="text"
+                        maxLength={80}
+                        value={loginBgLabelInput}
+                        disabled={isAtMaxLoginBgs || isUploadingLoginBg}
+                        onChange={(e) => setLoginBgLabelInput(e.target.value)}
+                        placeholder="Label (opsional)"
+                        className="sm:col-span-3 px-3 py-2 text-sm bg-white border border-gray-300 rounded-lg disabled:bg-gray-100"
+                      />
+                      <button
+                        type="button"
+                        disabled={isAtMaxLoginBgs || isUploadingLoginBg || !loginBgUrlInput.trim()}
+                        onClick={handleAddLoginBgUrl}
+                        className="sm:col-span-3 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold disabled:opacity-40"
+                      >
+                        <PlusCircleIcon className="h-4 w-4" />
+                        <span>Tambah Tautan</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {loginBgUploadNotice && (
+                    <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-xs text-emerald-800 font-medium">
+                      {loginBgUploadNotice}
+                    </div>
+                  )}
+                </div>
+
+                {/* Daftar Item Latar Belakang */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <p className="text-sm font-semibold text-gray-800">Daftar Latar Tersimpan</p>
+                    {isAtMaxLoginBgs && (
+                      <span className="text-[11px] font-medium text-amber-700">
+                        Batas maksimal {LOGIN_BACKGROUND_MAX_ITEMS} latar tercapai. Hapus salah satu untuk menambah baru.
+                      </span>
+                    )}
+                  </div>
+
+                  {loginBgForm.items.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-gray-300 bg-gray-50 p-6 text-center">
+                      <p className="text-sm font-semibold text-gray-700">Belum ada latar belakang kustom</p>
+                      <p className="text-xs text-gray-500 mt-1">
+                        Layar login saat ini menggunakan latar polos bawaan. Unggah gambar atau masukkan tautan di atas untuk menambahkan.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {loginBgForm.items.map((item, idx) => {
+                        const isPrimary =
+                          loginBgForm.mode === 'single' &&
+                          (loginBgForm.selectedItemId === item.id ||
+                            (!loginBgForm.selectedItemId && activeLoginBgs[0]?.id === item.id));
+                        return (
+                          <div
+                            key={item.id}
+                            className={`flex flex-col sm:flex-row sm:items-center gap-3 p-3 rounded-xl border transition-colors ${
+                              item.isActive
+                                ? isPrimary
+                                  ? 'border-pink-300 bg-pink-50/40'
+                                  : 'border-gray-200 bg-white'
+                                : 'border-gray-200 bg-gray-50/80 opacity-75'
+                            }`}
+                          >
+                            <div className="relative w-full sm:w-28 h-24 sm:h-16 rounded-lg overflow-hidden bg-gray-200 border border-gray-200 shrink-0">
+                              <img
+                                src={item.url}
+                                alt={item.label || `Latar ${idx + 1}`}
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                              {item.mimeType === 'image/gif' && (
+                                <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[10px] font-bold">
+                                  GIF
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <p className="text-sm font-semibold text-gray-900 truncate">
+                                  {item.label || `Latar ${idx + 1}`}
+                                </p>
+                                {isPrimary && (
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-pink-100 text-pink-700 border border-pink-200">
+                                    Utama
+                                  </span>
+                                )}
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-gray-100 text-gray-600 border border-gray-200">
+                                  {item.source === 'upload'
+                                    ? `Unggahan${item.sizeBytes ? ` · ${formatFileSizeShort(item.sizeBytes)}` : ''}`
+                                    : 'Tautan Statis'}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-gray-500 truncate mt-0.5">{item.url}</p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              {loginBgForm.mode === 'single' && !isPrimary && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectPrimaryLoginBgItem(item.id)}
+                                  className="px-2.5 py-1.5 rounded-lg border border-pink-300 bg-white hover:bg-pink-50 text-pink-700 text-xs font-semibold"
+                                >
+                                  Jadikan Utama
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                onClick={() => handleToggleLoginBgItem(item.id)}
+                                className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                                  item.isActive
+                                    ? 'bg-emerald-50 border-emerald-300 text-emerald-700 hover:bg-emerald-100'
+                                    : 'bg-gray-100 border-gray-300 text-gray-600 hover:bg-gray-200'
+                                }`}
+                              >
+                                {item.isActive ? 'Aktif' : 'Nonaktif'}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveLoginBgItem(item)}
+                                className="p-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-600"
+                                title="Hapus latar ini"
+                                aria-label="Hapus latar ini"
+                              >
+                                <TrashIcon className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="pt-2 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-xs text-amber-700 font-medium">
+                    {loginBgHasUnsavedChanges ? 'Ada perubahan latar login yang belum disimpan.' : ''}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={isSavingLoginBg || isUploadingLoginBg}
+                    onClick={handleSaveLoginBackground}
+                    className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50"
+                  >
+                    {isSavingLoginBg ? 'Menyimpan...' : 'Simpan Latar Login'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Pratinjau Visual Layar Login dengan Overlay Kontras */}
+              <div className="bg-white rounded-xl border border-gray-200 p-6 flex flex-col justify-between space-y-4">
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-bold uppercase tracking-wider text-gray-400">Pratinjau Layar Login</p>
+                    {loginBgForm.mode === 'random' && activeLoginBgs.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setLoginBgPreviewIndex((n) => n + 1)}
+                        className="text-[11px] font-semibold text-pink-600 hover:text-pink-700"
+                      >
+                        Acak Pratinjau
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="relative rounded-xl overflow-hidden border border-gray-200 bg-gray-100 min-h-[260px] flex flex-col items-center justify-center p-4">
+                    {previewLoginBgItem && (
+                      <>
+                        <img
+                          src={previewLoginBgItem.url}
+                          alt="Pratinjau latar login"
+                          referrerPolicy="no-referrer"
+                          className="absolute inset-0 w-full h-full object-cover"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-b from-slate-950/30 via-slate-950/35 to-slate-950/45" />
+                      </>
+                    )}
+
+                    <div className="relative z-10 w-full max-w-[210px] flex flex-col items-center space-y-2.5">
+                      {brandingVisibility.showPlatformLogo && (
+                        <img
+                          src={previewLogoUrl}
+                          alt={brandingForm.platformName || 'Platform Logo'}
+                          referrerPolicy="no-referrer"
+                          className={`h-7 max-w-[130px] w-auto object-contain ${
+                            previewLoginBgItem ? 'drop-shadow-[0_2px_6px_rgba(0,0,0,0.45)]' : ''
+                          }`}
+                        />
+                      )}
+
+                      <div className="w-full bg-white rounded-xl shadow-xl border border-white/80 p-3.5 space-y-2 text-center">
+                        <div className="text-[11px] font-bold text-gray-900">Masuk Aplikasi</div>
+                        <div className="h-6 rounded bg-gray-100 border border-gray-200" />
+                        <div className="h-6 rounded bg-blue-600/90 text-white text-[10px] font-semibold flex items-center justify-center">
+                          Lanjutkan
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-gray-500 leading-relaxed">
+                  {previewLoginBgItem
+                    ? `Menampilkan "${previewLoginBgItem.label || 'Latar Kustom'}" dengan lapisan peneduh lembut agar kartu login putih tetap tajam.`
+                    : 'Tidak ada latar aktif. Layar Login Nama Toko dan Login Akun akan menggunakan warna polos bawaan.'}
+                </p>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Tab Permintaan Ganti Password Owner (1x Approval) */}
       {activeTab === 'password_requests' && permissions.isOwnerSuperAdmin && (

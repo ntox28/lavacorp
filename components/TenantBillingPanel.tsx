@@ -173,9 +173,10 @@ const TenantBillingPanel: React.FC<TenantBillingPanelProps> = ({
   const requestFormRef = useRef<HTMLDivElement | null>(null);
   const activeInvoiceRef = useRef<HTMLDivElement | null>(null);
 
+  const showSupportContact = platformBranding?.visibility?.showSupportContact !== false;
   const developerWaNumber = useMemo(
-    () => resolveDeveloperWaNumber(platformBranding?.supportContact),
-    [platformBranding?.supportContact]
+    () => resolveDeveloperWaNumber(showSupportContact ? platformBranding?.supportContact : undefined),
+    [showSupportContact, platformBranding?.supportContact]
   );
   const developerWaDisplay = useMemo(() => formatWaDisplay(developerWaNumber), [developerWaNumber]);
 

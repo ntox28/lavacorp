@@ -1,0 +1,154 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  sanitizeLoginBackgroundConfig,
+  type LoginBackgroundConfig,
+  type LoginBackgroundItem,
+} from '../shared/loginBackgroundConfig';
+
+const SESSION_PICK_STORAGE_KEY = 'nala_login_bg_session_pick_v1';
+let inMemoryLockedItemId: string | null = null;
+
+function readSessionLockedId(): string | null {
+  if (inMemoryLockedItemId) return inMemoryLockedItemId;
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_PICK_STORAGE_KEY);
+    if (raw && raw.trim()) {
+      inMemoryLockedItemId = raw.trim();
+      return inMemoryLockedItemId;
+    }
+  } catch {
+    // Abaikan jika sessionStorage dibatasi browser
+  }
+  return null;
+}
+
+function writeSessionLockedId(itemId: string): void {
+  inMemoryLockedItemId = itemId;
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(SESSION_PICK_STORAGE_KEY, itemId);
+  } catch {
+    // Abaikan jika sessionStorage dibatasi browser
+  }
+}
+
+function pickRandomIndex(length: number): number {
+  if (length <= 1) return 0;
+  try {
+    if (typeof window !== 'undefined' && window.crypto?.getRandomValues) {
+      const buf = new Uint32Array(1);
+      window.crypto.getRandomValues(buf);
+      return buf[0] % length;
+    }
+  } catch {
+    // Fallback ke Math.random
+  }
+  return Math.floor(Math.random() * length);
+}
+
+export function resolveActiveLoginBackground(
+  rawConfig?: LoginBackgroundConfig | null
+): LoginBackgroundItem | null {
+  if (!rawConfig) return null;
+  const config = sanitizeLoginBackgroundConfig(rawConfig);
+  const activeItems = config.items.filter((item) => item.isActive);
+  if (activeItems.length === 0) return null;
+
+  if (config.mode === 'single') {
+    if (config.selectedItemId) {
+      const chosen = activeItems.find((item) => item.id === config.selectedItemId);
+      if (chosen) return chosen;
+    }
+    return activeItems[0];
+  }
+
+  // Mode Acak: kunci pilihan per sesi kunjungan agar tidak berkedip/berubah saat mengetik
+  const lockedId = readSessionLockedId();
+  if (lockedId) {
+    const matched = activeItems.find((item) => item.id === lockedId);
+    if (matched) return matched;
+  }
+
+  const picked = activeItems[pickRandomIndex(activeItems.length)];
+  if (picked) {
+    writeSessionLockedId(picked.id);
+  }
+  return picked || null;
+}
+
+interface LoginBackgroundShellProps {
+  loginBackground?: LoginBackgroundConfig | null;
+  children: React.ReactNode | ((ctx: { hasBackgroundImage: boolean }) => React.ReactNode);
+}
+
+const LoginBackgroundShell: React.FC<LoginBackgroundShellProps> = ({
+  loginBackground,
+  children,
+}) => {
+  const activeItem = useMemo(
+    () => resolveActiveLoginBackground(loginBackground),
+    [loginBackground]
+  );
+
+  const imageUrl = activeItem?.url || '';
+  const [isLoaded, setIsLoaded] = useState(false);
+  const [hasError, setHasError] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+
+  useEffect(() => {
+    setHasError(false);
+    if (!imageUrl) {
+      setIsLoaded(false);
+      return;
+    }
+    const imgEl = imgRef.current;
+    if (imgEl && imgEl.complete && imgEl.naturalWidth > 0) {
+      setIsLoaded(true);
+    } else {
+      setIsLoaded(false);
+    }
+  }, [imageUrl]);
+
+  const hasBackgroundImage = Boolean(imageUrl) && isLoaded && !hasError;
+
+  return (
+    <div className="relative min-h-screen bg-gray-100 flex flex-col justify-center items-center p-4 overflow-hidden">
+      {imageUrl && !hasError && (
+        <>
+          <img
+            ref={imgRef}
+            src={imageUrl}
+            alt=""
+            aria-hidden="true"
+            draggable={false}
+            decoding="async"
+            referrerPolicy="no-referrer"
+            onLoad={() => setIsLoaded(true)}
+            onError={() => {
+              setHasError(true);
+              setIsLoaded(false);
+            }}
+            className={`fixed inset-0 w-full h-full object-cover object-center select-none pointer-events-none transition-opacity duration-300 ${
+              isLoaded ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+          <div
+            aria-hidden="true"
+            className={`fixed inset-0 pointer-events-none bg-gradient-to-b from-slate-950/30 via-slate-950/35 to-slate-950/45 transition-opacity duration-300 ${
+              isLoaded ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+        </>
+      )}
+
+      <div className="relative z-10 w-full flex flex-col items-center">
+        {typeof children === 'function'
+          ? children({ hasBackgroundImage })
+          : children}
+      </div>
+    </div>
+  );
+};
+
+export default LoginBackgroundShell;
