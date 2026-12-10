@@ -33,7 +33,13 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const showPlatformLogo = platformBranding?.visibility?.showPlatformLogo !== false;
+  const showPlatformName = platformBranding?.visibility?.showPlatformName !== false;
+  const showPlatformSlogan = platformBranding?.visibility?.showPlatformSlogan !== false;
+  const showSupportContact = platformBranding?.visibility?.showSupportContact !== false;
+
   const brandName = platformBranding?.platformName?.trim() || 'Aplikasi Digital Printing';
+  const brandSlogan = platformBranding?.platformSlogan?.trim() || '';
+  const supportContact = platformBranding?.supportContact?.trim() || '';
   const rawCustomLogo = platformBranding?.platformLogoUrl?.trim() || '';
   const hasCustomLogo = Boolean(rawCustomLogo) && isSafeImageUrl(rawCustomLogo);
   const brandLogoUrl = hasCustomLogo ? rawCustomLogo : '/logo-full.svg';
@@ -115,11 +121,24 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
                 : 'shadow-lg border-gray-200'
             }`}
           >
-          <div>
-            <h1 className="text-xl font-bold text-center text-gray-900 mb-1">
-              Masuk Aplikasi Printing Digital
-            </h1>
-            <p className="text-center text-sm text-gray-500">
+          <div className="text-center">
+            {showPlatformName && (
+              <h1 className="text-xl font-bold text-gray-900">
+                {brandName}
+              </h1>
+            )}
+            {showPlatformSlogan && brandSlogan && (
+              <p className={`text-xs font-medium text-gray-600 ${showPlatformName ? 'mt-0.5' : ''}`}>
+                {brandSlogan}
+              </p>
+            )}
+            <p
+              className={
+                showPlatformName || (showPlatformSlogan && brandSlogan)
+                  ? 'text-sm text-gray-500 mt-1.5'
+                  : 'text-base font-semibold text-gray-800'
+              }
+            >
               Isi Dengan Nama Toko Percetakan Anda.
             </p>
           </div>
@@ -187,6 +206,14 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
               Akun uji cepat berlaku tepat 1 jam secara lokal di browser dan tidak memengaruhi data utama.
             </p>
           </div>
+
+          {showSupportContact && supportContact && (
+            <div className="pt-3 border-t border-slate-100 text-center">
+              <p className="text-[11px] text-slate-500 truncate">
+                Bantuan: <span className="font-semibold text-slate-700">{supportContact}</span>
+              </p>
+            </div>
+          )}
         </div>
       </div>
       )}

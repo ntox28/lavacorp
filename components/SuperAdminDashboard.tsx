@@ -4472,11 +4472,40 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                       )}
 
                       <div className="w-full bg-white rounded-xl shadow-xl border border-white/80 p-3.5 space-y-2 text-center">
-                        <div className="text-[11px] font-bold text-gray-900">Masuk Aplikasi</div>
+                        <div className="space-y-0.5">
+                          {brandingVisibility.showPlatformName && (
+                            <div className="text-[11px] font-bold text-gray-900 truncate">
+                              {brandingForm.platformName.trim() || 'Aplikasi Digital Printing'}
+                            </div>
+                          )}
+                          {brandingVisibility.showPlatformSlogan && brandingForm.platformSlogan.trim() && (
+                            <div className="text-[9px] font-medium text-gray-600 truncate">
+                              {brandingForm.platformSlogan.trim()}
+                            </div>
+                          )}
+                          <div
+                            className={
+                              brandingVisibility.showPlatformName ||
+                              (brandingVisibility.showPlatformSlogan && brandingForm.platformSlogan.trim())
+                                ? 'text-[9px] text-gray-500'
+                                : 'text-[10px] font-semibold text-gray-800'
+                            }
+                          >
+                            Isi Nama Toko Percetakan Anda
+                          </div>
+                        </div>
                         <div className="h-6 rounded bg-gray-100 border border-gray-200" />
                         <div className="h-6 rounded bg-blue-600/90 text-white text-[10px] font-semibold flex items-center justify-center">
                           Lanjutkan
                         </div>
+                        {brandingVisibility.showSupportContact && brandingForm.supportContact?.trim() && (
+                          <div className="pt-1.5 border-t border-slate-100 text-[9px] text-slate-500 truncate">
+                            Bantuan:{' '}
+                            <span className="font-semibold text-slate-700">
+                              {brandingForm.supportContact.trim()}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
