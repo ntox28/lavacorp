@@ -11,6 +11,9 @@ import {
   type OwnerMonthlyClosing,
   type OwnerAllocationBucket,
   type CashTransferRecord,
+  type InventoryItem,
+  type PurchaseRecord,
+  type OwnerFinanceConfig,
 } from '../types';
 import { type StoreCashSnapshot } from './cashFlowUtils';
 import {
@@ -69,6 +72,10 @@ interface OwnerAssetsDebtsPanelProps {
   ownerTransactions: OwnerTransaction[];
   ownerMonthlyClosings: OwnerMonthlyClosing[];
   ownerName: string;
+  inventory?: InventoryItem[];
+  purchases?: PurchaseRecord[];
+  ownerFinanceConfig?: OwnerFinanceConfig;
+  onSaveOwnerFinanceConfig?: (nextConfig: OwnerFinanceConfig) => Promise<void>;
   onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<void>;
   onAddAsset: (data: Omit<AssetItem, 'id'>) => Promise<void> | void;
   onUpdateAsset: (data: AssetItem) => Promise<void> | void;
@@ -91,6 +98,10 @@ const OwnerAssetsDebtsPanel: React.FC<OwnerAssetsDebtsPanelProps> = ({
   ownerTransactions,
   ownerMonthlyClosings,
   ownerName,
+  inventory = [],
+  purchases = [],
+  ownerFinanceConfig,
+  onSaveOwnerFinanceConfig,
   onAddCashTransfer,
   onAddAsset,
   onUpdateAsset,
@@ -121,6 +132,31 @@ const OwnerAssetsDebtsPanel: React.FC<OwnerAssetsDebtsPanelProps> = ({
   const [capitalNotes, setCapitalNotes] = useState('');
   const [isSubmittingCapital, setIsSubmittingCapital] = useState(false);
   const [showCapitalHistory, setShowCapitalHistory] = useState(false);
+
+  // P1.3: Estimasi Nilai Stok Gudang (Opsional, Yield-Adjusted)
+  const [showStockValuationDetail, setShowStockValuationDetail] = useState(false);
+  const [draftYieldPct, setDraftYieldPct] = useState<string>(() =>
+    String(ownerFinanceConfig?.inventoryYieldFactorPct ?? 85)
+  );
+  const [draftManualCosts, setDraftManualCosts] = useState<Record<number, string>>(() => {
+    const out: Record<number, string> = {};
+    const existing = ownerFinanceConfig?.inventoryManualUnitCosts || {};
+    Object.entries(existing).forEach(([k, v]) => {
+      if (Number(v) > 0) out[Number(k)] = String(v);
+    });
+    return out;
+  });
+  const [isSavingStockConfig, setIsSavingStockConfig] = useState(false);
+
+  useEffect(() => {
+    setDraftYieldPct(String(ownerFinanceConfig?.inventoryYieldFactorPct ?? 85));
+    const out: Record<number, string> = {};
+    const existing = ownerFinanceConfig?.inventoryManualUnitCosts || {};
+    Object.entries(existing).forEach(([k, v]) => {
+      if (Number(v) > 0) out[Number(k)] = String(v);
+    });
+    setDraftManualCosts(out);
+  }, [ownerFinanceConfig?.inventoryYieldFactorPct, ownerFinanceConfig?.inventoryManualUnitCosts]);
 
   const effectiveAccounts = useMemo(() => {
     if (paymentMethods.length > 0) return paymentMethods;
@@ -338,13 +374,121 @@ const OwnerAssetsDebtsPanel: React.FC<OwnerAssetsDebtsPanelProps> = ({
     [ownerTransactions]
   );
 
+  // P1.3: Estimasi Nilai Stok Bahan Baku (berbasis harga beli terakhir / fallback manual × faktor yield efektif)
+  const stockValuation = useMemo(() => {
+    const lastPriceByInvId = new Map<number, { price: number; date: string }>();
+    purchases.forEach(p => {
+      const pDate = p.date || '';
+      (p.items || []).forEach(it => {
+        const unitPrice = Number(it.unitPrice || 0);
+        if (!it.inventoryId || unitPrice <= 0) return;
+        const prev = lastPriceByInvId.get(it.inventoryId);
+        if (!prev || pDate >= prev.date) {
+          lastPriceByInvId.set(it.inventoryId, { price: unitPrice, date: pDate });
+        }
+      });
+    });
+
+    const yieldPct = Math.min(100, Math.max(10, Number(ownerFinanceConfig?.inventoryYieldFactorPct ?? 85) || 85));
+    const manualMap = ownerFinanceConfig?.inventoryManualUnitCosts || {};
+
+    let grossValue = 0;
+    let pricedCount = 0;
+    let unpricedCount = 0;
+    const rows: Array<{
+      id: number;
+      name: string;
+      stock: number;
+      unit: string;
+      unitCost: number;
+      costSource: 'manual' | 'purchase' | 'none';
+      grossItemValue: number;
+    }> = [];
+
+    inventory.forEach(item => {
+      if (item.type !== 'Bahan Baku') return;
+      const stock = Number(item.stock || 0);
+      if (stock <= 0) return;
+      const manualPrice = Number(manualMap[item.id] || 0);
+      const purchasePrice = lastPriceByInvId.get(item.id)?.price || 0;
+      const unitCost = manualPrice > 0 ? manualPrice : purchasePrice;
+      const costSource: 'manual' | 'purchase' | 'none' =
+        manualPrice > 0 ? 'manual' : purchasePrice > 0 ? 'purchase' : 'none';
+      const grossItemValue = stock * unitCost;
+      if (unitCost > 0) {
+        grossValue += grossItemValue;
+        pricedCount += 1;
+      } else {
+        unpricedCount += 1;
+      }
+      rows.push({
+        id: item.id,
+        name: item.name,
+        stock,
+        unit: item.unit,
+        unitCost,
+        costSource,
+        grossItemValue,
+      });
+    });
+
+    rows.sort((a, b) => b.grossItemValue - a.grossItemValue || b.stock - a.stock);
+    const effectiveValue = Math.round(grossValue * (yieldPct / 100));
+    const includeInBalanceSheet = Boolean(ownerFinanceConfig?.includeInventoryInBalanceSheet);
+
+    return {
+      yieldPct,
+      grossValue,
+      effectiveValue,
+      pricedCount,
+      unpricedCount,
+      includeInBalanceSheet,
+      rows,
+    };
+  }, [inventory, purchases, ownerFinanceConfig]);
+
+  const handleToggleIncludeInventory = async (nextInclude: boolean) => {
+    if (!ownerFinanceConfig || !onSaveOwnerFinanceConfig) return;
+    setIsSavingStockConfig(true);
+    try {
+      await onSaveOwnerFinanceConfig({
+        ...ownerFinanceConfig,
+        includeInventoryInBalanceSheet: nextInclude,
+        inventoryYieldFactorPct: ownerFinanceConfig.inventoryYieldFactorPct ?? 85,
+      });
+    } finally {
+      setIsSavingStockConfig(false);
+    }
+  };
+
+  const handleSaveStockValuationSettings = async () => {
+    if (!ownerFinanceConfig || !onSaveOwnerFinanceConfig) return;
+    const clampedYield = Math.min(100, Math.max(10, Math.round(Number(draftYieldPct) || 85)));
+    const cleanedManual: Record<number, number> = {};
+    Object.entries(draftManualCosts).forEach(([k, raw]) => {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0) cleanedManual[Number(k)] = Math.round(n);
+    });
+    setIsSavingStockConfig(true);
+    try {
+      await onSaveOwnerFinanceConfig({
+        ...ownerFinanceConfig,
+        inventoryYieldFactorPct: clampedYield,
+        inventoryManualUnitCosts: cleanedManual,
+      });
+    } finally {
+      setIsSavingStockConfig(false);
+    }
+  };
+
   const totalFixedAssets = assets.reduce((sum, a) => sum + Number(a.value || 0), 0);
   const totalLegacyReceivables = useMemo(
     () => legacyReceivables.reduce((sum, r) => sum + Number(r.amount || 0), 0),
     [legacyReceivables]
   );
   const totalReceivablesAsset = cashSnapshot.unpaidCustomerReceivables + totalLegacyReceivables;
-  const totalCurrentAssetsAuto = cashSnapshot.totalStoreLiquidCash + totalReceivablesAsset;
+  const includedStockValue = stockValuation.includeInBalanceSheet ? stockValuation.effectiveValue : 0;
+  const totalCurrentAssetsAuto = cashSnapshot.totalStoreLiquidCash + totalReceivablesAsset + includedStockValue;
   const totalAllAssets = totalCurrentAssetsAuto + totalFixedAssets;
 
   const ownerBalanceSummary = useMemo(() => {
@@ -643,10 +787,169 @@ const OwnerAssetsDebtsPanel: React.FC<OwnerAssetsDebtsPanelProps> = ({
                   <span className="text-slate-600">Piutang Pelanggan Aktif (Baru + Lama)</span>
                   <span className="font-semibold text-amber-700">{formatCurrency(totalReceivablesAsset)}</span>
                 </div>
+                {stockValuation.includeInBalanceSheet && (
+                  <div className="flex justify-between border-t pt-1">
+                    <span className="text-slate-600">Est. Stok Bahan Gudang (Yield {stockValuation.yieldPct}%)</span>
+                    <span className="font-semibold text-indigo-700">{formatCurrency(stockValuation.effectiveValue)}</span>
+                  </div>
+                )}
                 <p className="text-[10px] text-slate-400 pt-0.5">
-                  Belum termasuk nilai stok bahan di gudang (dikelola manual).
+                  {stockValuation.includeInBalanceSheet
+                    ? 'Nilai stok bahan baku diikutkan secara konservatif sesuai faktor yield efektif.'
+                    : 'Belum termasuk estimasi nilai stok bahan di gudang (dapat diaktifkan pada panel di bawah).'}
                 </p>
               </div>
+            </div>
+
+            {/* P1.3: Estimasi Nilai Stok Gudang (Opsional & Realistis terhadap Waste/Potongan) */}
+            <div className="border border-indigo-200 rounded-xl p-3.5 bg-indigo-50/30 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h5 className="text-xs font-bold uppercase tracking-wide text-indigo-950">
+                    Estimasi Nilai Stok Gudang (Opsional)
+                  </h5>
+                  <p className="text-[11px] text-slate-600">
+                    Memperhitungkan faktor efektif cetak ({stockValuation.yieldPct}%) karena waste/potongan/setting.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowStockValuationDetail(prev => !prev)}
+                  className="text-xs font-semibold text-indigo-700 hover:underline whitespace-nowrap"
+                >
+                  {showStockValuationDetail ? 'Tutup Rincian' : `Atur & Rincian (${stockValuation.rows.length} bahan)`}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs bg-white border border-indigo-100 rounded-lg p-2.5 tabular-nums">
+                <div>
+                  <p className="text-[11px] text-slate-500">Nilai Bruto ({stockValuation.pricedCount} bahan terharga)</p>
+                  <p className="font-semibold text-slate-700">{formatCurrency(stockValuation.grossValue)}</p>
+                </div>
+                <div className="text-right">
+                  <p className="text-[11px] text-indigo-700">Nilai Konservatif (× {stockValuation.yieldPct}%)</p>
+                  <p className="font-bold text-indigo-900">{formatCurrency(stockValuation.effectiveValue)}</p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <label className="inline-flex items-center gap-2 cursor-pointer text-slate-700 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={stockValuation.includeInBalanceSheet}
+                    disabled={isSavingStockConfig || !onSaveOwnerFinanceConfig}
+                    onChange={e => handleToggleIncludeInventory(e.target.checked)}
+                    className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>Sertakan ke Total Aset &amp; Kekayaan Bersih</span>
+                </label>
+                {stockValuation.unpricedCount > 0 && (
+                  <span className="text-[11px] text-amber-700">
+                    {stockValuation.unpricedCount} bahan belum punya harga beli
+                  </span>
+                )}
+              </div>
+
+              {showStockValuationDetail && (
+                <div className="border-t border-indigo-200 pt-3 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-end justify-between gap-2">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700">
+                        Faktor Efektivitas / Yield Cetak (%)
+                      </label>
+                      <div className="flex items-center gap-1.5 mt-1">
+                        <input
+                          type="number"
+                          min={10}
+                          max={100}
+                          value={draftYieldPct}
+                          onChange={e => setDraftYieldPct(e.target.value)}
+                          className="w-20 px-2 py-1 border border-slate-300 rounded-md bg-white text-xs font-semibold tabular-nums"
+                        />
+                        {[80, 85, 90].map(preset => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setDraftYieldPct(String(preset))}
+                            className={`px-2 py-1 rounded border text-[11px] font-semibold ${
+                              Number(draftYieldPct) === preset
+                                ? 'bg-indigo-600 text-white border-indigo-600'
+                                : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                            }`}
+                          >
+                            {preset}%
+                          </button>
+                        ))}
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-1">
+                        Contoh: roll 224 m² dengan hasil cetak riil ~190 m² ≈ yield 85%.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isSavingStockConfig || !onSaveOwnerFinanceConfig}
+                      onClick={handleSaveStockValuationSettings}
+                      className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      {isSavingStockConfig ? 'Menyimpan...' : 'Simpan Estimasi Stok'}
+                    </button>
+                  </div>
+
+                  {stockValuation.rows.length > 0 ? (
+                    <div className="max-h-52 overflow-y-auto border border-slate-200 rounded-lg bg-white">
+                      <table className="min-w-full text-[11px]">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                          <tr>
+                            <th className="py-1.5 px-2 text-left font-semibold">Bahan Baku</th>
+                            <th className="py-1.5 px-2 text-right font-semibold">Stok</th>
+                            <th className="py-1.5 px-2 text-right font-semibold">Harga/Unit (Rp)</th>
+                            <th className="py-1.5 px-2 text-right font-semibold">Est. Bruto</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 tabular-nums">
+                          {stockValuation.rows.map(row => (
+                            <tr key={row.id}>
+                              <td className="py-1.5 px-2 text-slate-800">
+                                <div className="font-medium">{row.name}</div>
+                                <span className="text-[10px] text-slate-400">
+                                  {row.costSource === 'manual'
+                                    ? 'Harga manual'
+                                    : row.costSource === 'purchase'
+                                    ? 'Beli terakhir'
+                                    : 'Belum ada harga'}
+                                </span>
+                              </td>
+                              <td className="py-1.5 px-2 text-right whitespace-nowrap text-slate-700">
+                                {row.stock.toLocaleString('id-ID')} {row.unit}
+                              </td>
+                              <td className="py-1.5 px-2 text-right">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  placeholder={row.unitCost > 0 ? String(Math.round(row.unitCost)) : 'Isi manual'}
+                                  value={draftManualCosts[row.id] ?? ''}
+                                  onChange={e =>
+                                    setDraftManualCosts(prev => ({
+                                      ...prev,
+                                      [row.id]: e.target.value,
+                                    }))
+                                  }
+                                  className="w-24 px-1.5 py-0.5 border border-slate-300 rounded text-right text-[11px]"
+                                />
+                              </td>
+                              <td className="py-1.5 px-2 text-right font-semibold text-slate-800 whitespace-nowrap">
+                                {formatCurrency(row.grossItemValue)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-500">Belum ada stok Bahan Baku bernilai positif di Inventori.</p>
+                  )}
+                </div>
+              )}
             </div>
 
             <form onSubmit={handleAssetSubmit} className="p-4 border border-slate-200 rounded-xl bg-slate-50 space-y-3">

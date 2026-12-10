@@ -1,7 +1,7 @@
 
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { type ProductData, type ProductCostMeta, type ProductCostGroup, type CategoryData, type FinishingData, type CustomerData, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type UserLevel, type StoreInfo } from '../types';
+import { type ProductData, type ProductCostMeta, type ProductCostGroup, type FinishingCostMeta, type CategoryData, type FinishingData, type CustomerData, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type UserLevel, type StoreInfo } from '../types';
 import * as XLSX from 'xlsx';
 import { ArrowDownTrayIcon, ArrowUpTrayIcon, MagnifyingGlassIcon, PencilIcon, TrashIcon } from './Icons';
 import Pagination from './Pagination';
@@ -34,6 +34,7 @@ interface MasterDataProps {
   products: ProductData[];
   productCostMetadata?: Record<number, ProductCostMeta>;
   productCostGroups?: ProductCostGroup[];
+  finishingCostMetadata?: Record<number, FinishingCostMeta>;
   categories: CategoryData[];
   finishings: FinishingData[];
   customers: CustomerData[];
@@ -54,8 +55,8 @@ interface MasterDataProps {
   onAddCategory: (newCategory: Omit<CategoryData, 'id'>) => void;
   onUpdateCategory: (updatedCategory: CategoryData) => void;
   onDeleteCategory: (id: number) => void;
-  onAddFinishing: (newFinishing: Omit<FinishingData, 'id'>) => void;
-  onUpdateFinishing: (updatedFinishing: FinishingData) => void;
+  onAddFinishing: (newFinishing: Omit<FinishingData, 'id'>, costPrice?: number) => void;
+  onUpdateFinishing: (updatedFinishing: FinishingData, costPrice?: number) => void;
   onDeleteFinishing: (id: number) => void;
   onAddCustomer: (newCustomer: Omit<CustomerData, 'id' | 'joinDate'>) => void;
   onUpdateCustomer: (updatedCustomer: CustomerData) => void;
@@ -1908,7 +1909,7 @@ const ImportExportModal: React.FC<{
 
 
 const MasterData: React.FC<MasterDataProps> = ({ 
-    products, productCostMetadata = {}, productCostGroups = [], categories, finishings, customers, suppliers, employees, salaries = [], attendance = [], payrollRecords = [], menuPermissions, userLevel, storeInfo,
+    products, productCostMetadata = {}, productCostGroups = [], finishingCostMetadata = {}, categories, finishings, customers, suppliers, employees, salaries = [], attendance = [], payrollRecords = [], menuPermissions, userLevel, storeInfo,
     isDemoMode = false, onSearchMasterData,
     onAddProduct, onUpdateProduct, onDeleteProduct,
     onSaveProductCostGroup, onDeleteProductCostGroup, onBulkUpdateProductCosts,
@@ -2054,13 +2055,24 @@ const MasterData: React.FC<MasterDataProps> = ({
           onAddCategory({ name: data.name, unitType: data.unitType });
         }
         break;
-      case 'finishings':
+      case 'finishings': {
+        const parsedFinishingCost =
+          data.finishingCostPrice !== undefined && data.finishingCostPrice !== ''
+            ? Math.max(0, Number(data.finishingCostPrice) || 0)
+            : 0;
         if (isEditing) {
-          onUpdateFinishing({ ...editingItem, name: data.name, price: Number(data.price), categoryIds: data.categoryIds });
+          onUpdateFinishing(
+            { ...editingItem, name: data.name, price: Number(data.price), categoryIds: data.categoryIds },
+            parsedFinishingCost
+          );
         } else {
-          onAddFinishing({ name: data.name, price: Number(data.price), categoryIds: data.categoryIds });
+          onAddFinishing(
+            { name: data.name, price: Number(data.price), categoryIds: data.categoryIds },
+            parsedFinishingCost
+          );
         }
         break;
+      }
       case 'customers':
         if (isEditing) {
           onUpdateCustomer({ ...editingItem, name: data.name, contact: data.contact, level: data.level });
@@ -2194,9 +2206,23 @@ const MasterData: React.FC<MasterDataProps> = ({
                         <label className="block text-xs font-medium text-gray-600">Nama Finishing</label>
                         <input name="name" defaultValue={editingItem?.name || ''} placeholder="Nama Finishing" className={commonInputClass} required />
                     </div>
-                    <div>
-                        <label className="block text-xs font-medium text-gray-600">Harga</label>
-                        <input name="price" type="number" defaultValue={editingItem?.price ?? ''} placeholder="Harga" className={commonInputClass} required min="0" />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                            <label className="block text-xs font-medium text-gray-600">Harga Jual (per pcs)</label>
+                            <input name="price" type="number" defaultValue={editingItem?.price ?? ''} placeholder="Harga Jual" className={commonInputClass} required min="0" />
+                        </div>
+                        <div>
+                            <label className="block text-xs font-medium text-gray-600">HPP / Modal Finishing (opsional)</label>
+                            <input
+                                name="finishingCostPrice"
+                                type="number"
+                                defaultValue={editingItem?.id ? (finishingCostMetadata[editingItem.id]?.costPrice ?? '') : ''}
+                                placeholder="0 (opsional)"
+                                className={commonInputClass}
+                                min="0"
+                            />
+                            <p className="text-[11px] text-gray-400 mt-0.5">Estimasi modal mata ayam, laminasi, dll per pcs.</p>
+                        </div>
                     </div>
                     <div>
                         <label className="block text-sm font-medium text-gray-700">Kategori Terkait (opsional)</label>
@@ -2407,16 +2433,22 @@ const MasterData: React.FC<MasterDataProps> = ({
       );
       case 'finishings':
         return (
-            <Table headers={[...( ["Nama Finishing", "Harga", "Kategori Terkait"] ), ...(showActions ? ["Aksi"] : [])]}>
+            <Table headers={[...( ["Nama Finishing", "Harga Jual", "HPP Modal", "Kategori Terkait"] ), ...(showActions ? ["Aksi"] : [])]}>
                 {(paginatedData as FinishingData[]).map((f) => {
                     const relatedCategories = f.categoryIds && f.categoryIds.length > 0
                         ? f.categoryIds.map(id => categories.find(c => c.id === id)?.name).filter(Boolean).join(', ')
                         : <span className="text-gray-400 italic">Semua Kategori</span>;
+                    const finCost = finishingCostMetadata[f.id]?.costPrice || 0;
 
                     return (
                         <tr key={f.id} className="hover:bg-gray-50">
                             <Td className="font-medium text-gray-900">{f.name}</Td>
                             <Td className="text-gray-500">{new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(f.price)}</Td>
+                            <Td className="text-gray-500 text-xs">
+                                {finCost > 0
+                                    ? <span className="font-medium text-indigo-700">{new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(finCost)}</span>
+                                    : <span className="text-gray-400">-</span>}
+                            </Td>
                             <Td className="text-gray-500 text-xs">{relatedCategories}</Td>
                             {renderActionButtons(f, f.name)}
                         </tr>

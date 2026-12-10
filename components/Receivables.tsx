@@ -1,8 +1,8 @@
 
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type StoreInfo } from '../types';
+import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type StoreInfo } from '../types';
 import { CurrencyDollarIcon, CreditCardIcon, ChartBarIcon, EllipsisVerticalIcon, FilterIcon, MagnifyingGlassIcon, ReceiptTaxIcon, PencilIcon, CheckIcon, BellIcon, ExclamationTriangleIcon, ClipboardIcon, CalendarDaysIcon, ArrowUpTrayIcon, TrashIcon } from './Icons';
-import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME, formatInsufficientCashMessage } from './cashFlowUtils';
+import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME, formatInsufficientCashMessage, checkBackdateAgainstOpening } from './cashFlowUtils';
 import Pagination from './Pagination';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 import {
@@ -2200,6 +2200,7 @@ interface ReceivablesProps {
   cashDrawerState: CashDrawerState;
   cashDrawerLogs: CashDrawerLog[];
   cashTransfers?: CashTransferRecord[];
+  accountBalancesMeta?: Record<string, AccountBalanceMeta>;
   currentUserName?: string;
   paymentMethods: PaymentMethod[];
   storeInfo?: StoreInfo;
@@ -2271,7 +2272,7 @@ const priceLevelMap: Record<CustomerData['level'], keyof ProductData['price']> =
 
 
 const Receivables: React.FC<ReceivablesProps> = ({ 
-    receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], currentUserName, paymentMethods, storeInfo,
+    receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], accountBalancesMeta = {}, currentUserName, paymentMethods, storeInfo,
     onProcessPayment, onPayUnprocessedOrder, onBulkProcessPayment, onUpdateInitialCash, onUpdateCashDrawerInitial, onSetorCash, onDeleteCashDrawerLog, onUpdateDueDate, onBulkUpdateDueDate, notificationSettings,
     legacyReceivables, onPayLegacyReceivable,
     isDemoMode = false, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory
@@ -2811,6 +2812,17 @@ const Receivables: React.FC<ReceivablesProps> = ({
   };
   
   const handleConfirmPayment = async (orderId: string, paymentDetails: Payment, discountAmount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => {
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: paymentDetails.date,
+      fundingAccountId: paymentDetails.methodId,
+      fundingAccountName: paymentDetails.methodName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     if (selectedOrder?.isLegacy && selectedOrder.legacyData) {
       await onPayLegacyReceivable(selectedOrder.legacyData, paymentDetails, discountAmount);
     } else if (selectedOrder?.isUnprocessed) {
@@ -2827,6 +2839,18 @@ const Receivables: React.FC<ReceivablesProps> = ({
     paymentMethodId: string
   ) => {
     if (allocations.length > 0) {
+        const matchedMethod = paymentMethods.find(m => m.id === paymentMethodId);
+        const backdateCheck = checkBackdateAgainstOpening({
+          txDate: paymentDate,
+          fundingAccountId: paymentMethodId,
+          fundingAccountName: matchedMethod?.name,
+          cashDrawerState,
+          accountBalancesMeta,
+          paymentMethods,
+        });
+        if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+          return;
+        }
         await onBulkProcessPayment(allocations, paymentDate, paymentMethodId);
     }
     setBulkPayModalOpen(false);

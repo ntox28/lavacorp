@@ -129,6 +129,9 @@ export interface OrderItemData {
   costGroupIdSnapshot?: string; // ID grup modal bahan saat order dibuat (opsional)
   costSnapshotSource?: 'group' | 'manual' | 'none'; // Sumber HPP saat snapshot diambil
   costSnapshotAt?: string; // ISO UTC timestamp saat costSnapshot direkam
+  finishingCostUnitSnapshot?: number; // P2.2: Snapshot HPP modal finishing per pcs saat order dibuat (opsional)
+  subconCost?: number; // P2.2: Biaya maklon / subkon total untuk baris item ini (opsional, Rp)
+  subconVendor?: string; // P2.2: Nama vendor maklon / catatan singkat (opsional)
 }
 
 // Tipe data untuk order yang disimpan di halaman penjualan (sebelum diproses)
@@ -240,6 +243,36 @@ export interface ProductCostMeta {
   updatedBy?: string;
 }
 
+// P2.2: HPP / modal default per finishing (disimpan di app_settings key 'finishingCostMetadata', 0 perubahan kolom tabel finishings)
+export interface FinishingCostMeta {
+  costPrice: number;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+// P2.1: Log ringan Waste / Reprint / Reject (disimpan di app_settings key 'wasteRecords', tanpa potong stok otomatis)
+export type WasteReason =
+  | 'Salah Cetak / Setting'
+  | 'Bahan Rusak / Cacat'
+  | 'Warna / Kualitas Kurang'
+  | 'Revisi Pelanggan'
+  | 'Potong / Finishing Gagal'
+  | 'Lainnya';
+
+export interface WasteRecord {
+  id: string;
+  date: string; // YYYY-MM-DD (cut-off 07:00 WIB / UTC)
+  itemName: string;
+  inventoryId?: number;
+  orderId?: string;
+  qtyLabel: string;
+  estimatedLoss: number;
+  reason: WasteReason;
+  notes?: string;
+  recordedBy?: string;
+  createdAt: string;
+}
+
 // --- Payroll Types ---
 export interface AttendanceData {
   id: number;
@@ -275,6 +308,18 @@ export interface PayrollRecord {
   bonuses: Bonus[];
   totalSalary: number;
   processedAttendance: AttendanceData[];
+}
+
+export interface PayrollExpenseLink {
+  expenseId: number;
+  paidAt: string;
+  paidDate: string;
+  fundingSource: ExpenseFundingSource;
+  fundingAccountId?: string;
+  fundingAccountName?: string;
+  amount: number;
+  paidBy?: string;
+  batchMode?: 'combined' | 'per_employee';
 }
 
 // --- User Management Types ---
@@ -843,6 +888,8 @@ export interface ServerCashBalancesPayload {
 }
 
 export interface CashFlowProps {
+  allOrders?: SavedOrder[];
+  unprocessedOrders?: SavedOrder[];
   receivables: ReceivableItem[];
   expenses: ExpenseItem[];
   expenseMetadata: Record<number, ExpenseMetadata>;
@@ -893,6 +940,13 @@ export interface OwnerFinanceConfig {
   allocationPercents: OwnerAllocationPercents;
   lossCarryForwardMode: 'carry_forward' | 'absorb_reserve';
   startPeriod?: string;
+  // P1.3: Valuasi estimasi stok gudang opsional (opt-in)
+  includeInventoryInBalanceSheet?: boolean;
+  inventoryYieldFactorPct?: number;
+  inventoryManualUnitCosts?: Record<number, number>;
+  // P1.4: Parameter penyisihan manajerial fleksibel (default 0 / nonaktif)
+  monthlyMachineDepreciation?: number;
+  monthlyPrintheadReserve?: number;
 }
 
 export type OwnerTransactionType =
@@ -970,6 +1024,8 @@ export interface OwnerFinanceProps {
   customers?: CustomerData[];
   productCostMetadata?: Record<number, ProductCostMeta>;
   productCostGroups?: ProductCostGroup[];
+  finishingCostMetadata?: Record<number, FinishingCostMeta>;
+  wasteRecords?: WasteRecord[];
   legacyMonthlyIncomes?: LegacyMonthlyIncome[];
   legacyMonthlyExpenses?: LegacyMonthlyExpense[];
   unprocessedOrders?: SavedOrder[];
@@ -1018,6 +1074,7 @@ export interface OwnerFinanceProps {
     date: string;
     amount: number;
     recordOperationalExpense: boolean;
+    isCapexAssetPurchase?: boolean;
     expenseCategory?: string;
     expenseName?: string;
     fundingSource?: ExpenseFundingSource;
@@ -1038,6 +1095,15 @@ export interface OwnerFinanceProps {
   isDemoMode?: boolean;
   isFullHistoryLoaded?: boolean;
   loadedCutoffYmd?: string;
+  onLoadHistoryPeriod?: (params: {
+    startDate: string;
+    endDate: string;
+    includeOrders?: boolean;
+    includeReceivables?: boolean;
+    includeExpenses?: boolean;
+    includeExpenseMeta?: boolean;
+  }) => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
+  onLoadFullHistory?: () => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
   onNavigateMenu?: (menu: MenuKey) => void;
   onAddAsset: (data: Omit<AssetItem, 'id'>) => Promise<void> | void;
   onUpdateAsset: (data: AssetItem) => Promise<void> | void;
@@ -1053,17 +1119,25 @@ export interface OwnerServerMonthlySummaryRow {
   legacyRevenue: number;
   orderCount: number;
   cashOrderPayments: number;
+  cashOrderRefunds?: number;
   lunasMaterialPurchases: number;
   creditSupplierInvoices: number;
   otherOperationalExpenses: number;
   ownerSalaryExpenses: number;
+  ownerSalaryUnlinkedExpenses?: number;
+  ownerSalaryPaidForMonth?: number;
+  ownerSalaryAccruedForMonth?: number;
+  ownerSalaryRecognized?: number;
   legacyExpense: number;
   bankInterest: number;
   bankPrincipal: number;
   supplierPayments: number;
   privateStoreExpenses: number;
   refundExpense: number;
+  capexAssetPurchases?: number;
   ownerTarik: number;
+  setorPrive?: number;
+  transferAdminFee?: number;
   suntikModal: number;
 }
 
@@ -1119,6 +1193,8 @@ export interface ReportsProps {
   inventoryCheckStatus?: InventoryCheckStatus;
   productCostMetadata?: Record<number, ProductCostMeta>;
   productCostGroups?: ProductCostGroup[];
+  finishingCostMetadata?: Record<number, FinishingCostMeta>;
+  unprocessedOrders?: SavedOrder[];
   cashDrawerState?: CashDrawerState;
   accountBalancesMeta?: Record<string, AccountBalanceMeta>;
   ownerFinanceConfig?: OwnerFinanceConfig;

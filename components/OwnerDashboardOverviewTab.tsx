@@ -56,6 +56,8 @@ interface OwnerDashboardOverviewTabProps {
   dataSourceLabel?: string;
   isLoadingServerSummary?: boolean;
   onRefreshServerSummary?: () => void;
+  monthlyMachineDepreciation?: number;
+  monthlyPrintheadReserve?: number;
 }
 
 const formatCurrency = (val: number) =>
@@ -116,6 +118,8 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
   dataSourceLabel,
   isLoadingServerSummary = false,
   onRefreshServerSummary,
+  monthlyMachineDepreciation = 0,
+  monthlyPrintheadReserve = 0,
 }) => {
   const todayYmd = useMemo(() => getBusinessTodayYmd(analyticsInput.now), [analyticsInput.now]);
   const defaultMonth = useMemo(() => getBusinessCurrentMonth(analyticsInput.now), [analyticsInput.now]);
@@ -157,6 +161,14 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
 
   const canGoAnalytics = accessibleTabKeys.includes('analytics');
   const canGoClosing = accessibleTabKeys.includes('closing');
+
+  const monthlyProvisionTotal = Math.max(0, Number(monthlyMachineDepreciation || 0)) + Math.max(0, Number(monthlyPrintheadReserve || 0));
+  const periodProvisionMonths =
+    scope === 'selected_month'
+      ? 1
+      : Math.max(1, summary.period.fullCoveredMonths.size || 1);
+  const periodProvisionAmount = monthlyProvisionTotal * periodProvisionMonths;
+  const profitAfterProvision = summary.profit.estimatedNetProfit - periodProvisionAmount;
 
   return (
     <div className="space-y-6">
@@ -356,11 +368,35 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
             </p>
             {renderDeltaBadge(summary.profit.delta, summary.period.comparisonRange.label)}
           </div>
-          <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-500 space-y-0.5 tabular-nums">
+          <div className="mt-3 pt-2.5 border-t border-slate-100 text-[11px] text-slate-500 space-y-1 tabular-nums">
             <div className="flex justify-between text-slate-600">
               <span>Total Beban Usaha</span>
               <span className="font-semibold text-slate-800">{formatCurrency(summary.profit.totalCosts)}</span>
             </div>
+            {(summary.profit.systemHpp > 0 || summary.profit.materialSpendTotal > 0) && (
+              <div
+                className="flex justify-between text-indigo-700"
+                title={`Belanja Bahan Riil: ${formatCurrency(summary.profit.materialSpendTotal)} vs Est. HPP Terpakai: ${formatCurrency(summary.profit.systemHpp)} (Selisih: ${summary.profit.materialSpendVsHppDiff >= 0 ? '+' : ''}${formatCurrency(summary.profit.materialSpendVsHppDiff)})`}
+              >
+                <span>Est. Laba Basis HPP</span>
+                <span className="font-semibold">{formatCurrency(summary.profit.hppNormalizedNetProfit)}</span>
+              </div>
+            )}
+            {periodProvisionAmount > 0 && (
+              <div
+                className="flex justify-between text-amber-800"
+                title={`Indikator manajerial (non-kas): Penyusutan Mesin ${formatCurrency(monthlyMachineDepreciation)}/bln + Cadangan Printhead ${formatCurrency(monthlyPrintheadReserve)}/bln × ${periodProvisionMonths} bln`}
+              >
+                <span>Laba Stlh Penyisihan</span>
+                <span className="font-semibold">{formatCurrency(profitAfterProvision)}</span>
+              </div>
+            )}
+            {summary.profit.capexAssetPurchases > 0 && (
+              <div className="flex justify-between text-sky-700">
+                <span>Beli Aset CapEx (non-P&amp;L)</span>
+                <span className="font-semibold">{formatCurrency(summary.profit.capexAssetPurchases)}</span>
+              </div>
+            )}
             <p className="leading-snug">{summary.profit.costBreakdownNote}</p>
           </div>
         </div>

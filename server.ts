@@ -6190,6 +6190,10 @@ export function createApiApp(): express.Express {
         totalReceivables: number;
         totalExpenses: number;
         netProfit: number;
+        totalCashBalance: number | null;
+        supplierDebt: number;
+        manualBankDebt: number;
+        totalDebt: number;
         unprocessedCount: number;
         inProductionCount: number;
         completedCount: number;
@@ -6206,24 +6210,36 @@ export function createApiApp(): express.Express {
         productionStatus: string;
       };
 
-      const computeGrandTotals = (branchesSummary: BranchAgg[]) =>
-        branchesSummary.reduce(
-          (acc, b) => ({
-            totalBranches: acc.totalBranches + 1,
-            activeBranches: acc.activeBranches + (b.isActive ? 1 : 0),
-            teamCount: acc.teamCount + b.teamCount,
-            customerCount: acc.customerCount + b.customerCount,
-            productCount: acc.productCount + b.productCount,
-            totalOrders: acc.totalOrders + b.totalOrders,
-            totalSales: acc.totalSales + b.totalSales,
-            totalPaid: acc.totalPaid + b.totalPaid,
-            totalReceivables: acc.totalReceivables + b.totalReceivables,
-            totalExpenses: acc.totalExpenses + b.totalExpenses,
-            netProfit: acc.netProfit + b.netProfit,
-            unprocessedCount: acc.unprocessedCount + b.unprocessedCount,
-            inProductionCount: acc.inProductionCount + b.inProductionCount,
-            completedCount: acc.completedCount + b.completedCount,
-          }),
+      const computeGrandTotals = (branchesSummary: BranchAgg[]) => {
+        let hasAnyCashBalance = false;
+        const reduced = branchesSummary.reduce(
+          (acc, b) => {
+            if (typeof b.totalCashBalance === 'number' && Number.isFinite(b.totalCashBalance)) {
+              hasAnyCashBalance = true;
+            }
+            return {
+              totalBranches: acc.totalBranches + 1,
+              activeBranches: acc.activeBranches + (b.isActive ? 1 : 0),
+              teamCount: acc.teamCount + b.teamCount,
+              customerCount: acc.customerCount + b.customerCount,
+              productCount: acc.productCount + b.productCount,
+              totalOrders: acc.totalOrders + b.totalOrders,
+              totalSales: acc.totalSales + b.totalSales,
+              totalPaid: acc.totalPaid + b.totalPaid,
+              totalReceivables: acc.totalReceivables + b.totalReceivables,
+              totalExpenses: acc.totalExpenses + b.totalExpenses,
+              netProfit: acc.netProfit + b.netProfit,
+              totalCashBalance:
+                acc.totalCashBalance +
+                (typeof b.totalCashBalance === 'number' && Number.isFinite(b.totalCashBalance) ? b.totalCashBalance : 0),
+              supplierDebt: acc.supplierDebt + b.supplierDebt,
+              manualBankDebt: acc.manualBankDebt + b.manualBankDebt,
+              totalDebt: acc.totalDebt + b.totalDebt,
+              unprocessedCount: acc.unprocessedCount + b.unprocessedCount,
+              inProductionCount: acc.inProductionCount + b.inProductionCount,
+              completedCount: acc.completedCount + b.completedCount,
+            };
+          },
           {
             totalBranches: 0,
             activeBranches: 0,
@@ -6236,11 +6252,116 @@ export function createApiApp(): express.Express {
             totalReceivables: 0,
             totalExpenses: 0,
             netProfit: 0,
+            totalCashBalance: 0,
+            supplierDebt: 0,
+            manualBankDebt: 0,
+            totalDebt: 0,
             unprocessedCount: 0,
             inProductionCount: 0,
             completedCount: 0,
           }
         );
+        return {
+          ...reduced,
+          totalCashBalance: hasAnyCashBalance ? reduced.totalCashBalance : null,
+        };
+      };
+
+      // Hidrasi Kas Riil (via RPC 12 get_branch_cash_balances pakai JWT owner) & Hutang (fallback bila RPC 11 lama)
+      const hydrateBranchCashAndDebts = async (
+        branchesSummary: BranchAgg[],
+        options: { needsDebts: boolean }
+      ): Promise<void> => {
+        if (branchesSummary.length === 0) return;
+        const defaultBranchId =
+          branchesSummary.find((b) => b.isDefault)?.branchId || branchesSummary[0]?.branchId || '';
+        const byId = new Map<string, BranchAgg>();
+        branchesSummary.forEach((b) => byId.set(b.branchId, b));
+
+        const tasks: Promise<void>[] = [];
+
+        // 1. Hidrasi saldo kas riil tiap cabang memakai RPC 12 (SECURITY INVOKER, patuh RLS owner)
+        const authHeader = req.headers.authorization || '';
+        const supabaseUrl = cleanEnvValue(process.env.SUPABASE_URL) || cleanEnvValue(process.env.VITE_SUPABASE_URL);
+        const anonKey = cleanEnvValue(process.env.SUPABASE_ANON_KEY) || cleanEnvValue(process.env.VITE_SUPABASE_ANON_KEY);
+        if (authHeader.startsWith('Bearer ') && supabaseUrl && anonKey) {
+          const userScopedClient = createClient(supabaseUrl, anonKey, {
+            auth: { autoRefreshToken: false, persistSession: false },
+            global: { headers: { Authorization: authHeader } },
+          });
+          tasks.push(
+            Promise.all(
+              branchesSummary.map(async (b) => {
+                try {
+                  const cashRes = await userScopedClient.rpc('get_branch_cash_balances', {
+                    p_branch_id: b.branchId,
+                    p_as_of_date: null,
+                  });
+                  if (!cashRes.error && cashRes.data && typeof cashRes.data === 'object') {
+                    const totalLiquid = Number((cashRes.data as any).totalStoreLiquidCash);
+                    if (Number.isFinite(totalLiquid)) {
+                      b.totalCashBalance = totalLiquid;
+                    }
+                  }
+                } catch {
+                  // RPC 12 belum terpasang — biarkan null secara aman
+                }
+              })
+            ).then(() => undefined)
+          );
+        }
+
+        // 2. Hidrasi hutang pemasok + hutang bank/manual jika belum tersedia dari RPC 11
+        if (options.needsDebts) {
+          tasks.push(
+            (async () => {
+              const [sbRes, debtRes] = await Promise.all([
+                adminClient
+                  .from('supplier_bills')
+                  .select('branch_id, "totalAmount", payments')
+                  .eq('tenant_id', tenantId),
+                adminClient
+                  .from('debts')
+                  .select('branch_id, value')
+                  .eq('tenant_id', tenantId),
+              ]);
+              if (!sbRes.error && Array.isArray(sbRes.data)) {
+                for (const row of sbRes.data as Array<{
+                  branch_id?: string | null;
+                  totalAmount?: number | null;
+                  payments?: Array<{ amount?: number | string | null }> | null;
+                }>) {
+                  const target = (row.branch_id && byId.get(row.branch_id)) || byId.get(defaultBranchId);
+                  if (!target) continue;
+                  const totalAmt = Number(row.totalAmount || 0) || 0;
+                  const paidAmt = Array.isArray(row.payments)
+                    ? row.payments.reduce((s, p) => s + (Number(p?.amount || 0) || 0), 0)
+                    : 0;
+                  const rem = Math.max(0, totalAmt - paidAmt);
+                  target.supplierDebt += rem;
+                }
+              }
+              if (!debtRes.error && Array.isArray(debtRes.data)) {
+                for (const row of debtRes.data as Array<{
+                  branch_id?: string | null;
+                  value?: number | null;
+                }>) {
+                  const target = (row.branch_id && byId.get(row.branch_id)) || byId.get(defaultBranchId);
+                  if (!target) continue;
+                  target.manualBankDebt += Math.max(0, Number(row.value || 0) || 0);
+                }
+              }
+              branchesSummary.forEach((b) => {
+                b.totalDebt = b.supplierDebt + b.manualBankDebt;
+              });
+            })()
+          );
+        }
+
+        if (tasks.length > 0) {
+          await Promise.all(tasks);
+        }
+      };
 
       const storeInCache = (payload: Record<string, unknown>) => {
         if (ownerConsolidatedCache.size >= OWNER_CONSOLIDATED_CACHE_MAX_ENTRIES) {
@@ -6262,33 +6383,41 @@ export function createApiApp(): express.Express {
 
       if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
         const rpcData = rpcRes.data as { branches?: unknown[]; recentOrders?: unknown[] };
-        const branchesSummary: BranchAgg[] = Array.isArray(rpcData.branches)
-          ? rpcData.branches.map((raw: any) => {
-              const totalSales = Number(raw?.totalSales || 0) || 0;
-              const totalExpenses = Number(raw?.totalExpenses || 0) || 0;
-              return {
-                branchId: String(raw?.branchId || ''),
-                name: String(raw?.name || ''),
-                code: String(raw?.code || ''),
-                address: String(raw?.address || ''),
-                phone: String(raw?.phone || ''),
-                isDefault: Boolean(raw?.isDefault),
-                isActive: Boolean(raw?.isActive),
-                teamCount: Number(raw?.teamCount || 0) || 0,
-                customerCount: Number(raw?.customerCount || 0) || 0,
-                productCount: Number(raw?.productCount || 0) || 0,
-                totalOrders: Number(raw?.totalOrders || 0) || 0,
-                totalSales,
-                totalPaid: Number(raw?.totalPaid || 0) || 0,
-                totalReceivables: Number(raw?.totalReceivables || 0) || 0,
-                totalExpenses,
-                netProfit: totalSales - totalExpenses,
-                unprocessedCount: Number(raw?.unprocessedCount || 0) || 0,
-                inProductionCount: Number(raw?.inProductionCount || 0) || 0,
-                completedCount: Number(raw?.completedCount || 0) || 0,
-              };
-            })
-          : [];
+        const rawBranches = Array.isArray(rpcData.branches) ? rpcData.branches : [];
+        const rpcIncludesDebts = rawBranches.length > 0 && rawBranches.every((raw: any) => typeof raw?.totalDebt === 'number');
+        const branchesSummary: BranchAgg[] = rawBranches.map((raw: any) => {
+          const totalSales = Number(raw?.totalSales || 0) || 0;
+          const totalExpenses = Number(raw?.totalExpenses || 0) || 0;
+          const supplierDebt = Number(raw?.supplierDebt || 0) || 0;
+          const manualBankDebt = Number(raw?.manualBankDebt || 0) || 0;
+          return {
+            branchId: String(raw?.branchId || ''),
+            name: String(raw?.name || ''),
+            code: String(raw?.code || ''),
+            address: String(raw?.address || ''),
+            phone: String(raw?.phone || ''),
+            isDefault: Boolean(raw?.isDefault),
+            isActive: Boolean(raw?.isActive),
+            teamCount: Number(raw?.teamCount || 0) || 0,
+            customerCount: Number(raw?.customerCount || 0) || 0,
+            productCount: Number(raw?.productCount || 0) || 0,
+            totalOrders: Number(raw?.totalOrders || 0) || 0,
+            totalSales,
+            totalPaid: Number(raw?.totalPaid || 0) || 0,
+            totalReceivables: Number(raw?.totalReceivables || 0) || 0,
+            totalExpenses,
+            netProfit: totalSales - totalExpenses,
+            totalCashBalance: null,
+            supplierDebt,
+            manualBankDebt,
+            totalDebt: Number(raw?.totalDebt ?? supplierDebt + manualBankDebt) || 0,
+            unprocessedCount: Number(raw?.unprocessedCount || 0) || 0,
+            inProductionCount: Number(raw?.inProductionCount || 0) || 0,
+            completedCount: Number(raw?.completedCount || 0) || 0,
+          };
+        });
+
+        await hydrateBranchCashAndDebts(branchesSummary, { needsDebts: !rpcIncludesDebts });
 
         const recentOrders: RecentOrderItem[] = Array.isArray(rpcData.recentOrders)
           ? rpcData.recentOrders.slice(0, 20).map((raw: any) => ({
@@ -6381,7 +6510,8 @@ export function createApiApp(): express.Express {
           branch_id?: string | null;
           date?: string | null;
           amount?: number | null;
-        }>('expenses', 'id, branch_id, date, amount', (q) => {
+          category?: string | null;
+        }>('expenses', 'id, branch_id, date, amount, category', (q) => {
           let next = q;
           if (hasStart) next = next.gte('date', startDate);
           if (endExclusive) next = next.lt('date', endExclusive);
@@ -6411,6 +6541,10 @@ export function createApiApp(): express.Express {
           totalReceivables: 0,
           totalExpenses: 0,
           netProfit: 0,
+          totalCashBalance: null,
+          supplierDebt: 0,
+          manualBankDebt: 0,
+          totalDebt: 0,
           unprocessedCount: 0,
           inProductionCount: 0,
           completedCount: 0,
@@ -6547,6 +6681,7 @@ export function createApiApp(): express.Express {
       }
 
       for (const ex of expenses) {
+        if (ex.category === 'Investasi Aset (CapEx)') continue;
         const agg = resolveAgg(ex.branch_id);
         if (!agg) continue;
         agg.totalExpenses += Number(ex.amount || 0) || 0;
@@ -6556,6 +6691,8 @@ export function createApiApp(): express.Express {
         ...a,
         netProfit: a.totalSales - a.totalExpenses,
       }));
+
+      await hydrateBranchCashAndDebts(branchesSummary, { needsDebts: true });
 
       const payload = {
         ok: true,

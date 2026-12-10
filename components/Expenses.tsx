@@ -16,6 +16,8 @@ import {
   type PaymentMethod,
   type StoreInfo,
   type TenantMenuOverrides,
+  type CashDrawerState,
+  type AccountBalanceMeta,
 } from '../types';
 import {
   MagnifyingGlassIcon,
@@ -61,6 +63,7 @@ import {
 import {
   validateCashOutAvailability,
   getAvailableBalanceForSource,
+  checkBackdateAgainstOpening,
   NON_STORE_FUNDING_SOURCES,
   type StoreCashSnapshot,
   type CashOutValidationInput,
@@ -113,6 +116,8 @@ interface ExpensesProps {
   privateExpenses: PrivateExpenseItem[];
   paymentMethods?: PaymentMethod[];
   storeCashSnapshot?: StoreCashSnapshot;
+  cashDrawerState?: CashDrawerState;
+  accountBalancesMeta?: Record<string, AccountBalanceMeta>;
   storeInfo?: StoreInfo;
   menuPermissions: string[];
   onAddExpense: (newExpense: Omit<ExpenseItem, 'id'>, metadata?: ExpenseMetadata) => Promise<boolean | void>;
@@ -238,6 +243,8 @@ const Expenses: React.FC<ExpensesProps> = ({
   privateExpenses,
   paymentMethods = [],
   storeCashSnapshot,
+  cashDrawerState,
+  accountBalancesMeta,
   storeInfo,
   menuPermissions,
   onAddExpense,
@@ -497,6 +504,18 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = opFundingSource === 'Transfer Bank' ? resolveAccountName(opAccountId) : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: date,
+      fundingSource: opFundingSource,
+      fundingAccountId: opFundingSource === 'Transfer Bank' ? opAccountId : undefined,
+      fundingAccountName: accountName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     setIsSavingAction(true);
     try {
       const ok = await onAddExpense(
@@ -562,6 +581,21 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = editOpFunding === 'Transfer Bank' ? resolveAccountName(editOpAccountId) : undefined;
+    const effectiveEditDate = isPurchaseLinked ? editingOpExpense.date : editOpDate;
+    if (effectiveEditDate !== editingOpExpense.date) {
+      const backdateCheck = checkBackdateAgainstOpening({
+        txDate: effectiveEditDate,
+        fundingSource: editOpFunding,
+        fundingAccountId: editOpFunding === 'Transfer Bank' ? editOpAccountId : undefined,
+        fundingAccountName: accountName,
+        cashDrawerState,
+        accountBalancesMeta,
+        paymentMethods,
+      });
+      if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+        return;
+      }
+    }
     const ok = await onUpdateExpense(
       {
         ...editingOpExpense,

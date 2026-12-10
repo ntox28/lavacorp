@@ -6,6 +6,7 @@ import {
     type CashTransferRecord,
     type CashTransferType,
     type AccountBalanceMeta,
+    type CashDrawerState,
 } from '../types';
 import {
     ReceiptTaxIcon,
@@ -23,8 +24,12 @@ import {
     computeStoreCashSnapshot,
     mergeServerCashSnapshot,
     validateAccountTransferOut,
+    computeOrderRealizationBreakdown,
+    isReceivableProductionDone,
+    checkBackdateAgainstOpening,
     getUtcDateStr,
     getUtcMonthDateRange,
+    isCapexExpense,
     OWNER_HOLD_ACCOUNT_ID,
     OWNER_HOLD_ACCOUNT_NAME,
     type StoreCashSnapshot,
@@ -69,8 +74,10 @@ const CashTransferModal: React.FC<{
     paymentMethods: PaymentMethod[];
     storeCashSnapshot: StoreCashSnapshot;
     cashMethodIds: Set<string>;
+    cashDrawerState?: CashDrawerState;
+    accountBalancesMeta?: Record<string, AccountBalanceMeta>;
     onSave: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
-}> = ({ show, onClose, paymentMethods, storeCashSnapshot, cashMethodIds, onSave }) => {
+}> = ({ show, onClose, paymentMethods, storeCashSnapshot, cashMethodIds, cashDrawerState, accountBalancesMeta, onSave }) => {
     const [transferType, setTransferType] = useState<CashTransferType>('Pindah Akun');
     const [date, setDate] = useState(getUtcDateStr());
     const [fromAccountId, setFromAccountId] = useState('');
@@ -172,6 +179,30 @@ const CashTransferModal: React.FC<{
             });
             if (!check.ok) {
                 alert(check.message || 'Saldo akun asal tidak mencukupi.');
+                return;
+            }
+            const backdateFrom = checkBackdateAgainstOpening({
+                txDate: date,
+                fundingAccountId: fromAccountId,
+                fundingAccountName: fromAcc?.name,
+                cashDrawerState,
+                accountBalancesMeta,
+                paymentMethods,
+            });
+            if (backdateFrom.isBackdated && !window.confirm(backdateFrom.warningMessage)) {
+                return;
+            }
+        }
+        if (transferType !== 'Tarik Owner' && toAccountId) {
+            const backdateTo = checkBackdateAgainstOpening({
+                txDate: date,
+                fundingAccountId: toAccountId,
+                fundingAccountName: toAcc?.name,
+                cashDrawerState,
+                accountBalancesMeta,
+                paymentMethods,
+            });
+            if (backdateTo.isBackdated && !window.confirm(backdateTo.warningMessage)) {
                 return;
             }
         }
@@ -520,7 +551,7 @@ const AccountReconcileModal: React.FC<{
 };
 
 type CashFlowWallet = 'Kas Laci' | 'Bank / Non-Tunai' | 'Kas Dipegang Owner' | 'Uang Pribadi Owner' | 'Data Lama';
-type CashFlowActivity = 'Operasional' | 'Kewajiban' | 'Owner' | 'Mutasi';
+type CashFlowActivity = 'Operasional' | 'Investasi' | 'Kewajiban' | 'Owner' | 'Mutasi';
 
 interface CashFlowEntry {
     id: string;
@@ -541,6 +572,7 @@ interface CashFlowEntry {
     transferId?: string;
     isSetor?: boolean;
     note?: string;
+    dpBadge?: string;
 }
 
 const OWNER_HOLD_DESCRIPTOR: PaymentMethod = {
@@ -551,6 +583,8 @@ const OWNER_HOLD_DESCRIPTOR: PaymentMethod = {
 };
 
 const CashFlow: React.FC<CashFlowProps> = ({
+    allOrders = [],
+    unprocessedOrders = [],
     receivables,
     expenses,
     expenseMetadata = {},
@@ -581,7 +615,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
     const [cashFlowStartDate, setCashFlowStartDate] = useState(firstDay);
     const [cashFlowEndDate, setCashFlowEndDate] = useState(lastDay);
     const [cashFlowWalletFilter, setCashFlowWalletFilter] = useState<string>('Semua');
-    const [cashFlowActivityFilter, setCashFlowActivityFilter] = useState<'Semua' | 'Operasional' | 'Kewajiban' | 'Owner' | 'Mutasi'>('Semua');
+    const [cashFlowActivityFilter, setCashFlowActivityFilter] = useState<'Semua' | 'Operasional' | 'Investasi' | 'Kewajiban' | 'Owner' | 'Mutasi'>('Semua');
     const [cashFlowSearch, setCashFlowSearch] = useState('');
     const [currentPage, setCurrentPage] = useState(1);
     const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
@@ -809,25 +843,39 @@ const CashFlow: React.FC<CashFlowProps> = ({
             });
         });
 
-        // 1. Pembayaran Masuk (Order / Piutang / Piutang Lama)
+        // 1. Pembayaran Masuk & Refund Negatif (Order / Piutang / Piutang Lama)
         receivables.forEach(r => {
             r.payments?.forEach((p, idx) => {
                 if (!p.amount) return;
                 const pDate = p.date || r.due || getUtcDateStr();
                 const cash = isCashMethod(p.methodId, p.methodName);
                 const matchedId = matchPaymentMethodId(p.methodId, p.methodName);
+                const isRefund = Number(p.amount) < 0;
+                const isLegacyNota = r.id.startsWith('Nota-');
+                const dpBadge = !isRefund && !isLegacyNota
+                    ? (!isReceivableProductionDone(r)
+                        ? `DP / ${r.productionStatus}`
+                        : r.paymentStatus !== 'Lunas'
+                            ? 'DP / Cicilan'
+                            : undefined)
+                    : undefined;
                 list.push({
                     id: `pay-${r.id}-${idx}`,
                     date: pDate,
                     sortKey: `${pDate}-1-${r.id}-${idx}`,
-                    type: 'Masuk',
+                    type: isRefund ? 'Keluar' : 'Masuk',
                     activity: 'Operasional',
-                    category: r.id.startsWith('Nota-') ? 'Pelunasan Piutang Lama' : 'Pembayaran Order / Piutang',
+                    category: isRefund
+                        ? 'Refund / Pengembalian Pembayaran'
+                        : isLegacyNota
+                            ? 'Pelunasan Piutang Lama'
+                            : 'Pembayaran Order / Piutang',
                     description: `${r.customer} (${r.id})`,
                     methodOrSource: p.methodName || 'Tunai',
                     wallet: cash ? 'Kas Laci' : 'Bank / Non-Tunai',
-                    amount: p.amount,
+                    amount: Math.abs(Number(p.amount)),
                     accountId: matchedId,
+                    dpBadge,
                 });
             });
         });
@@ -847,12 +895,13 @@ const CashFlow: React.FC<CashFlowProps> = ({
                 : funding === 'Kas Dipegang Owner'
                     ? 'Kas Dipegang Owner'
                     : 'Bank / Non-Tunai';
+            const isCapex = isCapexExpense(e);
             list.push({
                 id: `exp-${e.id}`,
                 date: eDate,
                 sortKey: `${eDate}-2-${e.id}`,
                 type: 'Keluar',
-                activity: 'Operasional',
+                activity: isCapex ? 'Investasi' : 'Operasional',
                 category: meta?.purchaseId ? 'Pembelian Bahan (Lunas)' : e.category,
                 description: e.name,
                 methodOrSource: meta?.fundingAccountName ? `${funding} • ${meta.fundingAccountName}` : funding,
@@ -1280,7 +1329,8 @@ const CashFlow: React.FC<CashFlowProps> = ({
                     stat.systemBalance += p.amount;
                 }
                 if (isInPeriod(p.date)) {
-                    stat.periodIn += p.amount;
+                    if (p.amount > 0) stat.periodIn += p.amount;
+                    else stat.periodOut += Math.abs(p.amount);
                 }
             });
         });
@@ -1678,6 +1728,18 @@ const CashFlow: React.FC<CashFlowProps> = ({
         };
     }, [allCashFlowEntries, getEntryDeltaForFilter, cashFlowStartDate, cashFlowEndDate, globalFinancialRecap.netEstimatedEndingCash]);
 
+    const orderRealization = useMemo(
+        () =>
+            computeOrderRealizationBreakdown({
+                allOrders,
+                unprocessedOrders,
+                receivables,
+                startDate: cashFlowStartDate,
+                endDate: cashFlowEndDate,
+            }),
+        [allOrders, unprocessedOrders, receivables, cashFlowStartDate, cashFlowEndDate]
+    );
+
     const filteredCashFlowEntries = useMemo(() => {
         const q = cashFlowSearch.trim().toLowerCase();
         return cashFlowDateEntries.filter(entry => {
@@ -2001,6 +2063,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             <select value={cashFlowActivityFilter} onChange={e => setCashFlowActivityFilter(e.target.value as any)} className="mt-1 w-full p-2 border rounded-md text-sm bg-white">
                                 <option value="Semua">Semua Aktivitas</option>
                                 <option value="Operasional">Operasional (Order &amp; Biaya)</option>
+                                <option value="Investasi">Investasi Aset (CapEx)</option>
                                 <option value="Kewajiban">Kewajiban (Pemasok &amp; Bank)</option>
                                 <option value="Owner">Owner (Setor Laci &amp; Pribadi)</option>
                                 <option value="Mutasi">Mutasi Antar Akun / Modal</option>
@@ -2257,6 +2320,35 @@ const CashFlow: React.FC<CashFlowProps> = ({
                     />
                 </div>
 
+                {/* P2.3: Pemisahan Visibilitas DP / Order Belum Selesai & Antrean Belum Diproses */}
+                {(orderRealization.inProgressOrderPayments > 0 || orderRealization.unprocessedActiveCount > 0) && (
+                    <div className="px-3.5 py-2.5 rounded-lg border border-amber-200 bg-amber-50/70 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                            <span className="font-semibold text-amber-950">Visibilitas Uang Muka (DP) &amp; Antrean:</span>
+                            <span>
+                                Kas Order Selesai/Dikirim:{' '}
+                                <strong className="text-emerald-700">{formatCurrency(orderRealization.completedOrderPayments)}</strong>
+                            </span>
+                            <span>
+                                DP / Order Belum Dikirim:{' '}
+                                <strong className="text-amber-800">{formatCurrency(orderRealization.inProgressOrderPayments)}</strong>
+                                {orderRealization.inProgressPaymentCount > 0 && ` (${orderRealization.inProgressPaymentCount} bayar)`}
+                            </span>
+                            {orderRealization.unprocessedActiveCount > 0 && (
+                                <span>
+                                    Antrean Belum Diproses:{' '}
+                                    <strong className="text-slate-800">
+                                        {orderRealization.unprocessedActiveCount} order ({formatCurrency(orderRealization.unprocessedActiveValue)})
+                                    </strong>
+                                </span>
+                            )}
+                        </div>
+                        <span className="text-[11px] text-amber-700">
+                            DP merupakan uang muka order berjalan, belum seluruhnya realisasi selesai cetak.
+                        </span>
+                    </div>
+                )}
+
                 {/* 3 Wallet Breakdown Cards */}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                     <div
@@ -2405,15 +2497,24 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                             <span className={`inline-block px-2 py-0.5 rounded-full font-semibold mr-1.5 ${
                                                 row.activity === 'Operasional'
                                                     ? 'bg-blue-100 text-blue-800'
-                                                    : row.activity === 'Kewajiban'
-                                                        ? 'bg-amber-100 text-amber-800'
-                                                        : row.activity === 'Mutasi'
-                                                            ? 'bg-cyan-100 text-cyan-800'
-                                                            : 'bg-purple-100 text-purple-800'
+                                                    : row.activity === 'Investasi'
+                                                        ? 'bg-indigo-100 text-indigo-800'
+                                                        : row.activity === 'Kewajiban'
+                                                            ? 'bg-amber-100 text-amber-800'
+                                                            : row.activity === 'Mutasi'
+                                                                ? 'bg-cyan-100 text-cyan-800'
+                                                                : 'bg-purple-100 text-purple-800'
                                             }`}>
                                                 {row.activity}
                                             </span>
-                                            <div className="font-medium text-gray-800 mt-0.5">{row.category}</div>
+                                            <div className="font-medium text-gray-800 mt-0.5 flex flex-wrap items-center gap-1">
+                                                <span>{row.category}</span>
+                                                {row.dpBadge && (
+                                                    <span className="inline-block px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">
+                                                        {row.dpBadge}
+                                                    </span>
+                                                )}
+                                            </div>
                                         </td>
                                         <td className="py-2.5 px-3 text-xs text-gray-800">
                                             <div className="flex items-start justify-between gap-2">
@@ -2502,6 +2603,8 @@ const CashFlow: React.FC<CashFlowProps> = ({
                 paymentMethods={allTrackedAccounts}
                 storeCashSnapshot={liveStoreCashSnapshot}
                 cashMethodIds={cashMethodIds}
+                cashDrawerState={cashDrawerState}
+                accountBalancesMeta={accountBalancesMeta}
                 onSave={onAddCashTransfer}
             />
 

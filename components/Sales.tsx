@@ -1,13 +1,14 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Cog6ToothIcon, PlusCircleIcon, TrashIcon, PencilIcon, PrinterIcon, PlayIcon, ClipboardIcon, ShoppingCartIcon, WrenchScrewdriverIcon, CubeIcon, HomeIcon, MagnifyingGlassIcon, CurrencyDollarIcon, TagIcon } from './Icons';
-import { type SavedOrder, type OrderItemData, type ProductData, type FinishingData, type CategoryData, type KanbanData, type CardData, type CustomerData, type ReceivableItem, type Profile, type ProductCostMeta, type ProductCostGroup, type StoreInfo, type PaymentMethod } from '../types';
+import { type SavedOrder, type OrderItemData, type ProductData, type FinishingData, type CategoryData, type KanbanData, type CardData, type CustomerData, type ReceivableItem, type Profile, type ProductCostMeta, type ProductCostGroup, type FinishingCostMeta, type StoreInfo, type PaymentMethod } from '../types';
 import MarkupInvoice from './MarkupInvoice';
 import {
   calculateCanonicalOrderItemPrice,
   calculateMasterOrderTotal,
   calculateOrderTotalFromItems,
   resolveEffectiveProductCost,
+  resolveFinishingUnitCost,
   stampOrderItemsWithSnapshots,
   hasOrderItemSnapshot,
   resolveLockedOrderItemTotals,
@@ -362,6 +363,7 @@ interface SalesProps {
   onSaveLegacyOrder: (legacyOrder: SavedOrder) => Promise<{ ok: boolean; savedId?: string; error?: string }> | void;
   productCostMetadata?: Record<number, ProductCostMeta>;
   productCostGroups?: ProductCostGroup[];
+  finishingCostMetadata?: Record<number, FinishingCostMeta>;
   storeInfo?: StoreInfo;
   paymentMethods?: PaymentMethod[];
 }
@@ -370,7 +372,7 @@ const Sales: React.FC<SalesProps> = ({
   unprocessedOrders, onSaveOrder, onUpdateOrder, onProcessOrder, onDeleteOrder, 
   products, categories, finishings, customers,
   allOrders, boardData, noteCounter, notePrefix, onUpdateNoteSettings,
-  receivables, profile, onSaveLegacyOrder, productCostMetadata, productCostGroups, storeInfo, paymentMethods
+  receivables, profile, onSaveLegacyOrder, productCostMetadata, productCostGroups, finishingCostMetadata, storeInfo, paymentMethods
 }) => {
   const [orderItems, setOrderItems] = useState<OrderItemData[]>(getInitialState().orderItems);
   const [customer, setCustomer] = useState(getInitialState().customer);
@@ -380,6 +382,7 @@ const Sales: React.FC<SalesProps> = ({
   const [editingOriginalOrder, setEditingOriginalOrder] = useState<SavedOrder | null>(null);
   const [hasPricingChanges, setHasPricingChanges] = useState(false);
   const [touchedCostItemIds, setTouchedCostItemIds] = useState<number[]>([]);
+  const [expandedSubconItemIds, setExpandedSubconItemIds] = useState<number[]>([]);
   const [modalData, setModalData] = useState<{ title: string; orders: CardData[] } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [isNotaSettingsOpen, setIsNotaSettingsOpen] = useState(false);
@@ -604,10 +607,13 @@ const Sales: React.FC<SalesProps> = ({
         delete updated.costSnapshotSource;
         delete updated.costSnapshotAt;
       }
+      if (field === 'finishing') {
+        delete updated.finishingCostUnitSnapshot;
+      }
       return updated;
     });
 
-    if (field === 'productId') {
+    if (field === 'productId' || field === 'finishing') {
       setTouchedCostItemIds(prev => (prev.includes(id) ? prev : [...prev, id]));
     }
 
@@ -753,26 +759,47 @@ const Sales: React.FC<SalesProps> = ({
       : orderItems;
     const costSnapshotTime = new Date().toISOString();
     const touchedSet = new Set(touchedCostItemIds);
-    const finalOrderItems = ((mode === 'order' || mode === 'legacy') && productCostMetadata)
+    const finalOrderItems = ((mode === 'order' || mode === 'legacy') && (productCostMetadata || finishingCostMetadata))
       ? stampedPriceItems.map(item => {
           const isNewOrder = !editingOrderId;
           const isTouchedItem = touchedSet.has(item.id);
           const alreadyHasCost = item.costUnitSnapshot !== undefined && item.costUnitSnapshot !== null;
-          if (!isNewOrder && !isTouchedItem) {
-            return item; // Order lama: jangan backfill HPP ke item yang tidak diubah
-          }
-          if (alreadyHasCost && !isTouchedItem) {
-            return item;
-          }
-          const eff = resolveEffectiveProductCost(item.productId, productCostMetadata, productCostGroups);
-          const meta = item.productId ? productCostMetadata[item.productId] : undefined;
-          return {
+          const alreadyHasFinCost = item.finishingCostUnitSnapshot !== undefined && item.finishingCostUnitSnapshot !== null;
+          const cleanSubconCost = Number(item.subconCost || 0) > 0 ? Math.round(Number(item.subconCost)) : undefined;
+          const cleanSubconVendor = cleanSubconCost && item.subconVendor?.trim() ? item.subconVendor.trim() : undefined;
+          let nextItem: OrderItemData = {
             ...item,
-            costUnitSnapshot: eff.costPrice,
-            costGroupIdSnapshot: eff.source === 'group' ? meta?.costGroupId : undefined,
-            costSnapshotSource: eff.source,
-            costSnapshotAt: costSnapshotTime,
+            ...(cleanSubconCost !== undefined ? { subconCost: cleanSubconCost } : { subconCost: undefined }),
+            ...(cleanSubconVendor !== undefined ? { subconVendor: cleanSubconVendor } : { subconVendor: undefined }),
           };
+          if (cleanSubconCost === undefined) {
+            delete nextItem.subconCost;
+            delete nextItem.subconVendor;
+          }
+          if (!isNewOrder && !isTouchedItem) {
+            return nextItem; // Order lama: jangan backfill HPP ke item yang tidak diubah
+          }
+          if (productCostMetadata && (!alreadyHasCost || isTouchedItem)) {
+            const eff = resolveEffectiveProductCost(item.productId, productCostMetadata, productCostGroups);
+            const meta = item.productId ? productCostMetadata[item.productId] : undefined;
+            nextItem = {
+              ...nextItem,
+              costUnitSnapshot: eff.costPrice,
+              costGroupIdSnapshot: eff.source === 'group' ? meta?.costGroupId : undefined,
+              costSnapshotSource: eff.source,
+              costSnapshotAt: costSnapshotTime,
+            };
+          }
+          if (finishingCostMetadata && (!alreadyHasFinCost || isTouchedItem)) {
+            const finUnitCost = resolveFinishingUnitCost(item.finishing, finishingsMap, finishingCostMetadata);
+            if (finUnitCost > 0 || alreadyHasFinCost) {
+              nextItem = {
+                ...nextItem,
+                finishingCostUnitSnapshot: finUnitCost,
+              };
+            }
+          }
+          return nextItem;
         })
       : stampedPriceItems;
     const finalTotalPrice = shouldLockOriginalTotal && editingOriginalOrder
@@ -1272,6 +1299,58 @@ const Sales: React.FC<SalesProps> = ({
                     <div><label className="block text-sm font-medium">Lebar (m)</label><input type="number" value={item.width} onChange={(e) => handleItemChange(item.id, 'width', e.target.value)} placeholder="-" className={`mt-1 w-full p-2 border rounded-md ${!isAreaBased && 'bg-gray-100'}`} step="0.01" min="0" disabled={!isAreaBased}/></div>
                     <div><label className="block text-sm font-medium">Qty</label><input type="number" value={item.qty} onChange={(e) => handleItemChange(item.id, 'qty', parseInt(e.target.value, 10) || 1)} className="mt-1 w-full p-2 border rounded-md" min="1" /></div>
                   </div>
+                  {mode !== 'simulation' && (() => {
+                    const isSubconOpen = expandedSubconItemIds.includes(item.id) || Number(item.subconCost || 0) > 0;
+                    return (
+                      <div className="pt-1">
+                        {!isSubconOpen ? (
+                          <button
+                            type="button"
+                            onClick={() => setExpandedSubconItemIds(prev => (prev.includes(item.id) ? prev : [...prev, item.id]))}
+                            className="text-xs font-medium text-indigo-600 hover:text-indigo-800 hover:underline"
+                          >
+                            + Tambah HPP Maklon / Subkon (opsional, untuk hitung margin)
+                          </button>
+                        ) : (
+                          <div className="p-2.5 rounded-lg bg-indigo-50/50 border border-indigo-200 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-xs font-semibold text-indigo-900">Biaya Maklon / Subkon (Rp, Total Baris)</label>
+                              <input
+                                type="number"
+                                min="0"
+                                step="100"
+                                value={item.subconCost ?? ''}
+                                onChange={(e) => handleItemChange(item.id, 'subconCost', e.target.value === '' ? 0 : Math.max(0, Number(e.target.value) || 0))}
+                                placeholder="0 (tidak mengubah harga jual nota)"
+                                className="mt-1 w-full p-1.5 border rounded-md text-xs bg-white"
+                              />
+                            </div>
+                            <div>
+                              <div className="flex items-center justify-between">
+                                <label className="block text-xs font-semibold text-indigo-900">Vendor Maklon / Catatan</label>
+                                {Number(item.subconCost || 0) <= 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedSubconItemIds(prev => prev.filter(x => x !== item.id))}
+                                    className="text-[11px] text-gray-500 hover:text-gray-700"
+                                  >
+                                    Sembunyikan
+                                  </button>
+                                )}
+                              </div>
+                              <input
+                                type="text"
+                                value={item.subconVendor || ''}
+                                onChange={(e) => handleItemChange(item.id, 'subconVendor', e.target.value)}
+                                placeholder="Misal: Vendor UV / Cutting luar"
+                                className="mt-1 w-full p-1.5 border rounded-md text-xs bg-white"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )
             })}

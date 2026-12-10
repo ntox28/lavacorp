@@ -3,8 +3,8 @@ import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react'
 import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { type SavedOrder, type ExpenseItem, type ReceivableItem, type ProductData, type CustomerData, type SupplierData, type PaymentMethod, type InventoryItem, type InventoryCategory, type InventoryCondition, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type CategoryData, type FinishingData, type ReportsProps, type OrderItemData, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket } from '../types';
 import { CurrencyDollarIcon, ReceiptTaxIcon, ChartBarIcon, ShoppingCartIcon, UsersIcon, CubeIcon, PencilIcon, TrashIcon, ExclamationTriangleIcon, CreditCardIcon, ArrowDownTrayIcon, PrinterIcon, FilterIcon, ArrowUpTrayIcon, CheckCircleIcon, MagnifyingGlassIcon, LockClosedIcon } from './Icons';
-import { exportToExcel, resolveLockedOrderItemTotals, formatSafeDateId, resolveEffectiveProductCost } from './reportUtils';
-import { calculateGlobalFinancialRecap, computeStoreCashSnapshot, computeMonthlyAccrualPerformance, mergeServerCashSnapshot, type StoreCashSnapshot } from './cashFlowUtils';
+import { exportToExcel, resolveLockedOrderItemTotals, formatSafeDateId, resolveEffectiveProductCost, resolveOrderItemAdditionalCosts } from './reportUtils';
+import { calculateGlobalFinancialRecap, computeStoreCashSnapshot, computeMonthlyAccrualPerformance, mergeServerCashSnapshot, isCapexExpense, computeOrderRealizationBreakdown, type StoreCashSnapshot } from './cashFlowUtils';
 import * as XLSX from 'xlsx';
 import Pagination from './Pagination';
 import { resolveStoreBranding } from './storeBrandingUtils';
@@ -927,7 +927,7 @@ const LegacyReceivableImportExportModal: React.FC<{
 
 const Reports: React.FC<ReportsProps> = (props) => {
     const { 
-    allOrders, expenses, expenseMetadata = {}, purchases = [], inventoryMetadata = {}, inventoryCheckStatus = {}, productCostMetadata = {}, productCostGroups = [], supplierBills, bankInstallments, privateExpenses, cashDrawerState, cashDrawerLogs = [], cashTransfers = [], accountBalancesMeta = {}, ownerFinanceConfig, ownerTransactions = [], ownerMonthlyClosings = [], receivables, products, customers, suppliers = [], paymentMethods = [], inventory, categories, finishings,
+    allOrders, unprocessedOrders = [], expenses, expenseMetadata = {}, purchases = [], inventoryMetadata = {}, inventoryCheckStatus = {}, productCostMetadata = {}, productCostGroups = [], finishingCostMetadata = {}, supplierBills, bankInstallments, privateExpenses, cashDrawerState, cashDrawerLogs = [], cashTransfers = [], accountBalancesMeta = {}, ownerFinanceConfig, ownerTransactions = [], ownerMonthlyClosings = [], receivables, products, customers, suppliers = [], paymentMethods = [], inventory, categories, finishings,
     menuPermissions, legacyMonthlyIncomes, legacyMonthlyExpenses, legacyReceivables, assets, debts, notificationSettings, storeInfo,
     onAddLegacyMonthlyIncome, onUpdateLegacyMonthlyIncome, onDeleteLegacyMonthlyIncome,
     onAddLegacyMonthlyExpense, onUpdateLegacyMonthlyExpense, onDeleteLegacyMonthlyExpense,
@@ -1358,16 +1358,22 @@ const Reports: React.FC<ReportsProps> = (props) => {
     const pnlIncomeTableData = useMemo(() => {
         const incomeByCategory = new Map<string, number>();
 
-        const incomeFromNewSystem = { regular: 0, fromLegacy: 0 };
+        const incomeFromNewSystem = { regular: 0, fromLegacy: 0, refunds: 0 };
         pnlFilteredReceivables.forEach(r => {
             const paymentsInPeriod = r.payments?.filter(p => p.date >= pnlStartDate && p.date <= pnlEndDate) || [];
-            const totalPayments = paymentsInPeriod.reduce((pSum, p) => pSum + p.amount, 0);
-            // Paid legacy receivables are converted to new receivables with 'Nota-' prefix
-            if (r.id.startsWith('Nota-')) {
-                incomeFromNewSystem.fromLegacy += totalPayments;
-            } else {
-                incomeFromNewSystem.regular += totalPayments;
-            }
+            paymentsInPeriod.forEach(p => {
+                const amt = Number(p.amount || 0);
+                if (amt < 0) {
+                    incomeFromNewSystem.refunds += Math.abs(amt);
+                } else if (amt > 0) {
+                    // Paid legacy receivables are converted to new receivables with 'Nota-' prefix
+                    if (r.id.startsWith('Nota-')) {
+                        incomeFromNewSystem.fromLegacy += amt;
+                    } else {
+                        incomeFromNewSystem.regular += amt;
+                    }
+                }
+            });
         });
 
         if (incomeFromNewSystem.regular > 0) {
@@ -1375,6 +1381,9 @@ const Reports: React.FC<ReportsProps> = (props) => {
         }
         if (incomeFromNewSystem.fromLegacy > 0) {
             incomeByCategory.set('Pembayaran Piutang Lama', incomeFromNewSystem.fromLegacy);
+        }
+        if (incomeFromNewSystem.refunds > 0) {
+            incomeByCategory.set('Refund / Pengembalian Pembayaran', -incomeFromNewSystem.refunds);
         }
 
         if(pnlFilteredLegacyIncomes.length > 0){
@@ -1388,6 +1397,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
     const pnlExpenseTableData = useMemo(() => {
         const data = new Map<string, { total: number; allocationAmount: number }>();
         pnlFilteredExpenses.forEach(exp => {
+            if (isCapexExpense(exp)) return;
             const cur = data.get(exp.category) || { total: 0, allocationAmount: 0 };
             cur.total += exp.amount;
             if (expenseMetadata[exp.id]?.ownerTxId) {
@@ -1471,6 +1481,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
         let ownerBonusPriveTransferOut = 0;
         let manualTarikOwnerOut = 0;
         let transferAdminFeeOut = 0;
+        let suntikModalIn = 0;
         cashTransfers.forEach(t => {
             if (!t.date || t.date < pnlStartDate || t.date > pnlEndDate) return;
             if (t.transferType === 'Tarik Owner') {
@@ -1481,14 +1492,21 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 }
             } else if (t.transferType === 'Pindah Akun') {
                 transferAdminFeeOut += Number(t.adminFee || 0);
+            } else if (t.transferType === 'Suntik Modal') {
+                suntikModalIn += Number(t.netAmount ?? t.amount ?? 0);
             }
         });
 
+        const capexAssetPaid = pnlFilteredExpenses
+            .filter(isCapexExpense)
+            .reduce((sum, exp) => sum + Number(exp.amount || 0), 0);
+
         const tarikOwnerOut = ownerBonusPriveTransferOut + manualTarikOwnerOut;
         const ownerOutTotal = setorOwnerOut + tarikOwnerOut + transferAdminFeeOut;
-        const netCashflowAfterAll = pnlSummary.profit - supplierPaid - bankPaid - privateStorePaid - ownerOutTotal;
+        const netCashflowAfterAll = pnlSummary.profit + suntikModalIn - capexAssetPaid - supplierPaid - bankPaid - privateStorePaid - ownerOutTotal;
 
         return {
+            capexAssetPaid,
             supplierPaid,
             bankPaid,
             bankPrincipalPaid,
@@ -1500,10 +1518,11 @@ const Reports: React.FC<ReportsProps> = (props) => {
             manualTarikOwnerOut,
             tarikOwnerOut,
             transferAdminFeeOut,
+            suntikModalIn,
             ownerOutTotal,
             netCashflowAfterAll,
         };
-    }, [supplierBills, bankInstallments, privateExpenses, cashDrawerLogs, cashTransfers, ownerTransactions, pnlStartDate, pnlEndDate, pnlSummary.profit]);
+    }, [pnlFilteredExpenses, supplierBills, bankInstallments, privateExpenses, cashDrawerLogs, cashTransfers, ownerTransactions, pnlStartDate, pnlEndDate, pnlSummary.profit]);
 
     // Kinerja Basis Nota (Akrual) selaras dengan Tutup Buku Keuangan Owner
     const pnlAccrualPerformance = useMemo(() => {
@@ -1528,16 +1547,13 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 purchases,
                 supplierBills,
                 bankInstallments,
+                ownerTransactions,
                 targetMonthlyOwnerSalary: targetSalary,
                 ownerSalaryPaidForMonth: sal.paid,
                 ownerSalaryAccruedForMonth: sal.accrued,
             });
-            const recognizedOwnerSalary =
-                sal.accrued > 0
-                    ? Math.max(perf.ownerSalaryPaidInExpenses, Math.max(sal.accrued, sal.paid > 0 ? sal.paid : targetSalary))
-                    : perf.ownerSalaryPaidInExpenses;
             const isClosed = ownerMonthlyClosings.some(c => c.month === pnlSelectedMonth);
-            return { ...perf, recognizedOwnerSalary, isClosed, closedMonthsCount: isClosed ? 1 : 0 };
+            return { ...perf, isClosed, closedMonthsCount: isClosed ? 1 : 0 };
         }
 
         // Per Tahun: agregasi 12 bulan
@@ -1546,7 +1562,9 @@ const Reports: React.FC<ReportsProps> = (props) => {
         let lunasMaterialPurchases = 0;
         let creditSupplierInvoices = 0;
         let otherOperationalExpenses = 0;
+        let capexAssetPurchases = 0;
         let ownerSalaryPaidInExpenses = 0;
+        let ownerSalaryUnlinkedInExpenses = 0;
         let ownerSalaryUnpaidAccrued = 0;
         let recognizedOwnerSalary = 0;
         let bankInterestInMonth = 0;
@@ -1566,6 +1584,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 purchases,
                 supplierBills,
                 bankInstallments,
+                ownerTransactions,
                 targetMonthlyOwnerSalary: targetSalary,
                 ownerSalaryPaidForMonth: sal.paid,
                 ownerSalaryAccruedForMonth: sal.accrued,
@@ -1575,12 +1594,11 @@ const Reports: React.FC<ReportsProps> = (props) => {
             lunasMaterialPurchases += perf.lunasMaterialPurchases;
             creditSupplierInvoices += perf.creditSupplierInvoices;
             otherOperationalExpenses += perf.otherOperationalExpenses;
+            capexAssetPurchases += Number(perf.capexAssetPurchases || 0);
             ownerSalaryPaidInExpenses += perf.ownerSalaryPaidInExpenses;
+            ownerSalaryUnlinkedInExpenses += perf.ownerSalaryUnlinkedInExpenses;
             ownerSalaryUnpaidAccrued += perf.ownerSalaryUnpaidAccrued;
-            recognizedOwnerSalary +=
-                sal.accrued > 0
-                    ? Math.max(perf.ownerSalaryPaidInExpenses, Math.max(sal.accrued, sal.paid > 0 ? sal.paid : targetSalary))
-                    : perf.ownerSalaryPaidInExpenses;
+            recognizedOwnerSalary += perf.recognizedOwnerSalary;
             bankInterestInMonth += perf.bankInterestInMonth;
             accrualNetProfit += perf.accrualNetProfit;
             cashNetInMonth += perf.cashNetInMonth;
@@ -1594,7 +1612,9 @@ const Reports: React.FC<ReportsProps> = (props) => {
             lunasMaterialPurchases,
             creditSupplierInvoices,
             otherOperationalExpenses,
+            capexAssetPurchases,
             ownerSalaryPaidInExpenses,
+            ownerSalaryUnlinkedInExpenses,
             ownerSalaryUnpaidAccrued,
             recognizedOwnerSalary,
             bankInterestInMonth,
@@ -2336,6 +2356,8 @@ const Reports: React.FC<ReportsProps> = (props) => {
                     <h3>Arus Kas Non-Operasional &amp; Kewajiban</h3>
                     <table>
                         <tbody>
+                            ${pnlNonOperational.suntikModalIn > 0 ? `<tr><td>Suntik Modal Owner (Kas Masuk Pendanaan)</td><td class="currency">+${formatCurrency(pnlNonOperational.suntikModalIn)}</td></tr>` : ''}
+                            ${pnlNonOperational.capexAssetPaid > 0 ? `<tr><td>Investasi Aset / Beli Mesin (CapEx)</td><td class="currency">-${formatCurrency(pnlNonOperational.capexAssetPaid)}</td></tr>` : ''}
                             <tr><td>Bayar Tagihan Pemasok (Kas Toko)</td><td class="currency">-${formatCurrency(pnlNonOperational.supplierPaid)}</td></tr>
                             <tr><td>Bayar Cicilan Bank (Pokok ${formatCurrency(pnlNonOperational.bankPrincipalPaid)} + Bunga ${formatCurrency(pnlNonOperational.bankInterestPaid)})</td><td class="currency">-${formatCurrency(pnlNonOperational.bankPaid)}</td></tr>
                             <tr><td>Biaya Pribadi / Jamuan (Kas Toko)</td><td class="currency">-${formatCurrency(pnlNonOperational.privateStorePaid)}</td></tr>
@@ -2350,7 +2372,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                     <h3>Pembanding: Laba Kinerja / Basis Nota (Akrual)</h3>
                     <table>
                         <tbody>
-                            <tr><td>Omzet Nota Terbit (Bersih Diskon)</td><td class="currency">${formatCurrency(pnlAccrualPerformance.accrualSales)}</td></tr>
+                            <tr><td>Omzet Nota Terbit</td><td class="currency">${formatCurrency(pnlAccrualPerformance.accrualSales)}</td></tr>
                             <tr><td>Beban Akrual (Bahan Lunas + Faktur Kredit + Opr Lain + Gaji Owner + Bunga Bank)</td><td class="currency">(${formatCurrency(pnlAccrualPerformance.accrualSales - pnlAccrualPerformance.accrualNetProfit)})</td></tr>
                         </tbody>
                         <tfoot>
@@ -2704,9 +2726,11 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 const areaM2 = unitType === 'Per Luas' ? len * wid * qty : 0;
 
                 const costUnit = resolveEffectiveProductCost(item.productId, productCostMetadata, productCostGroups).costPrice;
-                const itemEstimatedCost = costUnit > 0
+                const baseMaterialCost = costUnit > 0
                     ? (unitType === 'Per Luas' ? costUnit * len * wid * qty : costUnit * qty)
                     : 0;
+                const addCosts = resolveOrderItemAdditionalCosts(item, finishingsMap, finishingCostMetadata);
+                const itemEstimatedCost = baseMaterialCost + addCosts.totalAdditionalCost;
 
                 totalQty += qty;
                 totalEstimatedCost += itemEstimatedCost;
@@ -2830,7 +2854,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
             categories: categoriesList,
             topProducts,
         };
-    }, [allOrders, categoryReportStartDate, categoryReportEndDate, categoryReportCustomer, productsMap, categoriesMap, customersMap, finishingsMap, receivablesMap, productCostMetadata, productCostGroups]);
+    }, [allOrders, categoryReportStartDate, categoryReportEndDate, categoryReportCustomer, productsMap, categoriesMap, customersMap, finishingsMap, receivablesMap, productCostMetadata, productCostGroups, finishingCostMetadata]);
 
     const getReceivablesDateRange = useCallback(() => {
         if (receivablesFilterType === 'all') {
@@ -3329,6 +3353,16 @@ const Reports: React.FC<ReportsProps> = (props) => {
         const activeHeadlineProfit = pnlMode === 'cash' ? pnlSummary.profit : pnlAccrualPerformance.accrualNetProfit;
         const activeHeadlineTitle = pnlMode === 'cash' ? 'Laba / Rugi Operasional (Basis Kas)' : 'Laba / Rugi Kinerja (Basis Nota)';
         const totalAccrualCosts = pnlAccrualPerformance.accrualSales - pnlAccrualPerformance.accrualNetProfit;
+        const pnlRange = pnlFilterType === 'month'
+            ? getMonthStartEnd(pnlSelectedMonth)
+            : { startDate: `${pnlSelectedYear}-01-01`, endDate: `${pnlSelectedYear}-12-31` };
+        const pnlRealization = computeOrderRealizationBreakdown({
+            allOrders,
+            unprocessedOrders,
+            receivables,
+            startDate: pnlRange.startDate,
+            endDate: pnlRange.endDate,
+        });
 
         return (
         <div className="space-y-8">
@@ -3403,7 +3437,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                             <table className="w-full text-sm">
                                 <tbody className="divide-y">
                                     <tr>
-                                        <td className="p-3">Omzet Order Terbit (Lunas + Tempo, Bersih Diskon)</td>
+                                        <td className="p-3">Omzet Order Terbit (Lunas + Tempo)</td>
                                         <td className="p-3 text-right font-bold text-emerald-700">{formatCurrency(pnlAccrualPerformance.accrualSales)}</td>
                                     </tr>
                                     <tr className="bg-gray-50/70">
@@ -3534,6 +3568,47 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 </>
             )}
 
+            {/* P2.3: Pemisahan Visibilitas Omzet Realisasi vs Order Dalam Proses, DP, & Antrean Belum Diproses */}
+            {(pnlRealization.inProgressOrderPayments > 0 || pnlRealization.inProgressOrderCount > 0 || pnlRealization.unprocessedInPeriodCount > 0 || pnlRealization.unprocessedActiveCount > 0) && (
+                <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-4 text-xs text-amber-950 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-bold text-sm text-amber-900">
+                            Pemisahan Visibilitas: Order Realisasi vs DP &amp; Order Belum Selesai
+                        </h4>
+                        <span className="text-[11px] text-amber-800">
+                            Indikator pendamping — tidak mengubah angka tutup buku / kas
+                        </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div className="bg-white/90 border border-amber-100 rounded-lg p-2.5">
+                            <p className="text-[11px] text-gray-500">Omzet Order Selesai / Dikirim</p>
+                            <p className="font-bold text-emerald-700 text-sm mt-0.5">{formatCurrency(pnlRealization.completedOrderValue)}</p>
+                            <p className="text-[11px] text-gray-500 mt-0.5">Kas masuk selesai: {formatCurrency(pnlRealization.completedOrderPayments)}</p>
+                        </div>
+                        <div className="bg-white/90 border border-amber-100 rounded-lg p-2.5">
+                            <p className="text-[11px] text-gray-500">Order Masih Proses Produksi</p>
+                            <p className="font-bold text-amber-700 text-sm mt-0.5">{formatCurrency(pnlRealization.inProgressOrderValue)}</p>
+                            <p className="text-[11px] text-gray-500 mt-0.5">{pnlRealization.inProgressOrderCount} nota belum dikirim</p>
+                        </div>
+                        <div className="bg-white/90 border border-amber-100 rounded-lg p-2.5">
+                            <p className="text-[11px] text-gray-500">DP / Bayar Muka Order Berjalan</p>
+                            <p className="font-bold text-orange-700 text-sm mt-0.5">{formatCurrency(pnlRealization.inProgressOrderPayments)}</p>
+                            <p className="text-[11px] text-gray-500 mt-0.5">{pnlRealization.inProgressPaymentCount} pembayaran order belum selesai</p>
+                        </div>
+                        <div className="bg-white/90 border border-amber-100 rounded-lg p-2.5">
+                            <p className="text-[11px] text-gray-500">Order Belum Diproses (Antrean)</p>
+                            <p className="font-bold text-slate-800 text-sm mt-0.5">
+                                {formatCurrency(pnlRealization.unprocessedInPeriodValue)}
+                                <span className="text-[11px] font-normal text-gray-500 ml-1">({pnlRealization.unprocessedInPeriodCount} di periode)</span>
+                            </p>
+                            <p className="text-[11px] text-gray-500 mt-0.5">
+                                Total antrean aktif: {pnlRealization.unprocessedActiveCount} order ({formatCurrency(pnlRealization.unprocessedActiveValue)})
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             <div className="bg-gray-50 border rounded-xl p-5">
                 <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
                     <h4 className="font-bold text-base text-gray-800">Ringkasan Arus Kas Non-Operasional, Cicilan &amp; Tarik Owner</h4>
@@ -3574,6 +3649,16 @@ const Reports: React.FC<ReportsProps> = (props) => {
                         <p className={`font-extrabold mt-1 ${pnlNonOperational.netCashflowAfterAll >= 0 ? 'text-blue-600' : 'text-red-600'}`}>
                             {formatCurrency(pnlNonOperational.netCashflowAfterAll)}
                         </p>
+                        {pnlNonOperational.suntikModalIn > 0 && (
+                            <p className="text-[11px] text-sky-700 mt-0.5">
+                                Termasuk Suntik Modal: +{formatCurrency(pnlNonOperational.suntikModalIn)}
+                            </p>
+                        )}
+                        {pnlNonOperational.capexAssetPaid > 0 && (
+                            <p className="text-[11px] text-indigo-700 mt-0.5">
+                                Beli Aset (CapEx): -{formatCurrency(pnlNonOperational.capexAssetPaid)}
+                            </p>
+                        )}
                     </div>
                 </div>
             </div>

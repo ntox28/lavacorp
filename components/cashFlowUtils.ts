@@ -14,10 +14,15 @@ import {
     type ExpenseMetadata,
     type PurchaseRecord,
     type SavedOrder,
+    type OwnerTransaction,
 } from '../types';
 
 export const OWNER_HOLD_ACCOUNT_ID = 'owner-hold-cash';
 export const OWNER_HOLD_ACCOUNT_NAME = 'Kas Dipegang Owner (Titipan Toko)';
+export const CAPEX_EXPENSE_CATEGORY = 'Investasi Aset (CapEx)';
+
+export const isCapexExpense = (e?: Pick<ExpenseItem, 'category'> | null): boolean =>
+    Boolean(e && e.category === CAPEX_EXPENSE_CATEGORY);
 
 // Cut-off hari bisnis seragam 07:00 WIB (= 00:00 UTC) untuk operasional toko 08:00-01:00 WIB.
 // Transaksi pukul 00:00-06:59 WIB tetap masuk hari bisnis kemarin, dan hari baru dimulai pukul 07:00 WIB.
@@ -425,8 +430,11 @@ export interface MonthlyAccrualPerformance {
     lunasMaterialPurchases: number;
     creditSupplierInvoices: number;
     otherOperationalExpenses: number;
+    capexAssetPurchases?: number;
     ownerSalaryPaidInExpenses: number;
+    ownerSalaryUnlinkedInExpenses: number;
     ownerSalaryUnpaidAccrued: number;
+    recognizedOwnerSalary: number;
     bankInterestInMonth: number;
     accrualNetProfit: number;
     cashNetInMonth: number;
@@ -441,7 +449,7 @@ export const computeMonthlyAccrualPerformance = ({
     purchases,
     supplierBills,
     bankInstallments,
-    targetMonthlyOwnerSalary,
+    ownerTransactions = [],
     ownerSalaryPaidForMonth,
     ownerSalaryAccruedForMonth,
 }: {
@@ -453,6 +461,7 @@ export const computeMonthlyAccrualPerformance = ({
     purchases: PurchaseRecord[];
     supplierBills: SupplierBill[];
     bankInstallments: BankInstallment[];
+    ownerTransactions?: OwnerTransaction[];
     targetMonthlyOwnerSalary: number;
     ownerSalaryPaidForMonth: number;
     ownerSalaryAccruedForMonth: number;
@@ -485,9 +494,19 @@ export const computeMonthlyAccrualPerformance = ({
         if (p.expenseId) purchaseExpenseIds.add(p.expenseId);
     });
 
+    // Daftar expenseId yang tertaut ke owner_transactions agar pelunasan gaji lintas bulan tidak double-count
+    const linkedOwnerSalaryExpenseIds = new Set<number>();
+    ownerTransactions.forEach(tx => {
+        if (tx.type === 'salary_paid' && tx.linkedExpenseId) {
+            linkedOwnerSalaryExpenseIds.add(tx.linkedExpenseId);
+        }
+    });
+
     let lunasMaterialPurchases = 0;
     let ownerSalaryPaidInExpenses = 0;
+    let ownerSalaryUnlinkedInExpenses = 0;
     let otherOperationalExpenses = 0;
+    let capexAssetPurchases = 0;
 
     expenses.forEach(e => {
         if (!inMonth(e.date)) return;
@@ -495,7 +514,14 @@ export const computeMonthlyAccrualPerformance = ({
         if (meta?.purchaseId || purchaseExpenseIds.has(e.id)) {
             lunasMaterialPurchases += Number(e.amount || 0);
         } else if (e.category === 'Gaji Owner') {
-            ownerSalaryPaidInExpenses += Number(e.amount || 0);
+            const amt = Number(e.amount || 0);
+            ownerSalaryPaidInExpenses += amt;
+            const isLinkedToOwnerTx = Boolean(meta?.ownerTxId || linkedOwnerSalaryExpenseIds.has(e.id));
+            if (!isLinkedToOwnerTx) {
+                ownerSalaryUnlinkedInExpenses += amt;
+            }
+        } else if (isCapexExpense(e)) {
+            capexAssetPurchases += Number(e.amount || 0);
         } else {
             otherOperationalExpenses += Number(e.amount || 0);
         }
@@ -531,12 +557,12 @@ export const computeMonthlyAccrualPerformance = ({
         });
     });
 
-    // Jika ada gaji terhutang untuk bulan ini yang belum dibayar, akui sebagai beban akrual bulan ini
-    const accruedTarget = Math.max(ownerSalaryAccruedForMonth, ownerSalaryPaidForMonth > 0 ? ownerSalaryPaidForMonth : targetMonthlyOwnerSalary);
+    // Akrual Gaji Owner diatribusikan ke bulan hak (owner_transactions.month), bukan tanggal bayar kas,
+    // sehingga pelunasan gaji terhutang bulan lalu di bulan berikutnya tidak pernah double-counting.
+    // Input manual kategori "Gaji Owner" yang tidak tertaut ke owner_transactions tetap dihitung sebagai fallback.
     const ownerSalaryUnpaidAccrued = Math.max(0, ownerSalaryAccruedForMonth - ownerSalaryPaidForMonth);
-    const recognizedOwnerSalary = ownerSalaryAccruedForMonth > 0
-        ? Math.max(ownerSalaryPaidInExpenses, accruedTarget)
-        : ownerSalaryPaidInExpenses;
+    const recognizedFromOwnerTx = Math.max(ownerSalaryPaidForMonth, ownerSalaryAccruedForMonth);
+    const recognizedOwnerSalary = recognizedFromOwnerTx + ownerSalaryUnlinkedInExpenses;
 
     const totalAccrualCosts =
         lunasMaterialPurchases +
@@ -550,6 +576,7 @@ export const computeMonthlyAccrualPerformance = ({
     const totalCashOutInMonth =
         lunasMaterialPurchases +
         otherOperationalExpenses +
+        capexAssetPurchases +
         ownerSalaryPaidInExpenses +
         supplierCashPaidInMonth +
         bankCashPaidInMonth;
@@ -563,8 +590,11 @@ export const computeMonthlyAccrualPerformance = ({
         lunasMaterialPurchases,
         creditSupplierInvoices,
         otherOperationalExpenses,
+        capexAssetPurchases,
         ownerSalaryPaidInExpenses,
+        ownerSalaryUnlinkedInExpenses,
         ownerSalaryUnpaidAccrued,
+        recognizedOwnerSalary,
         bankInterestInMonth,
         accrualNetProfit,
         cashNetInMonth,
@@ -870,3 +900,239 @@ export const validateAccountTransferOut = (
         amount,
     });
 };
+
+// --- P2.3: Pemisahan Visibilitas DP, Order Dalam Proses, & Order Belum Diproses ---
+
+export const isReceivableProductionDone = (r?: Pick<ReceivableItem, 'productionStatus'> | null): boolean => {
+    if (!r) return false;
+    return r.productionStatus === 'Telah Dikirim' || r.productionStatus === 'Data Lama';
+};
+
+export interface OrderRealizationBreakdown {
+    /** Pembayaran kas masuk di periode untuk order yang sudah selesai dikirim / data lama */
+    completedOrderPayments: number;
+    /** Pembayaran kas masuk di periode (DP / bayar muka) untuk order yang belum dikirim/selesai produksi */
+    inProgressOrderPayments: number;
+    inProgressPaymentCount: number;
+    /** Pembayaran kas masuk di periode untuk nota yang status pembayarannya masih Belum Lunas (DP / cicilan) */
+    unpaidStatusDpPayments: number;
+    /** Nilai order (allOrders) di periode yang sudah selesai dikirim */
+    completedOrderValue: number;
+    /** Nilai order (allOrders) di periode yang sudah masuk produksi namun belum selesai dikirim */
+    inProgressOrderValue: number;
+    inProgressOrderCount: number;
+    /** Order di antrean Penjualan (unprocessedOrders) pada periode yang belum diproses ke produksi */
+    unprocessedInPeriodCount: number;
+    unprocessedInPeriodValue: number;
+    /** Seluruh order aktif di antrean Penjualan (unprocessedOrders) saat ini */
+    unprocessedActiveCount: number;
+    unprocessedActiveValue: number;
+}
+
+export const computeOrderRealizationBreakdown = ({
+    allOrders,
+    unprocessedOrders = [],
+    receivables,
+    startDate,
+    endDate,
+}: {
+    allOrders: SavedOrder[];
+    unprocessedOrders?: SavedOrder[];
+    receivables: ReceivableItem[];
+    startDate: string;
+    endDate: string;
+}): OrderRealizationBreakdown => {
+    const inRange = (d?: string) => !!d && d >= startDate && d <= endDate;
+    const unprocessedIdSet = new Set(unprocessedOrders.map(o => o.id));
+    const receivableById = new Map<string, ReceivableItem>();
+    receivables.forEach(r => receivableById.set(r.id, r));
+
+    let completedOrderPayments = 0;
+    let inProgressOrderPayments = 0;
+    let inProgressPaymentCount = 0;
+    let unpaidStatusDpPayments = 0;
+
+    receivables.forEach(r => {
+        const done = isReceivableProductionDone(r);
+        r.payments?.forEach(p => {
+            if (!inRange(p.date)) return;
+            const amt = Number(p.amount || 0);
+            if (amt <= 0) return;
+            if (r.paymentStatus !== 'Lunas') {
+                unpaidStatusDpPayments += amt;
+            }
+            if (done) {
+                completedOrderPayments += amt;
+            } else {
+                inProgressOrderPayments += amt;
+                inProgressPaymentCount += 1;
+            }
+        });
+    });
+
+    let completedOrderValue = 0;
+    let inProgressOrderValue = 0;
+    let inProgressOrderCount = 0;
+    let unprocessedInPeriodCount = 0;
+    let unprocessedInPeriodValue = 0;
+
+    allOrders.forEach(o => {
+        if (!inRange(o.orderDate)) return;
+        const r = receivableById.get(o.id);
+        const netOrderVal = Math.max(0, Number(o.totalPrice || 0) - Number(r?.discount || 0));
+        if (unprocessedIdSet.has(o.id)) {
+            unprocessedInPeriodCount += 1;
+            unprocessedInPeriodValue += netOrderVal;
+        } else if (r && !isReceivableProductionDone(r)) {
+            inProgressOrderCount += 1;
+            inProgressOrderValue += netOrderVal;
+        } else {
+            completedOrderValue += netOrderVal;
+        }
+    });
+
+    const unprocessedActiveCount = unprocessedOrders.length;
+    const unprocessedActiveValue = unprocessedOrders.reduce((s, o) => s + Number(o.totalPrice || 0), 0);
+
+    return {
+        completedOrderPayments,
+        inProgressOrderPayments,
+        inProgressPaymentCount,
+        unpaidStatusDpPayments,
+        completedOrderValue,
+        inProgressOrderValue,
+        inProgressOrderCount,
+        unprocessedInPeriodCount,
+        unprocessedInPeriodValue,
+        unprocessedActiveCount,
+        unprocessedActiveValue,
+    };
+};
+
+// --- P2.4: Peringatan Backdate Saldo Awal (Warning + Konfirmasi, bukan blokir keras) ---
+
+export interface BackdateCheckResult {
+    isBackdated: boolean;
+    relation: 'before' | 'on' | 'after';
+    referenceDate?: string;
+    accountLabel: string;
+    warningMessage: string;
+}
+
+export const checkBackdateAgainstOpening = ({
+    txDate,
+    fundingSource,
+    fundingAccountId,
+    fundingAccountName,
+    cashDrawerState,
+    accountBalancesMeta,
+    paymentMethods = [],
+}: {
+    txDate: string;
+    fundingSource?: string;
+    fundingAccountId?: string;
+    fundingAccountName?: string;
+    cashDrawerState?: CashDrawerState;
+    accountBalancesMeta?: Record<string, AccountBalanceMeta>;
+    paymentMethods?: PaymentMethod[];
+}): BackdateCheckResult => {
+    const cleanResult: BackdateCheckResult = {
+        isBackdated: false,
+        relation: 'after',
+        accountLabel: fundingAccountName || fundingSource || 'Kas',
+        warningMessage: '',
+    };
+    if (!txDate) return cleanResult;
+    if (fundingSource && NON_STORE_FUNDING_SOURCES.has(fundingSource)) return cleanResult;
+
+    const cashMethodIds = new Set(paymentMethods.filter(m => m.type === 'Tunai').map(m => m.id));
+    const isCashDrawer =
+        fundingSource === 'Kas Laci' ||
+        fundingAccountId === 'cash-drawer' ||
+        (!!fundingAccountId && cashMethodIds.has(fundingAccountId));
+
+    if (isCashDrawer) {
+        const refDate = cashDrawerState?.periodStartDate;
+        if (!refDate) return cleanResult;
+        const hasSettledOnRef =
+            Number(cashDrawerState?.settledCashInOnStartDate || 0) !== 0 ||
+            Number(cashDrawerState?.settledCashOutOnStartDate || 0) !== 0 ||
+            Number(cashDrawerState?.settledCashTransferInOnStartDate || 0) !== 0 ||
+            Number(cashDrawerState?.settledCashTransferOutOnStartDate || 0) !== 0;
+        const accountLabel = 'Kas Laci';
+        if (txDate < refDate) {
+            return {
+                isBackdated: true,
+                relation: 'before',
+                referenceDate: refDate,
+                accountLabel,
+                warningMessage:
+                    `Peringatan Tanggal Mundur (Backdate):\n` +
+                    `Tanggal transaksi (${txDate}) berada SEBELUM tanggal mulai periode Kas Laci (${refDate}).\n` +
+                    `Transaksi tetap tercatat di laporan historis, tetapi tidak akan mengubah saldo Kas Laci aktif saat ini.\n\n` +
+                    `Lanjutkan simpan transaksi?`,
+            };
+        }
+        if (txDate === refDate && hasSettledOnRef) {
+            return {
+                isBackdated: true,
+                relation: 'on',
+                referenceDate: refDate,
+                accountLabel,
+                warningMessage:
+                    `Peringatan Batas Saldo Awal:\n` +
+                    `Tanggal transaksi (${txDate}) tepat pada tanggal setoran/saldo awal Kas Laci (${refDate}).\n` +
+                    `Pastikan transaksi ini belum termasuk pada saldo awal agar tidak terhitung ganda.\n\n` +
+                    `Lanjutkan simpan transaksi?`,
+            };
+        }
+        return cleanResult;
+    }
+
+    const targetAccountId =
+        fundingSource === 'Kas Dipegang Owner' || fundingAccountId === OWNER_HOLD_ACCOUNT_ID
+            ? OWNER_HOLD_ACCOUNT_ID
+            : fundingAccountId;
+
+    if (!targetAccountId || !accountBalancesMeta) return cleanResult;
+    const meta = accountBalancesMeta[targetAccountId];
+    const refDate = meta?.openingDate;
+    if (!refDate) return cleanResult;
+
+    const matchedMethod = paymentMethods.find(m => m.id === targetAccountId);
+    const accountLabel =
+        targetAccountId === OWNER_HOLD_ACCOUNT_ID
+            ? OWNER_HOLD_ACCOUNT_NAME
+            : matchedMethod?.name || fundingAccountName || 'Rekening Bank / E-Wallet';
+
+    if (txDate < refDate) {
+        return {
+            isBackdated: true,
+            relation: 'before',
+            referenceDate: refDate,
+            accountLabel,
+            warningMessage:
+                `Peringatan Tanggal Mundur (Backdate):\n` +
+                `Tanggal transaksi (${txDate}) berada SEBELUM tanggal saldo awal ${accountLabel} (${refDate}).\n` +
+                `Transaksi tetap tercatat di laporan historis, tetapi tidak akan mengubah saldo aktif ${accountLabel}.\n\n` +
+                `Lanjutkan simpan transaksi?`,
+        };
+    }
+
+    if (txDate === refDate && Number(meta?.settledNetOnOpeningDate || 0) !== 0) {
+        return {
+            isBackdated: true,
+            relation: 'on',
+            referenceDate: refDate,
+            accountLabel,
+            warningMessage:
+                `Peringatan Batas Saldo Awal:\n` +
+                `Tanggal transaksi (${txDate}) tepat pada tanggal penetapan saldo awal ${accountLabel} (${refDate}).\n` +
+                `Pastikan nominal ini belum masuk dalam saldo awal rekening agar saldo tidak terhitung ganda.\n\n` +
+                `Lanjutkan simpan transaksi?`,
+        };
+    }
+
+    return cleanResult;
+};
+

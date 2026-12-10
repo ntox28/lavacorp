@@ -1,8 +1,27 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { type SalaryData, type EmployeeData, type AttendanceData, type PayrollRecord, type Bonus, type Deduction, type StoreInfo } from '../types';
+import {
+    type SalaryData,
+    type EmployeeData,
+    type AttendanceData,
+    type PayrollRecord,
+    type Bonus,
+    type Deduction,
+    type StoreInfo,
+    type ExpenseFundingSource,
+    type PaymentMethod,
+    type PayrollExpenseLink,
+} from '../types';
 import { TrashIcon, PencilIcon, PrinterIcon, FilterIcon, CalendarDaysIcon, ArrowUturnLeftIcon } from './Icons';
 import Pagination from './Pagination';
 import { escapeHtml, resolveStoreBranding } from './storeBrandingUtils';
+import {
+    getUtcDateStr,
+    OWNER_HOLD_ACCOUNT_ID,
+    OWNER_HOLD_ACCOUNT_NAME,
+    validateCashOutAvailability,
+    formatInsufficientCashMessage,
+    type StoreCashSnapshot,
+} from './cashFlowUtils';
 import {
     isDateRangeCovered,
     type DateRangeWindow,
@@ -308,6 +327,9 @@ interface PayrollProps {
     employees: EmployeeData[];
     attendance: AttendanceData[];
     payrollRecords: PayrollRecord[];
+    payrollExpenseLinks?: Record<string, PayrollExpenseLink>;
+    paymentMethods?: PaymentMethod[];
+    storeCashSnapshot?: StoreCashSnapshot;
     menuPermissions: string[];
     storeInfo?: StoreInfo;
     onAddAttendance: (newAttendance: Omit<AttendanceData, 'id'>) => void;
@@ -319,6 +341,16 @@ interface PayrollProps {
     onRevertPayroll: (payrollRecordId: number) => void;
     onDeletePayrollPermanently: (record: PayrollRecord) => void;
     onBulkDeletePayrollPermanently?: (records: PayrollRecord[]) => Promise<{ ok: boolean; error?: string }>;
+    onPayPayrollToExpense?: (payload: {
+        records: PayrollRecord[];
+        employeeNamesById: Record<number, string>;
+        date: string;
+        fundingSource: ExpenseFundingSource;
+        fundingAccountId?: string;
+        fundingAccountName?: string;
+        mode: 'combined' | 'per_employee';
+        notes?: string;
+    }) => Promise<{ ok: boolean; count?: number; error?: string }>;
     isDemoMode?: boolean;
     isFullPayrollLoaded?: boolean;
     loadedCutoffYmd?: string;
@@ -331,6 +363,9 @@ const Payroll: React.FC<PayrollProps> = ({
     employees,
     attendance,
     payrollRecords,
+    payrollExpenseLinks = {},
+    paymentMethods = [],
+    storeCashSnapshot,
     menuPermissions,
     storeInfo,
     onAddAttendance,
@@ -342,6 +377,7 @@ const Payroll: React.FC<PayrollProps> = ({
     onRevertPayroll,
     onDeletePayrollPermanently,
     onBulkDeletePayrollPermanently,
+    onPayPayrollToExpense,
     isDemoMode = false,
     isFullPayrollLoaded = true,
     loadedCutoffYmd = '',
@@ -368,6 +404,20 @@ const Payroll: React.FC<PayrollProps> = ({
     const [payrollNotice, setPayrollNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
     const [isLoadingPeriod, setIsLoadingPeriod] = useState(false);
     const [periodNotice, setPeriodNotice] = useState<string | null>(null);
+
+    // P1.5: Catat Gaji ke Pengeluaran modal state
+    const bankAccounts = useMemo(
+        () => (paymentMethods || []).filter(pm => pm.type !== 'Tunai'),
+        [paymentMethods]
+    );
+    const [payExpenseRecords, setPayExpenseRecords] = useState<PayrollRecord[] | null>(null);
+    const [payDate, setPayDate] = useState<string>(getUtcDateStr());
+    const [payFundingSource, setPayFundingSource] = useState<ExpenseFundingSource>('Transfer Bank');
+    const [payFundingAccountId, setPayFundingAccountId] = useState<string>('');
+    const [payMode, setPayMode] = useState<'combined' | 'per_employee'>('combined');
+    const [payNotes, setPayNotes] = useState<string>('');
+    const [isSubmittingPayExpense, setIsSubmittingPayExpense] = useState<boolean>(false);
+    const [payExpenseError, setPayExpenseError] = useState<string | null>(null);
 
     const isFilterPeriodCovered = useMemo(() => {
         if (isDemoMode || isFullPayrollLoaded) return true;
@@ -618,14 +668,133 @@ const Payroll: React.FC<PayrollProps> = ({
     };
 
     const handleRevertClick = (recordId: number) => {
-        if (window.confirm('Anda yakin ingin mengembalikan riwayat gaji ini? Tindakan ini akan menghapus catatan gaji dan mengembalikan data absensi ke daftar absensi kerja.')) {
+        const linked = payrollExpenseLinks[String(recordId)];
+        const confirmMsg = linked
+            ? `PERHATIAN: Slip gaji ini sudah tercatat ke Pengeluaran pada ${linked.paidDate} (${linked.fundingAccountName || linked.fundingSource}). Mengembalikan ke absen TIDAK akan menghapus transaksi Pengeluaran secara otomatis agar saldo kas tetap sinkron — hapus manual di menu Pengeluaran jika pembayaran dibatalkan.\n\nLanjutkan mengembalikan riwayat gaji ini ke daftar absen?`
+            : 'Anda yakin ingin mengembalikan riwayat gaji ini? Tindakan ini akan menghapus catatan gaji dan mengembalikan data absensi ke daftar absensi kerja.';
+        if (window.confirm(confirmMsg)) {
             onRevertPayroll(recordId);
+        }
+    };
+
+    const openPayExpenseModal = (records: PayrollRecord[]) => {
+        const eligible = records.filter(
+            (r) => !payrollExpenseLinks[String(r.id)] && Number(r.totalSalary || 0) > 0
+        );
+        if (eligible.length === 0) {
+            setPayrollNotice({
+                type: 'error',
+                message: 'Slip gaji yang dipilih sudah tercatat ke Pengeluaran atau bernilai Rp 0.',
+            });
+            return;
+        }
+        setPayExpenseRecords(eligible);
+        setPayDate(getUtcDateStr());
+        setPayMode('combined');
+        setPayNotes('');
+        setPayExpenseError(null);
+        if (bankAccounts.length > 0) {
+            setPayFundingSource('Transfer Bank');
+            setPayFundingAccountId(bankAccounts[0].id);
+        } else {
+            setPayFundingSource('Kas Laci');
+            setPayFundingAccountId('');
+        }
+    };
+
+    const payModalTotalAmount = useMemo(
+        () => (payExpenseRecords || []).reduce((sum, r) => sum + Number(r.totalSalary || 0), 0),
+        [payExpenseRecords]
+    );
+
+    const selectedPayBankAccount = useMemo(
+        () => bankAccounts.find(b => b.id === payFundingAccountId),
+        [bankAccounts, payFundingAccountId]
+    );
+
+    const payCashValidation = useMemo(() => {
+        if (!storeCashSnapshot || !payExpenseRecords || payExpenseRecords.length === 0) return null;
+        return validateCashOutAvailability(storeCashSnapshot, {
+            fundingSource: payFundingSource,
+            fundingAccountId:
+                payFundingSource === 'Transfer Bank'
+                    ? selectedPayBankAccount?.id
+                    : payFundingSource === 'Kas Dipegang Owner'
+                    ? OWNER_HOLD_ACCOUNT_ID
+                    : undefined,
+            fundingAccountName:
+                payFundingSource === 'Transfer Bank'
+                    ? selectedPayBankAccount?.name
+                    : payFundingSource === 'Kas Dipegang Owner'
+                    ? OWNER_HOLD_ACCOUNT_NAME
+                    : 'Kas Laci',
+            amount: payModalTotalAmount,
+        });
+    }, [storeCashSnapshot, payExpenseRecords, payFundingSource, selectedPayBankAccount, payModalTotalAmount]);
+
+    const handleSubmitPayExpense = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!onPayPayrollToExpense || !payExpenseRecords || payExpenseRecords.length === 0) return;
+        if (payFundingSource === 'Transfer Bank' && !selectedPayBankAccount) {
+            setPayExpenseError('Pilih rekening bank tujuan pembayaran terlebih dahulu.');
+            return;
+        }
+        if (payCashValidation && !payCashValidation.ok) {
+            setPayExpenseError(
+                formatInsufficientCashMessage(
+                    payCashValidation.accountLabel,
+                    payCashValidation.availableBalance,
+                    payCashValidation.requiredAmount
+                )
+            );
+            return;
+        }
+        setIsSubmittingPayExpense(true);
+        setPayExpenseError(null);
+        try {
+            const employeeNamesById: Record<number, string> = {};
+            employees.forEach((emp) => {
+                employeeNamesById[emp.id] = emp.name;
+            });
+            const res = await onPayPayrollToExpense({
+                records: payExpenseRecords,
+                employeeNamesById,
+                date: payDate || getUtcDateStr(),
+                fundingSource: payFundingSource,
+                fundingAccountId:
+                    payFundingSource === 'Transfer Bank'
+                        ? selectedPayBankAccount?.id
+                        : payFundingSource === 'Kas Dipegang Owner'
+                        ? OWNER_HOLD_ACCOUNT_ID
+                        : undefined,
+                fundingAccountName:
+                    payFundingSource === 'Transfer Bank'
+                        ? selectedPayBankAccount?.name
+                        : payFundingSource === 'Kas Dipegang Owner'
+                        ? OWNER_HOLD_ACCOUNT_NAME
+                        : 'Kas Laci',
+                mode: payExpenseRecords.length > 1 ? payMode : 'per_employee',
+                notes: payNotes,
+            });
+            if (!res.ok) {
+                setPayExpenseError(res.error || 'Gagal mencatat pembayaran gaji ke Pengeluaran.');
+                return;
+            }
+            const paidIds = new Set(payExpenseRecords.map(r => r.id));
+            setSelectedPayrollIds(prev => prev.filter(id => !paidIds.has(id)));
+            setPayrollNotice({
+                type: 'success',
+                message: `${res.count || payExpenseRecords.length} slip gaji berhasil dicatat ke Pengeluaran (kategori Gaji Karyawan${payExpenseRecords.length > 1 ? `, mode ${payMode === 'combined' ? '1 transaksi gabungan' : 'terpisah per karyawan'}` : ''}) & otomatis sinkron ke Arus Kas.`,
+            });
+            setPayExpenseRecords(null);
+        } finally {
+            setIsSubmittingPayExpense(false);
         }
     };
     
     const PAYROLL_TAB_DESCRIPTIONS: Record<string, string> = {
         attendance: 'Pantau dan perbarui jam kerja reguler serta lembur tiap karyawan per divisi.',
-        summary: 'Khusus hitung & cetak slip gaji — catat pembayarannya di menu Pengeluaran (kategori "Gaji Karyawan") agar masuk Arus Kas & Tutup Buku.',
+        summary: 'Hitung & cetak slip gaji, lalu klik "Catat ke Kas" agar otomatis masuk Pengeluaran (kategori "Gaji Karyawan") & Arus Kas tanpa pencatatan ganda.',
     };
 
     // UI RENDER METHODS
@@ -749,15 +918,30 @@ const Payroll: React.FC<PayrollProps> = ({
 
     const renderSummaryTab = () => {
         const selectedRecords = payrollRecords.filter(r => selectedPayrollIds.includes(r.id));
+        const selectedUnlinkedRecords = selectedRecords.filter(
+            r => !payrollExpenseLinks[String(r.id)] && Number(r.totalSalary || 0) > 0
+        );
         const confirmAttendanceCount = (deleteConfirmRecords || []).reduce(
             (sum, r) => sum + (Array.isArray(r.processedAttendance) ? r.processedAttendance.length : 0),
             0
         );
+        const confirmLinkedCount = (deleteConfirmRecords || []).filter(
+            r => Boolean(payrollExpenseLinks[String(r.id)])
+        ).length;
         return (
         <div>
             <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
                 <h3 className="text-lg font-semibold text-gray-700">Ringkasan Gaji Karyawan</h3>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                    {onPayPayrollToExpense && selectedUnlinkedRecords.length > 0 && (
+                        <button
+                            type="button"
+                            onClick={() => openPayExpenseModal(selectedUnlinkedRecords)}
+                            className="flex items-center space-x-1.5 bg-emerald-600 text-white hover:bg-emerald-700 px-3.5 py-2 rounded-lg text-sm font-semibold"
+                        >
+                            <span>Catat ke Pengeluaran ({selectedUnlinkedRecords.length})</span>
+                        </button>
+                    )}
                     {selectedRecords.length > 0 && (
                         <button
                             type="button"
@@ -783,7 +967,7 @@ const Payroll: React.FC<PayrollProps> = ({
             )}
 
             {isFilterVisible && (<div className="bg-gray-50 p-4 rounded-lg mb-6 border"><div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end"><select value={filterEmployeeId} onChange={e => setFilterEmployeeId(e.target.value)} className="p-2 border rounded-md bg-white text-sm"><option value="">Pilih Karyawan</option>{employees.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}</select><input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500" /><input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500" /><div className="flex space-x-2 md:col-span-1"><button onClick={handleAmbilAbsen} className="bg-cyan-600 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-cyan-700 w-full">Ambil Absen</button><button onClick={handleResetFilters} className="bg-gray-200 text-gray-700 px-4 py-2 rounded-lg text-sm font-semibold hover:bg-gray-300 w-full">Reset</button></div></div></div>)}
-            <div className="overflow-x-auto"><table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 w-10"><input type="checkbox" checked={allPagePayrollSelected} onChange={toggleAllPagePayrolls} aria-label="Pilih semua ringkasan gaji di halaman ini" className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500" /></th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Karyawan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Devisi</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Periode</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Total Gaji</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedPayrollRecords.map(record => { const emp = employees.find(e => e.id === record.employeeId); const isChecked = selectedPayrollIds.includes(record.id); return (<tr key={record.id} className={isChecked ? 'bg-pink-50/40' : ''}><td className="py-4 px-4"><input type="checkbox" checked={isChecked} onChange={() => togglePayrollSelection(record.id)} aria-label={`Pilih riwayat gaji ${emp?.name || 'N/A'}`} className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500" /></td><td className="py-4 px-4 font-medium">{emp?.name || 'Karyawan Dihapus (N/A)'}</td><td className="py-4 px-4">{emp?.division || 'N/A'}</td><td className="py-4 px-4 text-sm">{`${new Date(record.startDate).toLocaleDateString('id-ID')} - ${new Date(record.endDate).toLocaleDateString('id-ID')}`}</td><td className="py-4 px-4 font-semibold">{formatCurrency(record.totalSalary)}</td><td className="py-4 px-4 space-x-2"><button onClick={() => handleEditPayroll(record)} className="p-1.5 text-gray-500 hover:text-blue-600" title="Edit Bonus/Potongan"><PencilIcon className="h-4 w-4"/></button><button onClick={() => handlePrintPayslip(record)} className="p-1.5 text-gray-500 hover:text-gray-800" title="Cetak Slip Gaji"><PrinterIcon className="h-4 w-4"/></button><button onClick={() => handleRevertClick(record.id)} className="p-1.5 text-gray-500 hover:text-green-600" title="Kembalikan ke Absen"><ArrowUturnLeftIcon className="h-4 w-4" /></button><button onClick={() => setDeleteConfirmRecords([record])} className="p-1.5 text-gray-500 hover:text-red-600" title="Hapus Permanen"><TrashIcon className="h-4 w-4"/></button></td></tr>);})}</tbody></table>{filteredPayrollRecords.length === 0 && (<div className="text-center py-16 text-gray-500"><p>Belum ada data gaji yang diproses.</p></div>)}</div>
+            <div className="overflow-x-auto"><table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 w-10"><input type="checkbox" checked={allPagePayrollSelected} onChange={toggleAllPagePayrolls} aria-label="Pilih semua ringkasan gaji di halaman ini" className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500" /></th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Karyawan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Devisi</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Periode</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Total Gaji</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Status Kas</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedPayrollRecords.map(record => { const emp = employees.find(e => e.id === record.employeeId); const isChecked = selectedPayrollIds.includes(record.id); const expenseLink = payrollExpenseLinks[String(record.id)]; return (<tr key={record.id} className={isChecked ? 'bg-pink-50/40' : ''}><td className="py-4 px-4"><input type="checkbox" checked={isChecked} onChange={() => togglePayrollSelection(record.id)} aria-label={`Pilih riwayat gaji ${emp?.name || 'N/A'}`} className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500" /></td><td className="py-4 px-4 font-medium">{emp?.name || 'Karyawan Dihapus (N/A)'}</td><td className="py-4 px-4">{emp?.division || 'N/A'}</td><td className="py-4 px-4 text-sm">{`${new Date(record.startDate).toLocaleDateString('id-ID')} - ${new Date(record.endDate).toLocaleDateString('id-ID')}`}</td><td className="py-4 px-4 font-semibold">{formatCurrency(record.totalSalary)}</td><td className="py-4 px-4">{expenseLink ? (<div><span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">Masuk Pengeluaran</span><p className="text-[11px] text-gray-500 mt-0.5">{expenseLink.paidDate} · {expenseLink.fundingAccountName || expenseLink.fundingSource}</p></div>) : (<span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">Belum Masuk Kas</span>)}</td><td className="py-4 px-4"><div className="flex items-center gap-1.5">{onPayPayrollToExpense && !expenseLink && Number(record.totalSalary || 0) > 0 && (<button type="button" onClick={() => openPayExpenseModal([record])} className="px-2.5 py-1 rounded-md text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 whitespace-nowrap" title="Catat pembayaran slip gaji ini ke Pengeluaran Operasional">Catat ke Kas</button>)}<button onClick={() => handleEditPayroll(record)} className="p-1.5 text-gray-500 hover:text-blue-600" title="Edit Bonus/Potongan"><PencilIcon className="h-4 w-4"/></button><button onClick={() => handlePrintPayslip(record)} className="p-1.5 text-gray-500 hover:text-gray-800" title="Cetak Slip Gaji"><PrinterIcon className="h-4 w-4"/></button><button onClick={() => handleRevertClick(record.id)} className="p-1.5 text-gray-500 hover:text-green-600" title="Kembalikan ke Absen"><ArrowUturnLeftIcon className="h-4 w-4" /></button><button onClick={() => setDeleteConfirmRecords([record])} className="p-1.5 text-gray-500 hover:text-red-600" title="Hapus Permanen"><TrashIcon className="h-4 w-4"/></button></div></td></tr>);})}</tbody></table>{filteredPayrollRecords.length === 0 && (<div className="text-center py-16 text-gray-500"><p>Belum ada data gaji yang diproses.</p></div>)}</div>
              <Pagination
                 totalItems={filteredPayrollRecords.length}
                 itemsPerPage={ITEMS_PER_PAGE}
@@ -799,6 +983,159 @@ const Payroll: React.FC<PayrollProps> = ({
                     onClose={() => setSummaryModal({ isOpen: false, data: null, isEditing: false })}
                 />
             )}
+            {payExpenseRecords && payExpenseRecords.length > 0 && (
+                <ReusableModal
+                    title={payExpenseRecords.length > 1 ? `Catat Gaji ke Pengeluaran (${payExpenseRecords.length} Karyawan)` : 'Catat Gaji ke Pengeluaran'}
+                    onClose={() => { if (!isSubmittingPayExpense) setPayExpenseRecords(null); }}
+                    maxWidth="max-w-lg"
+                >
+                    <form onSubmit={handleSubmitPayExpense} className="space-y-4">
+                        <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-sm">
+                            <div className="flex justify-between items-center">
+                                <span className="text-emerald-900 font-medium">Jumlah Slip Dipilih</span>
+                                <span className="font-bold text-emerald-900">{payExpenseRecords.length} karyawan</span>
+                            </div>
+                            <div className="flex justify-between items-center mt-1">
+                                <span className="text-emerald-900 font-medium">Total Gaji Dibayarkan</span>
+                                <span className="text-base font-bold text-emerald-700">{formatCurrency(payModalTotalAmount)}</span>
+                            </div>
+                            <p className="text-[11px] text-emerald-800 mt-1.5">
+                                Otomatis masuk kategori <strong>Gaji Karyawan</strong> di Pengeluaran Operasional & memotong saldo sumber dana di Arus Kas.
+                            </p>
+                        </div>
+
+                        {payExpenseRecords.length > 1 && (
+                            <div className="p-3 rounded-lg bg-gray-50 border border-gray-200 space-y-2">
+                                <p className="text-xs font-semibold text-gray-700">Format Pencatatan di Daftar Pengeluaran</p>
+                                <label className="flex items-start gap-2 text-xs text-gray-800 cursor-pointer">
+                                    <input
+                                        type="radio"
+                                        name="payrollBatchMode"
+                                        checked={payMode === 'combined'}
+                                        onChange={() => setPayMode('combined')}
+                                        className="mt-0.5 text-emerald-600 focus:ring-emerald-500"
+                                    />
+                                    <span>
+                                        <strong>1 Transaksi Gabungan (Rekomendasi)</strong> — Daftar pengeluaran tetap rapi ({payExpenseRecords.length} karyawan diringkas dalam 1 baris total).
+                                    </span>
+                                </label>
+                                <label className="flex items-start gap-2 text-xs text-gray-800 cursor-pointer">
+                                    <input
+                                        type="radio"
+                                        name="payrollBatchMode"
+                                        checked={payMode === 'per_employee'}
+                                        onChange={() => setPayMode('per_employee')}
+                                        className="mt-0.5 text-emerald-600 focus:ring-emerald-500"
+                                    />
+                                    <span>
+                                        <strong>Terpisah per Karyawan</strong> — Membuat {payExpenseRecords.length} baris pengeluaran terpisah (1 baris per orang).
+                                    </span>
+                                </label>
+                            </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                                <label className="block text-xs font-semibold text-gray-700 mb-1">Tanggal Bayar</label>
+                                <input
+                                    type="date"
+                                    required
+                                    value={payDate}
+                                    onChange={(e) => setPayDate(e.target.value)}
+                                    className="w-full p-2 border rounded-md text-sm"
+                                />
+                            </div>
+                            <div>
+                                <label className="block text-xs font-semibold text-gray-700 mb-1">Sumber Dana</label>
+                                <select
+                                    value={payFundingSource}
+                                    onChange={(e) => {
+                                        const next = e.target.value as ExpenseFundingSource;
+                                        setPayFundingSource(next);
+                                        if (next === 'Transfer Bank' && !payFundingAccountId && bankAccounts.length > 0) {
+                                            setPayFundingAccountId(bankAccounts[0].id);
+                                        }
+                                    }}
+                                    className="w-full p-2 border rounded-md bg-white text-sm"
+                                >
+                                    {bankAccounts.length > 0 && <option value="Transfer Bank">Transfer Bank / Rekening Usaha</option>}
+                                    <option value="Kas Laci">Kas Laci (Tunai)</option>
+                                    <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        {payFundingSource === 'Transfer Bank' && (
+                            <div>
+                                <label className="block text-xs font-semibold text-gray-700 mb-1">Rekening Pengirim</label>
+                                <select
+                                    required
+                                    value={payFundingAccountId}
+                                    onChange={(e) => setPayFundingAccountId(e.target.value)}
+                                    className="w-full p-2 border rounded-md bg-white text-sm"
+                                >
+                                    {bankAccounts.map((acc) => (
+                                        <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
+                                    ))}
+                                </select>
+                            </div>
+                        )}
+
+                        {payCashValidation && (
+                            <div className={`px-3 py-2 rounded-lg border text-xs ${payCashValidation.ok ? 'bg-gray-50 border-gray-200 text-gray-700' : 'bg-red-50 border-red-200 text-red-700 font-medium'}`}>
+                                {payCashValidation.ok ? (
+                                    <span>
+                                        Saldo tersedia di <strong>{payCashValidation.accountLabel}</strong>: <strong>{formatCurrency(payCashValidation.availableBalance)}</strong>
+                                    </span>
+                                ) : (
+                                    <span>
+                                        {formatInsufficientCashMessage(
+                                            payCashValidation.accountLabel,
+                                            payCashValidation.availableBalance,
+                                            payCashValidation.requiredAmount
+                                        )}
+                                    </span>
+                                )}
+                            </div>
+                        )}
+
+                        <div>
+                            <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan (Opsional)</label>
+                            <input
+                                type="text"
+                                value={payNotes}
+                                onChange={(e) => setPayNotes(e.target.value)}
+                                placeholder="Misal: Transfer gajian periode akhir bulan..."
+                                className="w-full p-2 border rounded-md text-sm"
+                            />
+                        </div>
+
+                        {payExpenseError && (
+                            <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                                {payExpenseError}
+                            </div>
+                        )}
+
+                        <div className="flex justify-end gap-2 pt-3 border-t">
+                            <button
+                                type="button"
+                                disabled={isSubmittingPayExpense}
+                                onClick={() => setPayExpenseRecords(null)}
+                                className="px-4 py-2 rounded-lg border text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+                            >
+                                Batal
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={isSubmittingPayExpense || (payCashValidation !== null && !payCashValidation.ok)}
+                                className="px-5 py-2 rounded-lg bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                                {isSubmittingPayExpense ? 'Mencatat...' : 'Simpan ke Pengeluaran'}
+                            </button>
+                        </div>
+                    </form>
+                </ReusableModal>
+            )}
             {deleteConfirmRecords && deleteConfirmRecords.length > 0 && (
                 <ReusableModal
                     title={deleteConfirmRecords.length > 1 ? `Hapus Permanen ${deleteConfirmRecords.length} Ringkasan Gaji` : 'Hapus Permanen Ringkasan Gaji'}
@@ -812,9 +1149,15 @@ const Payroll: React.FC<PayrollProps> = ({
                                 Tindakan ini akan menghapus <strong>{deleteConfirmRecords.length} catatan ringkasan gaji</strong> beserta{' '}
                                 <strong>{confirmAttendanceCount} baris absensi terkait</strong> secara permanen dan tidak dapat dikembalikan ke daftar absen.
                             </p>
-                            <p className="text-xs text-amber-800">
-                                Catatan Pengeluaran Operasional, Arus Kas, dan Laba Rugi tidak terpengaruh karena pencatatan gaji di pengeluaran dilakukan secara terpisah.
-                            </p>
+                            {confirmLinkedCount > 0 ? (
+                                <p className="text-xs text-red-800 font-semibold bg-red-50 border border-red-200 rounded p-2">
+                                    Catatan: {confirmLinkedCount} slip di antaranya sudah masuk ke menu Pengeluaran. Transaksi di menu Pengeluaran TIDAK ikut terhapus otomatis agar saldo kas tetap sinkron (hapus manual di menu Pengeluaran jika pembayaran dibatalkan).
+                                </p>
+                            ) : (
+                                <p className="text-xs text-amber-800">
+                                    Catatan Pengeluaran Operasional, Arus Kas, dan Laba Rugi tidak terpengaruh.
+                                </p>
+                            )}
                         </div>
                         <div className="flex justify-end gap-2 pt-2 border-t">
                             <button

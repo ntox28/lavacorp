@@ -24,6 +24,10 @@ interface BranchSummaryRow {
   totalReceivables: number;
   totalExpenses: number;
   netProfit: number;
+  totalCashBalance?: number | null;
+  supplierDebt?: number;
+  manualBankDebt?: number;
+  totalDebt?: number;
   unprocessedCount: number;
   inProductionCount: number;
   completedCount: number;
@@ -59,6 +63,10 @@ interface ConsolidatedReportResponse {
     totalReceivables: number;
     totalExpenses: number;
     netProfit: number;
+    totalCashBalance?: number | null;
+    supplierDebt?: number;
+    manualBankDebt?: number;
+    totalDebt?: number;
     unprocessedCount: number;
     inProductionCount: number;
     completedCount: number;
@@ -88,11 +96,13 @@ const formatRupiah = (val: number): string =>
     maximumFractionDigits: 0,
   }).format(Number.isFinite(val) ? val : 0);
 
+// Selaras dengan standar cut-off hari bisnis 07:00 WIB (UTC)
 const getMonthRange = (): { start: string; end: string } => {
   const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const lastDay = new Date(y, now.getMonth() + 1, 0).getDate();
+  const y = now.getUTCFullYear();
+  const mNum = now.getUTCMonth() + 1;
+  const m = String(mNum).padStart(2, '0');
+  const lastDay = new Date(Date.UTC(y, mNum, 0)).getUTCDate();
   return {
     start: `${y}-${m}-01`,
     end: `${y}-${m}-${String(lastDay).padStart(2, '0')}`,
@@ -100,7 +110,7 @@ const getMonthRange = (): { start: string; end: string } => {
 };
 
 const getYearRange = (): { start: string; end: string } => {
-  const y = new Date().getFullYear();
+  const y = new Date().getUTCFullYear();
   return { start: `${y}-01-01`, end: `${y}-12-31` };
 };
 
@@ -420,6 +430,52 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
             </div>
           </div>
 
+          {/* P2.4: Konsolidasi Saldo Kas Riil & Total Hutang Lintas Cabang */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div
+              title="Akumulasi saldo kas riil saat ini (Kas Laci + Bank/QRIS + Titipan Owner) dari seluruh cabang"
+              className="bg-emerald-50/70 rounded-xl border border-emerald-200 p-4 shadow-sm flex flex-wrap items-center justify-between gap-2"
+            >
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-emerald-800">
+                  Total Kas Riil Lintas Cabang (Saat Ini)
+                </p>
+                <p className="mt-1 text-xl font-extrabold text-emerald-900 tabular-nums">
+                  {typeof totals.totalCashBalance === 'number' ? formatRupiah(totals.totalCashBalance) : '—'}
+                </p>
+                <p className="mt-0.5 text-xs text-emerald-700">
+                  {typeof totals.totalCashBalance === 'number'
+                    ? 'Saldo riil Laci + Bank/QRIS + Titipan Owner seluruh cabang'
+                    : 'Saldo kas riil memerlukan RPC saldo kas per cabang aktif'}
+                </p>
+              </div>
+              <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-white/80 text-emerald-800 border border-emerald-200">
+                Posisi Terkini
+              </span>
+            </div>
+
+            <div
+              title="Akumulasi sisa tagihan pemasok dan hutang bank/manual aktif di seluruh cabang"
+              className="bg-rose-50/70 rounded-xl border border-rose-200 p-4 shadow-sm flex flex-wrap items-center justify-between gap-2"
+            >
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-rose-800">
+                  Total Kewajiban / Hutang Lintas Cabang
+                </p>
+                <p className="mt-1 text-xl font-extrabold text-rose-900 tabular-nums">
+                  {formatRupiah(totals.totalDebt || 0)}
+                </p>
+                <p className="mt-0.5 text-xs text-rose-700">
+                  Tagihan Pemasok: <strong>{formatRupiah(totals.supplierDebt || 0)}</strong> • Bank/Manual:{' '}
+                  <strong>{formatRupiah(totals.manualBankDebt || 0)}</strong>
+                </p>
+              </div>
+              <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-white/80 text-rose-800 border border-rose-200">
+                Hutang Aktif
+              </span>
+            </div>
+          </div>
+
           {/* Per-Branch Comparison Table */}
           <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
             <div className="px-4 sm:px-6 py-4 border-b border-gray-200 flex items-center justify-between gap-2">
@@ -443,6 +499,8 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
                     <th className="px-4 py-3 text-right font-semibold">Piutang</th>
                     <th className="px-4 py-3 text-right font-semibold">Pengeluaran</th>
                     <th className="px-4 py-3 text-right font-semibold">Laba Opr. (Est.)</th>
+                    <th className="px-4 py-3 text-right font-semibold">Kas Riil</th>
+                    <th className="px-4 py-3 text-right font-semibold">Total Hutang</th>
                     <th className="px-4 py-3 text-center font-semibold">Tim / Produk</th>
                     <th className="px-4 py-3 text-right font-semibold">Aksi</th>
                   </tr>
@@ -498,6 +556,17 @@ const AllBranchesReport: React.FC<AllBranchesReportProps> = ({
                           }`}
                         >
                           {formatRupiah(branch.netProfit)}
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-emerald-700 tabular-nums">
+                          {typeof branch.totalCashBalance === 'number' ? formatRupiah(branch.totalCashBalance) : '—'}
+                        </td>
+                        <td className="px-4 py-3 text-right font-medium text-rose-700 tabular-nums">
+                          <div>{formatRupiah(branch.totalDebt || 0)}</div>
+                          {(branch.totalDebt || 0) > 0 && (
+                            <div className="text-[10px] font-normal text-gray-500">
+                              Sup {formatRupiah(branch.supplierDebt || 0)} · Lain {formatRupiah(branch.manualBankDebt || 0)}
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3 text-center text-xs text-gray-600 tabular-nums">
                           {branch.teamCount} tim / {branch.productCount} produk

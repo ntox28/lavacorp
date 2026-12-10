@@ -19,9 +19,15 @@ import {
   type OwnerAnalyticsInput,
 } from './ownerAnalyticsUtils';
 import { CheckCircleIcon, ExclamationTriangleIcon } from './Icons';
+import { type WasteRecord } from '../types';
 
 interface OwnerDashboardAnalysisTabProps {
   analyticsInput: OwnerAnalyticsInput;
+  wasteRecords?: WasteRecord[];
+  isDemoMode?: boolean;
+  isFullHistoryLoaded?: boolean;
+  loadedCutoffYmd?: string;
+  onLoadFullHistory?: () => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
 }
 
 const formatCurrency = (val: number) =>
@@ -62,13 +68,21 @@ const renderGrowthLine = (delta: DeltaMetric, labelPrefix: string) => {
   );
 };
 
-const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ analyticsInput }) => {
+const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({
+  analyticsInput,
+  wasteRecords = [],
+  isDemoMode = false,
+  isFullHistoryLoaded = true,
+  loadedCutoffYmd = '',
+  onLoadFullHistory,
+}) => {
   const defaultMonth = useMemo(() => getBusinessCurrentMonth(analyticsInput.now), [analyticsInput.now]);
 
   const [windowMonths, setWindowMonths] = useState<6 | 12 | 24>(12);
   const [anchorMonth, setAnchorMonth] = useState<string>(defaultMonth);
   const [includeLegacy, setIncludeLegacy] = useState<boolean>(true);
   const [productView, setProductView] = useState<'top' | 'attention'>('top');
+  const [isLoadingFullHistory, setIsLoadingFullHistory] = useState(false);
 
   const analysis = useMemo(
     () =>
@@ -79,6 +93,23 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ a
       }),
     [analyticsInput, windowMonths, anchorMonth, includeLegacy]
   );
+
+  const isBreakdownLimitedTo30Days = useMemo(() => {
+    if (isDemoMode || isFullHistoryLoaded) return false;
+    const firstSeriesMonth = analysis.monthlySeries[0]?.month;
+    if (!firstSeriesMonth) return true;
+    return !loadedCutoffYmd || `${firstSeriesMonth}-01` < loadedCutoffYmd;
+  }, [isDemoMode, isFullHistoryLoaded, loadedCutoffYmd, analysis.monthlySeries]);
+
+  const handleLoadFullHistoryClick = async () => {
+    if (!onLoadFullHistory || isLoadingFullHistory) return;
+    setIsLoadingFullHistory(true);
+    try {
+      await onLoadFullHistory();
+    } finally {
+      setIsLoadingFullHistory(false);
+    }
+  };
 
   const displayedProducts =
     productView === 'top' ? analysis.topProducts : analysis.lowMarginOrMissingHppProducts;
@@ -246,6 +277,108 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ a
             )}
           </div>
         </div>
+      </div>
+
+      {/* Rekonsiliasi Belanja Bahan Gelondongan vs HPP Bahan Terpakai (P1.1) */}
+      <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-sm font-bold text-slate-900">
+              Rekonsiliasi Belanja Bahan Riil vs HPP Bahan Terpakai ({analysis.windowMonths} Bulan)
+            </h4>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Meredam distorsi &ldquo;rugi palsu&rdquo; saat beli roll/tinta gelondongan besar &amp; &ldquo;untung palsu&rdquo; saat memakai sisa stok bulan lalu.
+            </p>
+          </div>
+          {isBreakdownLimitedTo30Days && (
+            <div className="flex items-center gap-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">
+              <span>Detail HPP item mengikuti data termuat (sejak {loadedCutoffYmd || '30 hr terakhir'}).</span>
+              {onLoadFullHistory && (
+                <button
+                  type="button"
+                  disabled={isLoadingFullHistory}
+                  onClick={handleLoadFullHistoryClick}
+                  className="font-semibold text-amber-950 underline hover:text-amber-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isLoadingFullHistory ? 'Memuat...' : 'Muat Riwayat Penuh'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 text-xs tabular-nums">
+          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+            <p className="text-slate-500 font-medium">Belanja Bahan Riil (Lunas + Faktur)</p>
+            <p className="text-base font-bold text-slate-900 mt-1">
+              {formatCurrency(analysis.margins.materialSpendTotal)}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Lunas {formatCurrency(analysis.margins.lunasMaterialPurchases)} · Tempo {formatCurrency(analysis.margins.creditSupplierInvoices)}
+            </p>
+          </div>
+
+          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+            <p className="text-slate-500 font-medium">Est. HPP Bahan Terpakai (Order)</p>
+            <p className="text-base font-bold text-indigo-700 mt-1">
+              {formatCurrency(analysis.margins.estimatedHpp)}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Cakupan snapshot {analysis.margins.hppSnapshotCoveragePct.toFixed(0)}% · Master {analysis.margins.hppMasterFallbackCoveragePct.toFixed(0)}%
+            </p>
+          </div>
+
+          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
+            <p className="text-slate-500 font-medium">Selisih Belanja vs HPP Terpakai</p>
+            <p
+              className={`text-base font-bold mt-1 ${
+                analysis.margins.materialSpendVsHppDiff >= 0 ? 'text-amber-700' : 'text-emerald-700'
+              }`}
+            >
+              {analysis.margins.materialSpendVsHppDiff >= 0 ? '+' : ''}
+              {formatCurrency(analysis.margins.materialSpendVsHppDiff)}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {analysis.margins.materialSpendVsHppDiff > 0
+                ? 'Belanja > HPP: stok bertambah atau indikasi waste cetak'
+                : analysis.margins.materialSpendVsHppDiff < 0
+                ? 'Belanja < HPP: produksi memakai stok belanja sebelumnya'
+                : 'Seimbang antara belanja bahan dan HPP terpakai'}
+            </p>
+          </div>
+
+          <div className="bg-indigo-50/50 border border-indigo-200 rounded-lg p-3">
+            <p className="text-indigo-900 font-medium">Laba Basis HPP vs Basis Belanja</p>
+            <p
+              className={`text-base font-bold mt-1 ${
+                analysis.margins.hppNormalizedCombinedProfit >= 0 ? 'text-indigo-700' : 'text-rose-700'
+              }`}
+            >
+              {formatCurrency(analysis.margins.hppNormalizedCombinedProfit)}
+            </p>
+            <p className="text-[11px] text-slate-600 mt-0.5">
+              Basis Belanja Riil (Tutup Buku): <strong>{formatCurrency(analysis.margins.netProfitCombined)}</strong>
+            </p>
+          </div>
+        </div>
+
+        {(() => {
+          const seriesMonths = new Set(analysis.monthlySeries.map(m => m.month));
+          const inWindowWaste = wasteRecords.filter(w => seriesMonths.has((w.date || '').slice(0, 7)));
+          if (inWindowWaste.length === 0) return null;
+          const totalWasteLoss = inWindowWaste.reduce((sum, w) => sum + Number(w.estimatedLoss || 0), 0);
+          return (
+            <p className="text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-3 py-1.5 tabular-nums">
+              Log Waste / Reprint ({analysis.windowMonths} Bulan): <strong>{inWindowWaste.length} kejadian</strong> dengan estimasi rugi bahan <strong>{formatCurrency(totalWasteLoss)}</strong> (tercatat di Inventori &rarr; Waste / Reprint).
+            </p>
+          );
+        })()}
+
+        {analysis.margins.capexAssetPurchases > 0 && (
+          <p className="text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded-lg px-3 py-1.5 tabular-nums">
+            Catatan CapEx: Pembelian aset mesin sebesar <strong>{formatCurrency(analysis.margins.capexAssetPurchases)}</strong> dalam periode ini tercatat sebagai investasi aset (memotong kas, tidak membebani laba operasional).
+          </p>
+        )}
       </div>
 
       {/* Grafik Utama 6–12/24 Bulan: Omzet & Laba + Tren Cash Flow */}
@@ -521,6 +654,24 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ a
             </div>
           </div>
 
+          {isBreakdownLimitedTo30Days && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+              <span>
+                Rincian item membaca data 30 hari termuat{loadedCutoffYmd ? ` (sejak ${loadedCutoffYmd})` : ''}; tren &amp; total bulanan di atas sudah memakai rekap server penuh.
+              </span>
+              {onLoadFullHistory && (
+                <button
+                  type="button"
+                  disabled={isLoadingFullHistory}
+                  onClick={handleLoadFullHistoryClick}
+                  className="font-semibold underline hover:text-amber-950 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isLoadingFullHistory ? 'Memuat...' : 'Muat Riwayat Penuh'}
+                </button>
+              )}
+            </div>
+          )}
+
           {displayedProducts.length === 0 ? (
             <div className="border border-dashed border-slate-200 rounded-lg py-8 text-center text-xs text-slate-500">
               {productView === 'top'
@@ -596,6 +747,12 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({ a
               </p>
             </div>
           </div>
+
+          {isBreakdownLimitedTo30Days && (
+            <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+              Rincian kategori biaya membaca transaksi 30 hari termuat{loadedCutoffYmd ? ` (sejak ${loadedCutoffYmd})` : ''}.
+            </p>
+          )}
 
           {analysis.expenseBreakdown.length === 0 ? (
             <div className="border border-dashed border-slate-200 rounded-lg py-8 text-center text-xs text-slate-500">

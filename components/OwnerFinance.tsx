@@ -12,6 +12,7 @@ import {
   validateCashOutAvailability,
   validateAccountTransferOut,
   computeMonthlyAccrualPerformance,
+  CAPEX_EXPENSE_CATEGORY,
   OWNER_HOLD_ACCOUNT_ID,
   OWNER_HOLD_ACCOUNT_NAME,
 } from './cashFlowUtils';
@@ -115,6 +116,8 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   isDemoMode = false,
   isFullHistoryLoaded = true,
   loadedCutoffYmd = '',
+  onLoadHistoryPeriod,
+  onLoadFullHistory,
   onNavigateMenu,
   payrollRecords = [],
   assets = [],
@@ -127,8 +130,11 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   customers = [],
   productCostMetadata = {},
   productCostGroups = [],
+  finishingCostMetadata = {},
+  wasteRecords = [],
   legacyMonthlyIncomes = [],
   legacyMonthlyExpenses = [],
+  inventory = [],
   menuPermissions = [],
   storeInfo,
   onSaveConfig,
@@ -176,13 +182,19 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [closingNotes, setClosingNotes] = useState('');
   const [isClosingMonth, setIsClosingMonth] = useState(false);
+  const [confirmZeroSalaryClosing, setConfirmZeroSalaryClosing] = useState(false);
+  const [isLoadingSelectedMonthHistory, setIsLoadingSelectedMonthHistory] = useState(false);
 
   // Paket 3: Cakupan Ringkasan Uang Diterima Owner & Export
   const [reportScope, setReportScope] = useState<
     'all_time' | 'selected_month' | 'selected_year' | 'custom_range'
   >('all_time');
-  const [customStartDate, setCustomStartDate] = useState<string>(() => `${new Date().getFullYear()}-01-01`);
+  const [customStartDate, setCustomStartDate] = useState<string>(() => `${new Date().getUTCFullYear()}-01-01`);
   const [customEndDate, setCustomEndDate] = useState<string>(getTodayStr());
+
+  useEffect(() => {
+    setConfirmZeroSalaryClosing(false);
+  }, [selectedMonth]);
 
   // Print Preview Modal (Iframe-safe, no window.open)
   const [printPreviewDoc, setPrintPreviewDoc] = useState<{ title: string; html: string } | null>(null);
@@ -201,6 +213,12 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     config.lossCarryForwardMode || 'carry_forward'
   );
   const [cfgStartPeriod, setCfgStartPeriod] = useState(config.startPeriod || '');
+  const [cfgMonthlyDepreciation, setCfgMonthlyDepreciation] = useState(
+    String(config.monthlyMachineDepreciation || 0)
+  );
+  const [cfgMonthlyPrintheadReserve, setCfgMonthlyPrintheadReserve] = useState(
+    String(config.monthlyPrintheadReserve || 0)
+  );
 
   // Modal: Bayar Gaji Owner
   const [isPayModalOpen, setIsPayModalOpen] = useState(false);
@@ -249,8 +267,9 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   const [useDate, setUseDate] = useState(getTodayStr());
   const [useAmount, setUseAmount] = useState('');
   const [useRecordExpense, setUseRecordExpense] = useState(true);
+  const [useEquipmentMode, setUseEquipmentMode] = useState<'capex' | 'operational'>('capex');
   const [useExpenseName, setUseExpenseName] = useState('');
-  const [useExpenseCategory, setUseExpenseCategory] = useState(DEFAULT_CATEGORY_BY_BUCKET.equipment);
+  const [useExpenseCategory, setUseExpenseCategory] = useState(CAPEX_EXPENSE_CATEGORY);
   const [useFunding, setUseFunding] = useState<ExpenseFundingSource>('Transfer Bank');
   const [useAccountId, setUseAccountId] = useState('');
   const [useNotes, setUseNotes] = useState('');
@@ -276,6 +295,8 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     setCfgBufferPct(String(config.allocationPercents.buffer));
     setCfgLossMode(config.lossCarryForwardMode || 'carry_forward');
     setCfgStartPeriod(config.startPeriod || '');
+    setCfgMonthlyDepreciation(String(config.monthlyMachineDepreciation || 0));
+    setCfgMonthlyPrintheadReserve(String(config.monthlyPrintheadReserve || 0));
   }, [config]);
 
   const cashSnapshot = useMemo(
@@ -458,24 +479,30 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     return lossPool;
   }, [monthlyClosings, selectedMonth]);
 
-  // Kinerja akrual bulan terpilih
-  const selectedMonthPerformance = useMemo(
-    () =>
-      computeMonthlyAccrualPerformance({
-        month: selectedMonth,
-        allOrders,
-        receivables,
-        expenses,
-        expenseMetadata,
-        purchases,
-        supplierBills,
-        bankInstallments,
-        targetMonthlyOwnerSalary: config.monthlySalary || 0,
-        ownerSalaryPaidForMonth: selectedMonthSalaryStats.paid,
-        ownerSalaryAccruedForMonth: selectedMonthSalaryStats.accrued,
-      }),
-    [
-      selectedMonth,
+  // Cek apakah bulan terpilih berada di luar jendela 30 hari client dan tersedia di rekap server
+  const selectedMonthServerRow = useMemo(() => {
+    if (isDemoMode || !serverMonthlySummary?.ok || !Array.isArray(serverMonthlySummary.months)) {
+      return undefined;
+    }
+    return serverMonthlySummary.months.find(m => m.month === selectedMonth);
+  }, [isDemoMode, serverMonthlySummary, selectedMonth]);
+
+  const isSelectedMonthOutsideClientWindow = useMemo(() => {
+    if (isDemoMode || isFullHistoryLoaded) return false;
+    if (!loadedCutoffYmd) return true;
+    return `${selectedMonth}-01` < loadedCutoffYmd;
+  }, [isDemoMode, isFullHistoryLoaded, loadedCutoffYmd, selectedMonth]);
+
+  const selectedMonthDataSource: 'server_summary' | 'client_complete' | 'client_partial_warning' = useMemo(() => {
+    if (isSelectedMonthOutsideClientWindow && selectedMonthServerRow) return 'server_summary';
+    if (isSelectedMonthOutsideClientWindow && !selectedMonthServerRow) return 'client_partial_warning';
+    return 'client_complete';
+  }, [isSelectedMonthOutsideClientWindow, selectedMonthServerRow]);
+
+  // Kinerja akrual bulan terpilih (otomatis terhidrasi dari serverMonthlySummary bila di luar jendela 30 hari)
+  const selectedMonthPerformance = useMemo(() => {
+    const clientPerf = computeMonthlyAccrualPerformance({
+      month: selectedMonth,
       allOrders,
       receivables,
       expenses,
@@ -483,11 +510,120 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       purchases,
       supplierBills,
       bankInstallments,
+      ownerTransactions: transactions,
+      targetMonthlyOwnerSalary: config.monthlySalary || 0,
+      ownerSalaryPaidForMonth: selectedMonthSalaryStats.paid,
+      ownerSalaryAccruedForMonth: selectedMonthSalaryStats.accrued,
+    });
+
+    if (selectedMonthDataSource !== 'server_summary' || !selectedMonthServerRow) {
+      return clientPerf;
+    }
+
+    const row = selectedMonthServerRow;
+    const accrualSales = Number(row.systemRevenue || 0);
+    const cashOrderPayments = Number(row.cashOrderPayments || 0) - Number(row.cashOrderRefunds || 0);
+    const lunasMaterialPurchases = Number(row.lunasMaterialPurchases || 0);
+    const creditSupplierInvoices = Number(row.creditSupplierInvoices || 0);
+    const otherOperationalExpenses = Number(row.otherOperationalExpenses || 0) + Number(row.refundExpense || 0);
+    const capexAssetPurchases = Number(row.capexAssetPurchases || 0);
+    const ownerSalaryPaidInExpenses = Number(row.ownerSalaryExpenses || 0);
+    const salPaidForMonth = Math.max(selectedMonthSalaryStats.paid, Number(row.ownerSalaryPaidForMonth || 0));
+    const salAccruedForMonth = Math.max(selectedMonthSalaryStats.accrued, Number(row.ownerSalaryAccruedForMonth || 0));
+    const ownerSalaryUnlinkedInExpenses =
+      row.ownerSalaryUnlinkedExpenses !== undefined
+        ? Number(row.ownerSalaryUnlinkedExpenses || 0)
+        : salPaidForMonth === 0 && salAccruedForMonth === 0
+        ? ownerSalaryPaidInExpenses
+        : 0;
+    const ownerSalaryUnpaidAccrued = Math.max(0, salAccruedForMonth - salPaidForMonth);
+    const recognizedOwnerSalary = Math.max(salPaidForMonth, salAccruedForMonth) + ownerSalaryUnlinkedInExpenses;
+    const bankInterestInMonth = Number(row.bankInterest || 0);
+
+    const totalAccrualCosts =
+      lunasMaterialPurchases +
+      creditSupplierInvoices +
+      otherOperationalExpenses +
+      recognizedOwnerSalary +
+      bankInterestInMonth;
+    const accrualNetProfit = accrualSales - totalAccrualCosts;
+
+    const totalCashOutInMonth =
+      lunasMaterialPurchases +
+      otherOperationalExpenses +
+      capexAssetPurchases +
+      ownerSalaryPaidInExpenses +
+      Number(row.supplierPayments || 0) +
+      Number(row.bankInterest || 0) +
+      Number(row.bankPrincipal || 0);
+    const cashNetInMonth = cashOrderPayments - totalCashOutInMonth;
+
+    return {
+      month: selectedMonth,
+      accrualSales,
+      cashOrderPayments,
+      lunasMaterialPurchases,
+      creditSupplierInvoices,
+      otherOperationalExpenses,
+      capexAssetPurchases,
+      ownerSalaryPaidInExpenses,
+      ownerSalaryUnlinkedInExpenses,
+      ownerSalaryUnpaidAccrued,
+      recognizedOwnerSalary,
+      bankInterestInMonth,
+      accrualNetProfit,
+      cashNetInMonth,
+    };
+  }, [
+    selectedMonth,
+    allOrders,
+    receivables,
+    expenses,
+    expenseMetadata,
+    purchases,
+    supplierBills,
+    bankInstallments,
+    transactions,
+    config.monthlySalary,
+    selectedMonthSalaryStats.paid,
+    selectedMonthSalaryStats.accrued,
+    selectedMonthDataSource,
+    selectedMonthServerRow,
+  ]);
+
+  const needsZeroSalaryClosingConfirm = useMemo(
+    () =>
+      (config.monthlySalary || 0) > 0 &&
+      selectedMonthSalaryStats.paid === 0 &&
+      selectedMonthSalaryStats.accrued === 0 &&
+      selectedMonthPerformance.recognizedOwnerSalary === 0,
+    [
       config.monthlySalary,
       selectedMonthSalaryStats.paid,
       selectedMonthSalaryStats.accrued,
+      selectedMonthPerformance.recognizedOwnerSalary,
     ]
   );
+
+  const handleLoadSelectedMonthHistory = async () => {
+    if (!onLoadHistoryPeriod || isDemoMode) return;
+    const [yr, mo] = selectedMonth.split('-').map(Number);
+    if (!yr || !mo) return;
+    const lastDayNum = new Date(Date.UTC(yr, mo, 0)).getUTCDate();
+    setIsLoadingSelectedMonthHistory(true);
+    try {
+      await onLoadHistoryPeriod({
+        startDate: `${selectedMonth}-01`,
+        endDate: `${selectedMonth}-${String(lastDayNum).padStart(2, '0')}`,
+        includeOrders: true,
+        includeReceivables: true,
+        includeExpenses: true,
+        includeExpenseMeta: true,
+      });
+    } finally {
+      setIsLoadingSelectedMonthHistory(false);
+    }
+  };
 
   // Kalkulasi rencana tutup buku bulan terpilih
   const closingPlan = useMemo(() => {
@@ -587,13 +723,13 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     [priveFunding, priveAccountId, cashSnapshot]
   );
 
-  // Pengingat Tanggal Gaji Owner Bulanan
+  // Pengingat Tanggal Gaji Owner Bulanan (selaras cut-off hari bisnis 07:00 WIB / UTC)
   const paydayReminder = useMemo(() => {
     const salaryTarget = Number(config.monthlySalary || 0);
     if (salaryTarget <= 0) return null;
     const now = new Date();
     const curMonth = getCurrentMonthStr();
-    const curDay = now.getDate();
+    const curDay = now.getUTCDate();
     const payDay = Math.min(28, Math.max(1, Number(config.salaryPayDay || 1)));
     if (curDay < payDay) return null;
     const rec = salaryByMonthMap.get(curMonth) || { paid: 0, accrued: 0 };
@@ -751,7 +887,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   ]);
 
   // Paket 3: Ringkasan Total Uang Diterima Owner & Rekap Bulanan
-  const selectedYear = selectedMonth.slice(0, 4) || String(new Date().getFullYear());
+  const selectedYear = selectedMonth.slice(0, 4) || String(new Date().getUTCFullYear());
 
   const reportPeriodInfo = useMemo(() => {
     let label = 'Semua Periode (Kumulatif)';
@@ -967,6 +1103,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       customers,
       productCostMetadata,
       productCostGroups,
+      finishingCostMetadata,
       legacyMonthlyIncomes,
       legacyMonthlyExpenses,
       legacyReceivables,
@@ -1000,6 +1137,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       customers,
       productCostMetadata,
       productCostGroups,
+      finishingCostMetadata,
       legacyMonthlyIncomes,
       legacyMonthlyExpenses,
       legacyReceivables,
@@ -1095,7 +1233,10 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     setUseDate(getTodayStr());
     setUseAmount('');
     setUseRecordExpense(true);
-    setUseExpenseCategory(DEFAULT_CATEGORY_BY_BUCKET[targetBucket]);
+    setUseEquipmentMode('capex');
+    setUseExpenseCategory(
+      targetBucket === 'equipment' ? CAPEX_EXPENSE_CATEGORY : DEFAULT_CATEGORY_BY_BUCKET[targetBucket]
+    );
     setUseExpenseName('');
     setUseAddFixedAsset(targetBucket === 'equipment');
     setUseAssetName('');
@@ -1139,13 +1280,18 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
     }
     const salaryNum = Math.max(0, Number(cfgMonthlySalary) || 0);
     const payDayNum = Math.min(28, Math.max(1, Math.round(Number(cfgSalaryPayDay) || 1)));
+    const depNum = Math.max(0, Math.round(Number(cfgMonthlyDepreciation) || 0));
+    const headNum = Math.max(0, Math.round(Number(cfgMonthlyPrintheadReserve) || 0));
     const nextCfg: OwnerFinanceConfig = {
+      ...config,
       ownerName: cfgOwnerName.trim() || 'Owner',
       monthlySalary: salaryNum,
       salaryPayDay: payDayNum,
       allocationPercents: { reserve, equipment, bonus, buffer },
       lossCarryForwardMode: cfgLossMode,
       startPeriod: cfgStartPeriod.trim() || undefined,
+      monthlyMachineDepreciation: depNum,
+      monthlyPrintheadReserve: headNum,
     };
     await onSaveConfig(nextCfg);
     setIsConfigModalOpen(false);
@@ -1211,6 +1357,12 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
 
   const handleCloseMonthAction = async () => {
     if (existingClosingForSelectedMonth) return;
+    if (needsZeroSalaryClosingConfirm && !confirmZeroSalaryClosing) {
+      alert(
+        'Gaji Owner bulan ini masih Rp 0. Silakan bayar atau catat terhutang terlebih dahulu, atau centang kotak konfirmasi sebelum menutup buku.'
+      );
+      return;
+    }
     const confirmMsg =
       closingPlan.rawProfit < 0
         ? `Kinerja ${formatMonthLabel(selectedMonth)} mengalami RUGI ${formatCurrency(closingPlan.rawProfit)}. Mode rugi aktif: ${
@@ -1330,6 +1482,11 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
         ? cashSnapshot.nonCashAccounts.find(a => a.id === useAccountId)
         : undefined;
 
+    const isCapexAssetPurchase = useBucket === 'equipment' && useEquipmentMode === 'capex';
+    const resolvedCategory = isCapexAssetPurchase
+      ? CAPEX_EXPENSE_CATEGORY
+      : useExpenseCategory.trim() || DEFAULT_CATEGORY_BY_BUCKET[useBucket];
+
     setIsSubmittingUseBucket(true);
     try {
       const ok = await onUseAllocationBucket({
@@ -1338,7 +1495,8 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
         date: useDate,
         amount: numAmt,
         recordOperationalExpense: useRecordExpense,
-        expenseCategory: useRecordExpense ? useExpenseCategory.trim() || DEFAULT_CATEGORY_BY_BUCKET[useBucket] : undefined,
+        isCapexAssetPurchase: useRecordExpense && isCapexAssetPurchase,
+        expenseCategory: useRecordExpense ? resolvedCategory : undefined,
         expenseName: useRecordExpense ? useExpenseName.trim() : undefined,
         fundingSource: useRecordExpense ? useFunding : undefined,
         fundingAccountId: useRecordExpense && useFunding === 'Transfer Bank' && useAccountId ? useAccountId : undefined,
@@ -1604,9 +1762,18 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
             dataSourceLabel={ownerDataSourceLabel}
             isLoadingServerSummary={isLoadingServerMonthlySummary}
             onRefreshServerSummary={!isDemoMode ? onRefreshServerMonthlySummary : undefined}
+            monthlyMachineDepreciation={config.monthlyMachineDepreciation || 0}
+            monthlyPrintheadReserve={config.monthlyPrintheadReserve || 0}
           />
           <div className="border-t border-slate-200 pt-6">
-            <OwnerDashboardAnalysisTab analyticsInput={analyticsInput} />
+            <OwnerDashboardAnalysisTab
+              analyticsInput={analyticsInput}
+              wasteRecords={wasteRecords}
+              isDemoMode={isDemoMode}
+              isFullHistoryLoaded={isFullHistoryLoaded}
+              loadedCutoffYmd={loadedCutoffYmd}
+              onLoadFullHistory={!isDemoMode ? onLoadFullHistory : undefined}
+            />
           </div>
         </div>
       )}
@@ -2375,14 +2542,61 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
             ) : (
               <>
                 <div className="space-y-4">
-                  <div className="border-b border-slate-200 pb-3">
-                    <h3 className="text-base font-bold text-slate-900">
-                      Tutup Buku {formatMonthLabel(selectedMonth)} (Belum Dikunci)
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Menghitung laba kinerja basis nota (lunas &amp; tempo) lalu membagi ke 4 kantong alokasi saat Anda klik Tutup Buku.
-                    </p>
+                  <div className="border-b border-slate-200 pb-3 flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-base font-bold text-slate-900">
+                        Tutup Buku {formatMonthLabel(selectedMonth)} (Belum Dikunci)
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Menghitung laba kinerja basis nota (lunas &amp; tempo) lalu membagi ke 4 kantong alokasi saat Anda klik Tutup Buku.
+                      </p>
+                    </div>
+                    {selectedMonthDataSource === 'server_summary' && (
+                      <div className="flex items-center gap-2 text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1">
+                        <span>Sumber: Rekap Server Penuh (hemat egress)</span>
+                        {onLoadHistoryPeriod && (
+                          <button
+                            type="button"
+                            disabled={isLoadingSelectedMonthHistory}
+                            onClick={handleLoadSelectedMonthHistory}
+                            className="font-semibold underline hover:text-emerald-950 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {isLoadingSelectedMonthHistory ? 'Memuat...' : 'Muat Detail'}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
+
+                  {selectedMonthDataSource === 'client_partial_warning' && (
+                    <div className="bg-amber-50 border border-amber-300 rounded-lg px-3 py-2 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        Periode ini lebih lama dari jendela 30 hari ({loadedCutoffYmd || '-'}) dan belum tercakup rekap server — muat data bulan ini sebelum Tutup Buku agar angka akurat.
+                      </span>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {onRefreshServerMonthlySummary && (
+                          <button
+                            type="button"
+                            disabled={isLoadingServerMonthlySummary}
+                            onClick={onRefreshServerMonthlySummary}
+                            className="px-2.5 py-1 bg-white border border-amber-300 text-amber-900 rounded font-semibold hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {isLoadingServerMonthlySummary ? 'Memuat...' : 'Segarkan Rekap Server'}
+                          </button>
+                        )}
+                        {onLoadHistoryPeriod && (
+                          <button
+                            type="button"
+                            disabled={isLoadingSelectedMonthHistory}
+                            onClick={handleLoadSelectedMonthHistory}
+                            className="px-2.5 py-1 bg-amber-700 text-white rounded font-semibold hover:bg-amber-800 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            {isLoadingSelectedMonthHistory ? 'Memuat...' : 'Muat Data Bulan Ini'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Checklist Validasi Pra-Tutup Buku */}
                   <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5">
@@ -2479,11 +2693,16 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                       </span>
                     </div>
                     <div className="flex justify-between py-1">
-                      <span className="text-slate-600">Gaji Owner Diakui Bulan Ini</span>
-                      <span className="font-semibold text-rose-700 tabular-nums">
-                        - {formatCurrency(
-                          selectedMonthPerformance.ownerSalaryPaidInExpenses + selectedMonthPerformance.ownerSalaryUnpaidAccrued
+                      <span className="text-slate-600">
+                        Gaji Owner Diakui Bulan Ini
+                        {selectedMonthPerformance.ownerSalaryUnpaidAccrued > 0 && (
+                          <span className="ml-1 text-[11px] text-amber-700">
+                            (terhutang {formatCurrency(selectedMonthPerformance.ownerSalaryUnpaidAccrued)})
+                          </span>
                         )}
+                      </span>
+                      <span className="font-semibold text-rose-700 tabular-nums">
+                        - {formatCurrency(selectedMonthPerformance.recognizedOwnerSalary)}
                       </span>
                     </div>
                     <div className="border-t border-slate-200 pt-2 flex justify-between font-semibold text-slate-900">
@@ -2525,6 +2744,30 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                         {formatCurrency(selectedMonthPerformance.cashNetInMonth)}
                       </span>
                     </div>
+
+                    {Number(selectedMonthPerformance.capexAssetPurchases || 0) > 0 && (
+                      <div className="flex justify-between text-xs text-sky-800">
+                        <span>Catatan: Beli Aset Mesin CapEx (memotong kas, tidak memotong laba)</span>
+                        <span className="font-semibold tabular-nums">
+                          {formatCurrency(Number(selectedMonthPerformance.capexAssetPurchases || 0))}
+                        </span>
+                      </div>
+                    )}
+
+                    {(Number(config.monthlyMachineDepreciation || 0) + Number(config.monthlyPrintheadReserve || 0)) > 0 && (
+                      <div className="flex justify-between text-xs text-amber-800 bg-amber-50/70 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                        <span>
+                          Indikator Manajerial — Laba Stlh Penyisihan Mesin &amp; Printhead (
+                          {formatCurrency(Number(config.monthlyMachineDepreciation || 0) + Number(config.monthlyPrintheadReserve || 0))}/bln, tidak memotong bagi hasil)
+                        </span>
+                        <span className="font-bold tabular-nums shrink-0 ml-2">
+                          {formatCurrency(
+                            closingPlan.rawProfit -
+                              (Number(config.monthlyMachineDepreciation || 0) + Number(config.monthlyPrintheadReserve || 0))
+                          )}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -2548,6 +2791,20 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                     </div>
                   </div>
 
+                  {needsZeroSalaryClosingConfirm && (
+                    <label className="flex items-start gap-2 bg-amber-50 border border-amber-300 rounded-lg px-3 py-2 text-xs text-amber-950 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={confirmZeroSalaryClosing}
+                        onChange={e => setConfirmZeroSalaryClosing(e.target.checked)}
+                        className="mt-0.5 rounded border-amber-400 text-amber-700 focus:ring-amber-500"
+                      />
+                      <span>
+                        Gaji Owner bulan ini masih <strong>Rp 0</strong> (target {formatCurrency(config.monthlySalary)} belum dibayar/dicatat terhutang). Centang jika Anda tetap ingin menutup buku tanpa potongan gaji owner.
+                      </span>
+                    </label>
+                  )}
+
                   <div className="flex flex-wrap gap-2 pt-1">
                     <input
                       type="text"
@@ -2558,7 +2815,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                     />
                     <button
                       type="button"
-                      disabled={isClosingMonth}
+                      disabled={isClosingMonth || (needsZeroSalaryClosingConfirm && !confirmZeroSalaryClosing)}
                       onClick={handleCloseMonthAction}
                       className="px-4 py-2 bg-slate-900 text-white rounded-lg text-xs font-semibold hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
@@ -2683,6 +2940,10 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
           ownerTransactions={transactions}
           ownerMonthlyClosings={monthlyClosings}
           ownerName={config.ownerName}
+          inventory={inventory}
+          purchases={purchases}
+          ownerFinanceConfig={config}
+          onSaveOwnerFinanceConfig={onSaveConfig}
           onAddCashTransfer={onAddCashTransfer}
           onAddAsset={onAddAsset}
           onUpdateAsset={onUpdateAsset}
@@ -2980,6 +3241,41 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                     onChange={e => setCfgStartPeriod(e.target.value)}
                     className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
                   />
+                </div>
+              </div>
+
+              <div className="border-t border-slate-200 pt-3 space-y-2">
+                <div>
+                  <p className="text-xs font-bold text-slate-700">
+                    Indikator Penyisihan Manajerial Bulanan (Opsional — Default Rp 0)
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Hanya tampil sebagai pembanding &ldquo;Laba Setelah Penyisihan&rdquo;; tidak memotong kas fisik maupun mengubah hasil Tutup Buku.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">Est. Penyusutan Mesin / Bulan (Rp)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={cfgMonthlyDepreciation}
+                      onChange={e => setCfgMonthlyDepreciation(e.target.value)}
+                      placeholder="0"
+                      className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700">Cadangan Printhead &amp; Sparepart / Bulan (Rp)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={cfgMonthlyPrintheadReserve}
+                      onChange={e => setCfgMonthlyPrintheadReserve(e.target.value)}
+                      placeholder="0"
+                      className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm tabular-nums"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -3459,8 +3755,14 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                   onChange={e => {
                     const nextB = e.target.value as Exclude<OwnerAllocationBucket, 'bonus'>;
                     setUseBucket(nextB);
-                    setUseExpenseCategory(DEFAULT_CATEGORY_BY_BUCKET[nextB]);
-                    setUseAddFixedAsset(nextB === 'equipment');
+                    if (nextB === 'equipment') {
+                      setUseEquipmentMode('capex');
+                      setUseExpenseCategory(CAPEX_EXPENSE_CATEGORY);
+                      setUseAddFixedAsset(true);
+                    } else {
+                      setUseExpenseCategory(DEFAULT_CATEGORY_BY_BUCKET[nextB]);
+                      setUseAddFixedAsset(false);
+                    }
                   }}
                   className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm bg-white"
                 >
@@ -3517,6 +3819,50 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                 )}
               </div>
 
+              {useBucket === 'equipment' && (
+                <div className="bg-indigo-50/70 border border-indigo-200 rounded-lg p-3 space-y-2">
+                  <p className="text-xs font-bold text-indigo-950">Jenis Pemakaian Pos Investasi Mesin</p>
+                  <label className="flex items-start gap-2 text-xs text-indigo-950 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="useEquipmentMode"
+                      checked={useEquipmentMode === 'capex'}
+                      onChange={() => {
+                        setUseEquipmentMode('capex');
+                        setUseExpenseCategory(CAPEX_EXPENSE_CATEGORY);
+                        setUseAddFixedAsset(true);
+                      }}
+                      className="mt-0.5 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    <span>
+                      <strong>Beli Mesin / Aset Tetap (CapEx — Direkomendasikan)</strong>
+                      <span className="block text-[11px] text-indigo-800">
+                        Memotong kas riil &amp; menambah Daftar Aset Tetap, <strong>tidak memotong laba operasional / bonus bulan ini</strong> (bebas double penalty).
+                      </span>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2 text-xs text-slate-800 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="useEquipmentMode"
+                      checked={useEquipmentMode === 'operational'}
+                      onChange={() => {
+                        setUseEquipmentMode('operational');
+                        setUseExpenseCategory(DEFAULT_CATEGORY_BY_BUCKET.equipment);
+                        setUseAddFixedAsset(false);
+                      }}
+                      className="mt-0.5 text-pink-600 focus:ring-pink-500"
+                    />
+                    <span>
+                      <strong>Servis / Sparepart / Pengembangan (Beban Operasional)</strong>
+                      <span className="block text-[11px] text-slate-600">
+                        Dicatat sebagai biaya operasional dan langsung mengurangi laba bulan berjalan.
+                      </span>
+                    </span>
+                  </label>
+                </div>
+              )}
+
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
                 <label className="flex items-start gap-2 text-xs font-semibold text-slate-800 cursor-pointer">
                   <input
@@ -3525,12 +3871,16 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                     onChange={e => setUseRecordExpense(e.target.checked)}
                     className="mt-0.5 rounded border-slate-300 text-pink-600 focus:ring-pink-500"
                   />
-                  <span>Catat juga sebagai Pengeluaran Operasional &amp; potong kas toko</span>
+                  <span>
+                    {useBucket === 'equipment' && useEquipmentMode === 'capex'
+                      ? 'Potong kas toko & catat arus keluar Investasi Aset (CapEx)'
+                      : 'Catat juga sebagai Pengeluaran Operasional & potong kas toko'}
+                  </span>
                 </label>
                 <p className="text-xs text-slate-500 pl-5">
                   {useRecordExpense
-                    ? useBucket === 'equipment'
-                      ? 'Catatan: Masuk Pengeluaran Operasional akan langsung mengurangi Laba Bersih bulan ini (hapus centang jika ingin dicatat sebagai Aset Tetap saja).'
+                    ? useBucket === 'equipment' && useEquipmentMode === 'capex'
+                      ? 'Saldo rekening/kas otomatis berkurang & tercatat di Arus Kas sebagai Investasi (CapEx) tanpa memukul Laba Bersih bulanan.'
                       : 'Centang jika ini biaya baru yang belum diinput di Pengeluaran atau Barang Masuk.'
                     : 'Tidak dicentang: hanya memotong saldo kantong virtual (aman agar tidak dobel jika sudah diinput di Pengeluaran).'}
                 </p>
@@ -3558,7 +3908,7 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                         className="mt-1 w-full px-3 py-1.5 border border-sky-300 bg-white rounded-lg text-xs"
                       />
                       <p className="text-[11px] text-sky-800 mt-1">
-                        Jika dikosongkan, nama aset akan otomatis mengikuti Nama Pengeluaran atau Catatan Pemakaian.
+                        Jika dikosongkan, nama aset akan otomatis mengikuti Nama Transaksi atau Catatan Pemakaian.
                       </p>
                     </div>
                   )}
@@ -3569,7 +3919,9 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                 <div className="space-y-3 border-t border-slate-200 pt-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700">Nama Pengeluaran</label>
+                      <label className="block text-xs font-semibold text-slate-700">
+                        {useBucket === 'equipment' && useEquipmentMode === 'capex' ? 'Nama Pembelian Mesin / Aset' : 'Nama Pengeluaran'}
+                      </label>
                       <input
                         type="text"
                         value={useExpenseName}
@@ -3580,12 +3932,13 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700">Kategori Pengeluaran</label>
+                      <label className="block text-xs font-semibold text-slate-700">Kategori</label>
                       <input
                         type="text"
-                        value={useExpenseCategory}
+                        value={useBucket === 'equipment' && useEquipmentMode === 'capex' ? CAPEX_EXPENSE_CATEGORY : useExpenseCategory}
                         onChange={e => setUseExpenseCategory(e.target.value)}
-                        className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
+                        disabled={useBucket === 'equipment' && useEquipmentMode === 'capex'}
+                        className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-lg text-sm disabled:bg-slate-100 disabled:text-slate-600"
                       />
                     </div>
                   </div>

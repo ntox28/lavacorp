@@ -13,6 +13,7 @@ import {
   type CustomerData,
   type ProductCostMeta,
   type ProductCostGroup,
+  type FinishingCostMeta,
   type LegacyMonthlyIncome,
   type LegacyMonthlyExpense,
   type LegacyReceivable,
@@ -29,8 +30,17 @@ import {
   type OwnerServerMonthlySummaryPayload,
   type OwnerServerMonthlySummaryRow,
 } from '../types';
-import { computeStoreCashSnapshot, mergeServerCashSnapshot, type StoreCashSnapshot } from './cashFlowUtils';
-import { resolveLockedOrderItemTotals, resolveOrderItemUnitCost } from './reportUtils';
+import {
+  computeStoreCashSnapshot,
+  mergeServerCashSnapshot,
+  isCapexExpense,
+  type StoreCashSnapshot,
+} from './cashFlowUtils';
+import {
+  resolveLockedOrderItemTotals,
+  resolveOrderItemUnitCost,
+  resolveOrderItemAdditionalCosts,
+} from './reportUtils';
 import { computeBankMonthlyCommitmentSummary } from './bankInstallmentUtils';
 
 export type SummaryPeriodScope = 'selected_month' | 'selected_year' | 'custom_range' | 'all_time';
@@ -105,6 +115,13 @@ export interface OwnerExecutiveSummaryResult {
     totalCosts: number;
     delta: DeltaMetric;
     costBreakdownNote: string;
+    // P1.1: Rekonsiliasi Belanja Bahan Riil vs HPP Bahan Terpakai
+    materialSpendTotal: number;
+    systemHpp: number;
+    materialSpendVsHppDiff: number;
+    hppNormalizedNetProfit: number;
+    hppNormalizedSystemProfit: number;
+    capexAssetPurchases: number;
   };
   cash: {
     currentLiquidCash: number;
@@ -165,6 +182,10 @@ export interface MonthlyBusinessSeriesPoint {
   legacyRevenue: number;
   totalRevenue: number;
   systemHpp: number;
+  materialSpendTotal: number;
+  materialSpendVsHppDiff: number;
+  hppNormalizedNetProfit: number;
+  capexAssetPurchases: number;
   systemOpCost: number;
   legacyExpense: number;
   totalCosts: number;
@@ -251,6 +272,14 @@ export interface OwnerBusinessAnalysisResult {
     hppSnapshotCoveragePct: number;
     hppMasterFallbackCoveragePct: number;
     missingHppProductNames: string[];
+    // P1.1: Rekonsiliasi Belanja Bahan vs HPP Terpakai
+    materialSpendTotal: number;
+    lunasMaterialPurchases: number;
+    creditSupplierInvoices: number;
+    materialSpendVsHppDiff: number;
+    hppNormalizedSystemProfit: number;
+    hppNormalizedCombinedProfit: number;
+    capexAssetPurchases: number;
   };
   workingCapital: {
     liquidCash: number;
@@ -310,6 +339,7 @@ export interface OwnerAnalyticsInput {
   customers: CustomerData[];
   productCostMetadata: Record<number, ProductCostMeta>;
   productCostGroups: ProductCostGroup[];
+  finishingCostMetadata?: Record<number, FinishingCostMeta>;
   legacyMonthlyIncomes: LegacyMonthlyIncome[];
   legacyMonthlyExpenses: LegacyMonthlyExpense[];
   legacyReceivables: LegacyReceivable[];
@@ -840,7 +870,10 @@ interface RangePerfMetrics {
   systemHpp: number;
   lunasMaterialPurchases: number;
   creditSupplierInvoices: number;
+  materialSpendTotal: number;
+  materialSpendVsHppDiff: number;
   otherOperationalExpenses: number;
+  capexAssetPurchases: number;
   ownerSalaryCost: number;
   bankInterestCost: number;
   privateStoreExpenses: number;
@@ -851,6 +884,8 @@ interface RangePerfMetrics {
   systemEstimatedProfit: number;
   legacyNetProfit: number;
   estimatedNetProfit: number;
+  hppNormalizedSystemProfit: number;
+  hppNormalizedNetProfit: number;
   cashInflow: number;
   cashOutflow: number;
   netCashMutation: number;
@@ -878,6 +913,7 @@ const computeMetricsForDateRange = (
     purchaseExpenseIds: Set<number>;
     legacyIncomeMonths: Set<string>;
     salaryMonthsByMonth: Map<string, { paid: number; accrued: number }>;
+    linkedOwnerSalaryExpenseIds: Set<number>;
   }
 ): RangePerfMetrics => {
   const inRange = (ymd?: string) => Boolean(ymd && ymd >= startYmd && ymd <= endYmd);
@@ -956,7 +992,8 @@ const computeMetricsForDateRange = (
       const itemNetRev = (itemTotals[idx] ?? 0) * netFactor;
 
       const resolvedCost = resolveOrderItemUnitCost(item, input.productCostMetadata, maps.costGroupsMap);
-      const itemHpp = resolvedCost.unitCost * area * qty;
+      const additionalCosts = resolveOrderItemAdditionalCosts(item, maps.finishingsMap, input.finishingCostMetadata);
+      const itemHpp = resolvedCost.unitCost * area * qty + additionalCosts.totalAdditionalCost;
       systemHpp += itemHpp;
 
       if (resolvedCost.isSnapshot) {
@@ -982,8 +1019,9 @@ const computeMetricsForDateRange = (
 
   // 3. Pengeluaran Operasional (expenses)
   let lunasMaterialPurchases = 0;
-  let ownerSalaryPaidInExpenses = 0;
+  let ownerSalaryUnlinkedInExpenses = 0;
   let otherOperationalExpenses = 0;
+  let capexAssetPurchases = 0;
   let refundExpenses = 0;
   let cashExpensesOut = 0;
 
@@ -999,7 +1037,12 @@ const computeMetricsForDateRange = (
     if (isLunasPurchase) {
       lunasMaterialPurchases += amt;
     } else if (exp.category === 'Gaji Owner') {
-      ownerSalaryPaidInExpenses += amt;
+      const isLinkedToOwnerTx = Boolean(meta?.ownerTxId || maps.linkedOwnerSalaryExpenseIds.has(exp.id));
+      if (!isLinkedToOwnerTx) {
+        ownerSalaryUnlinkedInExpenses += amt;
+      }
+    } else if (isCapexExpense(exp)) {
+      capexAssetPurchases += amt;
     } else if (isRefundExpense(exp)) {
       refundExpenses += amt;
     } else {
@@ -1074,20 +1117,38 @@ const computeMetricsForDateRange = (
     }
   });
 
-  // 7. Penyesuaian Gaji Owner Terhutang (Accrued belum dibayar) pada bulan-bulan penuh di periode
-  let ownerSalaryAccruedExtra = 0;
+  // 7. Atribusi Akrual Gaji Owner berdasarkan bulan hak (owner_transactions.month)
+  // Pelunasan gaji terhutang lintas bulan tetap tercatat di cashExpensesOut pada tanggal bayar,
+  // namun di Laba/Rugi akrual hanya diakui pada bulan haknya agar tidak double-counting.
+  const todayYmdForSalary = getBusinessTodayYmd(input.now);
+  const currentYmForSalary = todayYmdForSalary.slice(0, 7);
+  let ownerSalaryFromOwnerTx = 0;
   const rangeMonths = listMonthsInclusive(startYmd.slice(0, 7), endYmd.slice(0, 7));
+  const fullOrMtdMonths = new Set<string>();
   rangeMonths.forEach(ym => {
     const mStart = `${ym}-01`;
     const mEnd = getMonthLastYmd(ym);
-    if (startYmd <= mStart && endYmd >= mEnd) {
+    const isFullMonth = startYmd <= mStart && endYmd >= mEnd;
+    const isCurrentMtd = ym === currentYmForSalary && startYmd <= mStart && endYmd >= todayYmdForSalary;
+    if (isFullMonth || isCurrentMtd) {
+      fullOrMtdMonths.add(ym);
       const rec = maps.salaryMonthsByMonth.get(ym);
-      if (rec && rec.accrued > rec.paid) {
-        ownerSalaryAccruedExtra += rec.accrued - rec.paid;
+      if (rec) {
+        ownerSalaryFromOwnerTx += Math.max(rec.paid, rec.accrued);
       }
     }
   });
-  const ownerSalaryCost = ownerSalaryPaidInExpenses + ownerSalaryAccruedExtra;
+  // Untuk irisan rentang parsial (mis. tgl 1–10 bulan pembanding), akui hanya salary_paid
+  // yang bulan haknya = bulan irisan dan tanggal bayarnya jatuh di dalam rentang.
+  input.ownerTransactions.forEach(tx => {
+    if (tx.type !== 'salary_paid') return;
+    if (fullOrMtdMonths.has(tx.month)) return;
+    const txYmd = extractBusinessYmd(tx.date);
+    if (inRange(txYmd) && tx.month === txYmd.slice(0, 7)) {
+      ownerSalaryFromOwnerTx += Number(tx.amount || 0);
+    }
+  });
+  const ownerSalaryCost = ownerSalaryFromOwnerTx + ownerSalaryUnlinkedInExpenses;
 
   // 8. Legacy Data Bulanan (hanya untuk bulan yang tercakup)
   let legacyRevenue = 0;
@@ -1108,9 +1169,10 @@ const computeMetricsForDateRange = (
   const totalRevenue = systemRevenue + legacyRevenue;
   // Beban akrual usaha (konsisten dengan computeMonthlyAccrualPerformance: biaya pembelian bahan lunas + kredit + op lain + gaji owner + bunga bank + refund expense)
   // HPP produk ditampilkan di Analisis Gross Margin dan TIDAK dijumlahkan lagi di atas pembelian bahan lunas/kredit agar tidak double-count bahan!
+  const materialSpendTotal = lunasMaterialPurchases + creditSupplierInvoices;
+  const materialSpendVsHppDiff = materialSpendTotal - systemHpp;
   const totalSystemCosts =
-    lunasMaterialPurchases +
-    creditSupplierInvoices +
+    materialSpendTotal +
     otherOperationalExpenses +
     ownerSalaryCost +
     bankInterestCost +
@@ -1119,6 +1181,15 @@ const computeMetricsForDateRange = (
   const systemEstimatedProfit = systemRevenue - totalSystemCosts;
   const legacyNetProfit = legacyRevenue - legacyExpense;
   const estimatedNetProfit = totalRevenue - totalCosts;
+
+  const hppNormalizedSystemCosts =
+    systemHpp +
+    otherOperationalExpenses +
+    ownerSalaryCost +
+    bankInterestCost +
+    refundExpenses;
+  const hppNormalizedSystemProfit = systemRevenue - hppNormalizedSystemCosts;
+  const hppNormalizedNetProfit = hppNormalizedSystemProfit + legacyNetProfit;
 
   const cashOutflow =
     cashExpensesOut +
@@ -1145,7 +1216,10 @@ const computeMetricsForDateRange = (
     systemHpp,
     lunasMaterialPurchases,
     creditSupplierInvoices,
+    materialSpendTotal,
+    materialSpendVsHppDiff,
     otherOperationalExpenses,
+    capexAssetPurchases,
     ownerSalaryCost,
     bankInterestCost,
     privateStoreExpenses,
@@ -1156,6 +1230,8 @@ const computeMetricsForDateRange = (
     systemEstimatedProfit,
     legacyNetProfit,
     estimatedNetProfit,
+    hppNormalizedSystemProfit,
+    hppNormalizedNetProfit,
     cashInflow,
     cashOutflow,
     netCashMutation: cashInflow - cashOutflow,
@@ -1203,10 +1279,14 @@ const buildAnalyticsMaps = (input: OwnerAnalyticsInput) => {
   });
 
   const salaryMonthsByMonth = new Map<string, { paid: number; accrued: number }>();
+  const linkedOwnerSalaryExpenseIds = new Set<number>();
   input.ownerTransactions.forEach(tx => {
     if (tx.type !== 'salary_paid' && tx.type !== 'salary_accrual') return;
     const cur = salaryMonthsByMonth.get(tx.month) || { paid: 0, accrued: 0 };
-    if (tx.type === 'salary_paid') cur.paid += Number(tx.amount || 0);
+    if (tx.type === 'salary_paid') {
+      cur.paid += Number(tx.amount || 0);
+      if (tx.linkedExpenseId) linkedOwnerSalaryExpenseIds.add(tx.linkedExpenseId);
+    }
     if (tx.type === 'salary_accrual') cur.accrued += Number(tx.amount || 0);
     salaryMonthsByMonth.set(tx.month, cur);
   });
@@ -1221,6 +1301,7 @@ const buildAnalyticsMaps = (input: OwnerAnalyticsInput) => {
     purchaseExpenseIds,
     legacyIncomeMonths,
     salaryMonthsByMonth,
+    linkedOwnerSalaryExpenseIds,
   };
 };
 
@@ -1440,6 +1521,7 @@ export const computeOwnerExecutiveSummary = (
     let lunasMaterialPurchases = 0;
     let creditSupplierInvoices = 0;
     let otherOperationalExpenses = 0;
+    let capexAssetPurchases = 0;
     let recognizedOwnerSalary = 0;
     let bankInterest = 0;
     let legacyExpense = 0;
@@ -1459,11 +1541,18 @@ export const computeOwnerExecutiveSummary = (
       const lunasMat = Number(row.lunasMaterialPurchases || 0);
       const creditSup = Number(row.creditSupplierInvoices || 0);
       const otherOp = Number(row.otherOperationalExpenses || 0);
-      const paidSal = Number(row.ownerSalaryExpenses || 0);
+      const capex = Number(row.capexAssetPurchases || 0);
+      const paidSalCash = Number(row.ownerSalaryExpenses || 0);
       const salMeta = maps.salaryMonthsByMonth.get(ym) || { paid: 0, accrued: 0 };
-      const accruedTarget =
-        salMeta.accrued > 0 ? Math.max(salMeta.accrued, input.targetMonthlyOwnerSalary || 0) : 0;
-      const recSal = salMeta.accrued > 0 ? Math.max(paidSal, accruedTarget) : paidSal;
+      const salPaidForMonth = Math.max(salMeta.paid, Number(row.ownerSalaryPaidForMonth || 0));
+      const salAccruedForMonth = Math.max(salMeta.accrued, Number(row.ownerSalaryAccruedForMonth || 0));
+      const unlinkedSal =
+        row.ownerSalaryUnlinkedExpenses !== undefined
+          ? Number(row.ownerSalaryUnlinkedExpenses || 0)
+          : salPaidForMonth === 0 && salAccruedForMonth === 0
+          ? paidSalCash
+          : 0;
+      const recSal = Math.max(salPaidForMonth, salAccruedForMonth) + unlinkedSal;
       const bInt = Number(row.bankInterest || 0);
       const bPrin = Number(row.bankPrincipal || 0);
       const supPaid = Number(row.supplierPayments || 0);
@@ -1471,6 +1560,11 @@ export const computeOwnerExecutiveSummary = (
       const refExp = Number(row.refundExpense || 0);
       const lExp = includeLegacy ? Number(row.legacyExpense || 0) : 0;
       const cashPay = Number(row.cashOrderPayments || 0);
+      const cashRef = Number(row.cashOrderRefunds || 0);
+      const suntik = Number(row.suntikModal || 0);
+      const tarik = Number(row.ownerTarik || 0);
+      const setorPriv = Number(row.setorPrive || 0);
+      const trfAdmin = Number(row.transferAdminFee || 0);
 
       systemRevenue += sRev;
       legacyRevenue += lRev;
@@ -1478,13 +1572,27 @@ export const computeOwnerExecutiveSummary = (
       lunasMaterialPurchases += lunasMat;
       creditSupplierInvoices += creditSup;
       otherOperationalExpenses += otherOp;
+      capexAssetPurchases += capex;
       recognizedOwnerSalary += recSal;
       bankInterest += bInt;
       privateStoreExpenses += privStore;
       refundExpenses += refExp;
       legacyExpense += lExp;
-      cashInflow += cashPay;
-      cashOutflow += lunasMat + otherOp + paidSal + refExp + supPaid + bInt + bPrin + privStore;
+      cashInflow += cashPay + suntik;
+      cashOutflow +=
+        lunasMat +
+        otherOp +
+        capex +
+        paidSalCash +
+        refExp +
+        supPaid +
+        bInt +
+        bPrin +
+        privStore +
+        tarik +
+        setorPriv +
+        trfAdmin +
+        cashRef;
       receivablesCollected += cashPay;
       debtPaidOut += supPaid + bPrin;
     });
@@ -1492,12 +1600,13 @@ export const computeOwnerExecutiveSummary = (
     if (!matchedAny) return null;
 
     const totalRevenue = systemRevenue + legacyRevenue;
+    const materialSpendTotal = lunasMaterialPurchases + creditSupplierInvoices;
     const totalSystemCosts =
-      lunasMaterialPurchases +
-      creditSupplierInvoices +
+      materialSpendTotal +
       otherOperationalExpenses +
       recognizedOwnerSalary +
-      bankInterest;
+      bankInterest +
+      refundExpenses;
     const totalCosts = totalSystemCosts + legacyExpense;
     const systemEstimatedProfit = systemRevenue - totalSystemCosts;
     const legacyNetProfit = legacyRevenue - legacyExpense;
@@ -1512,7 +1621,10 @@ export const computeOwnerExecutiveSummary = (
       systemHpp: 0,
       lunasMaterialPurchases,
       creditSupplierInvoices,
+      materialSpendTotal,
+      materialSpendVsHppDiff: materialSpendTotal,
       otherOperationalExpenses,
+      capexAssetPurchases,
       ownerSalaryCost: recognizedOwnerSalary,
       bankInterestCost: bankInterest,
       privateStoreExpenses,
@@ -1523,6 +1635,8 @@ export const computeOwnerExecutiveSummary = (
       systemEstimatedProfit,
       legacyNetProfit,
       estimatedNetProfit,
+      hppNormalizedSystemProfit: systemEstimatedProfit,
+      hppNormalizedNetProfit: estimatedNetProfit,
       cashInflow,
       cashOutflow,
       netCashMutation: cashInflow - cashOutflow,
@@ -1558,14 +1672,27 @@ export const computeOwnerExecutiveSummary = (
       )
     : null;
   const primary: RangePerfMetrics = serverPrimary
-    ? {
-        ...serverPrimary,
-        systemHpp: clientPrimary.systemHpp,
-        itemCount: clientPrimary.itemCount,
-        snapshotHppRevenue: clientPrimary.snapshotHppRevenue,
-        masterFallbackHppRevenue: clientPrimary.masterFallbackHppRevenue,
-        missingHppProducts: clientPrimary.missingHppProducts,
-      }
+    ? (() => {
+        const mergedHpp = clientPrimary.systemHpp;
+        const hppSysProfit =
+          serverPrimary.systemRevenue -
+          (mergedHpp +
+            serverPrimary.otherOperationalExpenses +
+            serverPrimary.ownerSalaryCost +
+            serverPrimary.bankInterestCost +
+            serverPrimary.refundExpenses);
+        return {
+          ...serverPrimary,
+          systemHpp: mergedHpp,
+          materialSpendVsHppDiff: serverPrimary.materialSpendTotal - mergedHpp,
+          hppNormalizedSystemProfit: hppSysProfit,
+          hppNormalizedNetProfit: hppSysProfit + serverPrimary.legacyNetProfit,
+          itemCount: clientPrimary.itemCount,
+          snapshotHppRevenue: clientPrimary.snapshotHppRevenue,
+          masterFallbackHppRevenue: clientPrimary.masterFallbackHppRevenue,
+          missingHppProducts: clientPrimary.missingHppProducts,
+        };
+      })()
     : clientPrimary;
 
   // Metrik pembanding dengan durasi yang sama
@@ -1722,6 +1849,7 @@ export const computeOwnerExecutiveSummary = (
         }
       });
       input.expenses.forEach(e => {
+        if (isCapexExpense(e)) return;
         const ymd = extractBusinessYmd(e.date);
         if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
         const pt = miniPointsMap.get(ymd.slice(0, 7));
@@ -1741,6 +1869,7 @@ export const computeOwnerExecutiveSummary = (
       });
     } else {
       input.expenses.forEach(e => {
+        if (isCapexExpense(e)) return;
         const ymd = extractBusinessYmd(e.date);
         if (!ymd || ymd < period.startYmd || ymd > period.endYmd) return;
         const pt = miniPointsMap.get(ymd);
@@ -1889,8 +2018,14 @@ export const computeOwnerExecutiveSummary = (
       delta: profitDelta,
       costBreakdownNote:
         primary.legacyExpense > 0
-          ? 'Omzet gabungan dikurangi beban pembelian bahan (lunas & faktur tempo), operasional, gaji owner, bunga bank, & beban legacy.'
-          : 'Omzet dikurangi beban pembelian bahan (lunas & faktur tempo), operasional, gaji owner, & bunga bank.',
+          ? 'Omzet gabungan dikurangi beban pembelian bahan (lunas & faktur tempo), operasional, gaji owner, bunga bank, & beban legacy (di luar pembelian aset CapEx).'
+          : 'Omzet dikurangi beban pembelian bahan (lunas & faktur tempo), operasional, gaji owner, & bunga bank (di luar pembelian aset CapEx).',
+      materialSpendTotal: primary.materialSpendTotal,
+      systemHpp: primary.systemHpp,
+      materialSpendVsHppDiff: primary.materialSpendVsHppDiff,
+      hppNormalizedNetProfit: primary.hppNormalizedNetProfit,
+      hppNormalizedSystemProfit: primary.hppNormalizedSystemProfit,
+      capexAssetPurchases: primary.capexAssetPurchases,
     },
     cash: {
       currentLiquidCash: balances.cashSnapshot.totalStoreLiquidCash,
@@ -2016,11 +2151,18 @@ export const computeOwnerBusinessAnalysis = (
     const lunasMat = Number(row.lunasMaterialPurchases || 0);
     const creditSup = Number(row.creditSupplierInvoices || 0);
     const otherOp = Number(row.otherOperationalExpenses || 0);
-    const paidSal = Number(row.ownerSalaryExpenses || 0);
+    const capex = Number(row.capexAssetPurchases || 0);
+    const paidSalCash = Number(row.ownerSalaryExpenses || 0);
     const salMeta = maps.salaryMonthsByMonth.get(ym) || { paid: 0, accrued: 0 };
-    const accruedTarget =
-      salMeta.accrued > 0 ? Math.max(salMeta.accrued, input.targetMonthlyOwnerSalary || 0) : 0;
-    const recSal = salMeta.accrued > 0 ? Math.max(paidSal, accruedTarget) : paidSal;
+    const salPaidForMonth = Math.max(salMeta.paid, Number(row.ownerSalaryPaidForMonth || 0));
+    const salAccruedForMonth = Math.max(salMeta.accrued, Number(row.ownerSalaryAccruedForMonth || 0));
+    const unlinkedSal =
+      row.ownerSalaryUnlinkedExpenses !== undefined
+        ? Number(row.ownerSalaryUnlinkedExpenses || 0)
+        : salPaidForMonth === 0 && salAccruedForMonth === 0
+        ? paidSalCash
+        : 0;
+    const recSal = Math.max(salPaidForMonth, salAccruedForMonth) + unlinkedSal;
     const bInt = Number(row.bankInterest || 0);
     const bPrin = Number(row.bankPrincipal || 0);
     const supPaid = Number(row.supplierPayments || 0);
@@ -2028,11 +2170,34 @@ export const computeOwnerBusinessAnalysis = (
     const refExp = Number(row.refundExpense || 0);
     const lExp = options.includeLegacy ? Number(row.legacyExpense || 0) : 0;
     const cashPay = Number(row.cashOrderPayments || 0);
+    const cashRef = Number(row.cashOrderRefunds || 0);
+    const suntik = Number(row.suntikModal || 0);
+    const tarik = Number(row.ownerTarik || 0);
+    const setorPriv = Number(row.setorPrive || 0);
+    const trfAdmin = Number(row.transferAdminFee || 0);
 
     const totalRevenue = sRev + lRev;
-    const totalSystemCosts = lunasMat + creditSup + otherOp + recSal + bInt;
+    const materialSpendTotal = lunasMat + creditSup;
+    const totalSystemCosts = materialSpendTotal + otherOp + recSal + bInt + refExp;
     const totalCosts = totalSystemCosts + lExp;
-    const cashOutflow = lunasMat + otherOp + paidSal + refExp + supPaid + bInt + bPrin + privStore;
+    const legacyNetProfit = lRev - lExp;
+    const hppNormalizedSystemProfit =
+      sRev - (clientPerf.systemHpp + otherOp + recSal + bInt + refExp);
+    const cashInflow = cashPay + suntik;
+    const cashOutflow =
+      lunasMat +
+      otherOp +
+      capex +
+      paidSalCash +
+      refExp +
+      supPaid +
+      bInt +
+      bPrin +
+      privStore +
+      tarik +
+      setorPriv +
+      trfAdmin +
+      cashRef;
 
     return {
       ...clientPerf,
@@ -2042,7 +2207,10 @@ export const computeOwnerBusinessAnalysis = (
       orderCount: Number(row.orderCount || 0),
       lunasMaterialPurchases: lunasMat,
       creditSupplierInvoices: creditSup,
+      materialSpendTotal,
+      materialSpendVsHppDiff: materialSpendTotal - clientPerf.systemHpp,
       otherOperationalExpenses: otherOp,
+      capexAssetPurchases: capex,
       ownerSalaryCost: recSal,
       bankInterestCost: bInt,
       privateStoreExpenses: privStore,
@@ -2051,15 +2219,17 @@ export const computeOwnerBusinessAnalysis = (
       totalSystemCosts,
       totalCosts,
       systemEstimatedProfit: sRev - totalSystemCosts,
-      legacyNetProfit: lRev - lExp,
+      legacyNetProfit,
       estimatedNetProfit: totalRevenue - totalCosts,
-      cashInflow: cashPay,
+      hppNormalizedSystemProfit,
+      hppNormalizedNetProfit: hppNormalizedSystemProfit + legacyNetProfit,
+      cashInflow,
       cashOutflow,
-      netCashMutation: cashPay - cashOutflow,
+      netCashMutation: cashInflow - cashOutflow,
       receivablesIssued: sRev,
       receivablesCollected: cashPay,
       debtPaidOut: supPaid + bPrin,
-      hasAnyActivity: totalRevenue > 0 || totalCosts > 0 || cashPay > 0 || cashOutflow > 0,
+      hasAnyActivity: totalRevenue > 0 || totalCosts > 0 || cashInflow > 0 || cashOutflow > 0,
     };
   };
 
@@ -2082,6 +2252,10 @@ export const computeOwnerBusinessAnalysis = (
       legacyRevenue: perf.legacyRevenue,
       totalRevenue: perf.totalRevenue,
       systemHpp: perf.systemHpp,
+      materialSpendTotal: perf.materialSpendTotal,
+      materialSpendVsHppDiff: perf.materialSpendVsHppDiff,
+      hppNormalizedNetProfit: perf.hppNormalizedNetProfit,
+      capexAssetPurchases: perf.capexAssetPurchases,
       systemOpCost: perf.totalSystemCosts,
       legacyExpense: perf.legacyExpense,
       totalCosts: perf.totalCosts,
@@ -2220,7 +2394,8 @@ export const computeOwnerBusinessAnalysis = (
       const itemNet = (itemTotals[idx] ?? 0) * netFactor;
 
       const resolvedCost = resolveOrderItemUnitCost(item, input.productCostMetadata, maps.costGroupsMap);
-      const itemCost = resolvedCost.unitCost * area * qty;
+      const additionalCosts = resolveOrderItemAdditionalCosts(item, maps.finishingsMap, input.finishingCostMetadata);
+      const itemCost = resolvedCost.unitCost * area * qty + additionalCosts.totalAdditionalCost;
 
       const key = product ? `p-${product.id}` : `d-${(item.description || 'Item').slice(0, 30)}`;
       const entry = productAggMap.get(key) || {
@@ -2299,6 +2474,7 @@ export const computeOwnerBusinessAnalysis = (
   };
 
   input.expenses.forEach(e => {
+    if (isCapexExpense(e)) return;
     const eYmd = extractBusinessYmd(e.date);
     if (!eYmd) return;
     const meta = input.expenseMetadata[e.id];
@@ -2520,6 +2696,13 @@ export const computeOwnerBusinessAnalysis = (
       hppSnapshotCoveragePct,
       hppMasterFallbackCoveragePct,
       missingHppProductNames: Array.from(windowPerf.missingHppProducts).sort(),
+      materialSpendTotal: windowPerf.materialSpendTotal,
+      lunasMaterialPurchases: windowPerf.lunasMaterialPurchases,
+      creditSupplierInvoices: windowPerf.creditSupplierInvoices,
+      materialSpendVsHppDiff: windowPerf.materialSpendVsHppDiff,
+      hppNormalizedSystemProfit: windowPerf.hppNormalizedSystemProfit,
+      hppNormalizedCombinedProfit: windowPerf.hppNormalizedNetProfit,
+      capexAssetPurchases: windowPerf.capexAssetPurchases,
     },
     workingCapital: {
       liquidCash,

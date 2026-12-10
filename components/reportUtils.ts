@@ -11,6 +11,7 @@ import {
     type InventoryItemMeta,
     type ProductCostMeta,
     type ProductCostGroup,
+    type FinishingCostMeta,
     type LegacyMonthlyIncome,
     type LegacyMonthlyExpense,
     type LegacyReceivable,
@@ -71,6 +72,45 @@ export const resolveOrderItemUnitCost = (
         unitCost: master.costPrice,
         isSnapshot: false,
         source: master.source,
+    };
+};
+
+// P2.2: Resolusi HPP Finishing per pcs + biaya Maklon/Subkon per baris item (kompatibel penuh dengan data lama)
+export const resolveFinishingUnitCost = (
+    finishingName: string | undefined,
+    finishingsMap?: Map<string, FinishingData>,
+    finishingCostMetadata: Record<number, FinishingCostMeta> = {}
+): number => {
+    if (!finishingName || !finishingsMap) return 0;
+    const fin = finishingsMap.get(finishingName);
+    if (!fin) return 0;
+    return Math.max(0, Number(finishingCostMetadata[fin.id]?.costPrice || 0));
+};
+
+export interface ResolvedOrderItemAdditionalCosts {
+    finishingUnitCost: number;
+    finishingTotalCost: number;
+    subconCost: number;
+    totalAdditionalCost: number;
+}
+
+export const resolveOrderItemAdditionalCosts = (
+    item: OrderItemData,
+    finishingsMap?: Map<string, FinishingData>,
+    finishingCostMetadata: Record<number, FinishingCostMeta> = {}
+): ResolvedOrderItemAdditionalCosts => {
+    const qty = Math.max(0, Number(item.qty || 0));
+    const finishingUnitCost =
+        item.finishingCostUnitSnapshot !== undefined && item.finishingCostUnitSnapshot !== null
+            ? Math.max(0, Number(item.finishingCostUnitSnapshot) || 0)
+            : resolveFinishingUnitCost(item.finishing, finishingsMap, finishingCostMetadata);
+    const finishingTotalCost = finishingUnitCost * qty;
+    const subconCost = Math.max(0, Number(item.subconCost || 0));
+    return {
+        finishingUnitCost,
+        finishingTotalCost,
+        subconCost,
+        totalAdditionalCost: finishingTotalCost + subconCost,
     };
 };
 
@@ -272,31 +312,49 @@ export const stampOrderItemsWithSnapshots = (
         lockedAt?: string;
         productCostMetadata?: Record<number, ProductCostMeta>;
         productCostGroups?: ProductCostGroup[];
+        finishingCostMetadata?: Record<number, FinishingCostMeta>;
         forceCostSnapshot?: boolean;
     }
 ): OrderItemData[] => {
     const lockedAt = options?.lockedAt || new Date().toISOString();
     const forceMaster = Boolean(options?.forceMaster);
     const hasCostContext = Boolean(options?.productCostMetadata);
+    const hasFinishingCostContext = Boolean(options?.finishingCostMetadata);
     const forceCostSnapshot = Boolean(options?.forceCostSnapshot);
 
     const attachCostSnapshot = (target: OrderItemData): OrderItemData => {
-        if (!hasCostContext) return target;
-        const alreadyHasCost = target.costUnitSnapshot !== undefined && target.costUnitSnapshot !== null;
-        if (alreadyHasCost && !forceCostSnapshot) return target;
-        const effectiveCost = resolveEffectiveProductCost(
-            target.productId,
-            options?.productCostMetadata,
-            options?.productCostGroups
-        );
-        const meta = target.productId ? options?.productCostMetadata?.[target.productId] : undefined;
-        return {
-            ...target,
-            costUnitSnapshot: effectiveCost.costPrice,
-            costGroupIdSnapshot: effectiveCost.source === 'group' ? meta?.costGroupId : undefined,
-            costSnapshotSource: effectiveCost.source,
-            costSnapshotAt: lockedAt,
-        };
+        let next = target;
+        if (hasCostContext) {
+            const alreadyHasCost = next.costUnitSnapshot !== undefined && next.costUnitSnapshot !== null;
+            if (!alreadyHasCost || forceCostSnapshot) {
+                const effectiveCost = resolveEffectiveProductCost(
+                    next.productId,
+                    options?.productCostMetadata,
+                    options?.productCostGroups
+                );
+                const meta = next.productId ? options?.productCostMetadata?.[next.productId] : undefined;
+                next = {
+                    ...next,
+                    costUnitSnapshot: effectiveCost.costPrice,
+                    costGroupIdSnapshot: effectiveCost.source === 'group' ? meta?.costGroupId : undefined,
+                    costSnapshotSource: effectiveCost.source,
+                    costSnapshotAt: lockedAt,
+                };
+            }
+        }
+        if (hasFinishingCostContext) {
+            const alreadyHasFinCost = next.finishingCostUnitSnapshot !== undefined && next.finishingCostUnitSnapshot !== null;
+            if (!alreadyHasFinCost || forceCostSnapshot) {
+                const finUnitCost = resolveFinishingUnitCost(next.finishing, finishingsMap, options?.finishingCostMetadata);
+                if (finUnitCost > 0 || alreadyHasFinCost) {
+                    next = {
+                        ...next,
+                        finishingCostUnitSnapshot: finUnitCost,
+                    };
+                }
+            }
+        }
+        return next;
     };
 
     return orderItems.map(item => {
