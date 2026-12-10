@@ -57,6 +57,21 @@ export interface BranchShiftItem {
   end: string;
 }
 
+export type ScheduleStylePreset =
+  | 'santai_gaul'
+  | 'hangat_semangat'
+  | 'ringkas_sigap'
+  | 'jawa'
+  | 'sunda'
+  | 'betawi'
+  | 'custom_prompt';
+
+export interface BranchWeatherSnapshot {
+  conditionText: string;
+  temperatureC: number;
+  locationLabel: string;
+}
+
 export interface BranchAiScheduleSlot {
   id: string;
   enabled: boolean;
@@ -68,6 +83,9 @@ export interface BranchAiScheduleSlot {
   mode: ScheduleMessageMode;
   customText: string;
   daysOfWeek: number[];
+  stylePreset: ScheduleStylePreset;
+  customStylePrompt: string;
+  includeWeather: boolean;
 }
 
 export type BranchAiLanguageStyle =
@@ -99,6 +117,7 @@ export interface BranchAiChatPreferences {
   mentionLimits: BranchAiMentionLimits;
   limitReplyVariant: BranchAiLimitReplyVariant;
   limitReplyCustomText: string;
+  weatherEnabled: boolean;
 }
 
 export interface BranchAiAllowedTopics {
@@ -136,6 +155,8 @@ export type EffectiveAiLockReason =
   | null;
 
 export interface EffectiveAiAccessStatus {
+  canUseReminders: boolean;
+  reminderLockMessage: string;
   canUseInteractiveAi: boolean;
   accessSource: 'enterprise_plan' | 'custom_granted' | 'locked';
   lockReason: EffectiveAiLockReason;
@@ -197,6 +218,16 @@ const VALID_SCHEDULE_MODES = new Set<ScheduleMessageMode>([
   'ai_natural',
 ]);
 
+const VALID_SCHEDULE_STYLE_PRESETS = new Set<ScheduleStylePreset>([
+  'santai_gaul',
+  'hangat_semangat',
+  'ringkas_sigap',
+  'jawa',
+  'sunda',
+  'betawi',
+  'custom_prompt',
+]);
+
 const VALID_ROOM_TAGS = new Set(['Semua', 'Admin', 'Kasir', 'Office', 'Produksi']);
 const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const HANDLE_REGEX = /^[a-z0-9][a-z0-9._-]{1,23}$/;
@@ -232,6 +263,7 @@ export function buildDefaultBranchAiChatPreferences(): BranchAiChatPreferences {
     mentionLimits: { ...DEFAULT_BRANCH_AI_MENTION_LIMITS },
     limitReplyVariant: 'santai_gaul',
     limitReplyCustomText: '',
+    weatherEnabled: true,
   };
 }
 
@@ -239,6 +271,13 @@ function clampInt(raw: unknown, min: number, max: number, fallback: number): num
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+function stripInternalTechnicalTerms(text: string): string {
+  return text
+    .replace(/\b(gemini|supabase|token|quota|sql|postgres|postgresql|api[_\s-]?key|open-?meteo)\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 export function normalizeBranchAiChatPreferences(raw: unknown): BranchAiChatPreferences {
@@ -266,13 +305,11 @@ export function normalizeBranchAiChatPreferences(raw: unknown): BranchAiChatPref
   const customRaw = obj.limitReplyCustomText ?? obj.limit_reply_custom_text;
   const limitReplyCustomText =
     typeof customRaw === 'string'
-      ? customRaw
-          .trim()
-          .replace(/\b(gemini|supabase|token|quota|sql|postgres|api[_\s-]?key)\b/gi, '')
-          .replace(/\s{2,}/g, ' ')
-          .trim()
-          .slice(0, 240)
+      ? stripInternalTechnicalTerms(customRaw.trim()).slice(0, 240)
       : '';
+
+  const weatherRaw = obj.weatherEnabled ?? obj.weather_enabled;
+  const weatherEnabled = typeof weatherRaw === 'boolean' ? weatherRaw : defaults.weatherEnabled;
 
   return {
     languageStyle,
@@ -286,6 +323,7 @@ export function normalizeBranchAiChatPreferences(raw: unknown): BranchAiChatPref
     },
     limitReplyVariant,
     limitReplyCustomText,
+    weatherEnabled,
   };
 }
 
@@ -293,8 +331,27 @@ export function normalizeBranchAiChatPreferences(raw: unknown): BranchAiChatPref
 const mentionCooldownMap = new Map<string, number>();
 const branchMentionHistoryMap = new Map<string, number[]>();
 const limitNoticeFloodMap = new Map<string, number>();
+const scheduleTestSendCooldownMap = new Map<string, number>();
 const MENTION_COOLDOWN_MS = 2500;
 const LIMIT_NOTICE_FLOOD_MS = 3500;
+const SCHEDULE_TEST_SEND_COOLDOWN_MS = 15_000;
+
+// In-memory weather & geocoding cache (zero extra DB queries/egress)
+interface GeoCacheEntry {
+  data: { lat: number; lon: number; label: string } | null;
+  expiresAt: number;
+}
+interface WeatherCacheEntry {
+  data: BranchWeatherSnapshot | null;
+  expiresAt: number;
+}
+const branchGeoCacheMap = new Map<string, GeoCacheEntry>();
+const branchWeatherCacheMap = new Map<string, WeatherCacheEntry>();
+const GEO_CACHE_HIT_TTL_MS = 24 * 60 * 60 * 1000;
+const GEO_CACHE_MISS_TTL_MS = 30 * 60 * 1000;
+const WEATHER_CACHE_HIT_TTL_MS = 30 * 60 * 1000;
+const WEATHER_CACHE_MISS_TTL_MS = 10 * 60 * 1000;
+const WEATHER_FETCH_TIMEOUT_MS = 3500;
 
 export function getEnvDefaultAiModel(): string {
   const raw = (process.env.GEMINI_CHAT_DEFAULT_MODEL || '').trim();
@@ -402,6 +459,7 @@ export function evaluateEffectiveAiAccess(params: {
   tenantPlan: string | null | undefined;
   platformConfig: BranchChatAiPlatformConfig;
   entitlement: TenantAiEntitlement;
+  menuOverrides?: Record<string, unknown> | null;
   now?: Date;
 }): EffectiveAiAccessStatus {
   const now = params.now || new Date();
@@ -411,8 +469,32 @@ export function evaluateEffectiveAiAccess(params: {
       ? params.entitlement.dailyAiLimitOverride
       : params.platformConfig.defaultDailyLimitPerBranch;
 
-  if (params.platformConfig.globalKillSwitch) {
+  const settingsForceEnabledByDev = Boolean(
+    params.menuOverrides &&
+      typeof params.menuOverrides === 'object' &&
+      (params.menuOverrides as Record<string, unknown>).settings === true
+  );
+  const planAllowsReminders =
+    planNormalized === 'basic' ||
+    planNormalized === 'pro' ||
+    planNormalized === 'enterprise' ||
+    settingsForceEnabledByDev;
+  const reminderLockFallbackMsg =
+    'Pengingat & Sapaan Otomatis tersedia mulai Paket Basic / Pro ke atas. Upgrade paket langganan untuk mengaktifkannya.';
+
+  const finalize = (
+    base: Omit<EffectiveAiAccessStatus, 'canUseReminders' | 'reminderLockMessage'>
+  ): EffectiveAiAccessStatus => {
+    const canUseReminders = planAllowsReminders || base.canUseInteractiveAi;
     return {
+      ...base,
+      canUseReminders,
+      reminderLockMessage: canUseReminders ? '' : reminderLockFallbackMsg,
+    };
+  };
+
+  if (params.platformConfig.globalKillSwitch) {
+    return finalize({
       canUseInteractiveAi: false,
       accessSource: 'locked',
       lockReason: 'GLOBAL_KILL_SWITCH',
@@ -422,11 +504,11 @@ export function evaluateEffectiveAiAccess(params: {
       isForceDisabled: true,
       customExpiresAt: params.entitlement.customExpiresAt,
       dailyLimit,
-    };
+    });
   }
 
   if (params.entitlement.forceDisabled) {
-    return {
+    return finalize({
       canUseInteractiveAi: false,
       accessSource: 'locked',
       lockReason: 'TENANT_FORCE_DISABLED',
@@ -436,11 +518,11 @@ export function evaluateEffectiveAiAccess(params: {
       isForceDisabled: true,
       customExpiresAt: params.entitlement.customExpiresAt,
       dailyLimit,
-    };
+    });
   }
 
   if (params.entitlement.accessMode === 'revoked') {
-    return {
+    return finalize({
       canUseInteractiveAi: false,
       accessSource: 'locked',
       lockReason: 'ACCESS_REVOKED',
@@ -450,7 +532,7 @@ export function evaluateEffectiveAiAccess(params: {
       isForceDisabled: true,
       customExpiresAt: params.entitlement.customExpiresAt,
       dailyLimit,
-    };
+    });
   }
 
   if (params.entitlement.accessMode === 'custom_granted') {
@@ -458,7 +540,7 @@ export function evaluateEffectiveAiAccess(params: {
       const expMs = new Date(params.entitlement.customExpiresAt).getTime();
       if (Number.isFinite(expMs) && expMs < now.getTime()) {
         if (planNormalized === 'enterprise') {
-          return {
+          return finalize({
             canUseInteractiveAi: true,
             accessSource: 'enterprise_plan',
             lockReason: null,
@@ -466,9 +548,9 @@ export function evaluateEffectiveAiAccess(params: {
             isForceDisabled: false,
             customExpiresAt: params.entitlement.customExpiresAt,
             dailyLimit,
-          };
+          });
         }
-        return {
+        return finalize({
           canUseInteractiveAi: false,
           accessSource: 'locked',
           lockReason: 'CUSTOM_EXPIRED',
@@ -477,11 +559,11 @@ export function evaluateEffectiveAiAccess(params: {
           isForceDisabled: false,
           customExpiresAt: params.entitlement.customExpiresAt,
           dailyLimit,
-        };
+        });
       }
     }
 
-    return {
+    return finalize({
       canUseInteractiveAi: true,
       accessSource: 'custom_granted',
       lockReason: null,
@@ -489,11 +571,11 @@ export function evaluateEffectiveAiAccess(params: {
       isForceDisabled: false,
       customExpiresAt: params.entitlement.customExpiresAt,
       dailyLimit,
-    };
+    });
   }
 
   if (planNormalized === 'enterprise') {
-    return {
+    return finalize({
       canUseInteractiveAi: true,
       accessSource: 'enterprise_plan',
       lockReason: null,
@@ -501,19 +583,19 @@ export function evaluateEffectiveAiAccess(params: {
       isForceDisabled: false,
       customExpiresAt: null,
       dailyLimit,
-    };
+    });
   }
 
-  return {
+  return finalize({
     canUseInteractiveAi: false,
     accessSource: 'locked',
     lockReason: 'ENTERPRISE_REQUIRED',
     lockMessage:
-      'Asisten AI pintar (@nala.bot) eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang. Mode Pengingat Otomatis tetap dapat digunakan.',
+      'Asisten AI pintar (@nala.bot) eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang. Mode Pengingat Otomatis tetap dapat digunakan sesuai paket aktif.',
     isForceDisabled: false,
     customExpiresAt: null,
     dailyLimit,
-  };
+  });
 }
 
 export function resolveEffectiveAiModel(params: {
@@ -560,6 +642,9 @@ export function buildDefaultBranchChatAiSettings(
         mode: 'natural_template',
         customText: '',
         daysOfWeek: [1, 2, 3, 4, 5, 6],
+        stylePreset: 'santai_gaul',
+        customStylePrompt: '',
+        includeWeather: false,
       },
       {
         id: 'slot-istirahat',
@@ -572,6 +657,9 @@ export function buildDefaultBranchChatAiSettings(
         mode: 'natural_template',
         customText: '',
         daysOfWeek: [1, 2, 3, 4, 5, 6],
+        stylePreset: 'ringkas_sigap',
+        customStylePrompt: '',
+        includeWeather: false,
       },
       {
         id: 'slot-pulang',
@@ -584,6 +672,9 @@ export function buildDefaultBranchChatAiSettings(
         mode: 'natural_template',
         customText: '',
         daysOfWeek: [1, 2, 3, 4, 5, 6],
+        stylePreset: 'hangat_semangat',
+        customStylePrompt: '',
+        includeWeather: false,
       },
     ],
     allowedTopics: {
@@ -679,6 +770,20 @@ export function normalizeBranchChatAiSettings(
       )
     ).sort((a, b) => a - b);
 
+    const styleRaw = String(obj.stylePreset ?? obj.style_preset ?? 'santai_gaul').trim() as ScheduleStylePreset;
+    const stylePreset: ScheduleStylePreset = VALID_SCHEDULE_STYLE_PRESETS.has(styleRaw)
+      ? styleRaw
+      : 'santai_gaul';
+    const customStylePromptRaw = String(obj.customStylePrompt ?? obj.custom_style_prompt ?? '').trim();
+    const customStylePrompt = stripInternalTechnicalTerms(customStylePromptRaw).slice(0, 220);
+    // Backward compatibility: legacy schedules without includeWeather default to false
+    const includeWeather =
+      typeof obj.includeWeather === 'boolean'
+        ? obj.includeWeather
+        : typeof obj.include_weather === 'boolean'
+          ? obj.include_weather
+          : false;
+
     return {
       id: idRaw.slice(0, 48),
       enabled: Boolean(obj.enabled),
@@ -688,8 +793,11 @@ export function normalizeBranchChatAiSettings(
       shiftName: String(obj.shiftName || '').trim().slice(0, 32),
       roomTag,
       mode,
-      customText: String(obj.customText || '').trim().slice(0, 400),
+      customText: stripInternalTechnicalTerms(String(obj.customText || '').trim()).slice(0, 400),
       daysOfWeek: daysOfWeek.length > 0 ? daysOfWeek : [1, 2, 3, 4, 5, 6],
+      stylePreset,
+      customStylePrompt,
+      includeWeather,
     };
   });
 
@@ -833,6 +941,7 @@ export async function saveBranchChatAiSettings(params: {
   tenantId: string;
   branchId: string;
   tenantPlan: string;
+  menuOverrides?: Record<string, unknown> | null;
   input: Record<string, unknown>;
   actorUserId: string;
   actorName: string;
@@ -849,7 +958,18 @@ export async function saveBranchChatAiSettings(params: {
     tenantPlan: params.tenantPlan,
     platformConfig,
     entitlement,
+    menuOverrides: params.menuOverrides,
   });
+
+  if (!access.canUseReminders) {
+    return {
+      ok: false,
+      status: 403,
+      error:
+        access.reminderLockMessage ||
+        'Pengingat & Sapaan Otomatis tersedia mulai Paket Basic / Pro ke atas.',
+    };
+  }
 
   const normalized = normalizeBranchChatAiSettings(
     params.tenantId,
@@ -3056,8 +3176,269 @@ export async function handleBranchChatAiReply(params: {
 }
 
 // ============================================================================
+// WEATHER HELPER (OPEN-METEO, ZERO API KEY, IN-MEMORY CACHED, SAFE FALLBACK)
+// ============================================================================
+
+function mapWmoWeatherCodeToIndonesian(code: number): string {
+  if (code === 0) return 'cerah';
+  if (code === 1) return 'cerah berawan';
+  if (code === 2) return 'berawan';
+  if (code === 3) return 'mendung';
+  if (code === 45 || code === 48) return 'berkabut';
+  if ([51, 53, 55, 56, 57].includes(code)) return 'gerimis';
+  if ([61, 63, 80, 81].includes(code)) return 'hujan ringan';
+  if ([65, 66, 67, 82].includes(code)) return 'hujan deras';
+  if ([95, 96, 99].includes(code)) return 'hujan disertai petir';
+  return 'berawan';
+}
+
+function isChallengingWeatherCondition(conditionText: string): boolean {
+  return /(mendung|gerimis|hujan|berkabut|petir)/i.test(conditionText);
+}
+
+async function fetchJsonWithShortTimeout(url: string, timeoutMs = WEATHER_FETCH_TIMEOUT_MS): Promise<unknown | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function pruneMapIfLarge<T>(map: Map<string, T>, maxSize = 250): void {
+  if (map.size <= maxSize) return;
+  const overflow = map.size - maxSize;
+  let removed = 0;
+  for (const key of map.keys()) {
+    map.delete(key);
+    removed += 1;
+    if (removed >= overflow) break;
+  }
+}
+
+async function resolveCityCoordinates(cityRegion: string): Promise<{ lat: number; lon: number; label: string } | null> {
+  const cleanCity = cityRegion.trim();
+  if (!cleanCity || cleanCity.length < 2) return null;
+
+  const cacheKey = cleanCity.toLowerCase();
+  const now = Date.now();
+  const cached = branchGeoCacheMap.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
+  }
+
+  const queryName = cleanCity.replace(/^(kabupaten|kab\.?|kota)\s+/i, '').trim() || cleanCity;
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(queryName)}&count=6&language=id&format=json`;
+  const payload = (await fetchJsonWithShortTimeout(url)) as {
+    results?: Array<{
+      name?: string;
+      latitude?: number;
+      longitude?: number;
+      country_code?: string;
+    }>;
+  } | null;
+
+  const results = Array.isArray(payload?.results) ? payload.results : [];
+  const preferred =
+    results.find((r) => String(r.country_code || '').toUpperCase() === 'ID') || results[0];
+
+  if (
+    !preferred ||
+    typeof preferred.latitude !== 'number' ||
+    typeof preferred.longitude !== 'number'
+  ) {
+    pruneMapIfLarge(branchGeoCacheMap);
+    branchGeoCacheMap.set(cacheKey, { data: null, expiresAt: now + GEO_CACHE_MISS_TTL_MS });
+    return null;
+  }
+
+  const geo = {
+    lat: preferred.latitude,
+    lon: preferred.longitude,
+    label: cleanCity,
+  };
+  pruneMapIfLarge(branchGeoCacheMap);
+  branchGeoCacheMap.set(cacheKey, { data: geo, expiresAt: now + GEO_CACHE_HIT_TTL_MS });
+  return geo;
+}
+
+export async function fetchBranchWeatherSnapshot(
+  cityRegion: string,
+  timezone: BranchTimezone
+): Promise<BranchWeatherSnapshot | null> {
+  const cleanCity = cityRegion.trim();
+  if (!cleanCity) return null;
+
+  const cacheKey = `${cleanCity.toLowerCase()}|${timezone}`;
+  const now = Date.now();
+  const cached = branchWeatherCacheMap.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.data;
+  }
+
+  const coords = await resolveCityCoordinates(cleanCity);
+  if (!coords) {
+    pruneMapIfLarge(branchWeatherCacheMap);
+    branchWeatherCacheMap.set(cacheKey, { data: null, expiresAt: now + WEATHER_CACHE_MISS_TTL_MS });
+    return null;
+  }
+
+  const forecastUrl =
+    `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(String(coords.lat))}` +
+    `&longitude=${encodeURIComponent(String(coords.lon))}` +
+    `&current=temperature_2m,weather_code&timezone=${encodeURIComponent(timezone)}`;
+
+  const payload = (await fetchJsonWithShortTimeout(forecastUrl)) as {
+    current?: { temperature_2m?: number; weather_code?: number };
+  } | null;
+
+  const temp = payload?.current?.temperature_2m;
+  const code = payload?.current?.weather_code;
+  if (typeof temp !== 'number' || !Number.isFinite(temp) || typeof code !== 'number') {
+    pruneMapIfLarge(branchWeatherCacheMap);
+    branchWeatherCacheMap.set(cacheKey, { data: null, expiresAt: now + WEATHER_CACHE_MISS_TTL_MS });
+    return null;
+  }
+
+  const snapshot: BranchWeatherSnapshot = {
+    conditionText: mapWmoWeatherCodeToIndonesian(code),
+    temperatureC: Math.round(temp),
+    locationLabel: coords.label,
+  };
+  pruneMapIfLarge(branchWeatherCacheMap);
+  branchWeatherCacheMap.set(cacheKey, {
+    data: snapshot,
+    expiresAt: now + WEATHER_CACHE_HIT_TTL_MS,
+  });
+  return snapshot;
+}
+
+// ============================================================================
 // SCHEDULED GREETINGS & REMINDERS (ATOMIC ANTI-DOUBLE PER BRANCH + UTC + SLOT)
 // ============================================================================
+
+function normalizeSingleScheduleSlot(
+  rawSlot: unknown,
+  fallbackId = 'slot-preview'
+): BranchAiScheduleSlot {
+  const obj = rawSlot && typeof rawSlot === 'object' ? (rawSlot as Record<string, unknown>) : {};
+  const idRaw = typeof obj.id === 'string' ? obj.id.trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
+  const purposeRaw = String(obj.purpose || 'custom_notice').trim() as SchedulePurpose;
+  const purpose: SchedulePurpose = VALID_PURPOSES.has(purposeRaw) ? purposeRaw : 'custom_notice';
+  const modeRaw = String(obj.mode || 'natural_template').trim() as ScheduleMessageMode;
+  const mode: ScheduleMessageMode = VALID_SCHEDULE_MODES.has(modeRaw)
+    ? modeRaw
+    : 'natural_template';
+  const roomTagRaw = String(obj.roomTag || 'Semua').trim();
+  const roomTag = VALID_ROOM_TAGS.has(roomTagRaw) ? roomTagRaw : 'Semua';
+  const daysRaw = Array.isArray(obj.daysOfWeek) ? obj.daysOfWeek : [1, 2, 3, 4, 5, 6];
+  const daysOfWeek = Array.from(
+    new Set(
+      daysRaw
+        .map((d) => Number(d))
+        .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+    )
+  ).sort((a, b) => a - b);
+  const styleRaw = String(obj.stylePreset ?? obj.style_preset ?? 'santai_gaul').trim() as ScheduleStylePreset;
+  const stylePreset: ScheduleStylePreset = VALID_SCHEDULE_STYLE_PRESETS.has(styleRaw)
+    ? styleRaw
+    : 'santai_gaul';
+  const customStylePrompt = stripInternalTechnicalTerms(
+    String(obj.customStylePrompt ?? obj.custom_style_prompt ?? '').trim()
+  ).slice(0, 220);
+  const includeWeather =
+    typeof obj.includeWeather === 'boolean'
+      ? obj.includeWeather
+      : typeof obj.include_weather === 'boolean'
+        ? obj.include_weather
+        : false;
+
+  return {
+    id: (idRaw || fallbackId).slice(0, 48),
+    enabled: obj.enabled !== false,
+    time: sanitizeTimeHHMM(obj.time, '08:00'),
+    purpose,
+    label: String(obj.label || 'Jadwal Pengingat').trim().slice(0, 60) || 'Jadwal Pengingat',
+    shiftName: String(obj.shiftName || '').trim().slice(0, 32),
+    roomTag,
+    mode,
+    customText: stripInternalTechnicalTerms(String(obj.customText || '').trim()).slice(0, 400),
+    daysOfWeek: daysOfWeek.length > 0 ? daysOfWeek : [1, 2, 3, 4, 5, 6],
+    stylePreset,
+    customStylePrompt,
+    includeWeather,
+  };
+}
+
+function buildWeatherClauseForStyle(
+  style: ScheduleStylePreset,
+  weather: BranchWeatherSnapshot | null,
+  cityFallback: string
+): string {
+  if (!weather) return '';
+  const area = weather.locationLabel || cityFallback || 'wilayah cabang';
+  const challenging = isChallengingWeatherCondition(weather.conditionText);
+  const cond = weather.conditionText;
+  const temp = `${weather.temperatureC}°C`;
+
+  switch (style) {
+    case 'hangat_semangat':
+      return challenging
+        ? `Walau cuaca lagi ${cond} dengan suhu ${temp} di wilayah ${area}, semoga kalian tetap semangat untuk aktivitas hari ini.`
+        : `Cuaca lagi ${cond} dengan suhu ${temp} di wilayah ${area}, semoga makin semangat menjalani aktivitas hari ini.`;
+    case 'ringkas_sigap':
+      return `Cuaca ${area}: ${cond} (${temp}).`;
+    case 'jawa':
+      return challenging
+        ? `Senajan cuaca lagi ${cond} (${temp}) ning wilayah ${area}, mugi-mugi tetep semangat lan lancar kerjane ya, Mas/Mbak.`
+        : `Cuaca lagi ${cond} (${temp}) ning wilayah ${area}, mugi-mugi tambah semangat lan lancar garapane ya, Mas/Mbak.`;
+    case 'sunda':
+      return challenging
+        ? `Sanajan cuaca nuju ${cond} (${temp}) di wilayah ${area}, mugia tetep sumanget kanggo kagiatan dinten ieu nya, Kang/Teh.`
+        : `Cuaca nuju ${cond} (${temp}) di wilayah ${area}, mugia langkung sumanget garap padamelan dinten ieu nya, Kang/Teh.`;
+    case 'betawi':
+      return challenging
+        ? `Biar cuaca lagi ${cond} (${temp}) di wilayah ${area}, semangat kerjaan jangan sampai kendor ya Bang/Mpok.`
+        : `Cuaca lagi ${cond} (${temp}) di wilayah ${area}, mantap banget nih buat ngegas kerjaan hari ini Bang/Mpok.`;
+    case 'santai_gaul':
+    case 'custom_prompt':
+    default:
+      return challenging
+        ? `Walau cuaca lagi ${cond} dengan suhu ${temp} di wilayah ${area}, gas terus jangan kendor ya!`
+        : `Cuaca lagi ${cond} dengan suhu ${temp} di wilayah ${area}, pas banget buat gas kerja hari ini!`;
+  }
+}
+
+function buildScheduleStyleAiDirective(style: ScheduleStylePreset, customStylePrompt: string): string {
+  switch (style) {
+    case 'hangat_semangat':
+      return 'Gaya bahasa: hangat, ramah, penuh empati, dan menyemangati tim percetakan dengan akrab.';
+    case 'ringkas_sigap':
+      return 'Gaya bahasa: ringkas, tegas, to-the-point, dan fokus koordinasi operasional tanpa bertele-tele.';
+    case 'jawa':
+      return 'Gaya bahasa: campuran Bahasa Indonesia santai dengan logat Jawa yang sopan dan akrab (seperti "Monggo", "Mas/Mbak", "semangat tenan", "lancar") namun tetap mudah dipahami semua staf.';
+    case 'sunda':
+      return 'Gaya bahasa: campuran Bahasa Indonesia santai dengan logat Sunda yang hangat dan akrab (seperti "Kang/Teh", "Mangga", "gaskeun", "sumanget") namun tetap jelas.';
+    case 'betawi':
+      return 'Gaya bahasa: campuran Bahasa Indonesia santai dengan logat Betawi/Jakarta yang asyik (seperti "Bang/Mpok", "mantap dah", "beres") namun tetap sopan dan profesional.';
+    case 'custom_prompt':
+      return customStylePrompt
+        ? `Arahan gaya kustom dari pengelola cabang: "${customStylePrompt}". Terapkan gaya ini secara wajar, sopan, dan ringkas.`
+        : 'Gaya bahasa: santai, gaul, dan akrab khas tim percetakan.';
+    case 'santai_gaul':
+    default:
+      return 'Gaya bahasa: santai, luwes, gaul, dan akrab khas suasana kerja tim percetakan (tidak kaku).';
+  }
+}
 
 function buildNaturalTemplateGreeting(params: {
   slot: BranchAiScheduleSlot;
@@ -3065,46 +3446,531 @@ function buildNaturalTemplateGreeting(params: {
   cityRegion: string;
   timeLabel: string;
   daySeed: number;
+  weather?: BranchWeatherSnapshot | null;
 }): string {
+  const weather = params.weather || null;
   const loc = params.cityRegion ? `${params.branchName} (${params.cityRegion})` : params.branchName;
   const shiftInfo = params.slot.shiftName ? ` ${params.slot.shiftName}` : '';
+  const style = params.slot.stylePreset || 'santai_gaul';
 
   if (params.slot.mode === 'custom' && params.slot.customText.trim()) {
-    return params.slot.customText
+    let text = params.slot.customText
       .replace(/\{cabang\}/gi, params.branchName)
       .replace(/\{kota\}/gi, params.cityRegion || params.branchName)
       .replace(/\{jam\}/gi, params.timeLabel)
-      .replace(/\{shift\}/gi, params.slot.shiftName || 'Tim')
-      .trim()
-      .slice(0, 500);
+      .replace(/\{shift\}/gi, params.slot.shiftName || 'Tim');
+
+    if (weather) {
+      text = text
+        .replace(/\{cuaca\}/gi, weather.conditionText)
+        .replace(/\{suhu\}/gi, `${weather.temperatureC}°C`);
+    } else {
+      text = text
+        .replace(/\s*\(\s*\{(?:cuaca|suhu)\}(?:\s*[,/-]\s*\{(?:cuaca|suhu)\})?\s*\)/gi, '')
+        .replace(/\{cuaca\}/gi, '')
+        .replace(/\{suhu\}/gi, '');
+    }
+
+    return stripInternalTechnicalTerms(text.replace(/\s{2,}/g, ' ').trim()).slice(0, 500);
   }
 
-  const pools: Record<SchedulePurpose, string[]> = {
-    opening: [
-      `Selamat memulai aktivitas${shiftInfo}, tim ${loc} (${params.timeLabel}). Cek antrian prioritas hari ini dan pastikan estafet order berjalan lancar.`,
-      `Waktunya mulai kerja${shiftInfo} di ${loc} (${params.timeLabel}). Mari fokus ke antrian cetak dan layanan pelanggan hari ini.`,
-      `Semangat pagi${shiftInfo}, tim ${loc} (${params.timeLabel}). Silakan cek catatan sematan dan kesiapan bahan sebelum mulai produksi.`,
-    ],
-    break: [
-      `Pengingat istirahat (${params.timeLabel}) untuk tim${shiftInfo} ${loc}. Silakan atur giliran jaga kasir/produksi agar pelayanan tetap berjalan.`,
-      `Sudah pukul ${params.timeLabel}. Saatnya istirahat bergantian bagi tim${shiftInfo} ${loc} — pastikan mesin & file aktif dalam kondisi aman.`,
-    ],
-    shift_change: [
-      `Waktunya pergantian shift${shiftInfo} di ${loc} (${params.timeLabel}). Mohon catat estafet order prioritas & kondisi bahan di chat cabang.`,
-      `Pengingat serah terima${shiftInfo} (${params.timeLabel}) — pastikan progres produksi, nota pending, dan catatan penting sudah diestafetkan.`,
-    ],
-    closing: [
-      `Pengingat jam pulang${shiftInfo} (${params.timeLabel}) di ${loc}. Cek kembali nota belum selesai, kas laci, dan matikan mesin yang tidak digunakan.`,
-      `Sudah pukul ${params.timeLabel}. Sebelum tutup${shiftInfo}, mohon rapikan catatan estafet besok di chat cabang ${loc}.`,
-    ],
-    custom_notice: [
-      `Pengingat ${params.slot.label} (${params.timeLabel}) untuk tim ${loc}. Mohon koordinasikan tindak lanjutnya di ruang chat cabang.`,
-    ],
+  const weatherClause = buildWeatherClauseForStyle(style, weather, params.cityRegion);
+
+  const styledPools: Record<ScheduleStylePreset, Record<SchedulePurpose, string[]>> = {
+    santai_gaul: {
+      opening: [
+        `Pagi tim${shiftInfo} ${loc} (${params.timeLabel})! Yuk cek antrian prioritas & siapin bahan biar orderan hari ini lancar jaya.`,
+        `Gas mulai kerja${shiftInfo} tim ${loc} (${params.timeLabel})! Pastikan estafet order dan layanan pelanggan aman terkendali ya.`,
+      ],
+      break: [
+        `Sudah jam ${params.timeLabel} nih tim${shiftInfo} ${loc}! Waktunya istirahat bergantian ya, pastikan kasir & mesin tetap aman terjaga.`,
+        `Break dulu tim${shiftInfo} ${loc} (${params.timeLabel})! Atur giliran jaga biar pelayanan pelanggan tetap jalan mulus.`,
+      ],
+      shift_change: [
+        `Waktunya oper shift${shiftInfo} tim ${loc} (${params.timeLabel})! Jangan lupa estafet catatan order prioritas & kondisi bahan di chat ya.`,
+      ],
+      closing: [
+        `Sudah jam ${params.timeLabel} tim${shiftInfo} ${loc}! Sebelum pulang, cek nota pending, rapikan area kerja, dan matikan mesin yang tidak dipakai ya.`,
+      ],
+      custom_notice: [
+        `Info ${params.slot.label} (${params.timeLabel}) buat tim${shiftInfo} ${loc}! Yuk langsung koordinasi di ruang chat biar gercep.`,
+      ],
+    },
+    hangat_semangat: {
+      opening: [
+        `Semangat pagi tim${shiftInfo} ${loc} (${params.timeLabel})! Semoga hari ini dilancarkan rezekinya dan semua antrian selesai dengan rapi.`,
+        `Selamat memulai aktivitas${shiftInfo}, tim ${loc} (${params.timeLabel}). Mari fokus ke antrian cetak dan berikan layanan terbaik hari ini.`,
+      ],
+      break: [
+        `Pengingat istirahat (${params.timeLabel}) untuk tim${shiftInfo} ${loc}. Jangan lupa makan dan isi tenaga bergantian agar tetap fit melayani pelanggan.`,
+      ],
+      shift_change: [
+        `Terima kasih atas kerja kerasnya tim${shiftInfo} ${loc} (${params.timeLabel}). Mohon estafetkan progres order & catatan penting untuk tim berikutnya.`,
+      ],
+      closing: [
+        `Terima kasih untuk kerja keras hari ini, tim${shiftInfo} ${loc} (${params.timeLabel}). Cek kembali nota belum selesai, kas laci, dan pastikan mesin sudah aman sebelum pulang.`,
+      ],
+      custom_notice: [
+        `Pengingat ${params.slot.label} (${params.timeLabel}) untuk tim${shiftInfo} ${loc}. Semangat selalu dan mohon koordinasikan tindak lanjutnya di chat cabang.`,
+      ],
+    },
+    ringkas_sigap: {
+      opening: [
+        `Mulai operasional${shiftInfo} · ${loc} (${params.timeLabel}). Cek antrian prioritas, catatan sematan, dan kesiapan bahan sebelum produksi.`,
+      ],
+      break: [
+        `Jadwal istirahat${shiftInfo} (${params.timeLabel}) · ${loc}. Atur piket kasir/produksi bergantian dan amankan mesin aktif.`,
+      ],
+      shift_change: [
+        `Serah terima${shiftInfo} (${params.timeLabel}) · ${loc}. Estafetkan status order prioritas, nota pending, dan stok bahan di chat.`,
+      ],
+      closing: [
+        `Tutup operasional${shiftInfo} (${params.timeLabel}) · ${loc}. Cek nota pending, kas laci, matikan mesin, dan tulis catatan estafet besok.`,
+      ],
+      custom_notice: [
+        `Pengingat ${params.slot.label} (${params.timeLabel}) · ${loc}. Mohon tindak lanjuti sesuai pembagian tugas.`,
+      ],
+    },
+    jawa: {
+      opening: [
+        `Sugeng enjang tim${shiftInfo} ${loc} (${params.timeLabel})! Monggo dicek antrian prioritas lan bahan cetake, mugi lancar sedoyo dino iki ya Mas/Mbak.`,
+      ],
+      break: [
+        `Sampun jam ${params.timeLabel} Mas/Mbak tim${shiftInfo} ${loc}. Monggo istirahat gantian rumiyin, mesin lan kasir tetep dijagi nggih.`,
+      ],
+      shift_change: [
+        `Wancine ganti shift${shiftInfo} tim ${loc} (${params.timeLabel}). Monggo estafet catatan order prioritas lan stok bahan teng chat nggih Mas/Mbak.`,
+      ],
+      closing: [
+        `Matur nuwun kerja kerase dino iki tim${shiftInfo} ${loc} (${params.timeLabel}). Sakderenge kondur, monggo cek nota pending, kas, lan pateni mesin nggih.`,
+      ],
+      custom_notice: [
+        `Pengeling ${params.slot.label} (${params.timeLabel}) kanggo tim${shiftInfo} ${loc}. Monggo dikoordinasike bareng teng chat cabang nggih Mas/Mbak.`,
+      ],
+    },
+    sunda: {
+      opening: [
+        `Wilujeng enjing tim${shiftInfo} ${loc} (${params.timeLabel})! Hayu urang cek antrian prioritas sareng bahan cetak, mugia lancar sadayana Kang/Teh.`,
+      ],
+      break: [
+        `Tos tabuh ${params.timeLabel} Kang/Teh tim${shiftInfo} ${loc}. Mangga istirahat gantian heula, pastikeun kasir sareng mesin tetep aman nya.`,
+      ],
+      shift_change: [
+        `Waktosna gentos shift${shiftInfo} tim ${loc} (${params.timeLabel}). Mangga estafetkeun catetan order prioritas sareng stok bahan di chat nya Kang/Teh.`,
+      ],
+      closing: [
+        `Hatur nuhun kerja kerasna dinten ieu tim${shiftInfo} ${loc} (${params.timeLabel}). Sateuacan mulih, cek heula nota pending, kas, sareng pareuman mesin nya.`,
+      ],
+      custom_notice: [
+        `Info ${params.slot.label} (${params.timeLabel}) kanggo tim${shiftInfo} ${loc}. Mangga langsung dikoordinasikeun di ruang chat nya Kang/Teh.`,
+      ],
+    },
+    betawi: {
+      opening: [
+        `Semangat pagi tim${shiftInfo} ${loc} (${params.timeLabel})! Yuk cek antrian prioritas dan siapin bahan biar orderan hari ini beres semua, Bang/Mpok!`,
+      ],
+      break: [
+        `Udah jam ${params.timeLabel} nih tim${shiftInfo} ${loc}! Istirahat gantian dulu ya Bang/Mpok, jaga kasir sama mesin biar tetep aman.`,
+      ],
+      shift_change: [
+        `Waktunya ganti shift${shiftInfo} tim ${loc} (${params.timeLabel})! Jangan lupa oper catatan order prioritas sama kondisi bahan di chat ya Bang/Mpok.`,
+      ],
+      closing: [
+        `Mantap kerjaan hari ini tim${shiftInfo} ${loc} (${params.timeLabel})! Sebelum pulang, cek nota pending, kas laci, sama matiin mesin ya Bang/Mpok.`,
+      ],
+      custom_notice: [
+        `Info ${params.slot.label} (${params.timeLabel}) buat tim${shiftInfo} ${loc}! Langsung koordinasi di chat ya biar beres semua Bang/Mpok.`,
+      ],
+    },
+    custom_prompt: {
+      opening: [
+        `Selamat memulai aktivitas${shiftInfo}, tim ${loc} (${params.timeLabel}). Cek antrian prioritas dan kesiapan bahan hari ini ya.`,
+      ],
+      break: [
+        `Pengingat istirahat (${params.timeLabel}) untuk tim${shiftInfo} ${loc}. Atur giliran jaga agar layanan tetap berjalan lancar.`,
+      ],
+      shift_change: [
+        `Waktunya pergantian shift${shiftInfo} di ${loc} (${params.timeLabel}). Mohon estafetkan progres order dan catatan penting di chat cabang.`,
+      ],
+      closing: [
+        `Pengingat jam pulang${shiftInfo} (${params.timeLabel}) di ${loc}. Cek nota belum selesai, kas laci, dan matikan mesin sebelum pulang.`,
+      ],
+      custom_notice: [
+        `Pengingat ${params.slot.label} (${params.timeLabel}) untuk tim${shiftInfo} ${loc}. Mohon koordinasikan tindak lanjutnya di ruang chat cabang.`,
+      ],
+    },
   };
 
-  const candidates = pools[params.slot.purpose] || pools.custom_notice;
+  const poolForStyle = styledPools[style] || styledPools.santai_gaul;
+  const candidates = poolForStyle[params.slot.purpose] || poolForStyle.custom_notice;
   const idx = Math.abs(params.daySeed + params.slot.id.length) % candidates.length;
-  return candidates[idx];
+  const baseText = candidates[idx];
+
+  const parts: string[] = [];
+  if (weatherClause) {
+    if (style === 'hangat_semangat' && params.slot.purpose === 'opening') {
+      parts.push(`Semangat tim${shiftInfo}, ${weatherClause.charAt(0).toLowerCase()}${weatherClause.slice(1)}`);
+      parts.push(`Selamat mulai kerja di ${loc} (${params.timeLabel}) — yuk cek antrian prioritas hari ini!`);
+    } else {
+      parts.push(baseText);
+      parts.push(weatherClause);
+    }
+  } else {
+    parts.push(baseText);
+  }
+
+  if (style === 'custom_prompt' && params.slot.customStylePrompt.trim()) {
+    const cleanNote = stripInternalTechnicalTerms(params.slot.customStylePrompt.trim()).slice(0, 180);
+    if (cleanNote) {
+      parts.push(cleanNote);
+    }
+  }
+
+  return parts.join(' ').replace(/\s{2,}/g, ' ').trim().slice(0, 500);
+}
+
+async function renderScheduleSlotMessage(params: {
+  slot: BranchAiScheduleSlot;
+  branchName: string;
+  cityRegion: string;
+  timezone: BranchTimezone;
+  weatherEnabled: boolean;
+  aiEnabled: boolean;
+  access: EffectiveAiAccessStatus;
+  platformConfig: BranchChatAiPlatformConfig;
+  entitlement: TenantAiEntitlement;
+  tenantId: string;
+  branchId: string;
+  daySeed: number;
+  timeLabel: string;
+  purposeTag: string;
+}): Promise<{
+  message: string;
+  weather: BranchWeatherSnapshot | null;
+  usedAi: boolean;
+  effectiveMode: ScheduleMessageMode;
+}> {
+  const shouldFetchWeather = Boolean(
+    params.weatherEnabled && params.slot.includeWeather && params.cityRegion.trim()
+  );
+  const weather = shouldFetchWeather
+    ? await fetchBranchWeatherSnapshot(params.cityRegion, params.timezone)
+    : null;
+
+  const canRunAiNatural = Boolean(
+    params.slot.mode === 'ai_natural' &&
+      params.access.canUseInteractiveAi &&
+      !params.access.isForceDisabled &&
+      params.aiEnabled
+  );
+  const effectiveMode: ScheduleMessageMode =
+    params.slot.mode === 'ai_natural' && !canRunAiNatural ? 'natural_template' : params.slot.mode;
+
+  const effectiveSlot: BranchAiScheduleSlot = {
+    ...params.slot,
+    mode: effectiveMode,
+  };
+
+  let messageText = buildNaturalTemplateGreeting({
+    slot: effectiveSlot,
+    branchName: params.branchName,
+    cityRegion: params.cityRegion,
+    timeLabel: params.timeLabel,
+    daySeed: params.daySeed,
+    weather,
+  });
+  let usedAi = false;
+
+  if (canRunAiNatural) {
+    const aiClient = getGeminiClient();
+    if (aiClient) {
+      try {
+        const activeModel = resolveEffectiveAiModel({
+          platformConfig: params.platformConfig,
+          entitlement: params.entitlement,
+        });
+        const styleDirective = buildScheduleStyleAiDirective(
+          effectiveSlot.stylePreset,
+          effectiveSlot.customStylePrompt
+        );
+        const weatherPromptLine = weather
+          ? `Fakta cuaca aktual di wilayah ${weather.locationLabel}: kondisi ${weather.conditionText}, suhu ${weather.temperatureC}°C. Sisipkan fakta cuaca & suhu ini secara alami dan menyemangati tanpa mengarang detail cuaca tambahan.`
+          : 'DILARANG mengklaim, menyebut, atau menebak kondisi cuaca maupun suhu (cerah/hujan/mendung/panas).';
+
+        const prompt = [
+          `Buat 1-2 kalimat sapaan/pengingat kerja yang alami dan ringkas (maksimal 3 baris) untuk tim percetakan cabang "${params.branchName}"${params.cityRegion ? ` di wilayah ${params.cityRegion}` : ''}.`,
+          `Keperluan: ${effectiveSlot.label} (${effectiveSlot.purpose})${effectiveSlot.shiftName ? `, Shift: ${effectiveSlot.shiftName}` : ''}, Jam: ${params.timeLabel}.`,
+          styleDirective,
+          weatherPromptLine,
+          'DILARANG menyebut istilah teknis internal sistem/kode/AI/database. Langsung tulis pesan sapaannya saja tanpa tanda kutip.',
+        ].join('\n');
+
+        const genRes = await generateContentWithTransientRetry({
+          aiClient,
+          model: activeModel,
+          contents: prompt,
+          logContext: {
+            tenantId: params.tenantId,
+            branchId: params.branchId,
+            purpose: params.purposeTag,
+          },
+        });
+        if (genRes.ok) {
+          const candidate = sanitizeAiOutput(genRes.text, {
+            allowCasual: true,
+            maxLines: 3,
+            maxChars: 380,
+          });
+          if (candidate && candidate.length >= 12) {
+            messageText = candidate;
+            usedAi = true;
+          }
+        }
+      } catch (err: unknown) {
+        console.error('[BranchChatAI] Scheduled AI greeting fallback to template:', {
+          tenantId: params.tenantId,
+          branchId: params.branchId,
+          slotId: effectiveSlot.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  return {
+    message: messageText,
+    weather,
+    usedAi,
+    effectiveMode,
+  };
+}
+
+export async function previewBranchScheduleSlot(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  tenantPlan: string;
+  menuOverrides?: Record<string, unknown> | null;
+  branchId: string;
+  branchName: string;
+  draftSlot: unknown;
+  cityRegionOverride?: string;
+  timezoneOverride?: string;
+  weatherEnabledOverride?: boolean;
+  aiEnabledOverride?: boolean;
+}): Promise<
+  | {
+      ok: true;
+      message: string;
+      weather: BranchWeatherSnapshot | null;
+      usedAi: boolean;
+      effectiveMode: ScheduleMessageMode;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const [platformConfig, entitlement, settingsRes] = await Promise.all([
+    loadPlatformAiConfig(params.adminClient),
+    loadTenantAiEntitlement(params.adminClient, params.tenantId),
+    loadBranchChatAiSettings(params.adminClient, params.tenantId, params.branchId),
+  ]);
+
+  const access = evaluateEffectiveAiAccess({
+    tenantPlan: params.tenantPlan,
+    platformConfig,
+    entitlement,
+    menuOverrides: params.menuOverrides,
+  });
+
+  if (!access.canUseReminders) {
+    return {
+      ok: false,
+      status: 403,
+      error:
+        access.reminderLockMessage ||
+        'Pengingat & Sapaan Otomatis tersedia mulai Paket Basic / Pro ke atas.',
+    };
+  }
+
+  const stored = settingsRes.settings;
+  const slot = normalizeSingleScheduleSlot(params.draftSlot);
+  const timezone: BranchTimezone = VALID_TIMEZONES.has(params.timezoneOverride as BranchTimezone)
+    ? (params.timezoneOverride as BranchTimezone)
+    : stored.timezone;
+  const cityRegion =
+    typeof params.cityRegionOverride === 'string'
+      ? params.cityRegionOverride.trim().slice(0, 80)
+      : stored.cityRegion;
+  const weatherEnabled =
+    typeof params.weatherEnabledOverride === 'boolean'
+      ? params.weatherEnabledOverride
+      : stored.chatPreferences.weatherEnabled;
+  const aiEnabled =
+    typeof params.aiEnabledOverride === 'boolean' ? params.aiEnabledOverride : stored.aiEnabled;
+
+  const localNow = getLocalDateParts(timezone);
+  const daySeed = Number(localNow.ymd.replace(/-/g, '')) || 1;
+  const timeLabel = `${slot.time} ${localNow.tzLabel}`;
+
+  const rendered = await renderScheduleSlotMessage({
+    slot,
+    branchName: params.branchName,
+    cityRegion,
+    timezone,
+    weatherEnabled,
+    aiEnabled,
+    access,
+    platformConfig,
+    entitlement,
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    daySeed,
+    timeLabel,
+    purposeTag: `schedule_preview:${slot.id}`,
+  });
+
+  return {
+    ok: true,
+    ...rendered,
+  };
+}
+
+export async function sendTestBranchScheduleSlot(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  tenantPlan: string;
+  menuOverrides?: Record<string, unknown> | null;
+  branchId: string;
+  branchName: string;
+  draftSlot: unknown;
+  cityRegionOverride?: string;
+  timezoneOverride?: string;
+  weatherEnabledOverride?: boolean;
+  aiEnabledOverride?: boolean;
+  botNameOverride?: string;
+}): Promise<
+  | {
+      ok: true;
+      chatMessage: Record<string, unknown>;
+      weather: BranchWeatherSnapshot | null;
+      usedAi: boolean;
+      effectiveMode: ScheduleMessageMode;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const [platformConfig, entitlement, settingsRes] = await Promise.all([
+    loadPlatformAiConfig(params.adminClient),
+    loadTenantAiEntitlement(params.adminClient, params.tenantId),
+    loadBranchChatAiSettings(params.adminClient, params.tenantId, params.branchId),
+  ]);
+
+  const access = evaluateEffectiveAiAccess({
+    tenantPlan: params.tenantPlan,
+    platformConfig,
+    entitlement,
+    menuOverrides: params.menuOverrides,
+  });
+
+  if (!access.canUseReminders) {
+    return {
+      ok: false,
+      status: 403,
+      error:
+        access.reminderLockMessage ||
+        'Pengingat & Sapaan Otomatis tersedia mulai Paket Basic / Pro ke atas.',
+    };
+  }
+
+  const stored = settingsRes.settings;
+  const slot = normalizeSingleScheduleSlot(params.draftSlot, 'slot-test');
+  const cooldownKey = `${params.tenantId}:${params.branchId}:${slot.id}`;
+  const nowMs = Date.now();
+  const lastTestMs = scheduleTestSendCooldownMap.get(cooldownKey) || 0;
+  const remainingMs = SCHEDULE_TEST_SEND_COOLDOWN_MS - (nowMs - lastTestMs);
+  if (remainingMs > 0) {
+    const secs = Math.max(1, Math.ceil(remainingMs / 1000));
+    return {
+      ok: false,
+      status: 429,
+      error: `Tunggu ${secs} detik lagi sebelum mengirim tes ulang untuk jadwal ini.`,
+    };
+  }
+
+  const timezone: BranchTimezone = VALID_TIMEZONES.has(params.timezoneOverride as BranchTimezone)
+    ? (params.timezoneOverride as BranchTimezone)
+    : stored.timezone;
+  const cityRegion =
+    typeof params.cityRegionOverride === 'string'
+      ? params.cityRegionOverride.trim().slice(0, 80)
+      : stored.cityRegion;
+  const weatherEnabled =
+    typeof params.weatherEnabledOverride === 'boolean'
+      ? params.weatherEnabledOverride
+      : stored.chatPreferences.weatherEnabled;
+  const aiEnabled =
+    typeof params.aiEnabledOverride === 'boolean' ? params.aiEnabledOverride : stored.aiEnabled;
+  const botName =
+    typeof params.botNameOverride === 'string' && params.botNameOverride.trim().length >= 2
+      ? params.botNameOverride.trim().slice(0, 40)
+      : stored.botName;
+
+  const localNow = getLocalDateParts(timezone);
+  const daySeed = Number(localNow.ymd.replace(/-/g, '')) || 1;
+  const timeLabel = `${slot.time} ${localNow.tzLabel}`;
+
+  const rendered = await renderScheduleSlotMessage({
+    slot,
+    branchName: params.branchName,
+    cityRegion,
+    timezone,
+    weatherEnabled,
+    aiEnabled,
+    access,
+    platformConfig,
+    entitlement,
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    daySeed,
+    timeLabel,
+    purposeTag: `schedule_test:${slot.id}`,
+  });
+
+  const testMessage = rendered.message.startsWith('[Tes]')
+    ? rendered.message
+    : `[Tes] ${rendered.message}`;
+  const safeRoomTag = VALID_ROOM_TAGS.has(slot.roomTag) ? slot.roomTag : 'Semua';
+
+  // Insert directly into branch_daily_chats WITHOUT touching branch_chat_ai_dispatch_logs or mention limits
+  const { data: insertedChat, error: chatErr } = await params.adminClient
+    .from('branch_daily_chats')
+    .insert({
+      tenant_id: params.tenantId,
+      branch_id: params.branchId,
+      sender_user_id: rendered.usedAi ? BRANCH_AI_BOT_USER_ID : BRANCH_REMINDER_BOT_USER_ID,
+      sender_name: rendered.usedAi ? botName : `${botName} · Pengingat`,
+      sender_role: rendered.usedAi ? 'AI Bot' : 'Pengingat',
+      room_tag: safeRoomTag,
+      message: testMessage.slice(0, 500),
+    })
+    .select('*')
+    .single();
+
+  if (chatErr || !insertedChat) {
+    return {
+      ok: false,
+      status: 500,
+      error: 'Gagal mengirim pesan tes ke Chat Tim cabang. Silakan coba lagi.',
+    };
+  }
+
+  pruneMapIfLarge(scheduleTestSendCooldownMap);
+  scheduleTestSendCooldownMap.set(cooldownKey, nowMs);
+
+  return {
+    ok: true,
+    chatMessage: insertedChat as Record<string, unknown>,
+    weather: rendered.weather,
+    usedAi: rendered.usedAi,
+    effectiveMode: rendered.effectiveMode,
+  };
 }
 
 function parseMinutesHHMM(hhmm: string): number {
@@ -3116,6 +3982,7 @@ export async function processBranchScheduledDispatches(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  menuOverrides?: Record<string, unknown> | null;
   branchId: string;
   branchName: string;
   callerUserId: string;
@@ -3143,7 +4010,12 @@ export async function processBranchScheduledDispatches(params: {
     tenantPlan: params.tenantPlan,
     platformConfig,
     entitlement,
+    menuOverrides: params.menuOverrides,
   });
+
+  if (!access.canUseReminders) {
+    return { ok: true, dispatched: [], skipped: 0 };
+  }
 
   const localNow = getLocalDateParts(settings.timezone);
   const daySeed = Number(localNow.ymd.replace(/-/g, '')) || 1;
@@ -3162,7 +4034,10 @@ export async function processBranchScheduledDispatches(params: {
     if (diff < 0 || diff > WINDOW_MINUTES) continue;
 
     const useAiNatural =
-      slot.mode === 'ai_natural' && access.canUseInteractiveAi && settings.aiEnabled;
+      slot.mode === 'ai_natural' &&
+      access.canUseInteractiveAi &&
+      !access.isForceDisabled &&
+      settings.aiEnabled;
     const dispatchType: 'scheduled_ai' | 'scheduled_reminder' = useAiNatural
       ? 'scheduled_ai'
       : 'scheduled_reminder';
@@ -3188,52 +4063,22 @@ export async function processBranchScheduledDispatches(params: {
     }
 
     const timeLabel = `${slot.time} ${localNow.tzLabel}`;
-    let messageText = buildNaturalTemplateGreeting({
+    const rendered = await renderScheduleSlotMessage({
       slot,
       branchName: params.branchName,
       cityRegion: settings.cityRegion,
-      timeLabel,
+      timezone: settings.timezone,
+      weatherEnabled: settings.chatPreferences.weatherEnabled,
+      aiEnabled: settings.aiEnabled,
+      access,
+      platformConfig,
+      entitlement,
+      tenantId: params.tenantId,
+      branchId: params.branchId,
       daySeed,
+      timeLabel,
+      purposeTag: `scheduled_slot:${slot.id}`,
     });
-
-    if (useAiNatural) {
-      const aiClient = getGeminiClient();
-      if (aiClient) {
-        try {
-          const activeModel = resolveEffectiveAiModel({ platformConfig, entitlement });
-          const prompt = [
-            `Buat 1-2 baris sapaan/pengingat kerja yang sopan, alami, dan ringkas dalam Bahasa Indonesia untuk tim cabang "${params.branchName}"${settings.cityRegion ? ` di ${settings.cityRegion}` : ''}.`,
-            `Keperluan: ${slot.label} (${slot.purpose})${slot.shiftName ? `, Shift: ${slot.shiftName}` : ''}, Jam: ${timeLabel}.`,
-            'DILARANG mengklaim atau menebak kondisi cuaca (cerah/hujan/mendung/panas).',
-            'DILARANG menyebut istilah teknis sistem/kode/AI. Langsung tulis pesan sapaannya saja tanpa tanda kutip.',
-          ].join('\n');
-
-          const genRes = await generateContentWithTransientRetry({
-            aiClient,
-            model: activeModel,
-            contents: prompt,
-            logContext: {
-              tenantId: params.tenantId,
-              branchId: params.branchId,
-              purpose: `scheduled_slot:${slot.id}`,
-            },
-          });
-          if (genRes.ok) {
-            const candidate = sanitizeAiOutput(genRes.text, { allowCasual: true });
-            if (candidate && candidate.length >= 12) {
-              messageText = candidate;
-            }
-          }
-        } catch (err: unknown) {
-          console.error('[BranchChatAI] Scheduled AI greeting fallback to template:', {
-            tenantId: params.tenantId,
-            branchId: params.branchId,
-            slotId: slot.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-    }
 
     const safeRoomTag = VALID_ROOM_TAGS.has(slot.roomTag) ? slot.roomTag : 'Semua';
     const { data: insertedChat, error: chatErr } = await params.adminClient
@@ -3241,11 +4086,11 @@ export async function processBranchScheduledDispatches(params: {
       .insert({
         tenant_id: params.tenantId,
         branch_id: params.branchId,
-        sender_user_id: useAiNatural ? BRANCH_AI_BOT_USER_ID : BRANCH_REMINDER_BOT_USER_ID,
-        sender_name: useAiNatural ? settings.botName : `${settings.botName} · Pengingat`,
-        sender_role: useAiNatural ? 'AI Bot' : 'Pengingat',
+        sender_user_id: rendered.usedAi ? BRANCH_AI_BOT_USER_ID : BRANCH_REMINDER_BOT_USER_ID,
+        sender_name: rendered.usedAi ? settings.botName : `${settings.botName} · Pengingat`,
+        sender_role: rendered.usedAi ? 'AI Bot' : 'Pengingat',
         room_tag: safeRoomTag,
-        message: messageText,
+        message: rendered.message,
       })
       .select('*')
       .single();

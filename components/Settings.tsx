@@ -44,13 +44,18 @@ import {
     BRANCH_TIMEZONE_OPTIONS,
     DAY_OF_WEEK_OPTIONS,
     SCHEDULE_PURPOSE_OPTIONS,
+    SCHEDULE_STYLE_PRESET_OPTIONS,
     buildDefaultBranchChatAiSettings,
+    buildLocalSchedulePreviewText,
     buildLockedAccessFallback,
     buildMentionLimitReplyPreview,
     fetchBranchChatAiConfig,
     normalizeClientChatPreferences,
+    normalizeClientScheduleSlot,
+    previewBranchScheduleSlot,
     saveBranchChatAiConfig,
     sanitizeClientBotHandle,
+    sendTestBranchScheduleSlot,
     type BranchAiLanguageStyle,
     type BranchAiLimitReplyVariant,
     type BranchAiMentionLimits,
@@ -58,9 +63,11 @@ import {
     type BranchChatAiSettings,
     type BranchShiftItem,
     type BranchTimezone,
+    type BranchWeatherSnapshot,
     type EffectiveAiAccessStatus,
     type ScheduleMessageMode,
     type SchedulePurpose,
+    type ScheduleStylePreset,
 } from '../src/utils/branchChatAi';
 
 const ROLE_DESCRIPTIONS: Record<UserLevel, string> = {
@@ -768,8 +775,31 @@ const NotificationSettingsManager: React.FC<{
     const [isSavingAiSettings, setIsSavingAiSettings] = useState(false);
     const [aiFeedback, setAiFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
     const [showDataTopicsPanel, setShowDataTopicsPanel] = useState(false);
+    const [slotPreviewMap, setSlotPreviewMap] = useState<
+        Record<
+            string,
+            {
+                message: string;
+                weather: BranchWeatherSnapshot | null;
+                usedAi: boolean;
+                loading: boolean;
+                error?: string;
+            }
+        >
+    >({});
+    const [slotTestSendMap, setSlotTestSendMap] = useState<
+        Record<
+            string,
+            {
+                sending: boolean;
+                status?: 'success' | 'error';
+                text?: string;
+            }
+        >
+    >({});
 
-    const canEditAiSettings = canEditChatSettings && (isDemoMode || canEditAiFromServer);
+    const canUseRemindersByPlan = isDemoMode || aiAccess.canUseReminders !== false;
+    const canEditAiSettings = canEditChatSettings && (isDemoMode || canEditAiFromServer) && canUseRemindersByPlan;
     const activeChatPrefs = useMemo(
         () => normalizeClientChatPreferences(aiSettings.chatPreferences),
         [aiSettings.chatPreferences]
@@ -844,6 +874,8 @@ const NotificationSettingsManager: React.FC<{
     useEffect(() => {
         let cancelled = false;
         setAiFeedback(null);
+        setSlotPreviewMap({});
+        setSlotTestSendMap({});
 
         if (!effectiveTenantId || !effectiveBranchId) {
             setAiSettings(buildDefaultBranchChatAiSettings('', ''));
@@ -994,11 +1026,23 @@ const NotificationSettingsManager: React.FC<{
             mode: 'natural_template',
             customText: '',
             daysOfWeek: [1, 2, 3, 4, 5, 6],
+            stylePreset: 'santai_gaul',
+            customStylePrompt: '',
+            includeWeather: activeChatPrefs.weatherEnabled,
         };
         setAiSettings((prev) => ({
             ...prev,
             schedules: [...prev.schedules, nextSlot],
         }));
+    };
+
+    const clearCachedSlotPreview = (slotId: string) => {
+        setSlotPreviewMap((prev) => {
+            if (!prev[slotId]) return prev;
+            const next = { ...prev };
+            delete next[slotId];
+            return next;
+        });
     };
 
     const handleUpdateScheduleSlot = <K extends keyof BranchAiScheduleSlot>(
@@ -1008,6 +1052,7 @@ const NotificationSettingsManager: React.FC<{
     ) => {
         if (!canEditAiSettings) return;
         setAiFeedback(null);
+        clearCachedSlotPreview(slotId);
         setAiSettings((prev) => ({
             ...prev,
             schedules: prev.schedules.map((slot) =>
@@ -1038,10 +1083,114 @@ const NotificationSettingsManager: React.FC<{
     const handleRemoveScheduleSlot = (slotId: string) => {
         if (!canEditAiSettings) return;
         setAiFeedback(null);
+        clearCachedSlotPreview(slotId);
         setAiSettings((prev) => ({
             ...prev,
             schedules: prev.schedules.filter((slot) => slot.id !== slotId),
         }));
+    };
+
+    const handleLoadLiveSchedulePreview = async (slot: BranchAiScheduleSlot) => {
+        if (!canEditAiSettings) return;
+        setSlotPreviewMap((prev) => ({
+            ...prev,
+            [slot.id]: {
+                message: prev[slot.id]?.message || '',
+                weather: prev[slot.id]?.weather || null,
+                usedAi: prev[slot.id]?.usedAi || false,
+                loading: true,
+                error: undefined,
+            },
+        }));
+
+        const res = await previewBranchScheduleSlot({
+            branchId: effectiveBranchId,
+            branchName: branchDisplayName,
+            slot,
+            cityRegion: aiSettings.cityRegion,
+            timezone: aiSettings.timezone,
+            weatherEnabled: activeChatPrefs.weatherEnabled,
+            aiEnabled: canUseAiNaturalMode,
+            isDemoMode,
+            getAccessToken,
+        });
+
+        if (res.ok && res.message) {
+            setSlotPreviewMap((prev) => ({
+                ...prev,
+                [slot.id]: {
+                    message: res.message || '',
+                    weather: res.weather || null,
+                    usedAi: Boolean(res.usedAi),
+                    loading: false,
+                    error: undefined,
+                },
+            }));
+        } else {
+            setSlotPreviewMap((prev) => ({
+                ...prev,
+                [slot.id]: {
+                    message: prev[slot.id]?.message || '',
+                    weather: prev[slot.id]?.weather || null,
+                    usedAi: false,
+                    loading: false,
+                    error: res.error || 'Gagal memuat pratinjau aktual.',
+                },
+            }));
+        }
+    };
+
+    const handleSendTestScheduleSlot = async (slot: BranchAiScheduleSlot) => {
+        if (!canEditAiSettings || slotTestSendMap[slot.id]?.sending) return;
+        setSlotTestSendMap((prev) => ({
+            ...prev,
+            [slot.id]: { sending: true, status: undefined, text: undefined },
+        }));
+
+        const res = await sendTestBranchScheduleSlot({
+            branchId: effectiveBranchId,
+            branchName: branchDisplayName,
+            slot,
+            cityRegion: aiSettings.cityRegion,
+            timezone: aiSettings.timezone,
+            weatherEnabled: activeChatPrefs.weatherEnabled,
+            aiEnabled: canUseAiNaturalMode,
+            botName: aiSettings.botName,
+            isDemoMode,
+            getAccessToken,
+        });
+
+        if (res.ok) {
+            setSlotTestSendMap((prev) => ({
+                ...prev,
+                [slot.id]: {
+                    sending: false,
+                    status: 'success',
+                    text: `Pesan [Tes] terkirim ke Chat Tim ${branchDisplayName} (Target: ${slot.roomTag}).`,
+                },
+            }));
+            if (res.chatMessage?.message) {
+                setSlotPreviewMap((prev) => ({
+                    ...prev,
+                    [slot.id]: {
+                        message: res.chatMessage!.message.replace(/^\[Tes\]\s*/i, ''),
+                        weather: res.weather || null,
+                        usedAi: Boolean(res.usedAi),
+                        loading: false,
+                        error: undefined,
+                    },
+                }));
+            }
+        } else {
+            setSlotTestSendMap((prev) => ({
+                ...prev,
+                [slot.id]: {
+                    sending: false,
+                    status: 'error',
+                    text: res.error || 'Gagal mengirim pesan tes ke Chat Tim.',
+                },
+            }));
+        }
     };
 
     const handleUpdateMentionLimit = (field: keyof BranchAiMentionLimits, rawValue: string) => {
@@ -1451,8 +1600,15 @@ const NotificationSettingsManager: React.FC<{
             ) : (
                 <>
                     <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-                        {/* Kolom Kiri (7 kolom): Pengingat & Sapaan Otomatis (Semua Paket) */}
+                        {/* Kolom Kiri (7 kolom): Pengingat & Sapaan Otomatis */}
                         <div className="xl:col-span-7 space-y-4">
+                            {!canUseRemindersByPlan && (
+                                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                                    {aiAccess.reminderLockMessage ||
+                                        'Pengingat & Sapaan Otomatis tersedia mulai Paket Basic / Pro ke atas. Upgrade paket langganan untuk mengaktifkannya.'}
+                                </div>
+                            )}
+
                             <div className="flex items-center justify-between gap-3 p-3.5 rounded-lg border border-sky-200 bg-sky-50/40">
                                 <div className="min-w-0">
                                     <div className="flex items-center gap-2">
@@ -1460,7 +1616,7 @@ const NotificationSettingsManager: React.FC<{
                                             Aktifkan Pengingat & Sapaan Otomatis
                                         </h4>
                                         <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-sky-100 text-sky-700">
-                                            Semua Paket
+                                            Sesuai Paket Aktif
                                         </span>
                                     </div>
                                     <p className="text-xs text-gray-600 mt-0.5">
@@ -1480,46 +1636,80 @@ const NotificationSettingsManager: React.FC<{
                                 />
                             </div>
 
-                            {/* Zona Waktu & Wilayah Cabang */}
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3.5 border border-gray-200 rounded-lg">
-                                <div>
-                                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                        Zona Waktu Cabang
-                                    </label>
-                                    <select
-                                        value={aiSettings.timezone}
-                                        disabled={!canEditAiSettings}
+                            {/* Zona Waktu, Wilayah Cabang & Opsi Cuaca */}
+                            <div className="p-3.5 border border-gray-200 rounded-lg space-y-3">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                            Zona Waktu Cabang
+                                        </label>
+                                        <select
+                                            value={aiSettings.timezone}
+                                            disabled={!canEditAiSettings}
+                                            onChange={(e) => {
+                                                setAiFeedback(null);
+                                                setSlotPreviewMap({});
+                                                setAiSettings((prev) => ({
+                                                    ...prev,
+                                                    timezone: e.target.value as BranchTimezone,
+                                                }));
+                                            }}
+                                            className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-200 focus:border-sky-400 disabled:bg-gray-100"
+                                        >
+                                            {BRANCH_TIMEZONE_OPTIONS.map((opt) => (
+                                                <option key={opt.value} value={opt.value}>
+                                                    {opt.label}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                                            Wilayah / Kota Cabang
+                                        </label>
+                                        <input
+                                            type="text"
+                                            value={aiSettings.cityRegion}
+                                            disabled={!canEditAiSettings}
+                                            maxLength={80}
+                                            placeholder="Contoh: Karanganyar, Bandung, Surabaya"
+                                            onChange={(e) => {
+                                                setAiFeedback(null);
+                                                setSlotPreviewMap({});
+                                                setAiSettings((prev) => ({ ...prev, cityRegion: e.target.value }));
+                                            }}
+                                            className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-200 focus:border-sky-400 disabled:bg-gray-100"
+                                        />
+                                    </div>
+                                </div>
+
+                                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-gray-100">
+                                    <div className="min-w-0">
+                                        <p className="text-xs font-semibold text-gray-800">
+                                            Sertakan Info Cuaca &amp; Suhu Wilayah Cabang
+                                        </p>
+                                        <p className="text-[11px] text-gray-500 mt-0.5">
+                                            Mengikuti Wilayah/Kota &amp; Zona Waktu di atas untuk jadwal yang mengaktifkan cuaca. Jika cuaca tidak tersedia, pesan tetap tampil alami tanpa menyebut cuaca.
+                                        </p>
+                                    </div>
+                                    <ToggleSwitch
+                                        name="weatherEnabled"
+                                        accent="sky"
+                                        checked={activeChatPrefs.weatherEnabled}
                                         onChange={(e) => {
+                                            if (!canEditAiSettings) return;
                                             setAiFeedback(null);
+                                            setSlotPreviewMap({});
+                                            const enabled = e.target.checked;
                                             setAiSettings((prev) => ({
                                                 ...prev,
-                                                timezone: e.target.value as BranchTimezone,
+                                                chatPreferences: {
+                                                    ...normalizeClientChatPreferences(prev.chatPreferences),
+                                                    weatherEnabled: enabled,
+                                                },
                                             }));
                                         }}
-                                        className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-sky-200 focus:border-sky-400 disabled:bg-gray-100"
-                                    >
-                                        {BRANCH_TIMEZONE_OPTIONS.map((opt) => (
-                                            <option key={opt.value} value={opt.value}>
-                                                {opt.label}
-                                            </option>
-                                        ))}
-                                    </select>
-                                </div>
-                                <div>
-                                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                        Wilayah / Kota Cabang
-                                    </label>
-                                    <input
-                                        type="text"
-                                        value={aiSettings.cityRegion}
                                         disabled={!canEditAiSettings}
-                                        maxLength={80}
-                                        placeholder="Contoh: Bandung, Makassar, Surabaya"
-                                        onChange={(e) => {
-                                            setAiFeedback(null);
-                                            setAiSettings((prev) => ({ ...prev, cityRegion: e.target.value }));
-                                        }}
-                                        className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-200 focus:border-sky-400 disabled:bg-gray-100"
                                     />
                                 </div>
                             </div>
@@ -1668,10 +1858,10 @@ const NotificationSettingsManager: React.FC<{
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                     <div>
                                         <h4 className="font-semibold text-xs text-gray-800 uppercase tracking-wide">
-                                            Daftar Jadwal Sapaan & Notice ({aiSettings.schedules.length}/12)
+                                            Daftar Jadwal Sapaan &amp; Notice ({aiSettings.schedules.length}/12)
                                         </h4>
                                         <p className="text-[11px] text-gray-500">
-                                            Template alami berjalan otomatis tanpa memakai batas panggilan asisten interaktif dan tidak mengklaim kondisi cuaca.
+                                            Lihat pratinjau langsung atau klik <strong>Tes Kirim</strong> (berlabel <code>[Tes]</code>) tanpa memotong jadwal asli maupun batas panggilan mention.
                                         </p>
                                     </div>
                                     <button
@@ -1687,174 +1877,348 @@ const NotificationSettingsManager: React.FC<{
 
                                 {aiSettings.schedules.length === 0 ? (
                                     <div className="text-center py-4 text-xs text-gray-400 border border-dashed rounded-lg">
-                                        Belum ada jadwal pengingat. Klik "Tambah Jadwal" untuk menambahkan.
+                                        Belum ada jadwal pengingat. Klik &ldquo;Tambah Jadwal&rdquo; untuk menambahkan.
                                     </div>
                                 ) : (
-                                    <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1">
-                                        {aiSettings.schedules.map((slot) => (
-                                            <div
-                                                key={slot.id}
-                                                className={`p-3 rounded-lg border space-y-2.5 transition-colors ${
-                                                    slot.enabled
-                                                        ? 'border-gray-200 bg-white'
-                                                        : 'border-gray-200 bg-gray-50/70 opacity-75'
-                                                }`}
-                                            >
-                                                <div className="flex flex-wrap items-center justify-between gap-2">
-                                                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                                                        <input
-                                                            type="checkbox"
-                                                            checked={slot.enabled}
-                                                            disabled={!canEditAiSettings}
-                                                            onChange={(e) =>
-                                                                handleUpdateScheduleSlot(slot.id, 'enabled', e.target.checked)
-                                                            }
-                                                            className="h-4 w-4 rounded border-gray-300 text-sky-600 focus:ring-sky-500"
-                                                        />
-                                                        <input
-                                                            type="time"
-                                                            value={slot.time}
-                                                            disabled={!canEditAiSettings}
-                                                            onChange={(e) =>
-                                                                handleUpdateScheduleSlot(slot.id, 'time', e.target.value)
-                                                            }
-                                                            className="px-2 py-1 text-xs font-semibold border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
-                                                        />
-                                                        <input
-                                                            type="text"
-                                                            value={slot.label}
-                                                            disabled={!canEditAiSettings}
-                                                            maxLength={48}
-                                                            placeholder="Nama jadwal (mis. Sapaan Pagi)"
-                                                            onChange={(e) =>
-                                                                handleUpdateScheduleSlot(slot.id, 'label', e.target.value)
-                                                            }
-                                                            className="flex-1 min-w-[130px] px-2.5 py-1 text-xs border border-gray-300 rounded-md disabled:bg-gray-100"
-                                                        />
-                                                    </div>
-                                                    <button
-                                                        type="button"
-                                                        disabled={!canEditAiSettings}
-                                                        onClick={() => handleRemoveScheduleSlot(slot.id)}
-                                                        title="Hapus Jadwal"
-                                                        className="p-1 text-gray-400 hover:text-red-600 disabled:opacity-30"
-                                                    >
-                                                        <TrashIcon className="h-4 w-4" />
-                                                    </button>
-                                                </div>
+                                    <div className="space-y-3 max-h-[620px] overflow-y-auto pr-1">
+                                        {aiSettings.schedules.map((rawSlot) => {
+                                            const slot = normalizeClientScheduleSlot(rawSlot, rawSlot.id);
+                                            const livePreview = slotPreviewMap[slot.id];
+                                            const testSendState = slotTestSendMap[slot.id];
+                                            const hasCity = Boolean(aiSettings.cityRegion.trim());
+                                            const weatherActiveForSlot =
+                                                activeChatPrefs.weatherEnabled && slot.includeWeather && hasCity;
+                                            const instantPreviewText =
+                                                livePreview?.message ||
+                                                buildLocalSchedulePreviewText({
+                                                    slot,
+                                                    branchName: branchDisplayName,
+                                                    cityRegion: aiSettings.cityRegion,
+                                                    timezone: aiSettings.timezone,
+                                                    weatherEnabled: activeChatPrefs.weatherEnabled,
+                                                    weather: livePreview?.weather || null,
+                                                });
 
-                                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                                    <select
-                                                        value={slot.purpose}
-                                                        disabled={!canEditAiSettings}
-                                                        onChange={(e) =>
-                                                            handleUpdateScheduleSlot(
-                                                                slot.id,
-                                                                'purpose',
-                                                                e.target.value as SchedulePurpose
-                                                            )
-                                                        }
-                                                        className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
-                                                    >
-                                                        {SCHEDULE_PURPOSE_OPTIONS.map((p) => (
-                                                            <option key={p.value} value={p.value}>
-                                                                {p.label}
-                                                            </option>
-                                                        ))}
-                                                    </select>
-
-                                                    <select
-                                                        value={slot.roomTag}
-                                                        disabled={!canEditAiSettings}
-                                                        onChange={(e) =>
-                                                            handleUpdateScheduleSlot(slot.id, 'roomTag', e.target.value)
-                                                        }
-                                                        className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
-                                                    >
-                                                        {CHAT_DIVISION_TARGETS.map((div) => (
-                                                            <option key={div} value={div}>
-                                                                Target: {div}
-                                                            </option>
-                                                        ))}
-                                                    </select>
-
-                                                    <select
-                                                        value={slot.mode}
-                                                        disabled={!canEditAiSettings}
-                                                        onChange={(e) =>
-                                                            handleUpdateScheduleSlot(
-                                                                slot.id,
-                                                                'mode',
-                                                                e.target.value as ScheduleMessageMode
-                                                            )
-                                                        }
-                                                        className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
-                                                    >
-                                                        <option value="natural_template">Template Alami (Gratis)</option>
-                                                        <option value="custom">Teks Kustom</option>
-                                                        <option value="ai_natural" disabled={!canUseAiNaturalMode}>
-                                                            Variasi AI Alami {!canUseAiNaturalMode ? '(Enterprise)' : ''}
-                                                        </option>
-                                                    </select>
-                                                </div>
-
-                                                {aiSettings.workMode === 'shift' && (
-                                                    <div>
-                                                        <select
-                                                            value={slot.shiftName}
+                                            return (
+                                                <div
+                                                    key={slot.id}
+                                                    className={`p-3 rounded-lg border space-y-2.5 transition-colors ${
+                                                        slot.enabled
+                                                            ? 'border-gray-200 bg-white'
+                                                            : 'border-gray-200 bg-gray-50/70 opacity-80'
+                                                    }`}
+                                                >
+                                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={slot.enabled}
+                                                                disabled={!canEditAiSettings}
+                                                                onChange={(e) =>
+                                                                    handleUpdateScheduleSlot(slot.id, 'enabled', e.target.checked)
+                                                                }
+                                                                className="h-4 w-4 rounded border-gray-300 text-sky-600 focus:ring-sky-500"
+                                                            />
+                                                            <input
+                                                                type="time"
+                                                                value={slot.time}
+                                                                disabled={!canEditAiSettings}
+                                                                onChange={(e) =>
+                                                                    handleUpdateScheduleSlot(slot.id, 'time', e.target.value)
+                                                                }
+                                                                className="px-2 py-1 text-xs font-semibold border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                            />
+                                                            <input
+                                                                type="text"
+                                                                value={slot.label}
+                                                                disabled={!canEditAiSettings}
+                                                                maxLength={48}
+                                                                placeholder="Nama jadwal (mis. Sapaan Pagi)"
+                                                                onChange={(e) =>
+                                                                    handleUpdateScheduleSlot(slot.id, 'label', e.target.value)
+                                                                }
+                                                                className="flex-1 min-w-[130px] px-2.5 py-1 text-xs border border-gray-300 rounded-md disabled:bg-gray-100"
+                                                            />
+                                                        </div>
+                                                        <button
+                                                            type="button"
                                                             disabled={!canEditAiSettings}
-                                                            onChange={(e) =>
-                                                                handleUpdateScheduleSlot(slot.id, 'shiftName', e.target.value)
-                                                            }
-                                                            className="w-full sm:w-1/2 px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                            onClick={() => handleRemoveScheduleSlot(slot.id)}
+                                                            title="Hapus Jadwal"
+                                                            className="p-1 text-gray-400 hover:text-red-600 disabled:opacity-30"
                                                         >
-                                                            <option value="">Berlaku untuk semua shift</option>
-                                                            {aiSettings.shifts.map((sh) => (
-                                                                <option key={sh.id} value={sh.name}>
-                                                                    Shift: {sh.name} ({sh.start}–{sh.end})
+                                                            <TrashIcon className="h-4 w-4" />
+                                                        </button>
+                                                    </div>
+
+                                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                                        <select
+                                                            value={slot.purpose}
+                                                            disabled={!canEditAiSettings}
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(
+                                                                    slot.id,
+                                                                    'purpose',
+                                                                    e.target.value as SchedulePurpose
+                                                                )
+                                                            }
+                                                            className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        >
+                                                            {SCHEDULE_PURPOSE_OPTIONS.map((p) => (
+                                                                <option key={p.value} value={p.value}>
+                                                                    {p.label}
                                                                 </option>
                                                             ))}
                                                         </select>
+
+                                                        <select
+                                                            value={slot.roomTag}
+                                                            disabled={!canEditAiSettings}
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(slot.id, 'roomTag', e.target.value)
+                                                            }
+                                                            className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        >
+                                                            {CHAT_DIVISION_TARGETS.map((div) => (
+                                                                <option key={div} value={div}>
+                                                                    Target: {div}
+                                                                </option>
+                                                            ))}
+                                                        </select>
+
+                                                        <select
+                                                            value={slot.mode}
+                                                            disabled={!canEditAiSettings}
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(
+                                                                    slot.id,
+                                                                    'mode',
+                                                                    e.target.value as ScheduleMessageMode
+                                                                )
+                                                            }
+                                                            className="px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        >
+                                                            <option value="natural_template">Template Alami</option>
+                                                            <option value="custom">Teks Kustom</option>
+                                                            <option value="ai_natural" disabled={!canUseAiNaturalMode}>
+                                                                Variasi AI Alami {!canUseAiNaturalMode ? '(Enterprise)' : ''}
+                                                            </option>
+                                                        </select>
                                                     </div>
-                                                )}
 
-                                                {slot.mode === 'custom' && (
-                                                    <textarea
-                                                        rows={2}
-                                                        value={slot.customText}
-                                                        disabled={!canEditAiSettings}
-                                                        maxLength={360}
-                                                        placeholder="Tulis pesan sapaan atau pengingat kustom untuk tim cabang..."
-                                                        onChange={(e) =>
-                                                            handleUpdateScheduleSlot(slot.id, 'customText', e.target.value)
-                                                        }
-                                                        className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md resize-none focus:outline-none focus:ring-2 focus:ring-sky-200 disabled:bg-gray-100"
-                                                    />
-                                                )}
+                                                    {/* Gaya / Prompt & Opsi Cuaca per Jadwal */}
+                                                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                                                        {slot.mode !== 'custom' ? (
+                                                            <div className="sm:col-span-7">
+                                                                <select
+                                                                    value={slot.stylePreset}
+                                                                    disabled={!canEditAiSettings}
+                                                                    onChange={(e) =>
+                                                                        handleUpdateScheduleSlot(
+                                                                            slot.id,
+                                                                            'stylePreset',
+                                                                            e.target.value as ScheduleStylePreset
+                                                                        )
+                                                                    }
+                                                                    aria-label="Gaya atau arahan sapaan"
+                                                                    className="w-full px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                                >
+                                                                    {SCHEDULE_STYLE_PRESET_OPTIONS.map((opt) => (
+                                                                        <option key={opt.value} value={opt.value}>
+                                                                            Gaya: {opt.label}
+                                                                        </option>
+                                                                    ))}
+                                                                </select>
+                                                            </div>
+                                                        ) : (
+                                                            <div className="sm:col-span-7 text-[10px] text-gray-500">
+                                                                Variabel: <code className="font-mono">{'{cabang}'}</code>,{' '}
+                                                                <code className="font-mono">{'{kota}'}</code>,{' '}
+                                                                <code className="font-mono">{'{jam}'}</code>,{' '}
+                                                                <code className="font-mono">{'{cuaca}'}</code>,{' '}
+                                                                <code className="font-mono">{'{suhu}'}</code>
+                                                            </div>
+                                                        )}
 
-                                                <div className="flex flex-wrap items-center gap-1">
-                                                    <span className="text-[11px] text-gray-500 mr-1">Hari:</span>
-                                                    {DAY_OF_WEEK_OPTIONS.map((day) => {
-                                                        const active = slot.daysOfWeek.includes(day.value);
-                                                        return (
-                                                            <button
-                                                                key={day.value}
-                                                                type="button"
+                                                        <label
+                                                            className={`sm:col-span-5 inline-flex items-center gap-1.5 text-[11px] px-2 py-1 rounded-md border ${
+                                                                activeChatPrefs.weatherEnabled
+                                                                    ? 'border-sky-200 bg-sky-50/50 text-sky-900'
+                                                                    : 'border-gray-200 bg-gray-50 text-gray-400'
+                                                            }`}
+                                                            title={
+                                                                !activeChatPrefs.weatherEnabled
+                                                                    ? 'Aktifkan sakelar cuaca cabang di atas terlebih dahulu'
+                                                                    : !hasCity
+                                                                      ? 'Isi Wilayah / Kota Cabang di atas untuk mengambil data cuaca'
+                                                                      : 'Sertakan kondisi cuaca & suhu wilayah pada jadwal ini'
+                                                            }
+                                                        >
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={slot.includeWeather}
+                                                                disabled={!canEditAiSettings || !activeChatPrefs.weatherEnabled}
+                                                                onChange={(e) =>
+                                                                    handleUpdateScheduleSlot(
+                                                                        slot.id,
+                                                                        'includeWeather',
+                                                                        e.target.checked
+                                                                    )
+                                                                }
+                                                                className="h-3.5 w-3.5 rounded border-gray-300 text-sky-600 focus:ring-sky-500"
+                                                            />
+                                                            <span className="font-medium truncate">
+                                                                Sertakan Cuaca &amp; Suhu
+                                                            </span>
+                                                        </label>
+                                                    </div>
+
+                                                    {slot.mode !== 'custom' && slot.stylePreset === 'custom_prompt' && (
+                                                        <textarea
+                                                            rows={2}
+                                                            value={slot.customStylePrompt}
+                                                            disabled={!canEditAiSettings}
+                                                            maxLength={220}
+                                                            placeholder={
+                                                                slot.mode === 'ai_natural'
+                                                                    ? 'Tulis arahan gaya sapaan kustom (mis. Santai hangat ala tim percetakan, beri semangat untuk tim cetak & finishing)...'
+                                                                    : 'Tulis catatan tambahan / gaya penutup kustom (mis. Jangan lupa cek bahan & antrian prioritas ya!)...'
+                                                            }
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(
+                                                                    slot.id,
+                                                                    'customStylePrompt',
+                                                                    e.target.value
+                                                                )
+                                                            }
+                                                            className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md resize-none focus:outline-none focus:ring-2 focus:ring-sky-200 disabled:bg-gray-100"
+                                                        />
+                                                    )}
+
+                                                    {aiSettings.workMode === 'shift' && (
+                                                        <div>
+                                                            <select
+                                                                value={slot.shiftName}
                                                                 disabled={!canEditAiSettings}
-                                                                onClick={() => handleToggleScheduleDay(slot.id, day.value)}
-                                                                className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
-                                                                    active
-                                                                        ? 'bg-sky-600 text-white border-sky-600'
-                                                                        : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
-                                                                } disabled:opacity-50`}
+                                                                onChange={(e) =>
+                                                                    handleUpdateScheduleSlot(slot.id, 'shiftName', e.target.value)
+                                                                }
+                                                                className="w-full sm:w-1/2 px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
                                                             >
-                                                                {day.short}
-                                                            </button>
-                                                        );
-                                                    })}
+                                                                <option value="">Berlaku untuk semua shift</option>
+                                                                {aiSettings.shifts.map((sh) => (
+                                                                    <option key={sh.id} value={sh.name}>
+                                                                        Shift: {sh.name} ({sh.start}–{sh.end})
+                                                                    </option>
+                                                                ))}
+                                                            </select>
+                                                        </div>
+                                                    )}
+
+                                                    {slot.mode === 'custom' && (
+                                                        <textarea
+                                                            rows={2}
+                                                            value={slot.customText}
+                                                            disabled={!canEditAiSettings}
+                                                            maxLength={360}
+                                                            placeholder="Contoh: Semangat tim {kota}, walau cuaca lagi {cuaca} ({suhu}), yuk mulai aktivitas jam {jam}!"
+                                                            onChange={(e) =>
+                                                                handleUpdateScheduleSlot(slot.id, 'customText', e.target.value)
+                                                            }
+                                                            className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md resize-none focus:outline-none focus:ring-2 focus:ring-sky-200 disabled:bg-gray-100"
+                                                        />
+                                                    )}
+
+                                                    <div className="flex flex-wrap items-center gap-1">
+                                                        <span className="text-[11px] text-gray-500 mr-1">Hari:</span>
+                                                        {DAY_OF_WEEK_OPTIONS.map((day) => {
+                                                            const active = slot.daysOfWeek.includes(day.value);
+                                                            return (
+                                                                <button
+                                                                    key={day.value}
+                                                                    type="button"
+                                                                    disabled={!canEditAiSettings}
+                                                                    onClick={() => handleToggleScheduleDay(slot.id, day.value)}
+                                                                    className={`px-2 py-0.5 text-[11px] font-medium rounded border transition-colors ${
+                                                                        active
+                                                                            ? 'bg-sky-600 text-white border-sky-600'
+                                                                            : 'bg-white text-gray-600 border-gray-300 hover:bg-gray-50'
+                                                                    } disabled:opacity-50`}
+                                                                >
+                                                                    {day.short}
+                                                                </button>
+                                                            );
+                                                        })}
+                                                    </div>
+
+                                                    {/* Kotak Pratinjau & Tombol Tes Kirim */}
+                                                    <div className="rounded-lg border border-gray-200 bg-gray-50/80 px-2.5 py-2 space-y-1.5">
+                                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                                <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-500">
+                                                                    Pratinjau Pesan
+                                                                </span>
+                                                                {livePreview?.weather && (
+                                                                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-100 text-sky-800">
+                                                                        {livePreview.weather.locationLabel}: {livePreview.weather.conditionText} ({livePreview.weather.temperatureC}°C)
+                                                                    </span>
+                                                                )}
+                                                                {!livePreview?.weather && weatherActiveForSlot && (
+                                                                    <span className="text-[10px] text-sky-700">
+                                                                        (Klik Pratinjau Aktual untuk muat cuaca)
+                                                                    </span>
+                                                                )}
+                                                                {activeChatPrefs.weatherEnabled && slot.includeWeather && !hasCity && (
+                                                                    <span className="text-[10px] text-amber-700">
+                                                                        Isi Wilayah/Kota Cabang agar info cuaca tampil
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                            <div className="flex items-center gap-1.5">
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={!canEditAiSettings || livePreview?.loading}
+                                                                    onClick={() => void handleLoadLiveSchedulePreview(slot)}
+                                                                    className="px-2 py-1 rounded border border-gray-300 bg-white text-[11px] font-semibold text-gray-700 hover:bg-gray-100 disabled:opacity-50 transition-colors"
+                                                                >
+                                                                    {livePreview?.loading ? 'Memuat...' : 'Pratinjau Aktual'}
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={!canEditAiSettings || testSendState?.sending}
+                                                                    onClick={() => void handleSendTestScheduleSlot(slot)}
+                                                                    className="px-2.5 py-1 rounded border border-sky-600 bg-sky-600 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50 transition-colors"
+                                                                >
+                                                                    {testSendState?.sending ? 'Mengirim...' : 'Tes Kirim'}
+                                                                </button>
+                                                            </div>
+                                                        </div>
+
+                                                        <p className="text-[11px] text-gray-800 leading-relaxed whitespace-pre-line">
+                                                            {instantPreviewText}
+                                                        </p>
+
+                                                        {livePreview?.error && (
+                                                            <p className="text-[10px] font-medium text-red-600">
+                                                                {livePreview.error}
+                                                            </p>
+                                                        )}
+
+                                                        {testSendState?.text && (
+                                                            <p
+                                                                className={`text-[10px] font-medium ${
+                                                                    testSendState.status === 'success'
+                                                                        ? 'text-emerald-700'
+                                                                        : 'text-red-600'
+                                                                }`}
+                                                            >
+                                                                {testSendState.text}
+                                                            </p>
+                                                        )}
+                                                    </div>
                                                 </div>
-                                            </div>
-                                        ))}
+                                            );
+                                        })}
                                     </div>
                                 )}
                             </div>

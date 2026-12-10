@@ -39,8 +39,10 @@ import {
   loadBranchChatAiSettings,
   loadPlatformAiConfig,
   loadTenantAiEntitlement,
+  previewBranchScheduleSlot,
   processBranchScheduledDispatches,
   saveBranchChatAiSettings,
+  sendTestBranchScheduleSlot,
   updateSuperAdminPlatformAiConfig,
   upsertSuperAdminTenantAiEntitlement,
 } from './server/services/branchChatAiService.js';
@@ -504,16 +506,49 @@ async function authenticateTenantMember(
     return null;
   }
 
-  const { data: tenant, error: tenantErr } = await adminClient
+  let tenantRow: {
+    id: string;
+    name: string;
+    owner_user_id: string | null;
+    plan: string | null;
+    status: string | null;
+    menu_permissions_override?: unknown;
+  } | null = null;
+  let tenantErr: { message?: string } | null = null;
+
+  const tenantWithOverridesRes = await adminClient
     .from('tenants')
-    .select('id, name, owner_user_id, plan, status')
+    .select('id, name, owner_user_id, plan, status, menu_permissions_override')
     .eq('id', callerProfile.tenant_id)
     .maybeSingle();
 
-  if (tenantErr || !tenant) {
+  if (
+    tenantWithOverridesRes.error &&
+    String(tenantWithOverridesRes.error.message || '')
+      .toLowerCase()
+      .includes('menu_permissions_override')
+  ) {
+    const fallbackTenantRes = await adminClient
+      .from('tenants')
+      .select('id, name, owner_user_id, plan, status')
+      .eq('id', callerProfile.tenant_id)
+      .maybeSingle();
+    tenantRow = fallbackTenantRes.data as typeof tenantRow;
+    tenantErr = fallbackTenantRes.error;
+  } else {
+    tenantRow = tenantWithOverridesRes.data as typeof tenantRow;
+    tenantErr = tenantWithOverridesRes.error;
+  }
+
+  if (tenantErr || !tenantRow) {
     res.status(403).json({ error: 'Workspace toko tidak ditemukan.' });
     return null;
   }
+
+  const tenant = {
+    ...tenantRow,
+    menuOverrides: sanitizeTenantMenuOverrides(tenantRow.menu_permissions_override),
+  };
 
   if (tenant.status === 'suspended' && !options?.allowSuspended) {
     res.status(403).json({
@@ -6750,6 +6785,7 @@ export function createApiApp(): express.Express {
         tenantPlan: ctx.tenant.plan,
         platformConfig,
         entitlement,
+        menuOverrides: ctx.tenant.menuOverrides,
       });
 
       return res.json({
@@ -6795,6 +6831,7 @@ export function createApiApp(): express.Express {
         tenantId: ctx.tenant.id,
         branchId: branchRes.branch.id,
         tenantPlan: ctx.tenant.plan,
+        menuOverrides: ctx.tenant.menuOverrides,
         input: settingsInput,
         actorUserId: ctx.callerUser.id,
         actorName: ctx.callerProfile.name || (ctx.isOwner ? 'Owner' : 'Admin'),
@@ -6895,6 +6932,7 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        menuOverrides: ctx.tenant.menuOverrides,
         branchId: branchRes.branch.id,
         branchName: branchRes.branch.name,
         callerUserId: ctx.callerUser.id,
@@ -6905,6 +6943,99 @@ export function createApiApp(): express.Express {
       return res.status(500).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Gagal memeriksa jadwal pengingat cabang.',
+      });
+    }
+  });
+
+  app.post('/api/branch-chat/ai-schedule-preview', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { requireAdminOrOwner: true });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const requestedBranchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ ok: false, error: branchRes.error });
+      }
+
+      const previewRes = await previewBranchScheduleSlot({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        tenantPlan: ctx.tenant.plan,
+        menuOverrides: ctx.tenant.menuOverrides,
+        branchId: branchRes.branch.id,
+        branchName: branchRes.branch.name,
+        draftSlot: body.slot,
+        cityRegionOverride: typeof body.cityRegion === 'string' ? body.cityRegion : undefined,
+        timezoneOverride: typeof body.timezone === 'string' ? body.timezone : undefined,
+        weatherEnabledOverride:
+          typeof body.weatherEnabled === 'boolean' ? body.weatherEnabled : undefined,
+        aiEnabledOverride: typeof body.aiEnabled === 'boolean' ? body.aiEnabled : undefined,
+      });
+
+      if (previewRes.ok === false) {
+        return res.status(previewRes.status).json({ ok: false, error: previewRes.error });
+      }
+
+      return res.json(previewRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal membuat pratinjau jadwal sapaan.',
+      });
+    }
+  });
+
+  app.post('/api/branch-chat/ai-schedule-test-send', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { requireAdminOrOwner: true });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const requestedBranchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ ok: false, error: branchRes.error });
+      }
+
+      const testRes = await sendTestBranchScheduleSlot({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        tenantPlan: ctx.tenant.plan,
+        menuOverrides: ctx.tenant.menuOverrides,
+        branchId: branchRes.branch.id,
+        branchName: branchRes.branch.name,
+        draftSlot: body.slot,
+        cityRegionOverride: typeof body.cityRegion === 'string' ? body.cityRegion : undefined,
+        timezoneOverride: typeof body.timezone === 'string' ? body.timezone : undefined,
+        weatherEnabledOverride:
+          typeof body.weatherEnabled === 'boolean' ? body.weatherEnabled : undefined,
+        aiEnabledOverride: typeof body.aiEnabled === 'boolean' ? body.aiEnabled : undefined,
+        botNameOverride: typeof body.botName === 'string' ? body.botName : undefined,
+      });
+
+      if (testRes.ok === false) {
+        return res.status(testRes.status).json({ ok: false, error: testRes.error });
+      }
+
+      return res.json(testRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mengirim pesan tes ke Chat Tim.',
       });
     }
   });
