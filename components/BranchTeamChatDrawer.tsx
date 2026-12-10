@@ -756,6 +756,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
               branchId: reqBranchId,
               roomTag: selectedDivisionTarget,
               message: text,
+              callerName: currentUser.name,
               isDemoMode,
             });
             if (aiRequestSeqRef.current !== requestSeq) return;
@@ -768,6 +769,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
 
             if (aiRes.chatMessage) {
               const botMsg = aiRes.chatMessage;
+              setAiInlineNotice(null);
               isNearBottomRef.current = true;
               pendingScrollBehaviorRef.current = 'smooth';
               setMessages((prev) => {
@@ -1022,10 +1024,10 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
           ) : schemaNotReady ? (
             <div className="py-8 px-4 text-center bg-white rounded-xl border border-amber-200 space-y-1.5">
               <p className="text-xs font-semibold text-amber-900">
-                Migrasi Tabel Chat Belum Dijalankan
+                Fitur Chat Tim Cabang Belum Aktif
               </p>
               <p className="text-[11px] text-gray-600 leading-relaxed">
-                Jalankan file <strong>supabase_stage3_14_branch_daily_chats.sql</strong> di Supabase SQL Editor untuk mengaktifkan Chat Tim per Cabang.
+                Layanan Chat Tim untuk cabang ini belum diaktifkan. Silakan hubungi pengembang atau admin sistem.
               </p>
             </div>
           ) : filteredMessages.length === 0 ? (

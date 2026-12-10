@@ -39,14 +39,21 @@ import {
     type BranchChatSettings,
 } from '../src/utils/branchTeamChat';
 import {
+    AI_LANGUAGE_STYLE_OPTIONS,
+    AI_LIMIT_REPLY_VARIANT_OPTIONS,
     BRANCH_TIMEZONE_OPTIONS,
     DAY_OF_WEEK_OPTIONS,
     SCHEDULE_PURPOSE_OPTIONS,
     buildDefaultBranchChatAiSettings,
     buildLockedAccessFallback,
+    buildMentionLimitReplyPreview,
     fetchBranchChatAiConfig,
+    normalizeClientChatPreferences,
     saveBranchChatAiConfig,
     sanitizeClientBotHandle,
+    type BranchAiLanguageStyle,
+    type BranchAiLimitReplyVariant,
+    type BranchAiMentionLimits,
     type BranchAiScheduleSlot,
     type BranchChatAiSettings,
     type BranchShiftItem,
@@ -760,8 +767,48 @@ const NotificationSettingsManager: React.FC<{
     const [isLoadingAiSettings, setIsLoadingAiSettings] = useState(false);
     const [isSavingAiSettings, setIsSavingAiSettings] = useState(false);
     const [aiFeedback, setAiFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+    const [showDataTopicsPanel, setShowDataTopicsPanel] = useState(false);
 
     const canEditAiSettings = canEditChatSettings && (isDemoMode || canEditAiFromServer);
+    const activeChatPrefs = useMemo(
+        () => normalizeClientChatPreferences(aiSettings.chatPreferences),
+        [aiSettings.chatPreferences]
+    );
+    const selectedLanguageOption = useMemo(
+        () =>
+            AI_LANGUAGE_STYLE_OPTIONS.find((opt) => opt.value === activeChatPrefs.languageStyle) ||
+            AI_LANGUAGE_STYLE_OPTIONS[0],
+        [activeChatPrefs.languageStyle]
+    );
+    const selectedLimitVariantOption = useMemo(
+        () =>
+            AI_LIMIT_REPLY_VARIANT_OPTIONS.find((opt) => opt.value === activeChatPrefs.limitReplyVariant) ||
+            AI_LIMIT_REPLY_VARIANT_OPTIONS[0],
+        [activeChatPrefs.limitReplyVariant]
+    );
+    const limitReplyPreviewText = useMemo(
+        () =>
+            buildMentionLimitReplyPreview({
+                reason: 'minute',
+                variant: activeChatPrefs.limitReplyVariant,
+                languageStyle: activeChatPrefs.languageStyle,
+                botName: aiSettings.botName,
+                customText: activeChatPrefs.limitReplyCustomText,
+                callerName: 'Mas Antok',
+                maxInputChars: activeChatPrefs.mentionLimits.maxInputChars,
+            }),
+        [
+            activeChatPrefs.limitReplyVariant,
+            activeChatPrefs.languageStyle,
+            activeChatPrefs.limitReplyCustomText,
+            activeChatPrefs.mentionLimits.maxInputChars,
+            aiSettings.botName,
+        ]
+    );
+    const enabledDataTopicsCount = useMemo(
+        () => Object.values(aiSettings.allowedTopics).filter(Boolean).length,
+        [aiSettings.allowedTopics]
+    );
 
     useEffect(() => {
         setLocalSettings(settings);
@@ -997,6 +1044,25 @@ const NotificationSettingsManager: React.FC<{
         }));
     };
 
+    const handleUpdateMentionLimit = (field: keyof BranchAiMentionLimits, rawValue: string) => {
+        if (!canEditAiSettings || !aiSettings.aiEnabled) return;
+        const parsed = rawValue.trim() === '' ? 0 : Math.max(0, Math.trunc(Number(rawValue) || 0));
+        setAiFeedback(null);
+        setAiSettings((prev) => {
+            const currentPrefs = normalizeClientChatPreferences(prev.chatPreferences);
+            return {
+                ...prev,
+                chatPreferences: {
+                    ...currentPrefs,
+                    mentionLimits: {
+                        ...currentPrefs.mentionLimits,
+                        [field]: parsed,
+                    },
+                },
+            };
+        });
+    };
+
     const handleSaveAiSettings = async () => {
         if (!canEditAiSettings || isSavingAiSettings) return;
         setIsSavingAiSettings(true);
@@ -1008,6 +1074,7 @@ const NotificationSettingsManager: React.FC<{
             botHandle: sanitizeClientBotHandle(aiSettings.botHandle),
             cityRegion: aiSettings.cityRegion.trim().slice(0, 80),
             aiEnabled: aiAccess.canUseInteractiveAi && !aiAccess.isForceDisabled ? aiSettings.aiEnabled : false,
+            chatPreferences: normalizeClientChatPreferences(aiSettings.chatPreferences),
         };
 
         const res = await saveBranchChatAiConfig({
@@ -1373,7 +1440,7 @@ const NotificationSettingsManager: React.FC<{
 
             {aiSchemaNotReady && !isDemoMode && (
                 <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-                    Tabel pengaturan AI & Pengingat Chat cabang belum tersedia di database. Jalankan migrasi <code className="font-mono font-semibold">supabase_stage3_15_branch_chat_ai.sql</code> di Supabase SQL Editor terlebih dahulu.
+                    Pengaturan Pengingat Otomatis &amp; Asisten Chat untuk cabang ini belum siap digunakan. Silakan hubungi pengembang untuk mengaktifkannya.
                 </div>
             )}
 
@@ -1604,7 +1671,7 @@ const NotificationSettingsManager: React.FC<{
                                             Daftar Jadwal Sapaan & Notice ({aiSettings.schedules.length}/12)
                                         </h4>
                                         <p className="text-[11px] text-gray-500">
-                                            Teks alami template tidak memanggil AI berbayar dan tidak mengklaim kondisi cuaca.
+                                            Template alami berjalan otomatis tanpa memakai batas panggilan asisten interaktif dan tidak mengklaim kondisi cuaca.
                                         </p>
                                     </div>
                                     <button
@@ -1807,7 +1874,7 @@ const NotificationSettingsManager: React.FC<{
                                             Asisten AI Interaktif (@{sanitizeClientBotHandle(aiSettings.botHandle)})
                                         </h4>
                                         <p className="text-xs text-gray-600 mt-0.5">
-                                            Staf dapat menyebut <strong>@{sanitizeClientBotHandle(aiSettings.botHandle)}</strong> di Chat Tim untuk tanya cepat info order, piutang, produksi, atau stok cabang ini (1–4 baris ringkas).
+                                            Staf dapat menyebut <strong>@{sanitizeClientBotHandle(aiSettings.botHandle)}</strong> di Chat Tim untuk obrolan singkat atau tanya info operasional cabang ini secara ringkas.
                                         </p>
                                     </div>
                                     <ToggleSwitch
@@ -1908,68 +1975,293 @@ const NotificationSettingsManager: React.FC<{
                                                 </div>
                                             </div>
 
-                                            <div className="pt-1">
-                                                <h5 className="text-xs font-semibold text-gray-700 mb-2">
-                                                    Topik Data Cabang yang Boleh Dijawab AI
-                                                </h5>
-                                                <div className="space-y-2">
-                                                    {([
-                                                        {
-                                                            key: 'orders',
-                                                            title: 'Order & Nota Cabang',
-                                                            desc: 'Cek nomor nota, nama pelanggan, item cetak, dan status ambil.',
-                                                        },
-                                                        {
-                                                            key: 'receivables',
-                                                            title: 'Piutang & Status Pembayaran',
-                                                            desc: 'Cek status lunas/DP, sisa tagihan, dan jatuh tempo pelanggan.',
-                                                        },
-                                                        {
-                                                            key: 'production',
-                                                            title: 'Produksi & Antrian Cetak',
-                                                            desc: 'Ringkasan antrian, proses cetak, finishing, dan siap ambil.',
-                                                        },
-                                                        {
-                                                            key: 'inventory',
-                                                            title: 'Stok & Bahan Operasional',
-                                                            desc: 'Cek sisa stok bahan cabang dan peringatan stok menipis.',
-                                                        },
-                                                    ] as const).map((topic) => (
-                                                        <div
-                                                            key={topic.key}
-                                                            className="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-gray-200 bg-white"
-                                                        >
-                                                            <div className="min-w-0">
-                                                                <p className="text-xs font-semibold text-gray-800">{topic.title}</p>
-                                                                <p className="text-[11px] text-gray-500">{topic.desc}</p>
-                                                            </div>
-                                                            <ToggleSwitch
-                                                                name={`topic_${topic.key}`}
-                                                                accent="violet"
-                                                                checked={aiSettings.allowedTopics[topic.key]}
-                                                                onChange={(e) => {
-                                                                    if (!canEditAiSettings || !aiSettings.aiEnabled) return;
-                                                                    setAiFeedback(null);
-                                                                    setAiSettings((prev) => ({
-                                                                        ...prev,
-                                                                        allowedTopics: {
-                                                                            ...prev.allowedTopics,
-                                                                            [topic.key]: e.target.checked,
-                                                                        },
-                                                                    }));
-                                                                }}
-                                                                disabled={!canEditAiSettings || !aiSettings.aiEnabled}
-                                                            />
-                                                        </div>
-                                                    ))}
+                                            {/* Gaya Bahasa / Logat Balasan */}
+                                            <div className="p-3 rounded-lg border border-violet-200/80 bg-white space-y-2">
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <label className="text-xs font-semibold text-gray-800">
+                                                        Gaya Bahasa / Logat Balasan
+                                                    </label>
+                                                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200">
+                                                        Santai &amp; Gaul
+                                                    </span>
                                                 </div>
+                                                <select
+                                                    value={activeChatPrefs.languageStyle}
+                                                    disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                    onChange={(e) => {
+                                                        setAiFeedback(null);
+                                                        const nextLang = e.target.value as BranchAiLanguageStyle;
+                                                        setAiSettings((prev) => ({
+                                                            ...prev,
+                                                            chatPreferences: {
+                                                                ...normalizeClientChatPreferences(prev.chatPreferences),
+                                                                languageStyle: nextLang,
+                                                            },
+                                                        }));
+                                                    }}
+                                                    className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-violet-200 disabled:bg-gray-100"
+                                                >
+                                                    {AI_LANGUAGE_STYLE_OPTIONS.map((opt) => (
+                                                        <option key={opt.value} value={opt.value}>
+                                                            {opt.label}
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                                <p className="text-[11px] text-violet-800 bg-violet-50/70 border border-violet-100 rounded px-2 py-1.5 italic leading-snug">
+                                                    &ldquo;{selectedLanguageOption.sample}&rdquo;
+                                                </p>
+                                                <p className="text-[10px] text-gray-500">
+                                                    Angka, nomor nota, nama pelanggan, dan status operasional tetap disampaikan jelas.
+                                                </p>
+                                            </div>
+
+                                            {/* Batas Panggilan Mention (@) & Panjang Pesan */}
+                                            <div className="p-3 rounded-lg border border-gray-200 bg-white space-y-2.5">
+                                                <div>
+                                                    <h5 className="text-xs font-semibold text-gray-800">
+                                                        Batas Panggilan Mention (@) &amp; Panjang Pesan
+                                                    </h5>
+                                                    <p className="text-[10px] text-gray-500 mt-0.5">
+                                                        Isi <strong>0</strong> pada batas per menit, per jam, atau per hari jika tanpa batas khusus cabang.
+                                                    </p>
+                                                </div>
+
+                                                <div className="grid grid-cols-3 gap-2">
+                                                    <div>
+                                                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                                            Per Menit (0–60)
+                                                        </label>
+                                                        <input
+                                                            type="number"
+                                                            min={0}
+                                                            max={60}
+                                                            value={aiSettings.chatPreferences?.mentionLimits?.maxPerMinute ?? activeChatPrefs.mentionLimits.maxPerMinute}
+                                                            disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            onChange={(e) => handleUpdateMentionLimit('maxPerMinute', e.target.value)}
+                                                            className="w-full px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                                            Per Jam (0–500)
+                                                        </label>
+                                                        <input
+                                                            type="number"
+                                                            min={0}
+                                                            max={500}
+                                                            value={aiSettings.chatPreferences?.mentionLimits?.maxPerHour ?? activeChatPrefs.mentionLimits.maxPerHour}
+                                                            disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            onChange={(e) => handleUpdateMentionLimit('maxPerHour', e.target.value)}
+                                                            className="w-full px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                                            Per Hari (0–5000)
+                                                        </label>
+                                                        <input
+                                                            type="number"
+                                                            min={0}
+                                                            max={5000}
+                                                            value={aiSettings.chatPreferences?.mentionLimits?.maxPerDay ?? activeChatPrefs.mentionLimits.maxPerDay}
+                                                            disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            onChange={(e) => handleUpdateMentionLimit('maxPerDay', e.target.value)}
+                                                            className="w-full px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                                            Maks Pesan (kar)
+                                                        </label>
+                                                        <input
+                                                            type="number"
+                                                            min={60}
+                                                            max={1000}
+                                                            value={aiSettings.chatPreferences?.mentionLimits?.maxInputChars ?? activeChatPrefs.mentionLimits.maxInputChars}
+                                                            disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            onChange={(e) => handleUpdateMentionLimit('maxInputChars', e.target.value)}
+                                                            className="w-full px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                                            Maks Balasan (kar)
+                                                        </label>
+                                                        <input
+                                                            type="number"
+                                                            min={120}
+                                                            max={800}
+                                                            value={aiSettings.chatPreferences?.mentionLimits?.maxReplyChars ?? activeChatPrefs.mentionLimits.maxReplyChars}
+                                                            disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            onChange={(e) => handleUpdateMentionLimit('maxReplyChars', e.target.value)}
+                                                            className="w-full px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                                            Maks Baris (1–4)
+                                                        </label>
+                                                        <input
+                                                            type="number"
+                                                            min={1}
+                                                            max={4}
+                                                            value={aiSettings.chatPreferences?.mentionLimits?.maxReplyLines ?? activeChatPrefs.mentionLimits.maxReplyLines}
+                                                            disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            onChange={(e) => handleUpdateMentionLimit('maxReplyLines', e.target.value)}
+                                                            className="w-full px-2 py-1 text-xs border border-gray-300 rounded-md bg-white disabled:bg-gray-100"
+                                                        />
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* Varian Pesan Saat Batas Tercapai */}
+                                            <div className="p-3 rounded-lg border border-gray-200 bg-white space-y-2">
+                                                <div>
+                                                    <label className="block text-xs font-semibold text-gray-800">
+                                                        Varian Pesan Saat Batas Tercapai
+                                                    </label>
+                                                    <p className="text-[10px] text-gray-500 mt-0.5">
+                                                        Ditampilkan langsung sebagai balasan di ruang chat saat batas panggilan mention tercapai.
+                                                    </p>
+                                                </div>
+                                                <select
+                                                    value={activeChatPrefs.limitReplyVariant}
+                                                    disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                    onChange={(e) => {
+                                                        setAiFeedback(null);
+                                                        const nextVariant = e.target.value as BranchAiLimitReplyVariant;
+                                                        setAiSettings((prev) => ({
+                                                            ...prev,
+                                                            chatPreferences: {
+                                                                ...normalizeClientChatPreferences(prev.chatPreferences),
+                                                                limitReplyVariant: nextVariant,
+                                                            },
+                                                        }));
+                                                    }}
+                                                    className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-violet-200 disabled:bg-gray-100"
+                                                >
+                                                    {AI_LIMIT_REPLY_VARIANT_OPTIONS.map((opt) => (
+                                                        <option key={opt.value} value={opt.value}>
+                                                            {opt.label}
+                                                        </option>
+                                                    ))}
+                                                </select>
+                                                <p className="text-[10px] text-gray-500">
+                                                    {selectedLimitVariantOption.desc}
+                                                </p>
+
+                                                {activeChatPrefs.limitReplyVariant === 'custom' && (
+                                                    <div className="space-y-1">
+                                                        <textarea
+                                                            rows={2}
+                                                            maxLength={240}
+                                                            value={aiSettings.chatPreferences?.limitReplyCustomText ?? ''}
+                                                            disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                            placeholder="Contoh: Santai dulu ya {nama}, panggilan ke {bot} lagi padat. Coba panggil lagi sebentar lagi ya!"
+                                                            onChange={(e) => {
+                                                                setAiFeedback(null);
+                                                                const val = e.target.value;
+                                                                setAiSettings((prev) => ({
+                                                                    ...prev,
+                                                                    chatPreferences: {
+                                                                        ...normalizeClientChatPreferences(prev.chatPreferences),
+                                                                        limitReplyCustomText: val,
+                                                                    },
+                                                                }));
+                                                            }}
+                                                            className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-md resize-none focus:outline-none focus:ring-2 focus:ring-violet-200 disabled:bg-gray-100"
+                                                        />
+                                                        <p className="text-[10px] text-gray-400">
+                                                            Opsional: pakai <code className="font-mono">{'{nama}'}</code> untuk nama pengirim atau <code className="font-mono">{'{bot}'}</code> untuk nama asisten.
+                                                        </p>
+                                                    </div>
+                                                )}
+
+                                                <div className="rounded-md border border-gray-200 bg-gray-50 px-2.5 py-2 space-y-0.5">
+                                                    <span className="block text-[10px] font-semibold text-gray-500">
+                                                        Contoh balasan di Chat Tim:
+                                                    </span>
+                                                    <p className="text-[11px] text-gray-800 leading-snug">
+                                                        {limitReplyPreviewText}
+                                                    </p>
+                                                </div>
+                                            </div>
+
+                                            {/* Izin Akses Data Cabang (Opsional, terlipat secara default) */}
+                                            <div className="rounded-lg border border-gray-200 bg-white overflow-hidden">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setShowDataTopicsPanel((prev) => !prev)}
+                                                    className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-gray-50 transition-colors"
+                                                    aria-expanded={showDataTopicsPanel}
+                                                >
+                                                    <span className="text-xs font-semibold text-gray-700">
+                                                        Izin Akses Data Cabang (Opsional)
+                                                    </span>
+                                                    <span className="text-[11px] font-medium text-violet-700">
+                                                        {enabledDataTopicsCount}/4 aktif {showDataTopicsPanel ? '▲' : '▼'}
+                                                    </span>
+                                                </button>
+                                                {showDataTopicsPanel && (
+                                                    <div className="px-2.5 pb-2.5 pt-1 border-t border-gray-100 space-y-2">
+                                                        {([
+                                                            {
+                                                                key: 'orders',
+                                                                title: 'Order & Nota Cabang',
+                                                                desc: 'Hanya dibaca jika staf menanyakan nomor nota, nama pelanggan, atau status ambil.',
+                                                            },
+                                                            {
+                                                                key: 'receivables',
+                                                                title: 'Piutang & Status Pembayaran',
+                                                                desc: 'Hanya dibaca jika staf menanyakan status lunas/DP atau sisa tagihan.',
+                                                            },
+                                                            {
+                                                                key: 'production',
+                                                                title: 'Produksi & Antrian Cetak',
+                                                                desc: 'Hanya dibaca jika staf menanyakan antrian cetak atau progres produksi.',
+                                                            },
+                                                            {
+                                                                key: 'inventory',
+                                                                title: 'Stok & Bahan Operasional',
+                                                                desc: 'Hanya dibaca jika staf menanyakan sisa stok bahan cabang.',
+                                                            },
+                                                        ] as const).map((topic) => (
+                                                            <div
+                                                                key={topic.key}
+                                                                className="flex items-center justify-between gap-3 p-2 rounded-lg border border-gray-200 bg-gray-50/60"
+                                                            >
+                                                                <div className="min-w-0">
+                                                                    <p className="text-xs font-semibold text-gray-800">{topic.title}</p>
+                                                                    <p className="text-[11px] text-gray-500">{topic.desc}</p>
+                                                                </div>
+                                                                <ToggleSwitch
+                                                                    name={`topic_${topic.key}`}
+                                                                    accent="violet"
+                                                                    checked={aiSettings.allowedTopics[topic.key]}
+                                                                    onChange={(e) => {
+                                                                        if (!canEditAiSettings || !aiSettings.aiEnabled) return;
+                                                                        setAiFeedback(null);
+                                                                        setAiSettings((prev) => ({
+                                                                            ...prev,
+                                                                            allowedTopics: {
+                                                                                ...prev.allowedTopics,
+                                                                                [topic.key]: e.target.checked,
+                                                                            },
+                                                                        }));
+                                                                    }}
+                                                                    disabled={!canEditAiSettings || !aiSettings.aiEnabled}
+                                                                />
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
                                             </div>
                                         </div>
                                     </>
                                 )}
 
                                 <p className="text-[11px] text-gray-500 pt-2 border-t border-violet-200/70">
-                                    Privasi ketat: AI hanya membaca data milik <strong>{branchDisplayName}</strong> sesuai topik di atas, tanpa akses HPP/modal, gaji staf, maupun info internal sistem.
+                                    Privasi ketat: asisten hanya membaca data milik <strong>{branchDisplayName}</strong> sesuai izin aktif, tanpa akses HPP/modal, gaji staf, maupun info internal sistem.
                                 </p>
                             </div>
                         </div>
