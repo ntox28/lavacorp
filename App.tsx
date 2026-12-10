@@ -191,7 +191,7 @@ import {
   DEFAULT_STORE_SLOGAN,
 } from './components/storeBrandingUtils';
 // @FIX: The 'Session' type is not exported in older versions of '@supabase/supabase-js'. It's removed to prevent type errors.
-import { type MenuKey, type KanbanData, type SavedOrder, type ReceivableItem, type BulkReceivableAllocation, type ProductionStatus, type ProductionStatusDisplay, type ProductData, type ProductCostMeta, type ProductCostGroup, type CategoryData, type FinishingData, type FinishingCostMeta, type WasteRecord, type Payment, type CustomerData, type ExpenseItem, type ExpenseMetadata, type ExpenseFundingSource, type PurchaseRecord, type PurchaseItem, type SupplierBill, type BillPayment, type InstallmentFundingSource, type BankInstallment, type BankInstallmentType, type PrivateExpenseItem, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type OwnerFinanceConfig, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket, type OwnerServerMonthlySummaryPayload, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type InventoryCheckStatus, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type PayrollExpenseLink, type StockUsageRecord, type MenuPermissions, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type NotificationSettings, type Profile, type UserLevel, type PaymentStatus, type Bonus, type Deduction, type StoreInfo, type PaymentMethod, type OrderItemData, type NotificationItem, type FinishingSpaceRule, type ThemeSettings, type PlatformBranding, type TenantInfo, type BranchItem, CardData } from './types';
+import { type MenuKey, type KanbanData, type SavedOrder, type ReceivableItem, type BulkReceivableAllocation, type ProductionStatus, type ProductionStatusDisplay, type ProductData, type ProductCostMeta, type ProductCostGroup, type CategoryData, type FinishingData, type FinishingCostMeta, type WasteRecord, type WasteItemProfile, type Payment, type CustomerData, type ExpenseItem, type ExpenseMetadata, type ExpenseFundingSource, type PurchaseRecord, type PurchaseItem, type SupplierBill, type BillPayment, type InstallmentFundingSource, type BankInstallment, type BankInstallmentType, type PrivateExpenseItem, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type OwnerFinanceConfig, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket, type OwnerServerMonthlySummaryPayload, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type InventoryCheckStatus, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type PayrollExpenseLink, type StockUsageRecord, type MenuPermissions, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type NotificationSettings, type Profile, type UserLevel, type PaymentStatus, type Bonus, type Deduction, type StoreInfo, type PaymentMethod, type OrderItemData, type NotificationItem, type FinishingSpaceRule, type ThemeSettings, type PlatformBranding, type TenantInfo, type BranchItem, CardData } from './types';
 
 const getLocalToday = () => {
     return new Date().toISOString().substring(0, 10);
@@ -862,6 +862,11 @@ const App: React.FC = () => {
   const [ownerMonthlyClosings, setOwnerMonthlyClosings] = useState<OwnerMonthlyClosing[]>([]);
   const [payrollExpenseLinks, setPayrollExpenseLinks] = useState<Record<string, PayrollExpenseLink>>({});
   const [wasteRecords, setWasteRecords] = useState<WasteRecord[]>([]);
+  const [wasteItemProfiles, setWasteItemProfiles] = useState<Record<number, WasteItemProfile>>({});
+  const wasteItemProfilesRef = React.useRef<Record<number, WasteItemProfile>>({});
+  useEffect(() => {
+    wasteItemProfilesRef.current = wasteItemProfiles;
+  }, [wasteItemProfiles]);
   const [finishingCostMetadata, setFinishingCostMetadata] = useState<Record<number, FinishingCostMeta>>({});
   const finishingCostMetadataRef = React.useRef<Record<number, FinishingCostMeta>>({});
   useEffect(() => {
@@ -1075,6 +1080,8 @@ const App: React.FC = () => {
     finishingCostMetadataRef.current = {};
     setFinishingCostMetadata({});
     setWasteRecords([]);
+    wasteItemProfilesRef.current = {};
+    setWasteItemProfiles({});
     setExpenseMetadata({});
     setLegacyMonthlyIncomes([]);
     setLegacyMonthlyExpenses([]);
@@ -1378,6 +1385,7 @@ const App: React.FC = () => {
       const ownerMonthlyClosingsSetting = pickSetting('ownerMonthlyClosings');
       const payrollExpenseLinksSetting = pickSetting('payrollExpenseLinks');
       const wasteRecordsSetting = pickSetting('wasteRecords');
+      const wasteItemProfilesSetting = pickSetting('wasteItemProfiles');
       const finishingCostMetadataSetting = pickSetting('finishingCostMetadata');
 
       // Simpan fallback lama berbasis app_settings untuk modul lazy (kompatibilitas skema terdahulu)
@@ -1469,6 +1477,14 @@ const App: React.FC = () => {
         setWasteRecords(wasteRecordsSetting.value as WasteRecord[]);
       } else {
         setWasteRecords([]);
+      }
+      if (wasteItemProfilesSetting && wasteItemProfilesSetting.value && typeof wasteItemProfilesSetting.value === 'object' && !Array.isArray(wasteItemProfilesSetting.value)) {
+        const parsedWasteProfiles = wasteItemProfilesSetting.value as Record<number, WasteItemProfile>;
+        wasteItemProfilesRef.current = parsedWasteProfiles;
+        setWasteItemProfiles(parsedWasteProfiles);
+      } else {
+        wasteItemProfilesRef.current = {};
+        setWasteItemProfiles({});
       }
       if (finishingCostMetadataSetting && finishingCostMetadataSetting.value && typeof finishingCostMetadataSetting.value === 'object' && !Array.isArray(finishingCostMetadataSetting.value)) {
         const parsedFinishingMeta = finishingCostMetadataSetting.value as Record<number, FinishingCostMeta>;
@@ -4069,6 +4085,13 @@ const App: React.FC = () => {
                         case 'wasteRecords':
                             if (Array.isArray(value)) {
                                 setWasteRecords(value as WasteRecord[]);
+                            }
+                            break;
+                        case 'wasteItemProfiles':
+                            if (value && typeof value === 'object' && !Array.isArray(value)) {
+                                const next = value as Record<number, WasteItemProfile>;
+                                wasteItemProfilesRef.current = next;
+                                setWasteItemProfiles(next);
                             }
                             break;
                         case 'finishingCostMetadata':
@@ -7610,6 +7633,32 @@ const App: React.FC = () => {
       setWasteRecords(next);
       await saveAppSetting('wasteRecords', next);
   }, [wasteRecords, saveAppSetting]);
+  const handleSaveWasteItemProfile = useCallback(async (inventoryId: number, itemProfile: Omit<WasteItemProfile, 'updatedAt' | 'updatedBy'>) => {
+      const nextProfiles: Record<number, WasteItemProfile> = {
+          ...wasteItemProfilesRef.current,
+          [inventoryId]: {
+              wasteGroup: itemProfile.wasteGroup,
+              unitCost: Math.max(0, Number(itemProfile.unitCost || 0)),
+              ...(itemProfile.conversionPerPurchaseUnit && Number(itemProfile.conversionPerPurchaseUnit) > 0
+                  ? { conversionPerPurchaseUnit: Number(itemProfile.conversionPerPurchaseUnit) }
+                  : {}),
+              ...(itemProfile.costGroupId ? { costGroupId: itemProfile.costGroupId } : {}),
+              updatedAt: new Date().toISOString(),
+              updatedBy: profile?.name || 'Admin',
+          },
+      };
+      wasteItemProfilesRef.current = nextProfiles;
+      setWasteItemProfiles(nextProfiles);
+      await saveAppSetting('wasteItemProfiles', nextProfiles);
+  }, [profile, saveAppSetting]);
+  const handleDeleteWasteItemProfile = useCallback(async (inventoryId: number) => {
+      if (!wasteItemProfilesRef.current[inventoryId]) return;
+      const nextProfiles = { ...wasteItemProfilesRef.current };
+      delete nextProfiles[inventoryId];
+      wasteItemProfilesRef.current = nextProfiles;
+      setWasteItemProfiles(nextProfiles);
+      await saveAppSetting('wasteItemProfiles', nextProfiles);
+  }, [saveAppSetting]);
   const handleAddCustomer = (c: Omit<CustomerData, 'id' | 'joinDate'>) => genericAddHandler('customers', { ...c, joinDate: new Date().toISOString() });
   const handleAddSupplier = (s: Omit<SupplierData, 'id'>) => genericAddHandler('suppliers', s);
   const handleAddEmployee = (e: Omit<EmployeeData, 'id' | 'joinDate'>) => genericAddHandler('employees', { ...e, joinDate: new Date().toISOString() });
@@ -8888,6 +8937,7 @@ const App: React.FC = () => {
         legacyReceivables={legacyReceivables}
         paymentMethods={paymentMethods}
         wasteRecords={wasteRecords}
+        wasteItemProfiles={wasteItemProfiles}
         inventory={inventory}
         inventoryMetadata={inventoryMetadata}
         storeInfo={displayStoreInfo}
@@ -8908,7 +8958,7 @@ const App: React.FC = () => {
       case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} />;
       case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
       case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
-      case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} wasteRecords={wasteRecords} currentUserName={profile?.name} onAddWasteRecord={handleAddWasteRecord} onDeleteWasteRecord={handleDeleteWasteRecord} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
+      case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} wasteRecords={wasteRecords} wasteItemProfiles={wasteItemProfiles} productCostGroups={productCostGroups} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddWasteRecord={handleAddWasteRecord} onDeleteWasteRecord={handleDeleteWasteRecord} onSaveWasteItemProfile={handleSaveWasteItemProfile} onDeleteWasteItemProfile={handleDeleteWasteItemProfile} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
       case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} onPayPayrollToExpense={handlePayPayrollToExpense} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;

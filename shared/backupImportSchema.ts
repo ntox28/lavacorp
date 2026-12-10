@@ -45,6 +45,9 @@ export const ACTIVE_APP_SETTINGS_KEYS = new Set<string>([
   'accountBalancesMeta',
   'ownerFinanceConfig',
   'ownerMonthlyClosings',
+  'finishingCostMetadata',
+  'wasteRecords',
+  'wasteItemProfiles',
 ]);
 
 export const LEGACY_SKIPPED_APP_SETTINGS_KEYS = new Set<string>([

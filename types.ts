@@ -250,7 +250,24 @@ export interface FinishingCostMeta {
   updatedBy?: string;
 }
 
-// P2.1: Log ringan Waste / Reprint / Reject (disimpan di app_settings key 'wasteRecords', tanpa potong stok otomatis)
+// P2.1 + Opsi A: Log ringan Waste / Reprint / Reject & profil tarif acuan per item (disimpan di app_settings, tanpa ubah kolom tabel inti)
+export type WasteGroup =
+  | 'Bahan Cetak Meteran'
+  | 'Bahan Cetak Lembaran'
+  | 'Barang Operasional';
+
+export interface WasteItemProfile {
+  wasteGroup: WasteGroup;
+  /** Tarif acuan per satuan waste (Rp/m² untuk Meteran, Rp/lembar untuk Lembaran, Rp/unit untuk Barang Operasional) */
+  unitCost: number;
+  /** Opsional: konversi luas (m²) atau isi per satuan beli (mis. 1 Roll = 160 m², 1 Rim = 500 lembar) */
+  conversionPerPurchaseUnit?: number;
+  /** Opsional: tautan cepat ke Grup Biaya Bahan (productCostGroups) */
+  costGroupId?: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export type WasteReason =
   | 'Salah Cetak / Setting'
   | 'Bahan Rusak / Cacat'
@@ -264,8 +281,14 @@ export interface WasteRecord {
   date: string; // YYYY-MM-DD (cut-off 07:00 WIB / UTC)
   itemName: string;
   inventoryId?: number;
+  wasteGroup?: WasteGroup;
   orderId?: string;
   qtyLabel: string;
+  lengthM?: number;
+  widthM?: number;
+  qtyCount?: number;
+  computedUnits?: number;
+  appliedUnitCost?: number;
   estimatedLoss: number;
   reason: WasteReason;
   notes?: string;

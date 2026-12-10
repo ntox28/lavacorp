@@ -43,6 +43,7 @@ import {
   type LegacyReceivable,
   type PaymentMethod,
   type WasteRecord,
+  type WasteItemProfile,
   type InventoryItem,
   type InventoryItemMeta,
   type StoreInfo,
@@ -68,6 +69,10 @@ import {
   shiftYmdUtc,
   type WeeklyRecapEditableFields,
 } from './weeklyCashierRecapUtils';
+import {
+  WASTE_GROUP_BADGE_CLASS,
+  resolveWasteRecordGroup,
+} from './wasteUtils';
 
 const TABS = [
   { key: 'penjualan', label: 'Dasbor Penjualan' },
@@ -133,6 +138,7 @@ interface DashboardProps {
   legacyReceivables: LegacyReceivable[];
   paymentMethods?: PaymentMethod[];
   wasteRecords?: WasteRecord[];
+  wasteItemProfiles?: Record<number, WasteItemProfile>;
   inventory?: InventoryItem[];
   inventoryMetadata?: Record<number, InventoryItemMeta>;
   storeInfo?: StoreInfo;
@@ -163,6 +169,7 @@ const Dashboard: React.FC<DashboardProps> = ({
   legacyReceivables,
   paymentMethods = [],
   wasteRecords = [],
+  wasteItemProfiles = {},
   inventory = [],
   inventoryMetadata = {},
   storeInfo,
@@ -647,6 +654,12 @@ const Dashboard: React.FC<DashboardProps> = ({
       );
     });
   }, [inventory, inventoryMetadata]);
+
+  const inventoryMap = useMemo(() => {
+    const map = new Map<number, InventoryItem>();
+    inventory.forEach(item => map.set(item.id, item));
+    return map;
+  }, [inventory]);
 
   // Ringkasan Waste / Reprint (100% BEBAS nominal estimatedLoss)
   const wasteProductionSummary = useMemo(() => {
@@ -1758,29 +1771,39 @@ const Dashboard: React.FC<DashboardProps> = ({
               </div>
               {wasteProductionSummary.recentList.length > 0 ? (
                 <div className="space-y-2.5">
-                  {wasteProductionSummary.recentList.map(w => (
-                    <div
-                      key={w.id}
-                      onClick={canAccessMenu('inventory') ? () => safeNavigate('inventory') : undefined}
-                      className={`p-2.5 rounded-lg border border-gray-200 bg-gray-50/70 text-xs space-y-1 ${
-                        canAccessMenu('inventory') ? 'hover:bg-pink-50/60 cursor-pointer transition-colors' : ''
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-gray-800 truncate">{w.itemName}</span>
-                        <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-semibold whitespace-nowrap">
-                          {w.reason}
-                        </span>
+                  {wasteProductionSummary.recentList.map(w => {
+                    const grp = resolveWasteRecordGroup(w, inventoryMap, inventoryMetadata, wasteItemProfiles);
+                    return (
+                      <div
+                        key={w.id}
+                        onClick={canAccessMenu('inventory') ? () => safeNavigate('inventory') : undefined}
+                        className={`p-2.5 rounded-lg border border-gray-200 bg-gray-50/70 text-xs space-y-1 ${
+                          canAccessMenu('inventory') ? 'hover:bg-pink-50/60 cursor-pointer transition-colors' : ''
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-gray-800 truncate">{w.itemName}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-semibold whitespace-nowrap">
+                            {w.reason}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-gray-600">
+                          <span>
+                            {formatShortDateIdUtc(w.date)} · {w.qtyLabel}
+                          </span>
+                          <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap ${WASTE_GROUP_BADGE_CLASS[grp]}`}>
+                            {grp}
+                          </span>
+                        </div>
+                        {(w.orderId || w.notes) && (
+                          <p className="text-[11px] text-gray-500 truncate">
+                            {w.orderId ? `${w.orderId}${w.notes ? ' · ' : ''}` : ''}
+                            {w.notes || ''}
+                          </p>
+                        )}
                       </div>
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-gray-600">
-                        <span>
-                          {formatShortDateIdUtc(w.date)} · {w.qtyLabel}
-                        </span>
-                        {w.orderId && <span className="font-medium text-gray-700">{w.orderId}</span>}
-                      </div>
-                      {w.notes && <p className="text-[11px] text-gray-500 truncate">{w.notes}</p>}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="flex-1 flex items-center justify-center text-center text-sm text-gray-500 py-8">
