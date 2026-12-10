@@ -5746,6 +5746,7 @@ const App: React.FC = () => {
       fundingAccountId: metadata?.fundingAccountId,
       fundingAccountName: metadata?.fundingAccountName,
       amount: Number(newExpense.amount || 0),
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
     const { data, error } = await supabase.from('expenses').insert(newExpense).select().single();
@@ -6068,6 +6069,7 @@ const App: React.FC = () => {
       fundingAccountId: payment.fundingAccountId,
       fundingAccountName: payment.fundingAccountName,
       amount: Number(payment.amount || 0),
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
@@ -6113,6 +6115,7 @@ const App: React.FC = () => {
       fundingAccountId: payload.fundingAccountId,
       fundingAccountName: payload.fundingAccountName,
       amount: totalBulkAmount,
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
@@ -6227,6 +6230,7 @@ const App: React.FC = () => {
             amount: oldPayment.amount,
           }
         : undefined,
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
@@ -6405,6 +6409,7 @@ const App: React.FC = () => {
       fundingAccountId: payment.fundingAccountId,
       fundingAccountName: payment.fundingAccountName,
       amount: Number(payment.totalPaid || 0),
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
@@ -6483,6 +6488,7 @@ const App: React.FC = () => {
             amount: oldPay.totalPaid,
           }
         : undefined,
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
@@ -6569,6 +6575,7 @@ const App: React.FC = () => {
       fundingAccountId: item.fundingAccountId,
       fundingAccountName: item.fundingAccountName,
       amount: Number(item.amount || 0),
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
@@ -6603,6 +6610,7 @@ const App: React.FC = () => {
             amount: oldItem.amount,
           }
         : undefined,
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
@@ -8338,6 +8346,7 @@ const App: React.FC = () => {
             amount: existingExp.amount,
           }
         : undefined,
+      hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
@@ -8855,23 +8864,59 @@ const App: React.FC = () => {
       );
     }
 
+    const handleOpenReceivableSearch = (query: string) => {
+      const cleaned = query.trim();
+      if (cleaned) {
+        setReceivablesSearchPreset({ query: cleaned, nonce: Date.now() });
+      }
+      handleMenuClick('receivables');
+    };
+
+    const dashboardElement = (
+      <Dashboard
+        onNavigate={handleMenuClick}
+        onOpenReceivableSearch={handleOpenReceivableSearch}
+        allOrders={allOrders}
+        unprocessedOrders={unprocessedOrders}
+        boardData={boardData}
+        menuPermissions={userPermissions}
+        expenses={expenses}
+        expenseMetadata={expenseMetadata}
+        purchases={purchases}
+        receivables={receivables}
+        products={products}
+        legacyReceivables={legacyReceivables}
+        paymentMethods={paymentMethods}
+        wasteRecords={wasteRecords}
+        inventory={inventory}
+        inventoryMetadata={inventoryMetadata}
+        storeInfo={displayStoreInfo}
+        branchName={activeBranch?.name}
+        isDemoMode={isDemoMode}
+        isFullHistoryLoaded={isFullHistoryLoaded}
+        loadedCutoffYmd={coreLoadedCutoffYmd}
+        loadedHistoryRanges={loadedHistoryRanges}
+        onLoadHistoryPeriod={handleLoadHistoryPeriod}
+      />
+    );
+
     switch (activeMenu) {
-      case 'dashboard': return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
+      case 'dashboard': return dashboardElement;
       case 'cashFlow': return <CashFlow allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
       case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} serverMonthlySummary={serverOwnerMonthlySummary} isLoadingServerMonthlySummary={isLoadingServerOwnerMonthlySummary} onRefreshServerMonthlySummary={() => void fetchServerOwnerMonthlySummary(true)} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onNavigateMenu={handleMenuClick} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} wasteRecords={wasteRecords} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} />;
       case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} />;
       case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
-      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
+      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
       case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} wasteRecords={wasteRecords} currentUserName={profile?.name} onAddWasteRecord={handleAddWasteRecord} onDeleteWasteRecord={handleDeleteWasteRecord} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
-      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} onPayPayrollToExpense={handlePayPayrollToExpense} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
+      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} onPayPayrollToExpense={handlePayPayrollToExpense} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
       case 'reports': return <Reports allOrders={allOrders} unprocessedOrders={unprocessedOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
       case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
-      default: return <Dashboard onNavigate={handleMenuClick} allOrders={allOrders} boardData={boardData} menuPermissions={userPermissions} expenses={expenses} receivables={receivables} products={products} legacyReceivables={legacyReceivables} />;
+      default: return dashboardElement;
     }
   };
 

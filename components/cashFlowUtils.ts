@@ -20,9 +20,13 @@ import {
 export const OWNER_HOLD_ACCOUNT_ID = 'owner-hold-cash';
 export const OWNER_HOLD_ACCOUNT_NAME = 'Kas Dipegang Owner (Titipan Toko)';
 export const CAPEX_EXPENSE_CATEGORY = 'Investasi Aset (CapEx)';
+export const MANUAL_MATERIAL_EXPENSE_CATEGORY = 'Bahan Cetak, Kertas, Tinta, Dll';
 
 export const isCapexExpense = (e?: Pick<ExpenseItem, 'category'> | null): boolean =>
     Boolean(e && e.category === CAPEX_EXPENSE_CATEGORY);
+
+export const isManualMaterialExpense = (e?: Pick<ExpenseItem, 'category'> | null): boolean =>
+    Boolean(e && e.category === MANUAL_MATERIAL_EXPENSE_CATEGORY);
 
 // Cut-off hari bisnis seragam 07:00 WIB (= 00:00 UTC) untuk operasional toko 08:00-01:00 WIB.
 // Transaksi pukul 00:00-06:59 WIB tetap masuk hari bisnis kemarin, dan hari baru dimulai pukul 07:00 WIB.
@@ -511,7 +515,7 @@ export const computeMonthlyAccrualPerformance = ({
     expenses.forEach(e => {
         if (!inMonth(e.date)) return;
         const meta = expenseMetadata[e.id];
-        if (meta?.purchaseId || purchaseExpenseIds.has(e.id)) {
+        if (meta?.purchaseId || purchaseExpenseIds.has(e.id) || isManualMaterialExpense(e)) {
             lunasMaterialPurchases += Number(e.amount || 0);
         } else if (e.category === 'Gaji Owner') {
             const amt = Number(e.amount || 0);
@@ -665,6 +669,10 @@ export const formatInsufficientCashMessage = (
     return `Nilai uang "${accountLabel}" tidak mencukupi (Saldo tersedia: ${formatIdrPlain(available)}, Dibutuhkan: ${formatIdrPlain(required)}). Silakan mutasikan dahulu atau konsultasikan ke Admin atau Owner.`;
 };
 
+export const formatInsufficientCashPrivateMessage = (accountLabel: string): string => {
+    return `Saldo sumber dana "${accountLabel}" belum mencukupi untuk transaksi ini. Silakan periksa detail saldo di menu Arus Kas atau konsultasikan ke Admin/Owner.`;
+};
+
 export interface CashOutValidationInput {
     fundingSource: string;
     fundingAccountId?: string;
@@ -675,6 +683,7 @@ export interface CashOutValidationInput {
         fundingAccountId?: string;
         amount: number;
     };
+    hideBalanceAmounts?: boolean;
 }
 
 export interface CashOutValidationResult {
@@ -847,7 +856,9 @@ export const validateCashOutAvailability = (
             accountLabel: info.accountLabel,
             availableBalance: info.availableBalance,
             requiredAmount: effectiveRequired,
-            message: formatInsufficientCashMessage(info.accountLabel, info.availableBalance, effectiveRequired),
+            message: input.hideBalanceAmounts
+                ? formatInsufficientCashPrivateMessage(info.accountLabel)
+                : formatInsufficientCashMessage(info.accountLabel, info.availableBalance, effectiveRequired),
         };
     }
 

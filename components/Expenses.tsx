@@ -62,7 +62,6 @@ import {
 } from './bankInstallmentUtils';
 import {
   validateCashOutAvailability,
-  getAvailableBalanceForSource,
   checkBackdateAgainstOpening,
   NON_STORE_FUNDING_SOURCES,
   type StoreCashSnapshot,
@@ -297,7 +296,10 @@ const Expenses: React.FC<ExpensesProps> = ({
       }
       return true;
     }
-    const res = validateCashOutAvailability(storeCashSnapshot, input);
+    const res = validateCashOutAvailability(storeCashSnapshot, {
+      ...input,
+      hideBalanceAmounts: true,
+    });
     if (!res.ok) {
       alert(res.message);
       return false;
@@ -322,34 +324,23 @@ const Expenses: React.FC<ExpensesProps> = ({
       if (isLegacySameOrLower) return null;
       return (
         <div className="p-2 rounded-lg text-xs border bg-amber-50 border-amber-200 text-amber-800">
-          Pilih rekening / dompet non-tunai spesifik agar saldo dapat divalidasi.
+          Pilih rekening / dompet non-tunai spesifik agar ketersediaan dana dapat divalidasi.
         </div>
       );
     }
-    const info = getAvailableBalanceForSource(storeCashSnapshot, fundingSource, fundingAccountId);
     const check = validateCashOutAvailability(storeCashSnapshot, {
       fundingSource,
       fundingAccountId,
       amount: Math.max(0, amountNum || 0),
       previousOutflow,
+      hideBalanceAmounts: true,
     });
+    if (check.ok) return null;
     return (
-      <div
-        className={`p-2 rounded-lg text-xs border ${
-          !check.ok
-            ? 'bg-red-50 border-red-200 text-red-700'
-            : info.availableBalance <= 0
-            ? 'bg-amber-50 border-amber-200 text-amber-800'
-            : 'bg-emerald-50 border-emerald-200 text-emerald-800'
-        }`}
-      >
-        <div className="flex justify-between items-center gap-2">
-          <span>Saldo {info.accountLabel}:</span>
-          <span className="font-bold">{formatCurrency(info.availableBalance)}</span>
-        </div>
-        {!check.ok && check.message && (
-          <p className="mt-1 font-semibold leading-snug">{check.message}</p>
-        )}
+      <div className="p-2 rounded-lg text-xs border bg-red-50 border-red-200 text-red-700">
+        <p className="font-semibold leading-snug">
+          {check.message || 'Saldo sumber dana belum mencukupi. Silakan cek detail saldo di Arus Kas atau konsultasikan ke Admin/Owner.'}
+        </p>
       </div>
     );
   };
@@ -1230,6 +1221,18 @@ const Expenses: React.FC<ExpensesProps> = ({
     }
 
     const accountName = multiPayFunding === 'Transfer Bank' ? resolveAccountName(multiPayAccountId) : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: multiPayDate,
+      fundingSource: multiPayFunding,
+      fundingAccountId: multiPayFunding === 'Transfer Bank' ? multiPayAccountId : undefined,
+      fundingAccountName: accountName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     if (isSavingAction) return;
     setIsSavingAction(true);
     try {
@@ -1354,6 +1357,18 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = editBillPayFunding === 'Transfer Bank' ? resolveAccountName(editBillPayAccountId) : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: editBillPayDate,
+      fundingSource: editBillPayFunding,
+      fundingAccountId: editBillPayFunding === 'Transfer Bank' ? editBillPayAccountId : undefined,
+      fundingAccountName: accountName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     const ok = await onUpdateSupplierBillPayment(editingBillPayment.billId, editingBillPayment.payment.id, {
       date: editBillPayDate,
       amount: num,
@@ -1385,6 +1400,18 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = billPayFunding === 'Transfer Bank' ? resolveAccountName(billPayAccountId) : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: billPayDate,
+      fundingSource: billPayFunding,
+      fundingAccountId: billPayFunding === 'Transfer Bank' ? billPayAccountId : undefined,
+      fundingAccountName: accountName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     if (isSavingAction) return;
     setIsSavingAction(true);
     try {
@@ -1625,6 +1652,18 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = bankPayFunding === 'Transfer Bank' ? resolveAccountName(bankPayAccountId) : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: bankPayDate,
+      fundingSource: bankPayFunding,
+      fundingAccountId: bankPayFunding === 'Transfer Bank' ? bankPayAccountId : undefined,
+      fundingAccountName: accountName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     if (isSavingAction) return;
     setIsSavingAction(true);
     try {
@@ -1688,6 +1727,18 @@ const Expenses: React.FC<ExpensesProps> = ({
     }
     const interest = Math.max(0, total - principal);
     const accountName = editBankPayFunding === 'Transfer Bank' ? resolveAccountName(editBankPayAccountId) : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: editBankPayDate,
+      fundingSource: editBankPayFunding,
+      fundingAccountId: editBankPayFunding === 'Transfer Bank' ? editBankPayAccountId : undefined,
+      fundingAccountName: accountName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     const ok = await onUpdateBankInstallmentPayment(editingBankPayment.installmentId, editingBankPayment.payment.id, {
       date: editBankPayDate,
       totalPaid: total,
@@ -1775,6 +1826,18 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = editPrivFunding === 'Transfer Bank' ? resolveAccountName(editPrivAccountId) : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: editPrivDate,
+      fundingSource: editPrivFunding,
+      fundingAccountId: editPrivFunding === 'Transfer Bank' ? editPrivAccountId : undefined,
+      fundingAccountName: accountName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     const ok = await onUpdatePrivateExpense({
       ...editingPrivate,
       name: editPrivName.trim(),
@@ -1811,6 +1874,18 @@ const Expenses: React.FC<ExpensesProps> = ({
       return;
     }
     const accountName = privFunding === 'Transfer Bank' ? resolveAccountName(privAccountId) : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: privDate,
+      fundingSource: privFunding,
+      fundingAccountId: privFunding === 'Transfer Bank' ? privAccountId : undefined,
+      fundingAccountName: accountName,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     if (isSavingAction) return;
     setIsSavingAction(true);
     try {

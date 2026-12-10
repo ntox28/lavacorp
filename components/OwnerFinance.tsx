@@ -11,6 +11,7 @@ import {
   mergeServerCashSnapshot,
   validateCashOutAvailability,
   validateAccountTransferOut,
+  checkBackdateAgainstOpening,
   computeMonthlyAccrualPerformance,
   CAPEX_EXPENSE_CATEGORY,
   OWNER_HOLD_ACCOUNT_ID,
@@ -20,6 +21,7 @@ import OwnerAssetsDebtsPanel from './OwnerAssetsDebtsPanel';
 import OwnerDashboardOverviewTab from './OwnerDashboardOverviewTab';
 import OwnerDashboardAnalysisTab from './OwnerDashboardAnalysisTab';
 import {
+  extractBusinessYmd,
   getBusinessCurrentMonth,
   getBusinessTodayYmd,
   type OwnerAnalyticsInput,
@@ -548,14 +550,17 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       bankInterestInMonth;
     const accrualNetProfit = accrualSales - totalAccrualCosts;
 
+    const bankCashOutInMonth =
+      row.bankCashOut !== undefined
+        ? Number(row.bankCashOut || 0)
+        : Number(row.bankInterest || 0) + Number(row.bankPrincipal || 0);
     const totalCashOutInMonth =
       lunasMaterialPurchases +
       otherOperationalExpenses +
       capexAssetPurchases +
       ownerSalaryPaidInExpenses +
       Number(row.supplierPayments || 0) +
-      Number(row.bankInterest || 0) +
-      Number(row.bankPrincipal || 0);
+      bankCashOutInMonth;
     const cashNetInMonth = cashOrderPayments - totalCashOutInMonth;
 
     return {
@@ -604,6 +609,17 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       selectedMonthPerformance.recognizedOwnerSalary,
     ]
   );
+
+  const selectedMonthUnprocessedStats = useMemo(() => {
+    const start = `${selectedMonth}-01`;
+    const end = `${selectedMonth}-31`;
+    const list = (unprocessedOrders || []).filter(o => {
+      const ymd = extractBusinessYmd(o.orderDate);
+      return Boolean(ymd && ymd >= start && ymd <= end);
+    });
+    const totalAmount = list.reduce((sum, o) => sum + Math.max(0, Number(o.totalPrice || 0)), 0);
+    return { count: list.length, totalAmount };
+  }, [unprocessedOrders, selectedMonth]);
 
   const handleLoadSelectedMonthHistory = async () => {
     if (!onLoadHistoryPeriod || isDemoMode) return;
@@ -1317,6 +1333,18 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       payFunding === 'Transfer Bank' && payAccountId
         ? cashSnapshot.nonCashAccounts.find(a => a.id === payAccountId)
         : undefined;
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: payDate,
+      fundingSource: payFunding,
+      fundingAccountId: payFunding === 'Transfer Bank' ? payAccountId : undefined,
+      fundingAccountName: accountObj?.name,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
     setIsSubmittingPay(true);
     try {
       const ok = await onPaySalary({
@@ -1363,8 +1391,16 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       );
       return;
     }
+    const unprocessedNote =
+      selectedMonthUnprocessedStats.count > 0
+        ? `\n\nCatatan Antrean: Masih ada ${selectedMonthUnprocessedStats.count} order belum diproses pada ${formatMonthLabel(
+            selectedMonth
+          )} senilai ${formatCurrency(
+            selectedMonthUnprocessedStats.totalAmount
+          )} yang sudah terhitung di omzet akrual. Pastikan bukan nota batal/duplikat.`
+        : '';
     const confirmMsg =
-      closingPlan.rawProfit < 0
+      (closingPlan.rawProfit < 0
         ? `Kinerja ${formatMonthLabel(selectedMonth)} mengalami RUGI ${formatCurrency(closingPlan.rawProfit)}. Mode rugi aktif: ${
             closingPlan.lossHandledMode === 'absorb_reserve'
               ? 'Serap dari Cadangan Usaha'
@@ -1372,7 +1408,8 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
           }. Lanjutkan Tutup Buku?`
         : `Tutup Buku periode ${formatMonthLabel(selectedMonth)}? Laba boleh dibagi sebesar ${formatCurrency(
             closingPlan.distributableProfit
-          )} akan dikunci ke 4 Pos Alokasi (Bonus Owner: ${formatCurrency(closingPlan.allocations.bonus)}).`;
+          )} akan dikunci ke 4 Pos Alokasi (Bonus Owner: ${formatCurrency(closingPlan.allocations.bonus)}).`) +
+      unprocessedNote;
 
     if (!window.confirm(confirmMsg)) return;
 
@@ -1429,6 +1466,19 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
         ? cashSnapshot.nonCashAccounts.find(a => a.id === bonusAccountId)
         : undefined;
 
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: bonusDate,
+      fundingSource: bonusFunding,
+      fundingAccountId: bonusFunding === 'Transfer Bank' ? bonusAccountId : undefined,
+      fundingAccountName: accountObj?.name,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
+
     setIsSubmittingBonus(true);
     try {
       const ok = await onPayoutBonus({
@@ -1481,6 +1531,21 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       useRecordExpense && useFunding === 'Transfer Bank' && useAccountId
         ? cashSnapshot.nonCashAccounts.find(a => a.id === useAccountId)
         : undefined;
+
+    if (useRecordExpense) {
+      const backdateCheck = checkBackdateAgainstOpening({
+        txDate: useDate,
+        fundingSource: useFunding,
+        fundingAccountId: useFunding === 'Transfer Bank' ? useAccountId : undefined,
+        fundingAccountName: accountObj?.name,
+        cashDrawerState,
+        accountBalancesMeta,
+        paymentMethods,
+      });
+      if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+        return;
+      }
+    }
 
     const isCapexAssetPurchase = useBucket === 'equipment' && useEquipmentMode === 'capex';
     const resolvedCategory = isCapexAssetPurchase
@@ -1546,6 +1611,29 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       return;
     }
 
+    const fromBackdate = checkBackdateAgainstOpening({
+      txDate: ownerHoldTransferDate,
+      fundingSource: 'Kas Dipegang Owner',
+      fundingAccountId: OWNER_HOLD_ACCOUNT_ID,
+      fundingAccountName: OWNER_HOLD_ACCOUNT_NAME,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    const toBackdate = checkBackdateAgainstOpening({
+      txDate: ownerHoldTransferDate,
+      fundingSource: isCashDrawer ? 'Kas Laci' : 'Transfer Bank',
+      fundingAccountId: isCashDrawer ? 'cash-drawer' : targetAcc.id,
+      fundingAccountName: targetAcc.name,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    const activeBackdate = fromBackdate.isBackdated ? fromBackdate : toBackdate.isBackdated ? toBackdate : null;
+    if (activeBackdate && !window.confirm(activeBackdate.warningMessage)) {
+      return;
+    }
+
     setIsSubmittingOwnerHoldTransfer(true);
     try {
       const ok = await onAddCashTransfer({
@@ -1597,6 +1685,19 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       priveFunding === 'Transfer Bank' && priveAccountId
         ? cashSnapshot.nonCashAccounts.find(a => a.id === priveAccountId)
         : undefined;
+
+    const backdateCheck = checkBackdateAgainstOpening({
+      txDate: priveDate,
+      fundingSource: priveFunding,
+      fundingAccountId: priveFunding === 'Transfer Bank' ? priveAccountId : undefined,
+      fundingAccountName: accountObj?.name,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+      return;
+    }
 
     setIsSubmittingPrive(true);
     try {
@@ -1764,6 +1865,10 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
             onRefreshServerSummary={!isDemoMode ? onRefreshServerMonthlySummary : undefined}
             monthlyMachineDepreciation={config.monthlyMachineDepreciation || 0}
             monthlyPrintheadReserve={config.monthlyPrintheadReserve || 0}
+            isDemoMode={isDemoMode}
+            isFullHistoryLoaded={isFullHistoryLoaded}
+            loadedCutoffYmd={loadedCutoffYmd}
+            onLoadFullHistory={!isDemoMode ? onLoadFullHistory : undefined}
           />
           <div className="border-t border-slate-200 pt-6">
             <OwnerDashboardAnalysisTab
@@ -2790,6 +2895,12 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                       <span className="font-semibold text-slate-900 tabular-nums">{formatCurrency(closingPlan.allocations.buffer)}</span>
                     </div>
                   </div>
+
+                  {selectedMonthUnprocessedStats.count > 0 && (
+                    <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5 tabular-nums">
+                      Perhatian Antrean: Masih ada <strong>{selectedMonthUnprocessedStats.count} order belum diproses</strong> di {formatMonthLabel(selectedMonth)} senilai <strong>{formatCurrency(selectedMonthUnprocessedStats.totalAmount)}</strong> yang sudah terhitung di omzet akrual — pastikan bukan nota batal/duplikat sebelum tutup buku.
+                    </p>
+                  )}
 
                   {needsZeroSalaryClosingConfirm && (
                     <label className="flex items-start gap-2 bg-amber-50 border border-amber-300 rounded-lg px-3 py-2 text-xs text-amber-950 cursor-pointer">

@@ -10,6 +10,8 @@ import {
     type ExpenseFundingSource,
     type PaymentMethod,
     type PayrollExpenseLink,
+    type CashDrawerState,
+    type AccountBalanceMeta,
 } from '../types';
 import { TrashIcon, PencilIcon, PrinterIcon, FilterIcon, CalendarDaysIcon, ArrowUturnLeftIcon } from './Icons';
 import Pagination from './Pagination';
@@ -20,6 +22,7 @@ import {
     OWNER_HOLD_ACCOUNT_NAME,
     validateCashOutAvailability,
     formatInsufficientCashMessage,
+    checkBackdateAgainstOpening,
     type StoreCashSnapshot,
 } from './cashFlowUtils';
 import {
@@ -330,6 +333,8 @@ interface PayrollProps {
     payrollExpenseLinks?: Record<string, PayrollExpenseLink>;
     paymentMethods?: PaymentMethod[];
     storeCashSnapshot?: StoreCashSnapshot;
+    cashDrawerState?: CashDrawerState;
+    accountBalancesMeta?: Record<string, AccountBalanceMeta>;
     menuPermissions: string[];
     storeInfo?: StoreInfo;
     onAddAttendance: (newAttendance: Omit<AttendanceData, 'id'>) => void;
@@ -366,6 +371,8 @@ const Payroll: React.FC<PayrollProps> = ({
     payrollExpenseLinks = {},
     paymentMethods = [],
     storeCashSnapshot,
+    cashDrawerState,
+    accountBalancesMeta,
     menuPermissions,
     storeInfo,
     onAddAttendance,
@@ -747,6 +754,29 @@ const Payroll: React.FC<PayrollProps> = ({
                     payCashValidation.requiredAmount
                 )
             );
+            return;
+        }
+        const resolvedPayDate = payDate || getUtcDateStr();
+        const backdateCheck = checkBackdateAgainstOpening({
+            txDate: resolvedPayDate,
+            fundingSource: payFundingSource,
+            fundingAccountId:
+                payFundingSource === 'Transfer Bank'
+                    ? selectedPayBankAccount?.id
+                    : payFundingSource === 'Kas Dipegang Owner'
+                    ? OWNER_HOLD_ACCOUNT_ID
+                    : undefined,
+            fundingAccountName:
+                payFundingSource === 'Transfer Bank'
+                    ? selectedPayBankAccount?.name
+                    : payFundingSource === 'Kas Dipegang Owner'
+                    ? OWNER_HOLD_ACCOUNT_NAME
+                    : 'Kas Laci',
+            cashDrawerState,
+            accountBalancesMeta,
+            paymentMethods,
+        });
+        if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
             return;
         }
         setIsSubmittingPayExpense(true);

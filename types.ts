@@ -1131,6 +1131,7 @@ export interface OwnerServerMonthlySummaryRow {
   legacyExpense: number;
   bankInterest: number;
   bankPrincipal: number;
+  bankCashOut?: number;
   supplierPayments: number;
   privateStoreExpenses: number;
   refundExpense: number;

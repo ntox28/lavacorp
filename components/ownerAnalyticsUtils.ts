@@ -34,6 +34,7 @@ import {
   computeStoreCashSnapshot,
   mergeServerCashSnapshot,
   isCapexExpense,
+  isManualMaterialExpense,
   type StoreCashSnapshot,
 } from './cashFlowUtils';
 import {
@@ -1030,7 +1031,9 @@ const computeMetricsForDateRange = (
     if (!inRange(eYmd)) return;
     const amt = Number(exp.amount || 0);
     const meta = input.expenseMetadata[exp.id];
-    const isLunasPurchase = Boolean(meta?.purchaseId || maps.purchaseExpenseIds.has(exp.id));
+    const isLunasPurchase = Boolean(
+      meta?.purchaseId || maps.purchaseExpenseIds.has(exp.id) || isManualMaterialExpense(exp)
+    );
 
     cashExpensesOut += amt;
 
@@ -1555,6 +1558,7 @@ export const computeOwnerExecutiveSummary = (
       const recSal = Math.max(salPaidForMonth, salAccruedForMonth) + unlinkedSal;
       const bInt = Number(row.bankInterest || 0);
       const bPrin = Number(row.bankPrincipal || 0);
+      const bCashOut = row.bankCashOut !== undefined ? Number(row.bankCashOut || 0) : bInt + bPrin;
       const supPaid = Number(row.supplierPayments || 0);
       const privStore = Number(row.privateStoreExpenses || 0);
       const refExp = Number(row.refundExpense || 0);
@@ -1586,8 +1590,7 @@ export const computeOwnerExecutiveSummary = (
         paidSalCash +
         refExp +
         supPaid +
-        bInt +
-        bPrin +
+        bCashOut +
         privStore +
         tarik +
         setorPriv +
@@ -2165,6 +2168,7 @@ export const computeOwnerBusinessAnalysis = (
     const recSal = Math.max(salPaidForMonth, salAccruedForMonth) + unlinkedSal;
     const bInt = Number(row.bankInterest || 0);
     const bPrin = Number(row.bankPrincipal || 0);
+    const bCashOut = row.bankCashOut !== undefined ? Number(row.bankCashOut || 0) : bInt + bPrin;
     const supPaid = Number(row.supplierPayments || 0);
     const privStore = Number(row.privateStoreExpenses || 0);
     const refExp = Number(row.refundExpense || 0);
@@ -2191,8 +2195,7 @@ export const computeOwnerBusinessAnalysis = (
       paidSalCash +
       refExp +
       supPaid +
-      bInt +
-      bPrin +
+      bCashOut +
       privStore +
       tarik +
       setorPriv +

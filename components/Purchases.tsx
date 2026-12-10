@@ -8,6 +8,8 @@ import {
   type PurchaseItem,
   type ExpenseFundingSource,
   type PaymentMethod,
+  type CashDrawerState,
+  type AccountBalanceMeta,
 } from '../types';
 import { MagnifyingGlassIcon, PlusCircleIcon, TrashIcon, EyeIcon, TruckIcon } from './Icons';
 import Pagination from './Pagination';
@@ -20,6 +22,7 @@ import {
 import {
   validateCashOutAvailability,
   getAvailableBalanceForSource,
+  checkBackdateAgainstOpening,
   type StoreCashSnapshot,
 } from './cashFlowUtils';
 
@@ -39,6 +42,8 @@ interface PurchasesProps {
   inventoryMetadata?: Record<number, InventoryItemMeta>;
   paymentMethods?: PaymentMethod[];
   storeCashSnapshot?: StoreCashSnapshot;
+  cashDrawerState?: CashDrawerState;
+  accountBalancesMeta?: Record<string, AccountBalanceMeta>;
   currentUserName?: string;
   onAddPurchase: (payload: {
     invoiceNumber: string;
@@ -303,6 +308,8 @@ const Purchases: React.FC<PurchasesProps> = ({
   inventoryMetadata = {},
   paymentMethods = [],
   storeCashSnapshot,
+  cashDrawerState,
+  accountBalancesMeta,
   currentUserName,
   onAddPurchase,
   onDeletePurchase,
@@ -518,6 +525,18 @@ const Purchases: React.FC<PurchasesProps> = ({
           alert(cashCheck.message || 'Saldo sumber dana tidak mencukupi.');
           return;
         }
+      }
+      const backdateCheck = checkBackdateAgainstOpening({
+        txDate: date,
+        fundingSource,
+        fundingAccountId: fundingSource === 'Transfer Bank' ? fundingAccountId : undefined,
+        fundingAccountName: accountName,
+        cashDrawerState,
+        accountBalancesMeta,
+        paymentMethods,
+      });
+      if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+        return;
       }
     }
 

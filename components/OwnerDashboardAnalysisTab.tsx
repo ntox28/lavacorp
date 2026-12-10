@@ -292,7 +292,7 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({
           </div>
           {isBreakdownLimitedTo30Days && (
             <div className="flex items-center gap-2 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">
-              <span>Detail HPP item mengikuti data termuat (sejak {loadedCutoffYmd || '30 hr terakhir'}).</span>
+              <span>Belanja bahan memakai rekap penuh, sedangkan Est. HPP baru membaca data termuat (sejak {loadedCutoffYmd || '30 hr terakhir'}).</span>
               {onLoadFullHistory && (
                 <button
                   type="button"
@@ -319,7 +319,14 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({
           </div>
 
           <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
-            <p className="text-slate-500 font-medium">Est. HPP Bahan Terpakai (Order)</p>
+            <div className="flex items-center justify-between gap-1.5">
+              <p className="text-slate-500 font-medium">Est. HPP Bahan Terpakai (Order)</p>
+              {isBreakdownLimitedTo30Days && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold whitespace-nowrap">
+                  Basis 30 hr
+                </span>
+              )}
+            </div>
             <p className="text-base font-bold text-indigo-700 mt-1">
               {formatCurrency(analysis.margins.estimatedHpp)}
             </p>
@@ -329,7 +336,14 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({
           </div>
 
           <div className="bg-slate-50 border border-slate-200 rounded-lg p-3">
-            <p className="text-slate-500 font-medium">Selisih Belanja vs HPP Terpakai</p>
+            <div className="flex items-center justify-between gap-1.5">
+              <p className="text-slate-500 font-medium">Selisih Belanja vs HPP Terpakai</p>
+              {isBreakdownLimitedTo30Days && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold whitespace-nowrap">
+                  Parsial
+                </span>
+              )}
+            </div>
             <p
               className={`text-base font-bold mt-1 ${
                 analysis.margins.materialSpendVsHppDiff >= 0 ? 'text-amber-700' : 'text-emerald-700'
@@ -339,7 +353,9 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({
               {formatCurrency(analysis.margins.materialSpendVsHppDiff)}
             </p>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              {analysis.margins.materialSpendVsHppDiff > 0
+              {isBreakdownLimitedTo30Days
+                ? `HPP baru terhitung sejak ${loadedCutoffYmd || '30 hr terakhir'}; muat riwayat penuh untuk bandingkan ${analysis.windowMonths} bln.`
+                : analysis.margins.materialSpendVsHppDiff > 0
                 ? 'Belanja > HPP: stok bertambah atau indikasi waste cetak'
                 : analysis.margins.materialSpendVsHppDiff < 0
                 ? 'Belanja < HPP: produksi memakai stok belanja sebelumnya'
@@ -348,7 +364,14 @@ const OwnerDashboardAnalysisTab: React.FC<OwnerDashboardAnalysisTabProps> = ({
           </div>
 
           <div className="bg-indigo-50/50 border border-indigo-200 rounded-lg p-3">
-            <p className="text-indigo-900 font-medium">Laba Basis HPP vs Basis Belanja</p>
+            <div className="flex items-center justify-between gap-1.5">
+              <p className="text-indigo-900 font-medium">Laba Basis HPP vs Basis Belanja</p>
+              {isBreakdownLimitedTo30Days && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold whitespace-nowrap">
+                  HPP 30 hr
+                </span>
+              )}
+            </div>
             <p
               className={`text-base font-bold mt-1 ${
                 analysis.margins.hppNormalizedCombinedProfit >= 0 ? 'text-indigo-700' : 'text-rose-700'

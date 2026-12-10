@@ -58,6 +58,10 @@ interface OwnerDashboardOverviewTabProps {
   onRefreshServerSummary?: () => void;
   monthlyMachineDepreciation?: number;
   monthlyPrintheadReserve?: number;
+  isDemoMode?: boolean;
+  isFullHistoryLoaded?: boolean;
+  loadedCutoffYmd?: string;
+  onLoadFullHistory?: () => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
 }
 
 const formatCurrency = (val: number) =>
@@ -120,6 +124,10 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
   onRefreshServerSummary,
   monthlyMachineDepreciation = 0,
   monthlyPrintheadReserve = 0,
+  isDemoMode = false,
+  isFullHistoryLoaded = true,
+  loadedCutoffYmd = '',
+  onLoadFullHistory,
 }) => {
   const todayYmd = useMemo(() => getBusinessTodayYmd(analyticsInput.now), [analyticsInput.now]);
   const defaultMonth = useMemo(() => getBusinessCurrentMonth(analyticsInput.now), [analyticsInput.now]);
@@ -161,6 +169,24 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
 
   const canGoAnalytics = accessibleTabKeys.includes('analytics');
   const canGoClosing = accessibleTabKeys.includes('closing');
+
+  const [isLoadingFullHistory, setIsLoadingFullHistory] = useState(false);
+
+  const isHppLimitedTo30Days = useMemo(() => {
+    if (isDemoMode || isFullHistoryLoaded) return false;
+    const startYmd = summary.period.startYmd;
+    return !loadedCutoffYmd || (Boolean(startYmd) && startYmd < loadedCutoffYmd);
+  }, [isDemoMode, isFullHistoryLoaded, loadedCutoffYmd, summary.period.startYmd]);
+
+  const handleLoadFullHistoryClick = async () => {
+    if (!onLoadFullHistory || isLoadingFullHistory) return;
+    setIsLoadingFullHistory(true);
+    try {
+      await onLoadFullHistory();
+    } finally {
+      setIsLoadingFullHistory(false);
+    }
+  };
 
   const monthlyProvisionTotal = Math.max(0, Number(monthlyMachineDepreciation || 0)) + Math.max(0, Number(monthlyPrintheadReserve || 0));
   const periodProvisionMonths =
@@ -374,12 +400,34 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
               <span className="font-semibold text-slate-800">{formatCurrency(summary.profit.totalCosts)}</span>
             </div>
             {(summary.profit.systemHpp > 0 || summary.profit.materialSpendTotal > 0) && (
-              <div
-                className="flex justify-between text-indigo-700"
-                title={`Belanja Bahan Riil: ${formatCurrency(summary.profit.materialSpendTotal)} vs Est. HPP Terpakai: ${formatCurrency(summary.profit.systemHpp)} (Selisih: ${summary.profit.materialSpendVsHppDiff >= 0 ? '+' : ''}${formatCurrency(summary.profit.materialSpendVsHppDiff)})`}
-              >
-                <span>Est. Laba Basis HPP</span>
-                <span className="font-semibold">{formatCurrency(summary.profit.hppNormalizedNetProfit)}</span>
+              <div className="space-y-0.5">
+                <div
+                  className="flex justify-between gap-2 text-indigo-700"
+                  title={`Belanja Bahan Riil: ${formatCurrency(summary.profit.materialSpendTotal)} vs Est. HPP Terpakai: ${formatCurrency(summary.profit.systemHpp)} (Selisih: ${summary.profit.materialSpendVsHppDiff >= 0 ? '+' : ''}${formatCurrency(summary.profit.materialSpendVsHppDiff)})`}
+                >
+                  <span className="flex items-center gap-1">
+                    <span>Est. Laba Basis HPP</span>
+                    {isHppLimitedTo30Days && (
+                      <span className="px-1 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-semibold whitespace-nowrap">
+                        HPP 30 hr
+                      </span>
+                    )}
+                  </span>
+                  <span className="font-semibold">{formatCurrency(summary.profit.hppNormalizedNetProfit)}</span>
+                </div>
+                {isHppLimitedTo30Days && onLoadFullHistory && (
+                  <p className="text-[10px] text-amber-800 leading-snug">
+                    HPP membaca 30 hr termuat{loadedCutoffYmd ? ` (sejak ${loadedCutoffYmd})` : ''}.{' '}
+                    <button
+                      type="button"
+                      disabled={isLoadingFullHistory}
+                      onClick={handleLoadFullHistoryClick}
+                      className="font-semibold underline hover:text-amber-950 disabled:opacity-50"
+                    >
+                      {isLoadingFullHistory ? 'Memuat...' : 'Muat riwayat penuh'}
+                    </button>
+                  </p>
+                )}
               </div>
             )}
             {periodProvisionAmount > 0 && (
