@@ -4035,7 +4035,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 <div>
                   <h3 className="text-lg font-bold text-gray-900">Identitas Global Platform SaaS</h3>
                   <p className="text-xs text-gray-500 mt-1">
-                    Atur isi sekaligus aktif/nonaktifkan tampilan masing-masing elemen identitas pada halaman Login, registrasi, judul tab browser, dan info layanan.
+                    Atur isi sekaligus aktif/nonaktifkan tampilan masing-masing elemen identitas pada layar Login, judul tab browser, dan info layanan terkait.
                   </p>
                 </div>
 
@@ -4121,7 +4121,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     )}
                   </div>
                   <p className="text-[11px] text-gray-500 mt-1.5 leading-relaxed">
-                    Disarankan format PNG, SVG, atau WebP transparan dengan rasio horizontal (mis. 400&times;120 px) atau persegi (512&times;512 px), ukuran file maks 200 KB agar tampil tajam di Halaman Login &amp; Registrasi.
+                    Disarankan format PNG, SVG, atau WebP transparan dengan rasio horizontal (mis. 400&times;120 px) atau persegi (512&times;512 px), ukuran file maks 200 KB agar tampil tajam di layar Login.
                   </p>
                 </div>
 
