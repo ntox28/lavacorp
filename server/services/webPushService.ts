@@ -1,7 +1,11 @@
-import webpush from 'web-push';
+import { createRequire } from 'module';
+import type * as WebPushModule from 'web-push';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { isMenuAllowed } from '../../src/utils/planAccess.js';
 import type { MenuPermissions, TenantMenuOverrides } from '../../types.js';
+
+const require = createRequire(import.meta.url);
+const webpush = require('web-push') as typeof WebPushModule;
 
 export type OperationalPushEventType = 'new_order' | 'payment_received' | 'order_ready';
 
