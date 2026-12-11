@@ -1,12 +1,45 @@
 
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { type KanbanData, type CardData, type ProductionStatus, type SavedOrder, type ProductData, type CategoryData, type ReceivableItem } from '../types';
+import { type KanbanData, type CardData, type ProductionStatus, type SavedOrder, type ProductData, type CategoryData, type ReceivableItem, type NotificationSettings, type UserLevel } from '../types';
 import { ShoppingCartIcon, WrenchScrewdriverIcon, CubeIcon, HomeIcon, MagnifyingGlassIcon } from './Icons';
 import Pagination from './Pagination';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 10;
+
+type QueueQuickFilter = 'all' | 'today' | 'older';
+type StageQuickFilter = 'all' | 'deadline_urgent' | 'due_soon' | 'unpaid' | 'order_today' | 'order_older';
+
+const parseYmdToUtcDay = (ymd?: string): number | null => {
+  if (!ymd) return null;
+  const clean = ymd.slice(0, 10);
+  const parts = clean.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+};
+
+const getDiffDaysFromToday = (targetYmd: string | undefined, todayYmd: string): number | null => {
+  const targetMs = parseYmdToUtcDay(targetYmd);
+  const todayMs = parseYmdToUtcDay(todayYmd);
+  if (targetMs === null || todayMs === null) return null;
+  return Math.round((targetMs - todayMs) / 86400000);
+};
+
+const formatShortDayMonth = (ymd?: string): string => {
+  if (!ymd) return '-';
+  const parts = ymd.slice(0, 10).split('-');
+  if (parts.length !== 3) return ymd;
+  return `${parts[2]}/${parts[1]}`;
+};
+
+const formatCurrencyCompact = (value: number): string =>
+  new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(value);
+
+const getReceivableRemaining = (rec: ReceivableItem): number => {
+  const paid = rec.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
+  return Math.max(0, rec.amount - (rec.discount || 0) - paid);
+};
 
 // --- START: MODAL COMPONENTS ---
 
@@ -124,11 +157,25 @@ interface StatCardProps {
 
 const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient, tooltip }) => (
   <div 
-    className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
+    className={`min-w-0 p-2.5 md:p-6 rounded-xl shadow-md md:shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
     onClick={onClick}
     title={tooltip}
   >
-    <div className="flex justify-between items-start">
+    {/* Mobile (< md): ringkas 2 kolom dengan nilai lebar penuh 1 baris */}
+    <div className="md:hidden">
+      <div className="flex items-center justify-between gap-1.5">
+        <p className="text-[11px] font-medium text-white/90 leading-tight truncate">{title}</p>
+        <div className="p-1 rounded-full bg-black/20 flex-shrink-0">
+          {React.cloneElement(icon, { className: "h-3.5 w-3.5 text-white" })}
+        </div>
+      </div>
+      <p className="text-base font-bold text-white mt-1.5 whitespace-nowrap tabular-nums truncate leading-tight">
+        {value}
+      </p>
+    </div>
+
+    {/* Desktop (md: ke atas — 100% utuh seperti semula) */}
+    <div className="hidden md:flex justify-between items-start">
         <div>
           <p className="text-lg font-medium text-white/90">{title}</p>
           <p className="text-3xl lg:text-4xl font-bold text-white mt-1">{value}</p>
@@ -153,6 +200,9 @@ interface ProductionProps {
   onCancelQueue: (orderId: string) => Promise<void> | void;
   isDemoMode?: boolean;
   isFullHistoryLoaded?: boolean;
+  notificationSettings?: NotificationSettings;
+  userLevel?: UserLevel;
+  isTenantOwner?: boolean;
   onSearchDeliveredHistory?: (params: {
     query?: string;
     startDate?: string;
@@ -180,11 +230,17 @@ const Production: React.FC<ProductionProps> = ({
   onCancelQueue,
   isDemoMode = false,
   isFullHistoryLoaded = false,
+  notificationSettings,
+  userLevel,
+  isTenantOwner = false,
   onSearchDeliveredHistory,
 }) => {
+  const canViewBillingInfo = Boolean(isTenantOwner || userLevel === 'Admin' || userLevel === 'Kasir');
   const [activeTab, setActiveTab] = useState<ProductionStatus>('queue');
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
+  const [queueQuickFilter, setQueueQuickFilter] = useState<QueueQuickFilter>('all');
+  const [stageQuickFilter, setStageQuickFilter] = useState<StageQuickFilter>('all');
   const [deliveryModal, setDeliveryModal] = useState<{ isOpen: boolean; order?: CardData }>({ isOpen: false });
   const [detailsModal, setDetailsModal] = useState<{ isOpen: boolean; receivable?: ReceivableItem }>({ isOpen: false });
   const [detailModalOrder, setDetailModalOrder] = useState<SavedOrder | null>(null);
@@ -197,18 +253,29 @@ const Production: React.FC<ProductionProps> = ({
 
   // Filters for Delivered tab
   const today = new Date().toISOString().substring(0, 10);
+  const dueSoonThresholdDays = Math.max(1, Number(notificationSettings?.receivableDueSoonDays ?? 3));
   const [filterStartDate, setFilterStartDate] = useState(today);
   const [filterEndDate, setFilterEndDate] = useState(today);
 
   useEffect(() => {
     setCurrentPage(1);
     setSearchQuery('');
+    setQueueQuickFilter('all');
+    setStageQuickFilter('all');
     setDeliveredSearchStatus(null);
   }, [activeTab]);
+
+  useEffect(() => {
+    if (!canViewBillingInfo && (stageQuickFilter === 'deadline_urgent' || stageQuickFilter === 'due_soon' || stageQuickFilter === 'unpaid')) {
+      setStageQuickFilter('all');
+    } else if (canViewBillingInfo && (stageQuickFilter === 'order_today' || stageQuickFilter === 'order_older')) {
+      setStageQuickFilter('all');
+    }
+  }, [canViewBillingInfo, stageQuickFilter]);
   
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, filterStartDate, filterEndDate]);
+  }, [searchQuery, filterStartDate, filterEndDate, queueQuickFilter, stageQuickFilter]);
 
   const handleSearchDeliveredAcrossHistory = async () => {
     if (isDemoMode || !onSearchDeliveredHistory) {
@@ -261,6 +328,14 @@ const Production: React.FC<ProductionProps> = ({
     return map;
   }, [allOrders]);
 
+  const receivablesMap = useMemo(() => {
+    const map = new Map<string, ReceivableItem>();
+    for (let i = 0; i < receivables.length; i += 1) {
+      map.set(receivables[i].id, receivables[i]);
+    }
+    return map;
+  }, [receivables]);
+
   const productsMap = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
   const categoriesMap = useMemo(() => new Map(categories.map(c => [c.name, c])), [categories]);
 
@@ -305,20 +380,115 @@ const Production: React.FC<ProductionProps> = ({
     }
   };
 
+  const queueQuickCounts = useMemo(() => {
+    const lowerCaseQuery = searchQuery.trim().toLowerCase();
+    let all = 0;
+    let todayCount = 0;
+    let older = 0;
+
+    for (let i = 0; i < unprocessedOrders.length; i += 1) {
+      const order = unprocessedOrders[i];
+      if (lowerCaseQuery && !order.id.toLowerCase().includes(lowerCaseQuery) && !order.customer.toLowerCase().includes(lowerCaseQuery)) {
+        continue;
+      }
+      all += 1;
+      if (order.orderDate === today) {
+        todayCount += 1;
+      } else if (order.orderDate < today) {
+        older += 1;
+      }
+    }
+    return { all, today: todayCount, older };
+  }, [unprocessedOrders, searchQuery, today]);
+
+  const stageQuickCounts = useMemo(() => {
+    if (activeTab !== 'printing' && activeTab !== 'warehouse') {
+      return { all: 0, deadlineUrgent: 0, dueSoon: 0, unpaid: 0, orderToday: 0, orderOlder: 0 };
+    }
+    const lowerCaseQuery = searchQuery.trim().toLowerCase();
+    const cards = activeTab === 'printing' ? boardData.printing : boardData.warehouse;
+    let all = 0;
+    let deadlineUrgent = 0;
+    let dueSoon = 0;
+    let unpaid = 0;
+    let orderToday = 0;
+    let orderOlder = 0;
+
+    for (let i = 0; i < cards.length; i += 1) {
+      const card = cards[i];
+      if (lowerCaseQuery && !card.id.toLowerCase().includes(lowerCaseQuery) && !card.customer.toLowerCase().includes(lowerCaseQuery)) {
+        continue;
+      }
+      all += 1;
+      const fullOrder = ordersMap.get(card.id);
+      if (fullOrder?.orderDate === today) {
+        orderToday += 1;
+      } else if (fullOrder?.orderDate && fullOrder.orderDate < today) {
+        orderOlder += 1;
+      }
+      if (canViewBillingInfo) {
+        const rec = receivablesMap.get(card.id);
+        const diffDays = getDiffDaysFromToday(rec?.due, today);
+        if (diffDays !== null) {
+          if (diffDays <= 0) deadlineUrgent += 1;
+          else if (diffDays <= dueSoonThresholdDays) dueSoon += 1;
+        }
+        if (rec?.paymentStatus === 'Belum Lunas') {
+          unpaid += 1;
+        }
+      }
+    }
+    return { all, deadlineUrgent, dueSoon, unpaid, orderToday, orderOlder };
+  }, [activeTab, boardData.printing, boardData.warehouse, ordersMap, receivablesMap, searchQuery, today, dueSoonThresholdDays, canViewBillingInfo]);
+
   const filteredData = useMemo(() => {
-    const lowerCaseQuery = searchQuery.toLowerCase();
+    const lowerCaseQuery = searchQuery.trim().toLowerCase();
     let data: (CardData | ReceivableItem | SavedOrder)[] = [];
 
     switch(activeTab) {
         case 'queue':
-            data = [...unprocessedOrders].sort((a,b) => b.id.localeCompare(a.id));
+            data = [...unprocessedOrders]
+              .filter(order => {
+                if (queueQuickFilter === 'today') return order.orderDate === today;
+                if (queueQuickFilter === 'older') return order.orderDate < today;
+                return true;
+              })
+              .sort((a,b) => b.id.localeCompare(a.id));
             break;
         case 'printing':
-            data = boardData.printing;
+        case 'warehouse': {
+            const sourceCards = activeTab === 'printing' ? boardData.printing : boardData.warehouse;
+            let stageList = sourceCards.filter(card => {
+              if (stageQuickFilter === 'all') return true;
+              if (!canViewBillingInfo) {
+                const fullOrder = ordersMap.get(card.id);
+                if (stageQuickFilter === 'order_today') return fullOrder?.orderDate === today;
+                if (stageQuickFilter === 'order_older') return Boolean(fullOrder?.orderDate && fullOrder.orderDate < today);
+                return true;
+              }
+              const rec = receivablesMap.get(card.id);
+              if (stageQuickFilter === 'unpaid') return rec?.paymentStatus === 'Belum Lunas';
+              const diffDays = getDiffDaysFromToday(rec?.due, today);
+              if (stageQuickFilter === 'deadline_urgent') return diffDays !== null && diffDays <= 0;
+              if (stageQuickFilter === 'due_soon') return diffDays !== null && diffDays > 0 && diffDays <= dueSoonThresholdDays;
+              return true;
+            });
+            if (canViewBillingInfo && (stageQuickFilter === 'deadline_urgent' || stageQuickFilter === 'due_soon')) {
+              stageList = [...stageList].sort((a, b) => {
+                const dueA = receivablesMap.get(a.id)?.due || '9999-12-31';
+                const dueB = receivablesMap.get(b.id)?.due || '9999-12-31';
+                return dueA.localeCompare(dueB);
+              });
+            } else if (!canViewBillingInfo && stageQuickFilter === 'order_older') {
+              stageList = [...stageList].sort((a, b) => {
+                const dateA = ordersMap.get(a.id)?.orderDate || '9999-12-31';
+                const dateB = ordersMap.get(b.id)?.orderDate || '9999-12-31';
+                return dateA.localeCompare(dateB);
+              });
+            }
+            data = stageList;
             break;
-        case 'warehouse':
-            data = boardData.warehouse;
-            break;
+        }
         case 'delivered':
             data = receivables.filter(r => 
                 r.productionStatus === 'Telah Dikirim' && 
@@ -329,14 +499,14 @@ const Production: React.FC<ProductionProps> = ({
             break;
     }
 
-    if (searchQuery) {
+    if (lowerCaseQuery) {
         return data.filter(item => 
             item.id.toLowerCase().includes(lowerCaseQuery) ||
             item.customer.toLowerCase().includes(lowerCaseQuery)
         );
     }
     return data;
-  }, [activeTab, searchQuery, boardData, unprocessedOrders, receivables, filterStartDate, filterEndDate]);
+  }, [activeTab, searchQuery, boardData, unprocessedOrders, receivables, ordersMap, receivablesMap, filterStartDate, filterEndDate, queueQuickFilter, stageQuickFilter, today, dueSoonThresholdDays, canViewBillingInfo]);
 
   const paginatedData = useMemo(() => {
     const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
@@ -391,7 +561,7 @@ const Production: React.FC<ProductionProps> = ({
       )}
       {detailModalOrder && <OrderDetailModal order={detailModalOrder} onClose={() => setDetailModalOrder(null)} />}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-6 mb-4 md:mb-8">
            <StatCard icon={<ShoppingCartIcon />} title="Antrian Cetak" value={`${unprocessedItemsCount} Item`} onClick={() => setActiveTab('queue')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" tooltip="Jumlah item pesanan yang menunggu masuk ke proses cetak" />
            <StatCard icon={<WrenchScrewdriverIcon />} title="Proses Cetak" value={`${printingItemsCount} Item`} onClick={() => setActiveTab('printing')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" tooltip="Jumlah item pesanan yang sedang dikerjakan oleh tim produksi" />
            <StatCard icon={<CubeIcon />} title="Siap Ambil Hari Ini" value={`${readyForPickupTodayCount} Item`} onClick={() => setActiveTab('warehouse')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" tooltip="Jumlah item pesanan yang sudah selesai dan siap diambil pelanggan hari ini" />
@@ -405,12 +575,42 @@ const Production: React.FC<ProductionProps> = ({
           </p>
         </div>
         
-        <div className="border-b border-gray-200"><nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">{TABS.map(tab => (<button key={tab.key} onClick={() => setActiveTab(tab.key)} title={PRODUCTION_TAB_DESCRIPTIONS[tab.key]} className={`${ activeTab === tab.key ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-3.5 px-1 border-b-2 font-medium text-sm transition-colors`}>{tab.label}</button>))} </nav></div>
+        {/* Mobile Tabs (< md): 2x2 grid bebas terpotong & bebas scroll horizontal */}
+        <div className="md:hidden grid grid-cols-2 gap-1.5 pb-2.5 border-b border-gray-200" role="tablist" aria-label="Tabs Produksi">
+          {TABS.map(tab => {
+            const mobileLabel =
+              tab.key === 'warehouse'
+                ? 'Siap Ambil'
+                : tab.key === 'delivered'
+                  ? 'Terkirim'
+                  : tab.label;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={activeTab === tab.key}
+                onClick={() => setActiveTab(tab.key)}
+                title={PRODUCTION_TAB_DESCRIPTIONS[tab.key]}
+                className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
+                  activeTab === tab.key
+                    ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                    : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                }`}
+              >
+                {mobileLabel}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
+        <div className="hidden md:block border-b border-gray-200"><nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">{TABS.map(tab => (<button key={tab.key} onClick={() => setActiveTab(tab.key)} title={PRODUCTION_TAB_DESCRIPTIONS[tab.key]} className={`${ activeTab === tab.key ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-3.5 px-1 border-b-2 font-medium text-sm transition-colors`}>{tab.label}</button>))} </nav></div>
         <p className="text-xs text-gray-500 mt-2.5">{PRODUCTION_TAB_DESCRIPTIONS[activeTab]}</p>
 
         <div className="mt-4">
           <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-              <div className="relative flex-1 min-w-0 sm:min-w-[220px] max-w-md">
+              <div className="relative w-full md:w-auto flex-1 min-w-0 sm:min-w-[220px] max-w-md">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"><MagnifyingGlassIcon className="h-5 w-5 text-gray-400" /></div>
                 <input
                   type="text"
@@ -427,16 +627,16 @@ const Production: React.FC<ProductionProps> = ({
                 />
               </div>
               {activeTab === 'delivered' && (
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                      <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="p-2 border rounded-md text-gray-600"/>
+                  <div className="w-full md:w-auto flex flex-wrap items-center gap-2 text-sm">
+                      <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="flex-1 min-w-[130px] md:flex-none md:min-w-0 p-2 border rounded-md text-gray-600"/>
                       <span>-</span>
-                      <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="p-2 border rounded-md text-gray-600"/>
+                      <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="flex-1 min-w-[130px] md:flex-none md:min-w-0 p-2 border rounded-md text-gray-600"/>
                       {!isDemoMode && onSearchDeliveredHistory && (
                         <button
                           type="button"
                           onClick={() => void handleSearchDeliveredAcrossHistory()}
                           disabled={isSearchingDelivered}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+                          className="w-full md:w-auto justify-center inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
                         >
                           {isSearchingDelivered ? (
                             <span className="h-3.5 w-3.5 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />
@@ -483,11 +683,419 @@ const Production: React.FC<ProductionProps> = ({
               Untuk nota terkirim lebih dari 30 hari lalu, ketik No. Nota / pilih tanggal lalu klik <b>Cari Riwayat Terkirim</b>.
             </p>
           )}
-          <div className="overflow-x-auto">
+          {activeTab === 'queue' && (
+            <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-2 md:overflow-x-auto md:whitespace-nowrap pb-1.5 mb-3">
+              {([
+                {
+                  key: 'all' as QueueQuickFilter,
+                  label: 'Semua',
+                  count: queueQuickCounts.all,
+                  activeClass: 'bg-gray-800 text-white border-gray-800',
+                  idleClass: 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-gray-200',
+                  badgeActive: 'bg-white/20 text-white',
+                  badgeIdle: 'bg-gray-200 text-gray-700',
+                },
+                {
+                  key: 'today' as QueueQuickFilter,
+                  label: 'Order Hari Ini',
+                  count: queueQuickCounts.today,
+                  activeClass: 'bg-blue-600 text-white border-blue-600',
+                  idleClass: queueQuickCounts.today > 0 ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                  badgeActive: 'bg-white/20 text-white',
+                  badgeIdle: queueQuickCounts.today > 0 ? 'bg-blue-100 text-blue-800' : 'bg-gray-200 text-gray-600',
+                },
+                {
+                  key: 'older' as QueueQuickFilter,
+                  label: 'Antre > 1 Hari',
+                  count: queueQuickCounts.older,
+                  activeClass: 'bg-amber-600 text-white border-amber-600',
+                  idleClass: queueQuickCounts.older > 0 ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                  badgeActive: 'bg-white/20 text-white',
+                  badgeIdle: queueQuickCounts.older > 0 ? 'bg-amber-100 text-amber-900' : 'bg-gray-200 text-gray-600',
+                },
+              ]).map(chip => {
+                const isActive = queueQuickFilter === chip.key;
+                return (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    onClick={() => setQueueQuickFilter(prev => (prev === chip.key ? 'all' : chip.key))}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors shrink-0 ${
+                      isActive ? chip.activeClass : chip.idleClass
+                    }`}
+                  >
+                    <span>{chip.label}</span>
+                    <span className={`px-1.5 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${isActive ? chip.badgeActive : chip.badgeIdle}`}>
+                      {chip.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {(activeTab === 'printing' || activeTab === 'warehouse') && (
+            <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-2 md:overflow-x-auto md:whitespace-nowrap pb-1.5 mb-3">
+              {(canViewBillingInfo
+                ? [
+                    {
+                      key: 'all' as StageQuickFilter,
+                      label: 'Semua',
+                      count: stageQuickCounts.all,
+                      activeClass: 'bg-gray-800 text-white border-gray-800',
+                      idleClass: 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-gray-200',
+                      badgeActive: 'bg-white/20 text-white',
+                      badgeIdle: 'bg-gray-200 text-gray-700',
+                    },
+                    {
+                      key: 'deadline_urgent' as StageQuickFilter,
+                      label: 'Deadline Hari Ini / Lewat',
+                      count: stageQuickCounts.deadlineUrgent,
+                      activeClass: 'bg-rose-600 text-white border-rose-600',
+                      idleClass: stageQuickCounts.deadlineUrgent > 0 ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                      badgeActive: 'bg-white/20 text-white',
+                      badgeIdle: stageQuickCounts.deadlineUrgent > 0 ? 'bg-rose-100 text-rose-800' : 'bg-gray-200 text-gray-600',
+                    },
+                    {
+                      key: 'due_soon' as StageQuickFilter,
+                      label: `Mepet (≤${dueSoonThresholdDays}h)`,
+                      count: stageQuickCounts.dueSoon,
+                      activeClass: 'bg-amber-600 text-white border-amber-600',
+                      idleClass: stageQuickCounts.dueSoon > 0 ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                      badgeActive: 'bg-white/20 text-white',
+                      badgeIdle: stageQuickCounts.dueSoon > 0 ? 'bg-amber-100 text-amber-900' : 'bg-gray-200 text-gray-600',
+                    },
+                    {
+                      key: 'unpaid' as StageQuickFilter,
+                      label: activeTab === 'warehouse' ? 'Siap Ambil & Belum Lunas' : 'Belum Lunas',
+                      count: stageQuickCounts.unpaid,
+                      activeClass: 'bg-pink-600 text-white border-pink-600',
+                      idleClass: stageQuickCounts.unpaid > 0 ? 'bg-pink-50 text-pink-700 border-pink-200 hover:bg-pink-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                      badgeActive: 'bg-white/20 text-white',
+                      badgeIdle: stageQuickCounts.unpaid > 0 ? 'bg-pink-100 text-pink-800' : 'bg-gray-200 text-gray-600',
+                    },
+                  ]
+                : [
+                    {
+                      key: 'all' as StageQuickFilter,
+                      label: 'Semua',
+                      count: stageQuickCounts.all,
+                      activeClass: 'bg-gray-800 text-white border-gray-800',
+                      idleClass: 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-gray-200',
+                      badgeActive: 'bg-white/20 text-white',
+                      badgeIdle: 'bg-gray-200 text-gray-700',
+                    },
+                    {
+                      key: 'order_today' as StageQuickFilter,
+                      label: 'Order Hari Ini',
+                      count: stageQuickCounts.orderToday,
+                      activeClass: 'bg-blue-600 text-white border-blue-600',
+                      idleClass: stageQuickCounts.orderToday > 0 ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                      badgeActive: 'bg-white/20 text-white',
+                      badgeIdle: stageQuickCounts.orderToday > 0 ? 'bg-blue-100 text-blue-800' : 'bg-gray-200 text-gray-600',
+                    },
+                    {
+                      key: 'order_older' as StageQuickFilter,
+                      label: 'Masuk > 1 Hari',
+                      count: stageQuickCounts.orderOlder,
+                      activeClass: 'bg-amber-600 text-white border-amber-600',
+                      idleClass: stageQuickCounts.orderOlder > 0 ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                      badgeActive: 'bg-white/20 text-white',
+                      badgeIdle: stageQuickCounts.orderOlder > 0 ? 'bg-amber-100 text-amber-900' : 'bg-gray-200 text-gray-600',
+                    },
+                  ]
+              ).map(chip => {
+                const isActive = stageQuickFilter === chip.key;
+                return (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    onClick={() => setStageQuickFilter(prev => (prev === chip.key ? 'all' : chip.key))}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors shrink-0 ${
+                      isActive ? chip.activeClass : chip.idleClass
+                    }`}
+                  >
+                    <span>{chip.label}</span>
+                    <span className={`px-1.5 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${isActive ? chip.badgeActive : chip.badgeIdle}`}>
+                      {chip.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Mobile Card List (< md) — bebas scroll horizontal & patuh canViewBillingInfo */}
+          <div className="md:hidden space-y-2.5">
             {activeTab === 'queue' ? (
-                 <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Jumlah Item</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Status</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? (paginatedData as SavedOrder[]).map(order => (<tr key={order.id} className="hover:bg-gray-50"><td className="py-4 px-4 text-sm">{order.customer}</td><td className="py-4 px-4 text-sm font-medium">{order.id}</td><td className="py-4 px-4 text-sm">{order.orderItems.length} Item</td><td className="py-4 px-4 text-sm"><span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-fuchsia-100 text-fuchsia-800">Dalam Antrian</span></td><td className="py-4 px-4 text-sm"><button onClick={() => setDetailModalOrder(order)} className="text-blue-600 hover:underline">Lihat Detail</button></td></tr>)) : (<tr><td colSpan={5} className="text-center py-16 text-gray-500">Tidak ada order di antrian.</td></tr>)}</tbody></table>
+              paginatedData.length > 0 ? (
+                (paginatedData as SavedOrder[]).map(order => {
+                  const orderDiff = getDiffDaysFromToday(order.orderDate, today);
+                  return (
+                    <div
+                      key={order.id}
+                      className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-bold text-gray-900 truncate">{order.id}</p>
+                          <p className="text-sm font-semibold text-gray-800 break-words mt-0.5">
+                            {order.customer}
+                          </p>
+                        </div>
+                        <span className="px-2 py-0.5 inline-flex text-[11px] leading-4 font-semibold rounded-full bg-fuchsia-100 text-fuchsia-800 flex-shrink-0">
+                          Dalam Antrian
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-600">
+                        <span>Tgl {formatShortDayMonth(order.orderDate)}</span>
+                        {orderDiff !== null && orderDiff < 0 && (
+                          <span className="px-1.5 py-0.5 rounded font-semibold bg-amber-100 text-amber-800">
+                            Antre {Math.abs(orderDiff)}h
+                          </span>
+                        )}
+                        {orderDiff === 0 && (
+                          <span className="px-1.5 py-0.5 rounded font-semibold bg-blue-100 text-blue-700">
+                            Hari ini
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-700 font-semibold">
+                          {order.orderItems.length} Item
+                        </span>
+                      </div>
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setDetailModalOrder(order)}
+                          className="w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold text-center"
+                        >
+                          Lihat Detail Order
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              ) : (
+                <div className="text-center py-10 text-sm text-gray-500 bg-gray-50 rounded-xl border border-gray-200">
+                  Tidak ada order di antrian.
+                </div>
+              )
             ) : activeTab !== 'delivered' ? (
-                <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Deskripsi</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Ukuran</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Qty</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Finishing</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? (paginatedData.flatMap(data => { const fullOrder = ordersMap.get(data.id); if (!fullOrder) return []; return fullOrder.orderItems.map((item, index) => { const product = productsMap.get(item.productId); const category = product ? categoriesMap.get(product.category) : undefined; const isAreaBased = category?.unitType === 'Per Luas'; const isFirstItem = index === 0; return (<tr key={`${fullOrder.id}-${item.id}`} className="hover:bg-gray-50">{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm font-medium text-gray-900 align-top border-r">{fullOrder.id}</td>)}{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm text-gray-600 align-top border-r">{fullOrder.customer}</td>)}<td className="py-4 px-4 text-sm text-gray-700 max-w-xs">{item.description ? (<><p className="font-semibold">{item.description}</p><p className="text-xs text-gray-500">{product?.name || 'N/A'}</p></>) : (<p className="font-semibold">{product?.name || 'N/A'}</p>)}</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{isAreaBased ? `${item.length} x ${item.width} m` : '-'}</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{item.qty} Pcs</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{item.finishing}</td>{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm align-top border-l">{renderActionButtons(data as CardData, activeTab)}</td>)}</tr>);});})) : (<tr><td colSpan={7} className="text-center py-16 text-gray-500">Tidak ada pesanan dalam status ini.</td></tr>)}</tbody></table>
+              paginatedData.length > 0 ? (
+                (paginatedData as CardData[]).map(data => {
+                  const fullOrder = ordersMap.get(data.id);
+                  if (!fullOrder) return null;
+                  const rec = canViewBillingInfo ? receivablesMap.get(fullOrder.id) : undefined;
+                  const dueDiff = canViewBillingInfo ? getDiffDaysFromToday(rec?.due, today) : null;
+                  const remaining =
+                    canViewBillingInfo && rec && rec.paymentStatus === 'Belum Lunas'
+                      ? getReceivableRemaining(rec)
+                      : 0;
+                  const orderDateDiff = !canViewBillingInfo
+                    ? getDiffDaysFromToday(fullOrder.orderDate, today)
+                    : null;
+                  const isBusy = busyOrderId === data.id;
+
+                  return (
+                    <div
+                      key={fullOrder.id}
+                      className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-bold text-gray-900 truncate">{fullOrder.id}</p>
+                          <p className="text-sm font-semibold text-gray-800 break-words mt-0.5">
+                            {fullOrder.customer}
+                          </p>
+                        </div>
+                        <div className="flex flex-col items-end gap-1 flex-shrink-0">
+                          {canViewBillingInfo ? (
+                            <>
+                              {rec?.due && (
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    dueDiff !== null && dueDiff < 0
+                                      ? 'bg-rose-100 text-rose-700'
+                                      : dueDiff === 0
+                                        ? 'bg-orange-100 text-orange-700'
+                                        : dueDiff !== null && dueDiff > 0 && dueDiff <= dueSoonThresholdDays
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-gray-100 text-gray-600'
+                                  }`}
+                                >
+                                  {dueDiff !== null && dueDiff < 0
+                                    ? `JT Lewat ${Math.abs(dueDiff)}h`
+                                    : dueDiff === 0
+                                      ? 'JT Hari Ini'
+                                      : dueDiff !== null && dueDiff > 0 && dueDiff <= dueSoonThresholdDays
+                                        ? `JT H-${dueDiff} (${formatShortDayMonth(rec.due)})`
+                                        : `JT ${formatShortDayMonth(rec.due)}`}
+                                </span>
+                              )}
+                              {rec &&
+                                (rec.paymentStatus === 'Lunas' ? (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-700">
+                                    Lunas
+                                  </span>
+                                ) : (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-yellow-100 text-yellow-800">
+                                    Sisa {formatCurrencyCompact(remaining)}
+                                  </span>
+                                ))}
+                            </>
+                          ) : (
+                            <>
+                              <span className="text-[11px] font-medium text-gray-500">
+                                Tgl {formatShortDayMonth(fullOrder.orderDate)}
+                              </span>
+                              {orderDateDiff !== null && orderDateDiff < 0 && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">
+                                  Masuk {Math.abs(orderDateDiff)}h
+                                </span>
+                              )}
+                              {orderDateDiff === 0 && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700">
+                                  Hari ini
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Daftar Item Pesanan */}
+                      <div className="space-y-1.5">
+                        {fullOrder.orderItems.map(item => {
+                          const product = productsMap.get(item.productId);
+                          const category = product ? categoriesMap.get(product.category) : undefined;
+                          const isAreaBased = category?.unitType === 'Per Luas';
+                          return (
+                            <div
+                              key={item.id}
+                              className="bg-gray-50 rounded-lg px-2.5 py-2 border border-gray-100 space-y-1"
+                            >
+                              {item.description ? (
+                                <>
+                                  <p className="text-xs font-semibold text-gray-900 break-words">
+                                    {item.description}
+                                  </p>
+                                  <p className="text-[11px] text-gray-500 break-words">
+                                    {product?.name || 'N/A'}
+                                  </p>
+                                </>
+                              ) : (
+                                <p className="text-xs font-semibold text-gray-900 break-words">
+                                  {product?.name || 'N/A'}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-600">
+                                {isAreaBased && (
+                                  <span className="px-1.5 py-0.5 rounded bg-white border border-gray-200">
+                                    {item.length} x {item.width} m
+                                  </span>
+                                )}
+                                <span className="px-1.5 py-0.5 rounded bg-white border border-gray-200 font-medium">
+                                  {item.qty} Pcs
+                                </span>
+                                {item.finishing && (
+                                  <span className="px-1.5 py-0.5 rounded bg-white border border-gray-200">
+                                    {item.finishing}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Tombol Aksi Mobile */}
+                      {activeTab === 'printing' && (
+                        <div className="grid grid-cols-2 gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleMoveClick(data.id, 'printing', 'warehouse')}
+                            disabled={busyOrderId !== null}
+                            className="min-h-[38px] bg-cyan-600 text-white px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-cyan-700 disabled:bg-cyan-300 text-center"
+                          >
+                            {isBusy ? 'Memproses...' : 'Selesai'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleMoveClick(data.id, 'printing', 'queue')}
+                            disabled={busyOrderId !== null}
+                            className="min-h-[38px] bg-white text-gray-700 border border-gray-300 px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-gray-100 disabled:opacity-50 text-center"
+                          >
+                            Batal Proses
+                          </button>
+                        </div>
+                      )}
+                      {activeTab === 'warehouse' && (
+                        <div className="pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setDeliveryModal({ isOpen: true, order: data })}
+                            disabled={busyOrderId !== null}
+                            className="w-full min-h-[38px] bg-teal-600 text-white px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-teal-700 disabled:bg-teal-300 text-center"
+                          >
+                            Serahkan
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              ) : (
+                <div className="text-center py-10 text-sm text-gray-500 bg-gray-50 rounded-xl border border-gray-200">
+                  Tidak ada pesanan dalam status ini.
+                </div>
+              )
+            ) : paginatedData.length > 0 ? (
+              (paginatedData as ReceivableItem[]).map(receivable => {
+                const fullOrder = ordersMap.get(receivable.id);
+                return (
+                  <div
+                    key={receivable.id}
+                    className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-bold text-gray-900 truncate">{receivable.id}</p>
+                        <p className="text-sm font-semibold text-gray-800 break-words mt-0.5">
+                          {receivable.customer}
+                        </p>
+                      </div>
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 text-gray-700 flex-shrink-0">
+                        {fullOrder?.orderItems.length || 0} Item
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-gray-500">
+                      Diserahkan: {new Date(receivable.deliveryDate!).toLocaleDateString('id-ID')}
+                    </p>
+                    <div className="pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setDetailsModal({ isOpen: true, receivable })}
+                        className="w-full min-h-[38px] px-3 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold text-center"
+                      >
+                        Lihat Detail Penyerahan
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="text-center py-10 text-sm text-gray-500 bg-gray-50 rounded-xl border border-gray-200">
+                Tidak ada data penyerahan pada periode ini.
+              </div>
+            )}
+          </div>
+
+          {/* Desktop Tables (md: ke atas — 100% utuh seperti semula) */}
+          <div className="hidden md:block overflow-x-auto">
+            {activeTab === 'queue' ? (
+                 <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Jumlah Item</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Status</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? (paginatedData as SavedOrder[]).map(order => { const orderDiff = getDiffDaysFromToday(order.orderDate, today); return (<tr key={order.id} className="hover:bg-gray-50"><td className="py-4 px-4 text-sm">{order.customer}</td><td className="py-4 px-4 text-sm font-medium"><div>{order.id}</div><div className="mt-1 flex items-center gap-1.5 text-[11px] text-gray-500"><span>Tgl {formatShortDayMonth(order.orderDate)}</span>{orderDiff !== null && orderDiff < 0 && (<span className="px-1.5 py-0.5 rounded font-semibold bg-amber-100 text-amber-800">Antre {Math.abs(orderDiff)}h</span>)}{orderDiff === 0 && (<span className="px-1.5 py-0.5 rounded font-semibold bg-blue-100 text-blue-700">Hari ini</span>)}</div></td><td className="py-4 px-4 text-sm">{order.orderItems.length} Item</td><td className="py-4 px-4 text-sm"><span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-fuchsia-100 text-fuchsia-800">Dalam Antrian</span></td><td className="py-4 px-4 text-sm"><button onClick={() => setDetailModalOrder(order)} className="text-blue-600 hover:underline">Lihat Detail</button></td></tr>); }) : (<tr><td colSpan={5} className="text-center py-16 text-gray-500">Tidak ada order di antrian.</td></tr>)}</tbody></table>
+            ) : activeTab !== 'delivered' ? (
+                <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Deskripsi</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Ukuran</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Qty</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Finishing</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? (paginatedData.flatMap(data => { const fullOrder = ordersMap.get(data.id); if (!fullOrder) return []; const rec = canViewBillingInfo ? receivablesMap.get(fullOrder.id) : undefined; const dueDiff = canViewBillingInfo ? getDiffDaysFromToday(rec?.due, today) : null; const remaining = canViewBillingInfo && rec && rec.paymentStatus === 'Belum Lunas' ? getReceivableRemaining(rec) : 0; const orderDateDiff = !canViewBillingInfo ? getDiffDaysFromToday(fullOrder.orderDate, today) : null; return fullOrder.orderItems.map((item, index) => { const product = productsMap.get(item.productId); const category = product ? categoriesMap.get(product.category) : undefined; const isAreaBased = category?.unitType === 'Per Luas'; const isFirstItem = index === 0; return (<tr key={`${fullOrder.id}-${item.id}`} className="hover:bg-gray-50">{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm font-medium text-gray-900 align-top border-r"><div>{fullOrder.id}</div>{canViewBillingInfo ? (<div className="mt-1.5 flex flex-col items-start gap-1">{rec?.due && (<span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${dueDiff !== null && dueDiff < 0 ? 'bg-rose-100 text-rose-700' : dueDiff === 0 ? 'bg-orange-100 text-orange-700' : dueDiff !== null && dueDiff > 0 && dueDiff <= dueSoonThresholdDays ? 'bg-amber-100 text-amber-800' : 'bg-gray-100 text-gray-600'}`}>{dueDiff !== null && dueDiff < 0 ? `JT Lewat ${Math.abs(dueDiff)}h` : dueDiff === 0 ? 'JT Hari Ini' : dueDiff !== null && dueDiff > 0 && dueDiff <= dueSoonThresholdDays ? `JT H-${dueDiff} (${formatShortDayMonth(rec.due)})` : `JT ${formatShortDayMonth(rec.due)}`}</span>)}{rec && (rec.paymentStatus === 'Lunas' ? (<span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-700">Lunas</span>) : (<span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-yellow-100 text-yellow-800">Sisa {formatCurrencyCompact(remaining)}</span>))}</div>) : (<div className="mt-1.5 flex flex-col items-start gap-1"><span className="text-[11px] font-normal text-gray-500">Tgl {formatShortDayMonth(fullOrder.orderDate)}</span>{orderDateDiff !== null && orderDateDiff < 0 && (<span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800">Masuk {Math.abs(orderDateDiff)}h</span>)}{orderDateDiff === 0 && (<span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700">Hari ini</span>)}</div>)}</td>)}{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm text-gray-600 align-top border-r">{fullOrder.customer}</td>)}<td className="py-4 px-4 text-sm text-gray-700 max-w-xs">{item.description ? (<><p className="font-semibold">{item.description}</p><p className="text-xs text-gray-500">{product?.name || 'N/A'}</p></>) : (<p className="font-semibold">{product?.name || 'N/A'}</p>)}</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{isAreaBased ? `${item.length} x ${item.width} m` : '-'}</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{item.qty} Pcs</td><td className="py-4 px-4 whitespace-nowrap text-sm text-gray-500">{item.finishing}</td>{isFirstItem && (<td rowSpan={fullOrder.orderItems.length} className="py-4 px-4 whitespace-nowrap text-sm align-top border-l">{renderActionButtons(data as CardData, activeTab)}</td>)}</tr>);});})) : (<tr><td colSpan={7} className="text-center py-16 text-gray-500">Tidak ada pesanan dalam status ini.</td></tr>)}</tbody></table>
             ) : (
                 <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pelanggan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">No. Nota</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Jumlah Item</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Tanggal Diserahkan</th><th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Aksi</th></tr></thead><tbody className="divide-y divide-gray-200">{paginatedData.length > 0 ? ((paginatedData as ReceivableItem[]).map(receivable => { const fullOrder = ordersMap.get(receivable.id); return (<tr key={receivable.id} className="hover:bg-gray-50"><td className="py-4 px-4 text-sm">{receivable.customer}</td><td className="py-4 px-4 text-sm font-medium">{receivable.id}</td><td className="py-4 px-4 text-sm">{fullOrder?.orderItems.length || 0} Item</td><td className="py-4 px-4 text-sm">{new Date(receivable.deliveryDate!).toLocaleDateString('id-ID')}</td><td className="py-4 px-4 text-sm"><button onClick={() => setDetailsModal({ isOpen: true, receivable })} className="text-blue-600 hover:underline">Lihat Detail</button></td></tr>);})) : (<tr><td colSpan={5} className="text-center py-16 text-gray-500">Tidak ada data penyerahan pada periode ini.</td></tr>)}</tbody></table>
             )}

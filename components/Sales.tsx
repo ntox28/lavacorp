@@ -56,17 +56,17 @@ interface StatCardProps {
 
 const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient, tooltip }) => (
   <div 
-    className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
+    className={`min-w-0 p-3 md:p-6 rounded-xl shadow-md md:shadow-lg text-white ${gradient} transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1`}
     onClick={onClick}
     title={tooltip}
   >
-    <div className="flex justify-between items-start">
-        <div>
-          <p className="text-lg font-medium text-white/90">{title}</p>
-          <p className="text-3xl lg:text-4xl font-bold text-white mt-1">{value}</p>
+    <div className="flex justify-between items-start gap-2 md:gap-0">
+        <div className="min-w-0">
+          <p className="text-xs md:text-lg font-medium text-white/90 leading-snug">{title}</p>
+          <p className="text-xl md:text-3xl lg:text-4xl font-bold text-white mt-0.5 md:mt-1 tabular-nums">{value}</p>
         </div>
-        <div className="p-3 rounded-full bg-black/20">
-          {React.cloneElement(icon, { className: "h-7 w-7 text-white" })}
+        <div className="p-1.5 md:p-3 rounded-full bg-black/20 flex-shrink-0">
+          {React.cloneElement(icon, { className: "h-4 w-4 md:h-7 md:w-7 text-white" })}
         </div>
     </div>
   </div>
@@ -385,6 +385,7 @@ const Sales: React.FC<SalesProps> = ({
   const [expandedSubconItemIds, setExpandedSubconItemIds] = useState<number[]>([]);
   const [modalData, setModalData] = useState<{ title: string; orders: CardData[] } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [queueDateFilter, setQueueDateFilter] = useState<'all' | 'today' | 'older'>('all');
   const [isNotaSettingsOpen, setIsNotaSettingsOpen] = useState(false);
   const [mode, setMode] = useState<'order' | 'simulation' | 'markup' | 'legacy'>('order');
   const [simulationResult, setSimulationResult] = useState<SavedOrder | null>(null);
@@ -459,19 +460,44 @@ const Sales: React.FC<SalesProps> = ({
     return `${notePrefix}${noteCounter.toString().padStart(5, '0')}`;
   };
 
+  const getOrderDiffDaysFromToday = useCallback((ymd?: string): number | null => {
+    if (!ymd) return null;
+    const p1 = ymd.slice(0, 10).split('-').map(Number);
+    const p2 = today.slice(0, 10).split('-').map(Number);
+    if (p1.length !== 3 || p2.length !== 3 || p1.some(Number.isNaN) || p2.some(Number.isNaN)) return null;
+    return Math.round((Date.UTC(p1[0], p1[1] - 1, p1[2]) - Date.UTC(p2[0], p2[1] - 1, p2[2])) / 86400000);
+  }, [today]);
+
+  const queueDateCounts = useMemo(() => {
+    const lowerCaseQuery = searchQuery.trim().toLowerCase();
+    let all = 0;
+    let todayCount = 0;
+    let older = 0;
+    for (let i = 0; i < unprocessedOrders.length; i += 1) {
+      const order = unprocessedOrders[i];
+      if (lowerCaseQuery && !order.id.toLowerCase().includes(lowerCaseQuery) && !order.customer.toLowerCase().includes(lowerCaseQuery)) {
+        continue;
+      }
+      all += 1;
+      if (order.orderDate === today) todayCount += 1;
+      else if (order.orderDate < today) older += 1;
+    }
+    return { all, today: todayCount, older };
+  }, [unprocessedOrders, searchQuery, today]);
+
   const filteredOrders = useMemo(() => {
     const sortedOrders = [...unprocessedOrders].sort((a, b) => new Date(b.orderDate).getTime() - new Date(a.orderDate).getTime());
-    
-    if (!searchQuery) {
-      return sortedOrders;
-    }
-    
-    const lowerCaseQuery = searchQuery.toLowerCase();
-    return sortedOrders.filter(order =>
-      order.id.toLowerCase().includes(lowerCaseQuery) ||
-      order.customer.toLowerCase().includes(lowerCaseQuery)
-    );
-  }, [unprocessedOrders, searchQuery]);
+    const lowerCaseQuery = searchQuery.trim().toLowerCase();
+
+    return sortedOrders.filter(order => {
+      if (queueDateFilter === 'today' && order.orderDate !== today) return false;
+      if (queueDateFilter === 'older' && order.orderDate >= today) return false;
+      if (lowerCaseQuery && !order.id.toLowerCase().includes(lowerCaseQuery) && !order.customer.toLowerCase().includes(lowerCaseQuery)) {
+        return false;
+      }
+      return true;
+    });
+  }, [unprocessedOrders, searchQuery, queueDateFilter, today]);
   
   // --- Customer Combobox Logic ---
   const sortedProducts = useMemo(() => {
@@ -1078,13 +1104,13 @@ const Sales: React.FC<SalesProps> = ({
               finishings={finishings}
           />
       )}
-       <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4 mb-6">
+       <div className="hidden md:block bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4 mb-6">
           <h2 className="text-xl font-bold text-gray-900">Order</h2>
           <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
             Buat pesanan baru, hitung estimasi harga, dan pantau antrian order masuk hari ini.
           </p>
        </div>
-       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 mb-8">
+       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-6 mb-4 md:mb-8">
           <StatCard 
             icon={<ShoppingCartIcon />} 
             title="Total Item Order Hari Ini" 
@@ -1157,7 +1183,70 @@ const Sales: React.FC<SalesProps> = ({
             )}
           </div>
           
-           <div className="flex mb-6 border border-gray-200 rounded-lg p-1 bg-gray-100 max-w-3xl overflow-x-auto">
+           {/* Mobile Mode Tabs (< md): grid 2 kolom rapi seperti Produksi, bebas potong/scroll horizontal */}
+           <div className="md:hidden grid grid-cols-2 gap-1.5 mb-4">
+              <button
+                type="button"
+                onClick={() => handleModeChange('order')}
+                title={SALES_MODE_DESCRIPTIONS.order}
+                className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
+                  mode === 'order'
+                    ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                    : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                }`}
+              >
+                Buat Order
+              </button>
+              <button
+                type="button"
+                onClick={() => handleModeChange('simulation')}
+                title={SALES_MODE_DESCRIPTIONS.simulation}
+                className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
+                  mode === 'simulation'
+                    ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                    : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                }`}
+              >
+                Simulasi Harga
+              </button>
+              <button
+                type="button"
+                onClick={() => handleModeChange('markup')}
+                title={SALES_MODE_DESCRIPTIONS.markup}
+                className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
+                  mode === 'markup'
+                    ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                    : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                }`}
+              >
+                Nota Markup
+              </button>
+              {canAccessLegacyInput && (
+                <button
+                  type="button"
+                  onClick={() => handleModeChange('legacy')}
+                  title={SALES_MODE_DESCRIPTIONS.legacy}
+                  className={`min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
+                    mode === 'legacy'
+                      ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
+                      : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  Piutang Lama
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => window.open('https://nalamedia.com/', '_blank', 'noopener,noreferrer')}
+                title="Bantu menyusun prompt teks untuk kebutuhan desain atau cetak."
+                className={`${canAccessLegacyInput ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border border-gray-200 bg-gray-50 text-gray-700 hover:bg-purple-50 hover:text-purple-700 hover:border-purple-200 text-xs font-semibold text-center leading-tight transition-colors`}
+              >
+                Prompt Generator
+              </button>
+           </div>
+
+           {/* Desktop Mode Tabs (md: ke atas — 100% utuh seperti semula) */}
+           <div className="hidden md:flex mb-6 border border-gray-200 rounded-lg p-1 bg-gray-100 max-w-3xl overflow-x-auto">
               <button type="button" onClick={() => handleModeChange('order')} title={SALES_MODE_DESCRIPTIONS.order} className={`flex-1 min-w-[90px] py-2 text-sm font-semibold rounded-md transition-all duration-300 ${mode === 'order' ? 'bg-white text-pink-600 shadow' : 'text-gray-600'}`}>
                   Buat Order
               </button>
@@ -1393,7 +1482,7 @@ const Sales: React.FC<SalesProps> = ({
           {mode === 'order' ? (
             <>
               <h2 className="text-xl font-bold mb-4 border-b pb-4">Order Hari Ini</h2>
-              <div className="relative mb-4">
+              <div className="relative mb-3">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                     <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
                 </div>
@@ -1405,18 +1494,82 @@ const Sales: React.FC<SalesProps> = ({
                     className="w-full pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500"
                 />
               </div>
+              <div className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-1 mb-3">
+                {([
+                  {
+                    key: 'all' as const,
+                    label: 'Semua',
+                    count: queueDateCounts.all,
+                    activeClass: 'bg-gray-800 text-white border-gray-800',
+                    idleClass: 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-gray-200',
+                    badgeActive: 'bg-white/20 text-white',
+                    badgeIdle: 'bg-gray-200 text-gray-700',
+                  },
+                  {
+                    key: 'today' as const,
+                    label: 'Hari Ini',
+                    count: queueDateCounts.today,
+                    activeClass: 'bg-blue-600 text-white border-blue-600',
+                    idleClass: queueDateCounts.today > 0 ? 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                    badgeActive: 'bg-white/20 text-white',
+                    badgeIdle: queueDateCounts.today > 0 ? 'bg-blue-100 text-blue-800' : 'bg-gray-200 text-gray-600',
+                  },
+                  {
+                    key: 'older' as const,
+                    label: 'Antre > 1 Hari',
+                    count: queueDateCounts.older,
+                    activeClass: 'bg-amber-600 text-white border-amber-600',
+                    idleClass: queueDateCounts.older > 0 ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+                    badgeActive: 'bg-white/20 text-white',
+                    badgeIdle: queueDateCounts.older > 0 ? 'bg-amber-100 text-amber-900' : 'bg-gray-200 text-gray-600',
+                  },
+                ]).map(chip => {
+                  const isActive = queueDateFilter === chip.key;
+                  return (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      onClick={() => setQueueDateFilter(prev => (prev === chip.key ? 'all' : chip.key))}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold transition-colors shrink-0 ${
+                        isActive ? chip.activeClass : chip.idleClass
+                      }`}
+                    >
+                      <span>{chip.label}</span>
+                      <span className={`px-1.5 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${isActive ? chip.badgeActive : chip.badgeIdle}`}>
+                        {chip.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
               <div className="space-y-4 max-h-[75vh] overflow-y-auto pr-2">
                 {filteredOrders.length > 0 ? (
-                  filteredOrders.map(order => (
+                  filteredOrders.map(order => {
+                    const orderDiff = getOrderDiffDaysFromToday(order.orderDate);
+                    const dateParts = order.orderDate?.slice(0, 10).split('-') || [];
+                    const shortOrderDate = dateParts.length === 3 ? `${dateParts[2]}/${dateParts[1]}` : order.orderDate;
+                    return (
                     <div key={order.id} className="bg-gray-50 p-4 rounded-lg border">
-                      <div className="flex justify-between items-start">
+                      <div className="flex justify-between items-start gap-2">
                         <div>
                           <h3 className="font-bold text-purple-700">{order.customer}</h3>
-                          <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-fuchsia-100 text-fuchsia-800">
-                            Dalam Antrian
-                          </span>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                            <span className="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-fuchsia-100 text-fuchsia-800">
+                              Dalam Antrian
+                            </span>
+                            {orderDiff !== null && orderDiff < 0 && (
+                              <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-800">
+                                Antre {Math.abs(orderDiff)}h ({shortOrderDate})
+                              </span>
+                            )}
+                            {orderDiff === 0 && (
+                              <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-blue-100 text-blue-700">
+                                Hari ini
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <p className="text-sm font-semibold text-gray-500">{order.id}</p>
+                        <p className="text-sm font-semibold text-gray-500 shrink-0">{order.id}</p>
                       </div>
                       
                       <div className="mt-2 space-y-2">
@@ -1453,7 +1606,8 @@ const Sales: React.FC<SalesProps> = ({
                           </button>
                       </div>
                     </div>
-                  ))
+                    );
+                  })
                 ) : (
                   <div className="flex items-center justify-center h-full text-center text-gray-500 min-h-[20rem]"><p>Belum ada order baru.</p></div>
                 )}

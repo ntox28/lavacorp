@@ -122,6 +122,7 @@ type IdMaps = {
 
 const MAX_ROWS_PER_BATCH = 500;
 const MAX_BATCH_BYTES = 1_200_000; // ~1.2 MB aman di bawah limit Vercel 4.5 MB
+const MAX_STOCK_OPNAME_LOGS = 500;
 
 function normalizeSheetKey(name: string): string {
   return name
@@ -773,6 +774,41 @@ function remapRowBeforeSend(
           }
           return obj;
         });
+      } else if (key === 'stockOpnameLogs') {
+        if (!Array.isArray(data.value)) {
+          const hadInvalidValue = data.value !== null && data.value !== undefined;
+          data.value = [];
+          if (hadInvalidValue) {
+            return {
+              data,
+              warning: `Baris ${row.rowNumber}: format stockOpnameLogs tidak valid dan disetel kosong secara aman.`,
+            };
+          }
+          return { data };
+        }
+        const cleanedLogs = data.value
+          .filter(
+            (item): item is Record<string, unknown> =>
+              Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+          )
+          .map((item) => {
+            const obj = { ...item };
+            if (obj.inventoryId !== null && obj.inventoryId !== undefined && obj.inventoryId !== '') {
+              const oldInvId = Number(obj.inventoryId);
+              if (Number.isFinite(oldInvId) && idMaps.inventory.has(oldInvId)) {
+                obj.inventoryId = idMaps.inventory.get(oldInvId);
+              }
+            }
+            return obj;
+          });
+        const totalBeforeTrim = cleanedLogs.length;
+        data.value = cleanedLogs.slice(0, MAX_STOCK_OPNAME_LOGS);
+        if (totalBeforeTrim > MAX_STOCK_OPNAME_LOGS) {
+          return {
+            data,
+            warning: `Riwayat Stock Opname dipangkas otomatis menjadi ${MAX_STOCK_OPNAME_LOGS} entri terbaru (dari ${totalBeforeTrim} entri).`,
+          };
+        }
       } else if (key === 'storeInfo' && data.value && typeof data.value === 'object') {
         const legacyInfo = data.value as Record<string, unknown>;
         const existing = context.existingStoreInfo || {};

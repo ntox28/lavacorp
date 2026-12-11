@@ -1298,11 +1298,38 @@ const Payroll: React.FC<PayrollProps> = ({
                 </div>
             )}
             {accessibleTabs.length > 1 && (
-                 <div className="border-b border-gray-200 mt-4">
-                    <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
-                        {accessibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
-                    </nav>
-                </div>
+                <>
+                    {/* Mobile Tabs (< md): grid 2 kolom rapi seperti Produksi */}
+                    <div className="md:hidden grid grid-cols-2 gap-1.5 mt-3 pb-2.5 border-b border-gray-200" role="tablist" aria-label="Tabs SDM">
+                        {accessibleTabs.map((tab, idx) => {
+                            const isLastOdd = accessibleTabs.length % 2 === 1 && idx === accessibleTabs.length - 1;
+                            return (
+                                <button
+                                    key={tab.key}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={activeTab === tab.key}
+                                    onClick={() => setActiveTab(tab.key)}
+                                    title={PAYROLL_TAB_DESCRIPTIONS[tab.key]}
+                                    className={`${isLastOdd ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
+                                        activeTab === tab.key
+                                            ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                                            : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                                    }`}
+                                >
+                                    {tab.label}
+                                </button>
+                            );
+                        })}
+                    </div>
+
+                    {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
+                    <div className="hidden md:block border-b border-gray-200 mt-4">
+                        <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
+                            {accessibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
+                        </nav>
+                    </div>
+                </>
             )}
             {PAYROLL_TAB_DESCRIPTIONS[activeTab] && (
                 <p className="text-xs text-gray-500 mt-2.5">{PAYROLL_TAB_DESCRIPTIONS[activeTab]}</p>

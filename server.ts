@@ -6285,6 +6285,18 @@ export function createApiApp(): express.Express {
 
         if (!rowValid) continue;
 
+        if (rawTable === 'app_settings' && String(sanitized.key || '').trim() === 'stockOpnameLogs') {
+          const rawLogs = sanitized.value;
+          sanitized.value = Array.isArray(rawLogs)
+            ? rawLogs
+                .filter(
+                  (item): item is Record<string, unknown> =>
+                    Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+                )
+                .slice(0, 500)
+            : [];
+        }
+
         // Pastikan kolom id tidak pernah dikirim untuk tabel auto_id agar bebas bentrok antar tenant/cabang
         if (spec.pkMode === 'auto_id') {
           delete sanitized.id;

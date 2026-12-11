@@ -53,6 +53,7 @@ export const DEMO_ALLOWED_TABS: readonly string[] = [
   'masterData/karyawan',
   'settings/storeInfo',
   'settings/paymentMethods',
+  'settings/activityLogs',
 ] as const;
 
 /**

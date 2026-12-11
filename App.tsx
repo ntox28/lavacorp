@@ -129,6 +129,7 @@ const BRANCH_SCOPED_TABLES = new Set<string>([
   'cash_drawer_logs',
   'cash_transfers',
   'private_expenses',
+  'activity_logs',
 ]);
 
 const GLOBAL_APP_SETTINGS_KEYS = new Set<string>([
@@ -137,6 +138,8 @@ const GLOBAL_APP_SETTINGS_KEYS = new Set<string>([
   'menuPermissions',
   'notificationSettings',
 ]);
+
+const MAX_STOCK_OPNAME_LOGS = 500;
 
 const attachActiveBranchToPayload = (values: any, branchId: string): any => {
   if (Array.isArray(values)) {
@@ -191,7 +194,7 @@ import {
   DEFAULT_STORE_SLOGAN,
 } from './components/storeBrandingUtils';
 // @FIX: The 'Session' type is not exported in older versions of '@supabase/supabase-js'. It's removed to prevent type errors.
-import { type MenuKey, type KanbanData, type SavedOrder, type ReceivableItem, type BulkReceivableAllocation, type ProductionStatus, type ProductionStatusDisplay, type ProductData, type ProductCostMeta, type ProductCostGroup, type CategoryData, type FinishingData, type FinishingCostMeta, type WasteRecord, type WasteItemProfile, type Payment, type CustomerData, type ExpenseItem, type ExpenseMetadata, type ExpenseFundingSource, type PurchaseRecord, type PurchaseItem, type SupplierBill, type BillPayment, type InstallmentFundingSource, type BankInstallment, type BankInstallmentType, type PrivateExpenseItem, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type OwnerFinanceConfig, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket, type OwnerServerMonthlySummaryPayload, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type InventoryCheckStatus, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type PayrollExpenseLink, type StockUsageRecord, type MenuPermissions, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type NotificationSettings, type Profile, type UserLevel, type PaymentStatus, type Bonus, type Deduction, type StoreInfo, type PaymentMethod, type OrderItemData, type NotificationItem, type FinishingSpaceRule, type ThemeSettings, type PlatformBranding, type TenantInfo, type BranchItem, CardData } from './types';
+import { type MenuKey, type KanbanData, type SavedOrder, type ReceivableItem, type BulkReceivableAllocation, type ProductionStatus, type ProductionStatusDisplay, type ProductData, type ProductCostMeta, type ProductCostGroup, type CategoryData, type FinishingData, type FinishingCostMeta, type WasteRecord, type WasteItemProfile, type Payment, type CustomerData, type ExpenseItem, type ExpenseMetadata, type ExpenseFundingSource, type PurchaseRecord, type PurchaseItem, type SupplierBill, type BillPayment, type InstallmentFundingSource, type BankInstallment, type BankInstallmentType, type PrivateExpenseItem, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type OwnerFinanceConfig, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket, type OwnerServerMonthlySummaryPayload, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type InventoryCheckStatus, type StockOpnameRecord, type StockOpnameSubmission, type ActivityLogItem, type ActivityLogQueryParams, type ActivityLogQueryResult, type RecordActivityLogInput, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type PayrollExpenseLink, type StockUsageRecord, type MenuPermissions, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type NotificationSettings, type Profile, type UserLevel, type PaymentStatus, type Bonus, type Deduction, type StoreInfo, type PaymentMethod, type OrderItemData, type NotificationItem, type FinishingSpaceRule, type ThemeSettings, type PlatformBranding, type TenantInfo, type BranchItem, CardData } from './types';
 
 const getLocalToday = () => {
     return new Date().toISOString().substring(0, 10);
@@ -884,6 +887,12 @@ const App: React.FC = () => {
   const [ownerMonthlyClosings, setOwnerMonthlyClosings] = useState<OwnerMonthlyClosing[]>([]);
   const [payrollExpenseLinks, setPayrollExpenseLinks] = useState<Record<string, PayrollExpenseLink>>({});
   const [wasteRecords, setWasteRecords] = useState<WasteRecord[]>([]);
+  const [stockOpnameLogs, setStockOpnameLogs] = useState<StockOpnameRecord[]>([]);
+  const stockOpnameLogsRef = React.useRef<StockOpnameRecord[]>([]);
+  const activityLogTableUnavailableRef = React.useRef<boolean>(false);
+  useEffect(() => {
+    stockOpnameLogsRef.current = stockOpnameLogs;
+  }, [stockOpnameLogs]);
   const [wasteItemProfiles, setWasteItemProfiles] = useState<Record<number, WasteItemProfile>>({});
   const wasteItemProfilesRef = React.useRef<Record<number, WasteItemProfile>>({});
   useEffect(() => {
@@ -1102,6 +1111,9 @@ const App: React.FC = () => {
     finishingCostMetadataRef.current = {};
     setFinishingCostMetadata({});
     setWasteRecords([]);
+    stockOpnameLogsRef.current = [];
+    setStockOpnameLogs([]);
+    activityLogTableUnavailableRef.current = false;
     wasteItemProfilesRef.current = {};
     setWasteItemProfiles({});
     setExpenseMetadata({});
@@ -1407,6 +1419,7 @@ const App: React.FC = () => {
       const ownerMonthlyClosingsSetting = pickSetting('ownerMonthlyClosings');
       const payrollExpenseLinksSetting = pickSetting('payrollExpenseLinks');
       const wasteRecordsSetting = pickSetting('wasteRecords');
+      const stockOpnameLogsSetting = pickSetting('stockOpnameLogs');
       const wasteItemProfilesSetting = pickSetting('wasteItemProfiles');
       const finishingCostMetadataSetting = pickSetting('finishingCostMetadata');
 
@@ -1499,6 +1512,14 @@ const App: React.FC = () => {
         setWasteRecords(wasteRecordsSetting.value as WasteRecord[]);
       } else {
         setWasteRecords([]);
+      }
+      if (stockOpnameLogsSetting && Array.isArray(stockOpnameLogsSetting.value)) {
+        const parsedOpnameLogs = (stockOpnameLogsSetting.value as StockOpnameRecord[]).slice(0, MAX_STOCK_OPNAME_LOGS);
+        stockOpnameLogsRef.current = parsedOpnameLogs;
+        setStockOpnameLogs(parsedOpnameLogs);
+      } else {
+        stockOpnameLogsRef.current = [];
+        setStockOpnameLogs([]);
       }
       if (wasteItemProfilesSetting && wasteItemProfilesSetting.value && typeof wasteItemProfilesSetting.value === 'object' && !Array.isArray(wasteItemProfilesSetting.value)) {
         const parsedWasteProfiles = wasteItemProfilesSetting.value as Record<number, WasteItemProfile>;
@@ -4109,6 +4130,13 @@ const App: React.FC = () => {
                                 setWasteRecords(value as WasteRecord[]);
                             }
                             break;
+                        case 'stockOpnameLogs':
+                            if (Array.isArray(value)) {
+                                const next = (value as StockOpnameRecord[]).slice(0, MAX_STOCK_OPNAME_LOGS);
+                                stockOpnameLogsRef.current = next;
+                                setStockOpnameLogs(next);
+                            }
+                            break;
                         case 'wasteItemProfiles':
                             if (value && typeof value === 'object' && !Array.isArray(value)) {
                                 const next = value as Record<number, WasteItemProfile>;
@@ -5357,7 +5385,167 @@ const App: React.FC = () => {
     }
   }, [tenantInfo?.status, allocateNextNotaNumber, syncAppSequenceFallback, notificationSettings]);
 
+  const formatAuditRp = (amount: number): string =>
+    `Rp${Math.round(Number(amount) || 0).toLocaleString('id-ID')}`;
+
+  const isActivityLogTableMissingError = (error: any): boolean => {
+    if (!error) return false;
+    const code = String(error.code || '').toUpperCase();
+    const msg = String(error.message || '').toLowerCase();
+    return (
+      code === '42P01' ||
+      code === 'PGRST205' ||
+      (msg.includes('activity_logs') &&
+        (msg.includes('does not exist') ||
+          msg.includes('could not find') ||
+          msg.includes('schema cache') ||
+          msg.includes('relation')))
+    );
+  };
+
+  const recordActivityLog = useCallback((input: RecordActivityLogInput) => {
+    if (!isDemoMode && activityLogTableUnavailableRef.current) return;
+    if (!isDemoMode && !isSupabaseConfigured) return;
+
+    const ownerActive =
+      isDemoMode ||
+      isOwnerFlag ||
+      (Boolean(tenantInfo?.ownerUserId) && tenantInfo?.ownerUserId === profile?.id);
+    const activeBranchObj =
+      branches.find(b => b.id === activeBranchIdRef.current) ||
+      branches.find(b => b.isDefault) ||
+      branches[0] ||
+      null;
+
+    const payload: Record<string, unknown> = {
+      ...(tenantIdRef.current ? { tenant_id: tenantIdRef.current } : {}),
+      ...(activeBranchIdRef.current ? { branch_id: activeBranchIdRef.current } : {}),
+      branch_name: activeBranchObj?.name || storeInfo.name || null,
+      actor_user_id: profile?.id || '00000000-0000-0000-0000-000000000000',
+      actor_name: (profile?.name || 'Pengguna').slice(0, 120),
+      actor_role: ownerActive ? 'Owner' : (profile?.level || 'Staf'),
+      category: input.category,
+      action: String(input.action || 'unknown').slice(0, 80),
+      entity_type: String(input.entityType || 'system').slice(0, 40),
+      entity_id: String(input.entityId || '-').slice(0, 120),
+      entity_label: input.entityLabel ? String(input.entityLabel).slice(0, 160) : null,
+      summary: String(input.summary || '-').slice(0, 500),
+      before_data: input.beforeData ?? null,
+      after_data: input.afterData ?? null,
+    };
+
+    void (async () => {
+      try {
+        const { error } = await supabase.from('activity_logs').insert(payload);
+        if (error) {
+          if (isActivityLogTableMissingError(error)) {
+            activityLogTableUnavailableRef.current = true;
+          } else {
+            console.warn('[ActivityLog] Gagal merekam log aktivitas:', error.message);
+          }
+        }
+      } catch (err) {
+        console.warn('[ActivityLog] Error non-blocking:', err);
+      }
+    })();
+  }, [isDemoMode, isOwnerFlag, tenantInfo?.ownerUserId, profile?.id, profile?.name, profile?.level, branches, storeInfo.name]);
+
+  const fetchActivityLogs = useCallback(async (params: ActivityLogQueryParams): Promise<ActivityLogQueryResult> => {
+    const ownerActive =
+      isDemoMode ||
+      isOwnerFlag ||
+      (Boolean(tenantInfo?.ownerUserId) && tenantInfo?.ownerUserId === profile?.id);
+    const canView = ownerActive || profile?.level === 'Admin';
+    if (!canView) {
+      return { rows: [], totalCount: 0, hasMore: false, permissionDenied: true };
+    }
+
+    const safePage = Math.max(1, Math.floor(params.page || 1));
+    const safePageSize = Math.min(50, Math.max(10, Math.floor(params.pageSize || 20)));
+    const from = (safePage - 1) * safePageSize;
+    const to = from + safePageSize - 1;
+
+    try {
+      let query: any = supabase
+        .from('activity_logs')
+        .select(
+          'id,tenant_id,branch_id,branch_name,actor_user_id,actor_name,actor_role,category,action,entity_type,entity_id,entity_label,summary,before_data,after_data,created_at',
+          { count: 'exact' }
+        )
+        .order('created_at', { ascending: false });
+
+      if (!isDemoMode) {
+        const branchId = activeBranchIdRef.current;
+        if (branchId && (!ownerActive || params.branchScope !== 'all')) {
+          query = query.eq('branch_id', branchId);
+        }
+      }
+
+      if (params.category && params.category !== 'all') {
+        query = query.eq('category', params.category);
+      }
+
+      if (params.startDate && isValidYmd(params.startDate)) {
+        const startBound = new Date(`${params.startDate}T00:00:00`);
+        if (!isNaN(startBound.getTime())) {
+          query = query.gte('created_at', startBound.toISOString());
+        }
+      }
+
+      if (params.endDate && isValidYmd(params.endDate)) {
+        const endBound = new Date(`${params.endDate}T23:59:59.999`);
+        if (!isNaN(endBound.getTime())) {
+          query = query.lte('created_at', endBound.toISOString());
+        }
+      }
+
+      const actorTerm = sanitizePostgrestSearchTerm(params.actorQuery || '');
+      if (actorTerm) {
+        query = query.ilike('actor_name', `%${actorTerm}%`);
+      }
+
+      const searchTerm = sanitizePostgrestSearchTerm(params.searchQuery || '');
+      if (searchTerm) {
+        query = query.or(
+          `summary.ilike.%${searchTerm}%,entity_id.ilike.%${searchTerm}%,entity_label.ilike.%${searchTerm}%,action.ilike.%${searchTerm}%`
+        );
+      }
+
+      const { data, error, count } = await query.range(from, to);
+
+      if (error) {
+        if (isActivityLogTableMissingError(error)) {
+          activityLogTableUnavailableRef.current = true;
+          return { rows: [], totalCount: 0, hasMore: false, migrationMissing: true };
+        }
+        const code = String(error.code || '').toUpperCase();
+        const msg = String(error.message || '').toLowerCase();
+        if (code === '42501' || msg.includes('permission denied') || msg.includes('row-level security')) {
+          return { rows: [], totalCount: 0, hasMore: false, permissionDenied: true };
+        }
+        return { rows: [], totalCount: 0, hasMore: false, error: error.message || 'Gagal memuat log aktivitas.' };
+      }
+
+      activityLogTableUnavailableRef.current = false;
+      const rows = Array.isArray(data) ? (data as ActivityLogItem[]) : [];
+      const totalCount = typeof count === 'number' ? count : from + rows.length;
+      return {
+        rows,
+        totalCount,
+        hasMore: from + rows.length < totalCount,
+      };
+    } catch (err: unknown) {
+      return {
+        rows: [],
+        totalCount: 0,
+        hasMore: false,
+        error: err instanceof Error ? err.message : 'Gagal memuat log aktivitas.',
+      };
+    }
+  }, [isDemoMode, isOwnerFlag, tenantInfo?.ownerUserId, profile?.id, profile?.level]);
+
   const handleUpdateOrder = useCallback(async (updatedOrder: SavedOrder) => {
+      const prevOrder = allOrders.find(o => o.id === updatedOrder.id);
       // First, update the order itself
       const { error: orderError } = await supabase
         .from('orders')
@@ -5394,12 +5582,24 @@ const App: React.FC = () => {
             setReceivables(prev => prev.map(r => (r.id === updatedOrder.id ? { ...r, ...updatePayload } : r)));
         }
       }
-  }, [receivables]);
+
+      recordActivityLog({
+        category: 'order',
+        action: 'order_updated',
+        entityType: 'order',
+        entityId: updatedOrder.id,
+        entityLabel: updatedOrder.customer,
+        summary: `Edit order ${updatedOrder.id} (${updatedOrder.customer}): total ${formatAuditRp(prevOrder?.totalPrice ?? updatedOrder.totalPrice)} → ${formatAuditRp(updatedOrder.totalPrice)}`,
+        beforeData: prevOrder ? { customer: prevOrder.customer, totalPrice: prevOrder.totalPrice, itemCount: prevOrder.orderItems?.length || 0 } : null,
+        afterData: { customer: updatedOrder.customer, totalPrice: updatedOrder.totalPrice, itemCount: updatedOrder.orderItems?.length || 0 },
+      });
+  }, [allOrders, receivables, recordActivityLog]);
 
   const handleProcessOrder = useCallback(async (orderId: string) => {
     const existingReceivable = receivables.find(r => r.id === orderId);
 
     if (existingReceivable) {
+        const prevStatus = existingReceivable.productionStatus;
         const { error } = await supabase
             .from('receivables')
             .update({ productionStatus: 'Proses Cetak' })
@@ -5408,6 +5608,16 @@ const App: React.FC = () => {
             alert(`Gagal update status produksi: ${error.message}`);
         } else {
             setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, productionStatus: 'Proses Cetak' } : r)));
+            recordActivityLog({
+              category: 'order',
+              action: 'order_processed',
+              entityType: 'order',
+              entityId: orderId,
+              entityLabel: existingReceivable.customer,
+              summary: `Order ${orderId} (${existingReceivable.customer}) diproses ke cetak (${prevStatus} → Proses Cetak)`,
+              beforeData: { productionStatus: prevStatus },
+              afterData: { productionStatus: 'Proses Cetak' },
+            });
         }
     } else {
         const order = allOrders.find(o => o.id === orderId);
@@ -5430,11 +5640,22 @@ const App: React.FC = () => {
             alert(`Gagal proses order: ${error?.message}`);
         } else {
             setReceivables(prev => (prev.some(r => r.id === order.id) ? prev : [...prev, { ...newReceivable, payments: [] }]));
+            recordActivityLog({
+              category: 'order',
+              action: 'order_processed',
+              entityType: 'order',
+              entityId: order.id,
+              entityLabel: order.customer,
+              summary: `Order ${order.id} (${order.customer}) masuk Proses Cetak (${formatAuditRp(order.totalPrice)}, JT ${newDueDate})`,
+              beforeData: { productionStatus: 'Order Baru' },
+              afterData: { productionStatus: 'Proses Cetak', due: newDueDate, amount: order.totalPrice },
+            });
         }
     }
-  }, [allOrders, receivables, notificationSettings]);
+  }, [allOrders, receivables, notificationSettings, recordActivityLog]);
 
   const handleDeleteOrder = useCallback(async (orderId: string) => {
+      const prevOrder = allOrders.find(o => o.id === orderId);
       const { error } = await supabase.from('orders').delete().eq('id', orderId);
       if (error) {
           alert(`Gagal hapus order: ${error.message}`);
@@ -5444,7 +5665,17 @@ const App: React.FC = () => {
       await supabase.from('receivables').delete().eq('id', orderId);
       setAllOrders(prev => prev.filter(o => o.id !== orderId));
       setReceivables(prev => prev.filter(r => r.id !== orderId));
-  }, []);
+      recordActivityLog({
+        category: 'order',
+        action: 'order_deleted',
+        entityType: 'order',
+        entityId: orderId,
+        entityLabel: prevOrder?.customer,
+        summary: `Hapus order ${orderId}${prevOrder ? ` (${prevOrder.customer}, ${formatAuditRp(prevOrder.totalPrice)})` : ''}`,
+        beforeData: prevOrder ? { customer: prevOrder.customer, totalPrice: prevOrder.totalPrice, orderDate: prevOrder.orderDate } : null,
+        afterData: null,
+      });
+  }, [allOrders, recordActivityLog]);
 
   const handleUpdateNoteSettings = useCallback(async (prefix: string, startNumber: number) => {
     const cleanPrefix = prefix.trim() || 'INV-';
@@ -5479,10 +5710,13 @@ const App: React.FC = () => {
     }
 
     const existingPayments = receivable.payments || [];
+    const prevPaid = existingPayments.reduce((sum, p) => sum + p.amount, 0);
+    const prevDiscount = receivable.discount || 0;
+    const prevPaymentStatus = receivable.paymentStatus;
     const updatedPayments = [...existingPayments, paymentDetails];
     const totalPaid = updatedPayments.reduce((sum, p) => sum + p.amount, 0);
     
-    const discount = newDiscount !== undefined ? newDiscount : (receivable.discount || 0);
+    const discount = newDiscount !== undefined ? newDiscount : prevDiscount;
     
     const newPaymentStatus: PaymentStatus =
         totalPaid + discount >= finalTotalAmount ? 'Lunas' : 'Belum Lunas';
@@ -5503,8 +5737,20 @@ const App: React.FC = () => {
         alert(`Gagal proses bayar: ${error?.message}`);
     } else {
         setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, ...updatePayload } : r)));
+        const discountChanged = newDiscount !== undefined && newDiscount !== prevDiscount;
+        const actionType = newPaymentStatus === 'Lunas' ? 'payment_settled' : 'payment_recorded';
+        recordActivityLog({
+          category: 'payment',
+          action: actionType,
+          entityType: 'receivable',
+          entityId: orderId,
+          entityLabel: receivable.customer,
+          summary: `${newPaymentStatus === 'Lunas' ? 'Pelunasan' : 'Pembayaran/DP'} ${orderId} (${receivable.customer}): ${formatAuditRp(paymentDetails.amount)} via ${paymentDetails.methodName}${discountChanged ? `, diskon ${formatAuditRp(discount)}` : ''} (${prevPaymentStatus} → ${newPaymentStatus})`,
+          beforeData: { totalPaid: prevPaid, discount: prevDiscount, amount: receivable.amount, paymentStatus: prevPaymentStatus },
+          afterData: { totalPaid, discount, amount: finalTotalAmount, paymentStatus: newPaymentStatus, paidAmount: paymentDetails.amount, method: paymentDetails.methodName },
+        });
     }
-  }, [receivables]);
+  }, [receivables, recordActivityLog]);
   
   const handlePayUnprocessedOrder = useCallback(async (orderId: string, paymentDetails: Payment, newDiscount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => {
     const order = allOrders.find(o => o.id === orderId);
@@ -5550,17 +5796,38 @@ const App: React.FC = () => {
         alert(`Gagal memproses pembayaran untuk order baru: ${error?.message}`);
     } else {
         setReceivables(prev => (prev.some(r => r.id === newReceivable.id) ? prev : [...prev, newReceivable]));
+        recordActivityLog({
+          category: 'payment',
+          action: newPaymentStatus === 'Lunas' ? 'payment_settled' : 'payment_dp_recorded',
+          entityType: 'receivable',
+          entityId: order.id,
+          entityLabel: order.customer,
+          summary: `${newPaymentStatus === 'Lunas' ? 'Bayar lunas' : 'DP'} order baru ${order.id} (${order.customer}): ${formatAuditRp(paymentDetails.amount)} via ${paymentDetails.methodName}${newDiscount > 0 ? `, diskon ${formatAuditRp(newDiscount)}` : ''}`,
+          beforeData: { totalPaid: 0, discount: 0, amount: order.totalPrice, paymentStatus: 'Order Baru' },
+          afterData: { totalPaid, discount: newDiscount, amount: finalTotalAmount, paymentStatus: newPaymentStatus, method: paymentDetails.methodName },
+        });
     }
-  }, [allOrders, notificationSettings]);
+  }, [allOrders, notificationSettings, recordActivityLog]);
 
   const handleUpdateReceivableDueDate = useCallback(async (orderId: string, newDueDate: string) => {
+    const prevRec = receivables.find(r => r.id === orderId);
     const { error } = await supabase.from('receivables').update({ due: newDueDate }).eq('id', orderId);
     if (error) {
         alert(`Gagal memperbarui tanggal jatuh tempo: ${error.message}`);
     } else {
         setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, due: newDueDate } : r)));
+        recordActivityLog({
+          category: 'payment',
+          action: 'due_date_updated',
+          entityType: 'receivable',
+          entityId: orderId,
+          entityLabel: prevRec?.customer,
+          summary: `Ubah jatuh tempo ${orderId}${prevRec ? ` (${prevRec.customer})` : ''}: ${prevRec?.due || '-'} → ${newDueDate}`,
+          beforeData: { due: prevRec?.due || null },
+          afterData: { due: newDueDate },
+        });
     }
-  }, []);
+  }, [receivables, recordActivityLog]);
 
   const handleBulkUpdateReceivableDueDate = useCallback(async (orderIds: string[], newDueDate: string) => {
     if (orderIds.length === 0) return;
@@ -5570,9 +5837,19 @@ const App: React.FC = () => {
     } else {
         const idSet = new Set(orderIds);
         setReceivables(prev => prev.map(r => (idSet.has(r.id) ? { ...r, due: newDueDate } : r)));
+        recordActivityLog({
+          category: 'payment',
+          action: 'due_date_bulk_updated',
+          entityType: 'receivable',
+          entityId: orderIds.slice(0, 3).join(', ') + (orderIds.length > 3 ? ` (+${orderIds.length - 3})` : ''),
+          entityLabel: `${orderIds.length} nota`,
+          summary: `Ubah jatuh tempo massal ${orderIds.length} nota menjadi ${newDueDate}`,
+          beforeData: { noteCount: orderIds.length },
+          afterData: { due: newDueDate, noteCount: orderIds.length },
+        });
         alert(`${orderIds.length} nota berhasil diperbarui tanggal jatuh temponya.`);
     }
-  }, []);
+  }, [recordActivityLog]);
 
 
   const handleBulkProcessPayment = useCallback(async (allocations: BulkReceivableAllocation[], paymentDate: string, paymentMethodId: string) => {
@@ -5720,10 +5997,25 @@ const App: React.FC = () => {
     });
 
     await Promise.all(tasks);
+    const validAllocs = allocations.filter(a => Math.round(Number(a.amount || 0)) > 0);
+    const totalRequested = validAllocs.reduce((sum, a) => sum + Math.round(Number(a.amount || 0)), 0);
+    if (validAllocs.length > errors.length) {
+      const successCount = validAllocs.length - errors.length;
+      recordActivityLog({
+        category: 'payment',
+        action: 'payment_bulk_recorded',
+        entityType: 'receivable',
+        entityId: validAllocs.slice(0, 3).map(a => a.orderId || (a.legacyItem ? `Nota-${String(a.legacyItem.nota_id).padStart(5, '0')}` : '')).filter(Boolean).join(', '),
+        entityLabel: `${successCount} nota`,
+        summary: `Pembayaran massal ${successCount} nota sebesar ${formatAuditRp(totalRequested)} via ${method.name} (${paymentDate})`,
+        beforeData: null,
+        afterData: { successCount, failedCount: errors.length, totalAmount: totalRequested, method: method.name, paymentDate },
+      });
+    }
     if (errors.length > 0) {
       alert(`Sebagian pembayaran gagal diproses:\n${errors.join('\n')}`);
     }
-  }, [receivables, allOrders, paymentMethods, notificationSettings]);
+  }, [receivables, allOrders, paymentMethods, notificationSettings, recordActivityLog]);
 
   const saveAppSetting = useCallback(async (key: string, value: any) => {
     const { error } = await upsertAppSettingRow(key, value);
@@ -7454,16 +7746,29 @@ const App: React.FC = () => {
   
   const handleProductionMove = useCallback(async (orderId: string, from: ProductionStatus, to: ProductionStatus) => {
     const statusMap: Record<ProductionStatus, ProductionStatusDisplay> = { queue: 'Dalam Antrian', printing: 'Proses Cetak', warehouse: 'Siap Ambil', delivered: 'Telah Dikirim' };
+    const fromLabel = statusMap[from];
     const nextStatus = statusMap[to];
+    const targetRec = receivables.find(r => r.id === orderId);
     const { error } = await supabase.from('receivables').update({ productionStatus: nextStatus }).eq('id', orderId);
     if (error) {
       alert(`Gagal pindah status: ${error.message}`);
     } else {
       setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, productionStatus: nextStatus } : r)));
+      recordActivityLog({
+        category: 'order',
+        action: 'production_status_changed',
+        entityType: 'order',
+        entityId: orderId,
+        entityLabel: targetRec?.customer,
+        summary: `Status produksi ${orderId}${targetRec ? ` (${targetRec.customer})` : ''}: ${fromLabel} → ${nextStatus}`,
+        beforeData: { productionStatus: fromLabel },
+        afterData: { productionStatus: nextStatus },
+      });
     }
-  }, []);
+  }, [receivables, recordActivityLog]);
 
   const handleDeliverOrder = useCallback(async (orderId: string, deliveryNote: string) => {
+    const targetRec = receivables.find(r => r.id === orderId);
     const updatePayload = {
       productionStatus: 'Telah Dikirim' as ProductionStatusDisplay,
       deliveryDate: new Date().toISOString().substring(0, 10),
@@ -7474,17 +7779,38 @@ const App: React.FC = () => {
       alert(`Gagal menyerahkan order: ${error.message}`);
     } else {
       setReceivables(prev => prev.map(r => (r.id === orderId ? { ...r, ...updatePayload } : r)));
+      recordActivityLog({
+        category: 'order',
+        action: 'order_delivered',
+        entityType: 'order',
+        entityId: orderId,
+        entityLabel: targetRec?.customer,
+        summary: `Serah terima order ${orderId}${targetRec ? ` (${targetRec.customer})` : ''}${deliveryNote ? ` — catatan: ${deliveryNote}` : ''}`,
+        beforeData: { productionStatus: targetRec?.productionStatus || 'Siap Ambil' },
+        afterData: { productionStatus: 'Telah Dikirim', deliveryDate: updatePayload.deliveryDate, deliveryNote: deliveryNote || null },
+      });
     }
-  }, []);
+  }, [receivables, recordActivityLog]);
 
   const handleCancelQueue = useCallback(async (orderId: string) => {
+    const targetRec = receivables.find(r => r.id === orderId);
     const { error } = await supabase.from('receivables').delete().eq('id', orderId);
     if (error) {
       alert(`Gagal batal antrian: ${error.message}`);
     } else {
       setReceivables(prev => prev.filter(r => r.id !== orderId));
+      recordActivityLog({
+        category: 'order',
+        action: 'order_queue_cancelled',
+        entityType: 'order',
+        entityId: orderId,
+        entityLabel: targetRec?.customer,
+        summary: `Batalkan antrean produksi ${orderId}${targetRec ? ` (${targetRec.customer})` : ''}`,
+        beforeData: targetRec ? { productionStatus: targetRec.productionStatus, paymentStatus: targetRec.paymentStatus } : null,
+        afterData: { productionStatus: 'Dibatalkan dari Antrian' },
+      });
     }
-  }, []);
+  }, [receivables, recordActivityLog]);
 
   const handleConfirmInventoryCheck = useCallback(async (category?: InventoryCategory | 'Semua') => {
       const nowIso = new Date().toISOString();
@@ -7509,6 +7835,7 @@ const App: React.FC = () => {
   const handleUseStock = useCallback(async (itemId: number, amountUsed: number, usageDate: string) => {
       const item = inventory.find(i => i.id === itemId);
       if (!item) return;
+      const prevStock = item.stock;
       const newStock = Math.max(0, Number((item.stock - amountUsed).toFixed(2)));
       const newHistory: StockUsageRecord = { date: usageDate, amountUsed };
       const updatedHistory = [...(item.usageHistory || []), newHistory];
@@ -7556,7 +7883,17 @@ const App: React.FC = () => {
           setInventoryMetadata(prev => ({ ...prev, [itemId]: metaEntry }));
       }
       await handleConfirmInventoryCheck(category);
-  }, [inventory, inventoryMetadata, profile, handleConfirmInventoryCheck]);
+      recordActivityLog({
+        category: 'inventory',
+        action: 'stock_used',
+        entityType: 'inventory',
+        entityId: item.sku || String(item.id),
+        entityLabel: item.name,
+        summary: `Pemakaian stok ${item.name}: -${amountUsed} ${item.unit} (${prevStock} → ${newStock} ${item.unit})`,
+        beforeData: { stock: prevStock, unit: item.unit },
+        afterData: { stock: newStock, used: amountUsed, unit: item.unit, usageDate },
+      });
+  }, [inventory, inventoryMetadata, profile, handleConfirmInventoryCheck, recordActivityLog]);
 
     const genericAddHandler = useCallback(async (table: string, newItem: any) => {
         const { error } = await supabase.from(table).insert(newItem);
@@ -7668,6 +8005,177 @@ const App: React.FC = () => {
       setWasteRecords(next);
       await saveAppSetting('wasteRecords', next);
   }, [wasteRecords, saveAppSetting]);
+  const handleRecordStockOpname = useCallback(async (submission: StockOpnameSubmission) => {
+      const entries = Array.isArray(submission.entries) ? submission.entries : [];
+      if (entries.length === 0) return;
+
+      const parsedDate = submission.checkedAt ? new Date(submission.checkedAt) : new Date();
+      const validDate = isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+      const checkedAtIso = validDate.toISOString();
+      const checkedDate = getLocalDateStr(validDate);
+      const actor = (submission.checkedBy || '').trim() || profile?.name || 'Petugas';
+      const tenantId = tenantIdRef.current;
+
+      const inventoryById = new Map<number, InventoryItem>();
+      inventory.forEach(item => inventoryById.set(item.id, item));
+
+      const createdRecords: StockOpnameRecord[] = [];
+      const updatedStockById: Record<number, number> = {};
+      const nextMetaUpdates: Record<number, InventoryItemMeta> = {};
+      const affectedCategories = new Set<InventoryCategory>();
+      const adjustmentErrors: string[] = [];
+
+      for (let idx = 0; idx < entries.length; idx++) {
+          const entry = entries[idx];
+          const item = inventoryById.get(entry.inventoryId);
+          if (!item) continue;
+
+          const systemStock = Number(Number(item.stock || 0).toFixed(2));
+          const physicalStock = Math.max(0, Number(Number(entry.physicalStock || 0).toFixed(2)));
+          const diff = Number((physicalStock - systemStock).toFixed(2));
+
+          const existingMeta = inventoryMetadata[item.id];
+          const category: InventoryCategory = existingMeta?.category || 'Bahan Baku';
+          const previousCondition: InventoryCondition = existingMeta?.condition || 'Baik';
+          const nextCondition: InventoryCondition = entry.condition || previousCondition;
+          const cleanNote = (entry.notes || '').trim();
+          const finalMetaNotes = cleanNote || existingMeta?.notes;
+
+          let stockAdjusted = false;
+          if (submission.applyStockAdjustment && diff !== 0) {
+              const { error: stockErr } = await supabase
+                  .from('inventory')
+                  .update({ stock: physicalStock })
+                  .eq('id', item.id);
+              if (stockErr) {
+                  adjustmentErrors.push(`${item.name}: ${stockErr.message}`);
+              } else {
+                  stockAdjusted = true;
+                  updatedStockById[item.id] = physicalStock;
+              }
+          }
+
+          const invMetaPayload = {
+              ...(tenantId ? { tenant_id: tenantId } : {}),
+              inventoryId: item.id,
+              category,
+              condition: nextCondition,
+              notes: finalMetaNotes ?? null,
+              updatedAt: checkedAtIso,
+              updatedBy: actor,
+          };
+          let { error: metaErr } = await supabase
+              .from('inventory_metadata')
+              .upsert(invMetaPayload, { onConflict: tenantId ? 'tenant_id,inventoryId' : 'inventoryId' });
+          if (metaErr && tenantId) {
+              const msg = (metaErr.message || '').toLowerCase();
+              if (msg.includes('on conflict') || msg.includes('constraint') || metaErr.code === '42P10') {
+                  const retry = await supabase.from('inventory_metadata').upsert(invMetaPayload, { onConflict: 'inventoryId' });
+                  metaErr = retry.error;
+              }
+          }
+          if (!metaErr) {
+              nextMetaUpdates[item.id] = {
+                  category,
+                  condition: nextCondition,
+                  ...(finalMetaNotes ? { notes: finalMetaNotes } : {}),
+                  updatedAt: checkedAtIso,
+                  updatedBy: actor,
+              };
+          }
+
+          affectedCategories.add(category);
+          createdRecords.push({
+              id: `OPN-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+              checkedAt: checkedAtIso,
+              checkedDate,
+              inventoryId: item.id,
+              itemName: item.name,
+              sku: item.sku,
+              category,
+              unit: item.unit,
+              systemStock,
+              physicalStock,
+              diff,
+              condition: nextCondition,
+              previousCondition,
+              stockAdjusted,
+              checkedBy: actor,
+              ...(cleanNote ? { notes: cleanNote } : {}),
+          });
+      }
+
+      if (createdRecords.length === 0) return;
+
+      if (Object.keys(updatedStockById).length > 0) {
+          setInventory(prev =>
+              prev.map(i => (updatedStockById[i.id] !== undefined ? { ...i, stock: updatedStockById[i.id] } : i))
+          );
+      }
+      if (Object.keys(nextMetaUpdates).length > 0) {
+          setInventoryMetadata(prev => ({ ...prev, ...nextMetaUpdates }));
+      }
+
+      const nextLogs = [...createdRecords, ...stockOpnameLogsRef.current].slice(0, MAX_STOCK_OPNAME_LOGS);
+      stockOpnameLogsRef.current = nextLogs;
+      setStockOpnameLogs(nextLogs);
+      await saveAppSetting('stockOpnameLogs', nextLogs);
+
+      if (affectedCategories.size > 0) {
+          const nextByCategory = { ...(inventoryCheckStatus.byCategory || {}) };
+          affectedCategories.forEach(cat => {
+              nextByCategory[cat] = { checkedAt: checkedAtIso, checkedBy: actor };
+          });
+          const nextStatus: InventoryCheckStatus = {
+              lastCheckedAt: checkedAtIso,
+              lastCheckedBy: actor,
+              byCategory: nextByCategory,
+          };
+          setInventoryCheckStatus(nextStatus);
+          await saveAppSetting('inventoryCheckStatus', nextStatus);
+      }
+
+      const diffRecords = createdRecords.filter(r => r.diff !== 0);
+      const adjustedCount = createdRecords.filter(r => r.stockAdjusted).length;
+      const singleRec = createdRecords.length === 1 ? createdRecords[0] : null;
+      recordActivityLog({
+        category: 'inventory',
+        action: adjustedCount > 0 ? 'stock_opname_adjusted' : 'stock_opname_recorded',
+        entityType: 'inventory',
+        entityId: singleRec ? (singleRec.sku || String(singleRec.inventoryId)) : `OPNAME-${createdRecords.length}`,
+        entityLabel: singleRec ? singleRec.itemName : `${createdRecords.length} barang inventori`,
+        summary: singleRec
+          ? `Opname ${singleRec.itemName}: sistem ${singleRec.systemStock} → fisik ${singleRec.physicalStock} ${singleRec.unit} (selisih ${singleRec.diff > 0 ? `+${singleRec.diff}` : singleRec.diff})${singleRec.stockAdjusted ? ' [Stok disesuaikan]' : ' [Catat saja]'}`
+          : `Opname batch ${createdRecords.length} barang: ${diffRecords.length} berselisih, ${adjustedCount} stok disesuaikan`,
+        beforeData: singleRec
+          ? { stock: singleRec.systemStock, condition: singleRec.previousCondition }
+          : { checkedCount: createdRecords.length },
+        afterData: singleRec
+          ? { physicalStock: singleRec.physicalStock, diff: singleRec.diff, condition: singleRec.condition, stockAdjusted: singleRec.stockAdjusted }
+          : {
+              checkedCount: createdRecords.length,
+              diffCount: diffRecords.length,
+              adjustedCount,
+              sampleDiffs: diffRecords.slice(0, 5).map(r => `${r.itemName}: ${r.systemStock}→${r.physicalStock} ${r.unit}`),
+            },
+      });
+
+      if (adjustmentErrors.length > 0) {
+          alert(`Riwayat opname tersimpan, namun sebagian penyesuaian stok gagal:\n${adjustmentErrors.slice(0, 5).join('\n')}`);
+      }
+  }, [inventory, inventoryMetadata, inventoryCheckStatus, profile, saveAppSetting, recordActivityLog]);
+  const handleDeleteStockOpnameRecord = useCallback(async (id: string) => {
+      const canDelete =
+          isDemoMode ||
+          profile?.level === 'Admin' ||
+          isOwnerFlag ||
+          (Boolean(tenantInfo?.ownerUserId) && tenantInfo?.ownerUserId === profile?.id);
+      if (!canDelete) return;
+      const next = stockOpnameLogsRef.current.filter(r => r.id !== id);
+      stockOpnameLogsRef.current = next;
+      setStockOpnameLogs(next);
+      await saveAppSetting('stockOpnameLogs', next);
+  }, [isDemoMode, isOwnerFlag, profile?.id, profile?.level, tenantInfo?.ownerUserId, saveAppSetting]);
   const handleSaveWasteItemProfile = useCallback(async (inventoryId: number, itemProfile: Omit<WasteItemProfile, 'updatedAt' | 'updatedBy'>) => {
       const nextProfiles: Record<number, WasteItemProfile> = {
           ...wasteItemProfilesRef.current,
@@ -7709,11 +8217,25 @@ const App: React.FC = () => {
   }, []);
 
   const handleUpdateProduct = useCallback(async (p: ProductData, costPrice?: number, costGroupId?: string) => {
+      const prevProduct = products.find(item => item.id === p.id);
       const { error } = await supabase.from('products').update(p).eq('id', p.id);
       if (error) {
           alert(`Gagal update data: ${error.message}`);
           return;
       }
+      const categoryMoved = Boolean(prevProduct && prevProduct.category !== p.category);
+      recordActivityLog({
+        category: 'product',
+        action: categoryMoved ? 'product_category_moved' : 'product_updated',
+        entityType: 'product',
+        entityId: String(p.id),
+        entityLabel: p.name,
+        summary: categoryMoved
+          ? `Pindah kategori produk "${p.name}": ${prevProduct?.category || '-'} → ${p.category}`
+          : `Update produk "${p.name}" (kategori: ${p.category})`,
+        beforeData: prevProduct ? { name: prevProduct.name, category: prevProduct.category } : null,
+        afterData: { name: p.name, category: p.category },
+      });
       const cleanGroupId = costGroupId?.trim();
       const nowIso = new Date().toISOString();
       const actor = profile?.name || 'Petugas';
@@ -7804,7 +8326,7 @@ const App: React.FC = () => {
               setProductCostMetadata(nextMeta);
           }
       }
-  }, [profile]);
+  }, [profile, products, recordActivityLog]);
 
   const handleDeleteProduct = useCallback(async (id: number) => {
       const { error } = await supabase.from('products').delete().eq('id', id);
@@ -8091,6 +8613,7 @@ const App: React.FC = () => {
       updatedItem: InventoryItem,
       meta?: Partial<InventoryItemMeta>
   ) => {
+      const prevItem = inventory.find(i => i.id === updatedItem.id);
       const { error } = await supabase
           .from('inventory')
           .update({
@@ -8146,7 +8669,19 @@ const App: React.FC = () => {
           setInventoryMetadata(prev => ({ ...prev, [updatedItem.id]: entry }));
       }
       await handleConfirmInventoryCheck(category);
-  }, [inventoryMetadata, profile, handleConfirmInventoryCheck]);
+      recordActivityLog({
+        category: 'inventory',
+        action: prevItem && prevItem.stock !== updatedItem.stock ? 'stock_adjusted' : 'inventory_updated',
+        entityType: 'inventory',
+        entityId: updatedItem.sku || String(updatedItem.id),
+        entityLabel: updatedItem.name,
+        summary: prevItem && prevItem.stock !== updatedItem.stock
+          ? `Penyesuaian stok ${updatedItem.name}: ${prevItem.stock} → ${updatedItem.stock} ${updatedItem.unit} (kondisi: ${condition})`
+          : `Update data inventori ${updatedItem.name} (stok: ${updatedItem.stock} ${updatedItem.unit}, kondisi: ${condition})`,
+        beforeData: prevItem ? { stock: prevItem.stock, condition: existingMeta?.condition || 'Baik', category: existingMeta?.category || 'Bahan Baku' } : null,
+        afterData: { stock: updatedItem.stock, condition, category },
+      });
+  }, [inventory, inventoryMetadata, profile, handleConfirmInventoryCheck, recordActivityLog]);
 
   const handleDeleteInventoryItem = useCallback(async (id: number) => {
       const { error } = await supabase.from('inventory').delete().eq('id', id);
@@ -8237,8 +8772,21 @@ const App: React.FC = () => {
           )));
       }
 
+      recordActivityLog({
+        category: 'product',
+        action: 'category_updated',
+        entityType: 'category',
+        entityId: String(c.id),
+        entityLabel: trimmedName,
+        summary: oldName && oldName !== trimmedName
+          ? `Ubah kategori "${oldName}" → "${trimmedName}" (${syncedProductsCount} produk tersinkron)`
+          : `Update kategori "${trimmedName}" (satuan: ${c.unitType})`,
+        beforeData: prevCategory ? { name: prevCategory.name, unitType: prevCategory.unitType } : null,
+        afterData: { name: trimmedName, unitType: c.unitType, syncedProductsCount },
+      });
+
       return { ok: true, syncedProductsCount };
-  }, [categories, products, isDemoMode]);
+  }, [categories, products, isDemoMode, recordActivityLog]);
 
   const handleBulkUpdateProductCategory = useCallback(async (
       productIds: number[],
@@ -8278,12 +8826,24 @@ const App: React.FC = () => {
       }
 
       const idSet = new Set(uniqueIds);
+      const sampleNames = products.filter(item => idSet.has(item.id)).slice(0, 4).map(item => item.name);
       setProducts(prev => prev.map(item => (
           idSet.has(item.id) ? { ...item, category: targetCategory.name } : item
       )));
 
+      recordActivityLog({
+        category: 'product',
+        action: 'product_category_bulk_moved',
+        entityType: 'category',
+        entityId: targetCategory.name,
+        entityLabel: `${uniqueIds.length} produk`,
+        summary: `Pindah massal ${uniqueIds.length} produk ke kategori "${targetCategory.name}"`,
+        beforeData: { movedCount: uniqueIds.length, sampleProducts: sampleNames },
+        afterData: { targetCategory: targetCategory.name, movedCount: uniqueIds.length },
+      });
+
       return { ok: true, updatedCount: uniqueIds.length };
-  }, [categories, isDemoMode]);
+  }, [categories, products, isDemoMode, recordActivityLog]);
 
   const handleDeleteCategory = (id: number) => genericDeleteHandler('categories', id);
   const handleUpdateFinishing = useCallback(async (f: FinishingData, costPrice?: number) => {
@@ -9109,17 +9669,17 @@ const App: React.FC = () => {
       case 'cashFlow': return <CashFlow allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
       case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} serverMonthlySummary={serverOwnerMonthlySummary} isLoadingServerMonthlySummary={isLoadingServerOwnerMonthlySummary} onRefreshServerMonthlySummary={() => void fetchServerOwnerMonthlySummary(true)} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onNavigateMenu={handleMenuClick} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} wasteRecords={wasteRecords} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} />;
-      case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} />;
+      case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} />;
       case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
       case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
-      case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} wasteRecords={wasteRecords} wasteItemProfiles={wasteItemProfiles} productCostGroups={productCostGroups} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddWasteRecord={handleAddWasteRecord} onDeleteWasteRecord={handleDeleteWasteRecord} onSaveWasteItemProfile={handleSaveWasteItemProfile} onDeleteWasteItemProfile={handleDeleteWasteItemProfile} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
-      case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
+      case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} stockOpnameLogs={stockOpnameLogs} wasteRecords={wasteRecords} wasteItemProfiles={wasteItemProfiles} productCostGroups={productCostGroups} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onRecordStockOpname={handleRecordStockOpname} onDeleteStockOpnameRecord={isTenantOwner || profile?.level === 'Admin' ? handleDeleteStockOpnameRecord : undefined} onAddWasteRecord={handleAddWasteRecord} onDeleteWasteRecord={handleDeleteWasteRecord} onSaveWasteItemProfile={handleSaveWasteItemProfile} onDeleteWasteItemProfile={handleDeleteWasteItemProfile} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
+      case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} notificationSettings={notificationSettings} userLevel={profile?.level} isTenantOwner={isTenantOwner} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
       case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} onPayPayrollToExpense={handlePayPayrollToExpense} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onBulkUpdateProductCategory={handleBulkUpdateProductCategory} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
       case 'reports': return <Reports allOrders={allOrders} unprocessedOrders={unprocessedOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
-      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;
+      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} onFetchActivityLogs={fetchActivityLogs} onRecordActivityLog={recordActivityLog} />;
       default: return dashboardElement;
     }
   };

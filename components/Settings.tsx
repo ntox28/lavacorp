@@ -11,11 +11,15 @@ import {
     type PlatformBranding,
     type BranchItem,
     type TenantMenuOverrides,
+    type ActivityLogQueryParams,
+    type ActivityLogQueryResult,
+    type RecordActivityLogInput,
 } from '../types';
 import { PencilIcon, TrashIcon, PlusCircleIcon, EyeIcon, EyeSlashIcon, SwatchIcon, PhotoIcon, KeyIcon, ShieldCheckIcon, SparklesIcon, UsersIcon, LockClosedIcon } from './Icons';
 import BranchesManager from './BranchesManager';
 import TenantBillingPanel from './TenantBillingPanel';
 import BackupImportPanel from './BackupImportPanel';
+import ActivityLogPanel from './ActivityLogPanel';
 import { ALL_MENU_ITEMS } from '../constants';
 import { isTabAllowed, isMenuHiddenByDeveloper, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 import {
@@ -2750,6 +2754,8 @@ interface SettingsProps {
         branchId: string,
         contact: { address: string; phone: string }
     ) => Promise<{ ok: boolean; error?: string }>;
+    onFetchActivityLogs?: (params: ActivityLogQueryParams) => Promise<ActivityLogQueryResult>;
+    onRecordActivityLog?: (input: RecordActivityLogInput) => void;
 }
 
 const TABS_ADMIN = [
@@ -2759,6 +2765,7 @@ const TABS_ADMIN = [
     { key: 'branches', label: 'Manajemen Cabang' },
     { key: 'subscription', label: 'Paket & Langganan' },
     { key: 'notifications', label: 'Notifikasi' },
+    { key: 'activityLogs', label: 'Log Aktivitas' },
     { key: 'backupImport', label: 'Backup & Restore Data' },
 ];
 
@@ -2767,6 +2774,7 @@ const TABS_BRANCH_ADMIN = [
     { key: 'paymentMethods', label: 'Metode Pembayaran' },
     { key: 'userManagement', label: 'Manajemen Tim Cabang' },
     { key: 'notifications', label: 'Notifikasi' },
+    { key: 'activityLogs', label: 'Log Aktivitas' },
     { key: 'backupImport', label: 'Backup & Restore Data' },
 ];
 
@@ -3136,6 +3144,8 @@ const Settings: React.FC<SettingsProps> = ({
     isTenantOwner = true,
     displayStoreInfo,
     onUpdateBranchContact,
+    onFetchActivityLogs,
+    onRecordActivityLog,
 }) => {
     const effectiveIsOwner = isDemoMode ? true : Boolean(isTenantOwner);
     const isSuspended = (tenantInfo?.status || '').toLowerCase() === 'suspended';
@@ -3544,7 +3554,44 @@ const Settings: React.FC<SettingsProps> = ({
             <div className="bg-white p-6 rounded-xl shadow-md">
                 <h2 className="text-xl font-bold text-gray-800">Pengaturan</h2>
 
-                <div className="border-b border-gray-200 mt-4 overflow-x-auto">
+                {/* Mobile Tabs (< md): grid 2 kolom rapi seperti Produksi */}
+                <div className="md:hidden grid grid-cols-2 gap-1.5 mt-3 pb-2.5 border-b border-gray-200" role="tablist" aria-label="Tabs Pengaturan">
+                    {visibleTabs.map((tab, idx) => {
+                        const fullKey = `settings/${tab.key}`;
+                        const isLocked = !isTabAllowed(fullKey, accessCtx);
+                        const badgeLabel = isLocked ? getLockedBadgeLabel(fullKey, accessCtx) : '';
+                        const isLastOdd = visibleTabs.length % 2 === 1 && idx === visibleTabs.length - 1;
+                        return (
+                            <button
+                                key={tab.key}
+                                type="button"
+                                role="tab"
+                                aria-selected={!isLocked && activeTab === tab.key}
+                                disabled={isLocked}
+                                title={isLocked ? getLockedTooltip(fullKey, accessCtx) : tab.label}
+                                onClick={() => !isLocked && setActiveTab(tab.key)}
+                                className={`${isLastOdd ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-1 leading-tight text-center transition-colors ${
+                                    isLocked
+                                        ? 'bg-gray-50 text-gray-400 border-gray-200 opacity-75 cursor-not-allowed'
+                                        : activeTab === tab.key
+                                            ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                                            : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                                }`}
+                            >
+                                <span className="truncate">{tab.label}</span>
+                                {isLocked && (
+                                    <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold bg-gray-200/80 text-gray-500 px-1 py-0.5 rounded flex-shrink-0">
+                                        <LockClosedIcon className="h-2.5 w-2.5" />
+                                        <span>{badgeLabel}</span>
+                                    </span>
+                                )}
+                            </button>
+                        );
+                    })}
+                </div>
+
+                {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
+                <div className="hidden md:block border-b border-gray-200 mt-4 overflow-x-auto">
                     <nav className="-mb-px flex space-x-6" aria-label="Tabs">
                         {visibleTabs.map(tab => <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />)}
                     </nav>
@@ -4231,6 +4278,16 @@ const Settings: React.FC<SettingsProps> = ({
                         />
                     )}
 
+                    {activeTab === 'activityLogs' && currentUserLevel === 'Admin' && isTabAllowed('settings/activityLogs', accessCtx) && onFetchActivityLogs && (
+                        <ActivityLogPanel
+                            onFetchActivityLogs={onFetchActivityLogs}
+                            activeBranch={activeBranch}
+                            branches={branches}
+                            isTenantOwner={effectiveIsOwner}
+                            isDemoMode={isDemoMode}
+                        />
+                    )}
+
                     {activeTab === 'backupImport' && currentUserLevel === 'Admin' && isTabAllowed('settings/backupImport', accessCtx) && (
                         <BackupImportPanel
                             tenantInfo={tenantInfo}
@@ -4240,6 +4297,7 @@ const Settings: React.FC<SettingsProps> = ({
                             onImportCompleted={async () => {
                                 if (onImportCompleted) await onImportCompleted();
                             }}
+                            onRecordActivityLog={onRecordActivityLog}
                             isDemoMode={isDemoMode}
                         />
                     )}

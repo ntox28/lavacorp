@@ -226,6 +226,89 @@ export interface InventoryCheckStatus {
   byCategory?: Partial<Record<InventoryCategory, InventoryTabCheckInfo>>;
 }
 
+export interface StockOpnameRecord {
+  id: string;
+  checkedAt: string;
+  checkedDate: string; // YYYY-MM-DD
+  inventoryId: number;
+  itemName: string;
+  sku: string;
+  category: InventoryCategory;
+  unit: string;
+  systemStock: number;
+  physicalStock: number;
+  diff: number; // physicalStock - systemStock
+  condition: InventoryCondition;
+  previousCondition?: InventoryCondition;
+  stockAdjusted: boolean;
+  checkedBy: string;
+  notes?: string;
+}
+
+export interface StockOpnameSubmission {
+  entries: Array<{
+    inventoryId: number;
+    physicalStock: number;
+    condition: InventoryCondition;
+    notes?: string;
+  }>;
+  applyStockAdjustment: boolean;
+  checkedAt?: string;
+  checkedBy?: string;
+}
+
+export type ActivityLogCategory = 'order' | 'payment' | 'product' | 'inventory' | 'system';
+
+export interface ActivityLogItem {
+  id: string;
+  tenant_id?: string;
+  branch_id?: string;
+  branch_name?: string | null;
+  actor_user_id?: string;
+  actor_name: string;
+  actor_role: string;
+  category: ActivityLogCategory;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  entity_label?: string | null;
+  summary: string;
+  before_data?: Record<string, unknown> | null;
+  after_data?: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface RecordActivityLogInput {
+  category: ActivityLogCategory;
+  action: string;
+  entityType: string;
+  entityId: string;
+  entityLabel?: string;
+  summary: string;
+  beforeData?: Record<string, unknown> | null;
+  afterData?: Record<string, unknown> | null;
+}
+
+export interface ActivityLogQueryParams {
+  page: number;
+  pageSize: number;
+  category?: ActivityLogCategory | 'all';
+  startDate?: string; // YYYY-MM-DD
+  endDate?: string;   // YYYY-MM-DD
+  actorQuery?: string;
+  searchQuery?: string;
+  branchScope?: 'active' | 'all';
+}
+
+export interface ActivityLogQueryResult {
+  rows: ActivityLogItem[];
+  totalCount: number;
+  hasMore: boolean;
+  migrationMissing?: boolean;
+  permissionDenied?: boolean;
+  error?: string;
+}
+
 export interface ProductCostGroup {
   id: string;
   name: string;

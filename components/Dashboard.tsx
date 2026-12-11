@@ -73,6 +73,7 @@ import {
   WASTE_GROUP_BADGE_CLASS,
   resolveWasteRecordGroup,
 } from './wasteUtils';
+import PWAInstallButton from './PWAInstallButton';
 
 const TABS = [
   { key: 'penjualan', label: 'Dasbor Penjualan' },
@@ -98,26 +99,48 @@ interface StatCardProps {
 
 const StatCard: React.FC<StatCardProps> = ({ icon, title, value, subtext, onClick, gradient, tooltip }) => (
   <div
-    className={`min-w-0 p-4 sm:p-5 rounded-xl shadow-md text-white ${gradient} transition-all duration-200 ${
+    className={`min-w-0 p-2.5 md:p-5 rounded-xl shadow-md text-white ${gradient} transition-all duration-200 ${
       onClick ? 'cursor-pointer hover:shadow-lg hover:-translate-y-0.5' : ''
     }`}
     onClick={onClick}
     title={tooltip}
   >
-    <div className="flex justify-between items-start gap-3">
+    {/* Mobile (< md): judul+ikon di baris atas, nominal lebar penuh 1 baris tanpa patah */}
+    <div className="md:hidden">
+      <div className="flex items-center justify-between gap-1.5">
+        <p className="text-[11px] font-medium text-white/90 leading-tight truncate">{title}</p>
+        <div className="p-1 rounded-full bg-black/20 flex-shrink-0">
+          {React.cloneElement(icon, { className: 'h-3.5 w-3.5 text-white' })}
+        </div>
+      </div>
+      <p
+        className="text-[15px] sm:text-lg font-bold text-white mt-1.5 tabular-nums whitespace-nowrap tracking-tight truncate leading-tight"
+        title={value}
+      >
+        {value}
+      </p>
+      {subtext && (
+        <p className="text-[10px] text-white/85 mt-1 leading-snug tabular-nums truncate" title={subtext}>
+          {subtext}
+        </p>
+      )}
+    </div>
+
+    {/* Desktop (md: ke atas — 100% utuh seperti semula) */}
+    <div className="hidden md:flex justify-between items-start gap-3">
       <div className="min-w-0 flex-1">
-        <p className="text-xs sm:text-sm font-medium text-white/90 leading-snug">{title}</p>
-        <p className="text-xl sm:text-2xl lg:text-3xl font-bold text-white mt-1 tabular-nums break-words leading-tight">
+        <p className="text-sm font-medium text-white/90 leading-snug">{title}</p>
+        <p className="text-2xl lg:text-3xl font-bold text-white mt-1 tabular-nums break-words leading-tight">
           {value}
         </p>
         {subtext && (
-          <p className="text-[11px] sm:text-xs text-white/85 mt-1.5 leading-snug tabular-nums truncate" title={subtext}>
+          <p className="text-xs text-white/85 mt-1.5 leading-snug tabular-nums truncate" title={subtext}>
             {subtext}
           </p>
         )}
       </div>
       <div className="p-2.5 rounded-full bg-black/20 flex-shrink-0">
-        {React.cloneElement(icon, { className: 'h-5 w-5 sm:h-6 sm:w-6 text-white' })}
+        {React.cloneElement(icon, { className: 'h-6 w-6 text-white' })}
       </div>
     </div>
   </div>
@@ -186,6 +209,10 @@ const Dashboard: React.FC<DashboardProps> = ({
   );
 
   const [activeTab, setActiveTab] = useState(accessibleTabs.length > 0 ? accessibleTabs[0].key : '');
+  // Fase C: Mode Ringkas Monitoring khusus layar kecil (< md); di Desktop (md: ke atas) semua panel selalu tampil utuh.
+  const [showMobileWeeklyRecap, setShowMobileWeeklyRecap] = useState(false);
+  const [showMobileSalesCharts, setShowMobileSalesCharts] = useState(false);
+  const [showMobileProdCharts, setShowMobileProdCharts] = useState(false);
 
   useEffect(() => {
     if (accessibleTabs.length > 0 && !accessibleTabs.some(t => t.key === activeTab)) {
@@ -728,7 +755,7 @@ const Dashboard: React.FC<DashboardProps> = ({
       type="button"
       onClick={() => setActiveTab(tabKey)}
       title={DASHBOARD_TAB_DESCRIPTIONS[tabKey]}
-      className={`px-3.5 py-2 text-xs sm:text-sm font-semibold rounded-lg border whitespace-nowrap flex-shrink-0 transition-colors duration-200 ${
+      className={`w-full md:w-auto text-center px-2.5 py-1.5 md:px-3.5 md:py-2 text-xs md:text-sm font-semibold rounded-lg border whitespace-nowrap flex-shrink-0 transition-colors duration-200 ${
         activeTab === tabKey
           ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
           : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
@@ -759,17 +786,24 @@ const Dashboard: React.FC<DashboardProps> = ({
   const displayedWeeklyNet = displayedWeeklyCashIn - displayedWeeklyExpenses;
 
   return (
-    <div className="space-y-5 sm:space-y-6 min-w-0">
-      <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4">
-        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-          <div className="min-w-0">
+    <div className="space-y-3 md:space-y-6 min-w-0">
+      {/* Tombol Instal Resmi PWA khusus mobile (< md) — otomatis tersembunyi saat mode standalone */}
+      <PWAInstallButton variant="compact" />
+
+      <div
+        className={`${
+          accessibleTabs.length > 1 ? 'block' : 'hidden md:block'
+        } bg-white rounded-xl shadow-sm border border-gray-200 px-2.5 py-2 md:px-6 md:py-4`}
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2 md:gap-3">
+          <div className="hidden md:block min-w-0">
             <h2 className="text-xl font-bold text-gray-900">Dashboard</h2>
             <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
               Pantau aktivitas kasir, piutang, dan alur produksi harian secara ringkas sesuai peran operasional.
             </p>
           </div>
           {accessibleTabs.length > 1 && (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-2 md:flex md:flex-wrap items-center gap-1.5 md:gap-2">
               {accessibleTabs.map(tab => (
                 <TabButton key={tab.key} label={tab.label} tabKey={tab.key} />
               ))}
@@ -777,7 +811,7 @@ const Dashboard: React.FC<DashboardProps> = ({
           )}
         </div>
         {DASHBOARD_TAB_DESCRIPTIONS[activeTab] && (
-          <p className="text-xs text-gray-500 mt-2.5 pt-2.5 border-t border-gray-100">
+          <p className="hidden md:block text-xs text-gray-500 mt-2.5 pt-2.5 border-t border-gray-100">
             {DASHBOARD_TAB_DESCRIPTIONS[activeTab]}
           </p>
         )}
@@ -787,9 +821,9 @@ const Dashboard: React.FC<DashboardProps> = ({
       {/* TAB 1: DASBOR PENJUALAN (MURNI TAMPILAN KASIR — SERAGAM SEMUA ROLE) */}
       {/* ================================================================= */}
       {activeTab === 'penjualan' && (
-        <div className="space-y-5 sm:space-y-6 min-w-0">
+        <div className="space-y-3.5 md:space-y-6 min-w-0">
           {/* 4 Kartu Ringkasan Kasir */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-5">
             <StatCard
               icon={<CurrencyDollarIcon />}
               title="Pemasukan Hari Ini"
@@ -828,7 +862,42 @@ const Dashboard: React.FC<DashboardProps> = ({
             />
           </div>
 
-          {/* Rekap Mingguan Kasir (Senin–Minggu, default Minggu Lalu) */}
+          {/* Mode Ringkas Monitoring (< md): tombol buka-tutup panel besar agar HP langsung fokus ke daftar pembayaran & piutang */}
+          <div className="md:hidden grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setShowMobileWeeklyRecap(prev => !prev)}
+              aria-expanded={showMobileWeeklyRecap}
+              className={`min-h-[36px] px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-1.5 transition-colors ${
+                showMobileWeeklyRecap
+                  ? 'bg-pink-50 border-pink-300 text-pink-700'
+                  : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              <span className="truncate">Rekap Mingguan</span>
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-black/5 flex-shrink-0">
+                {showMobileWeeklyRecap ? 'Tutup' : 'Lihat'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowMobileSalesCharts(prev => !prev)}
+              aria-expanded={showMobileSalesCharts}
+              className={`min-h-[36px] px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-1.5 transition-colors ${
+                showMobileSalesCharts
+                  ? 'bg-pink-50 border-pink-300 text-pink-700'
+                  : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              <span className="truncate">Grafik &amp; Arus Kas</span>
+              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-black/5 flex-shrink-0">
+                {showMobileSalesCharts ? 'Tutup' : 'Lihat'}
+              </span>
+            </button>
+          </div>
+
+          {/* Rekap Mingguan Kasir (Senin–Minggu, default Minggu Lalu) — tersembunyi default di < md, selalu tampil di Desktop */}
+          <div className={showMobileWeeklyRecap ? 'block' : 'hidden md:block'}>
           <div className="bg-white border border-gray-200 rounded-xl shadow-sm p-4 sm:p-5 space-y-4">
             <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
               <div>
@@ -1116,8 +1185,10 @@ const Dashboard: React.FC<DashboardProps> = ({
               </div>
             )}
           </div>
+          </div>
 
-          {/* Grafik Penjualan 30 Hari & Pie Arus Keuangan Hari Ini */}
+          {/* Grafik Penjualan 30 Hari & Pie Arus Keuangan Hari Ini — tersembunyi default di < md, selalu tampil di Desktop */}
+          <div className={showMobileSalesCharts ? 'block' : 'hidden md:block'}>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-6 min-w-0">
             <div className="min-w-0 lg:col-span-2 bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-gray-200 h-80 sm:h-96 flex flex-col">
               <div className="flex items-center justify-between gap-2 mb-3">
@@ -1210,6 +1281,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                 </div>
               )}
             </div>
+          </div>
           </div>
 
           {/* Grid 2x2 Simetris: Pembayaran & Pengeluaran Operasional (Baris 1), Piutang Terbanyak & Terlama (Baris 2) */}
@@ -1505,9 +1577,9 @@ const Dashboard: React.FC<DashboardProps> = ({
       {/* TAB 2: DASBOR PRODUKSI (MURNI OFFICE & PRODUKSI — 0 NOMINAL RUPIAH) */}
       {/* ================================================================= */}
       {activeTab === 'produksi' && (
-        <div className="space-y-5 sm:space-y-6 min-w-0">
+        <div className="space-y-3.5 md:space-y-6 min-w-0">
           {/* 4 Kartu Operasional Produksi (Bebas Rupiah, semua klik ke menu Produksi) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-5">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-5">
             <StatCard
               icon={<ShoppingCartIcon />}
               title="Order Masuk Hari Ini"
@@ -1601,7 +1673,27 @@ const Dashboard: React.FC<DashboardProps> = ({
             </div>
           </div>
 
-          {/* Grafik Order Produksi 30 Hari & Status Produksi */}
+          {/* Mode Ringkas Monitoring Produksi (< md): sembunyikan grafik besar secara default agar langsung fokus ke antrean & log waste */}
+          <div className="md:hidden">
+            <button
+              type="button"
+              onClick={() => setShowMobileProdCharts(prev => !prev)}
+              aria-expanded={showMobileProdCharts}
+              className={`w-full min-h-[36px] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
+                showMobileProdCharts
+                  ? 'bg-pink-50 border-pink-300 text-pink-700'
+                  : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+              }`}
+            >
+              <span>Grafik Order 30 Hari &amp; Sebaran Status Produksi</span>
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-black/5 flex-shrink-0">
+                {showMobileProdCharts ? 'Sembunyikan' : 'Tampilkan'}
+              </span>
+            </button>
+          </div>
+
+          {/* Grafik Order Produksi 30 Hari & Status Produksi — tersembunyi default di < md, selalu tampil di Desktop */}
+          <div className={showMobileProdCharts ? 'block' : 'hidden md:block'}>
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-6 min-w-0">
             <div className="min-w-0 lg:col-span-2 bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-gray-200 h-80 sm:h-96 flex flex-col">
               <div className="flex items-center justify-between gap-2 mb-3">
@@ -1696,6 +1788,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                 </div>
               )}
             </div>
+          </div>
           </div>
 
           {/* Aktivitas Order Produksi Hari Ini & Log Waste / Reprint Terbaru (Bebas Nominal Rupiah) */}

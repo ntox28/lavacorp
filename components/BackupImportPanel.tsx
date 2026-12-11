@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { type BranchItem, type TenantInfo } from '../types';
+import { type BranchItem, type RecordActivityLogInput, type TenantInfo } from '../types';
 import {
   ArrowUpTrayIcon,
   ArrowDownTrayIcon,
@@ -27,6 +27,7 @@ interface BackupImportPanelProps {
   activeBranch?: BranchItem | null;
   getAccessToken: () => Promise<string | null>;
   onImportCompleted: () => Promise<void> | void;
+  onRecordActivityLog?: (input: RecordActivityLogInput) => void;
   isDemoMode?: boolean;
 }
 
@@ -80,6 +81,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
   activeBranch = null,
   getAccessToken,
   onImportCompleted,
+  onRecordActivityLog,
   isDemoMode = false,
 }) => {
   const [statusData, setStatusData] = useState<TenantImportStatusResponse | null>(null);
@@ -186,7 +188,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
     const controller = new AbortController();
     exportAbortRef.current = controller;
     try {
-      await exportTenantBackupToExcel({
+      const result = await exportTenantBackupToExcel({
         storeName: activeStoreTitle,
         branchId: targetBranchId,
         branchName: activeBranchTitle,
@@ -194,6 +196,23 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
         signal: controller.signal,
         onProgress: (prog) => setExportProgress(prog),
       });
+      if (result.phase === 'completed') {
+        onRecordActivityLog?.({
+          category: 'system',
+          action: 'backup_exported',
+          entityType: 'backup',
+          entityId: targetBranchId || activeBranchTitle || 'branch',
+          entityLabel: result.fileName || activeBranchTitle,
+          summary: `Mengunduh file cadangan cabang ${activeBranchTitle} (${result.totalRowsExported.toLocaleString('id-ID')} baris${result.fileName ? `, ${result.fileName}` : ''})`,
+          afterData: {
+            branchId: targetBranchId || null,
+            branchName: activeBranchTitle,
+            fileName: result.fileName || null,
+            totalRowsExported: result.totalRowsExported,
+            totalSections: result.totalSections,
+          },
+        });
+      }
     } finally {
       exportAbortRef.current = null;
     }
@@ -251,6 +270,22 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
       setResetFeedback({
         type: 'success',
         text: `Seluruh data operasional cabang "${activeBranchTitle}" berhasil dihapus permanen hingga bersih. Cabang lain, profil toko, akun tim, dan paket langganan Anda tetap aman.`,
+      });
+
+      const clearedTablesCount = Array.isArray(json?.clearedTables) ? json.clearedTables.length : 0;
+      onRecordActivityLog?.({
+        category: 'system',
+        action: 'branch_data_reset',
+        entityType: 'branch',
+        entityId: targetBranchId || activeBranchTitle || 'branch',
+        entityLabel: activeBranchTitle,
+        summary: `Mereset seluruh data operasional cabang ${activeBranchTitle} (${clearedTablesCount} tabel dibersihkan)`,
+        afterData: {
+          branchId: targetBranchId || null,
+          branchName: activeBranchTitle,
+          mode: 'standalone_reset',
+          clearedTablesCount,
+        },
       });
 
       setRefreshingApp(true);
@@ -320,6 +355,23 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
       setElapsedMs(Date.now() - finalState.startedAtMs);
 
       if (finalState.phase === 'completed') {
+        onRecordActivityLog?.({
+          category: 'system',
+          action: 'backup_restored',
+          entityType: 'backup',
+          entityId: targetBranchId || activeBranchTitle || 'branch',
+          entityLabel: parsed.fileName,
+          summary: `Memulihkan data cabang ${activeBranchTitle} dari ${parsed.fileName} (${cleanReplace ? 'Ganti Penuh' : 'Gabung'}, ${finalState.overallInsertedRows.toLocaleString('id-ID')} tersimpan${finalState.overallFailedRows > 0 ? `, ${finalState.overallFailedRows.toLocaleString('id-ID')} gagal` : ''})`,
+          afterData: {
+            branchId: targetBranchId || null,
+            branchName: activeBranchTitle,
+            fileName: parsed.fileName,
+            mode: cleanReplace ? 'clean_replace' : 'merge',
+            insertedRows: finalState.overallInsertedRows,
+            failedRows: finalState.overallFailedRows,
+            totalRows: finalState.overallTotalRows,
+          },
+        });
         setRefreshingApp(true);
         try {
           await Promise.all([onImportCompleted(), loadTenantStatus()]);

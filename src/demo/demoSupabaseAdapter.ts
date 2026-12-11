@@ -20,6 +20,7 @@ export interface DemoPostgrestError {
 export interface DemoQueryResult<T = any> {
   data: T | null;
   error: DemoPostgrestError | null;
+  count?: number | null;
 }
 
 export interface DemoRealtimePayload {
@@ -96,7 +97,10 @@ const STRING_UNIQUE_ID_TABLES = new Set<string>([
   'cash_drawer_logs',
   'cash_transfers',
   'tenants',
+  'activity_logs',
 ]);
+
+const MAX_DEMO_ACTIVITY_LOGS = 300;
 
 const deepClone = <T,>(value: T): T => {
   try {
@@ -150,14 +154,18 @@ class DemoQueryBuilder implements PromiseLike<DemoQueryResult<any>> {
   private limitCount: number | null = null;
   private orderSpec: { column: string; ascending: boolean } | null = null;
   private returnMode: 'many' | 'single' | 'maybeSingle' = 'many';
+  private includeExactCount = false;
 
   constructor(
     private readonly adapter: DemoSupabaseAdapterImpl,
     private readonly table: string
   ) {}
 
-  select(_columns?: string): this {
+  select(_columns?: string, options?: { count?: 'exact' | 'planned' | 'estimated'; head?: boolean }): this {
     // Jika dipanggil setelah insert/update/upsert, mempertahankan operasi mutasi
+    if (options?.count) {
+      this.includeExactCount = true;
+    }
     return this;
   }
 
@@ -208,6 +216,35 @@ class DemoQueryBuilder implements PromiseLike<DemoQueryResult<any>> {
     return this;
   }
 
+  gte(column: string, value: any): this {
+    this.filters.push((row) => {
+      const rv = row[column];
+      if (rv === null || rv === undefined) return false;
+      if (typeof rv === 'number' && typeof value === 'number') return rv >= value;
+      return String(rv) >= String(value);
+    });
+    return this;
+  }
+
+  lte(column: string, value: any): this {
+    this.filters.push((row) => {
+      const rv = row[column];
+      if (rv === null || rv === undefined) return false;
+      if (typeof rv === 'number' && typeof value === 'number') return rv <= value;
+      return String(rv) <= String(value);
+    });
+    return this;
+  }
+
+  ilike(column: string, pattern: string): this {
+    const cleanNeedle = String(pattern || '').replace(/^%+|%+$/g, '').toLowerCase();
+    this.filters.push((row) => {
+      if (!cleanNeedle) return true;
+      return String(row[column] ?? '').toLowerCase().includes(cleanNeedle);
+    });
+    return this;
+  }
+
   or(expression: string): this {
     const parts = String(expression || '')
       .split(',')
@@ -221,6 +258,10 @@ class DemoQueryBuilder implements PromiseLike<DemoQueryResult<any>> {
           if (!col || !op) return true;
           if (op === 'is' && val === 'null') return row[col] === null || row[col] === undefined;
           if (op === 'eq') return String(row[col] ?? '') === val;
+          if (op === 'ilike') {
+            const needle = val.replace(/^%+|%+$/g, '').toLowerCase();
+            return !needle || String(row[col] ?? '').toLowerCase().includes(needle);
+          }
           return true;
         })
       );
@@ -264,20 +305,22 @@ class DemoQueryBuilder implements PromiseLike<DemoQueryResult<any>> {
     return this.filters.every((fn) => fn(row));
   }
 
-  private formatOutput(rows: RowRecord[]): DemoQueryResult<any> {
+  private formatOutput(rows: RowRecord[], totalCount?: number): DemoQueryResult<any> {
+    const countPatch = this.includeExactCount ? { count: totalCount ?? rows.length } : {};
     if (this.returnMode === 'single') {
       if (rows.length === 0) {
         return {
           data: null,
           error: { code: 'PGRST116', message: 'Data tidak ditemukan.' },
+          ...countPatch,
         };
       }
-      return { data: deepClone(rows[0]), error: null };
+      return { data: deepClone(rows[0]), error: null, ...countPatch };
     }
     if (this.returnMode === 'maybeSingle') {
-      return { data: rows.length > 0 ? deepClone(rows[0]) : null, error: null };
+      return { data: rows.length > 0 ? deepClone(rows[0]) : null, error: null, ...countPatch };
     }
-    return { data: deepClone(rows), error: null };
+    return { data: deepClone(rows), error: null, ...countPatch };
   }
 
   private async execute(): Promise<DemoQueryResult<any>> {
@@ -289,7 +332,7 @@ class DemoQueryBuilder implements PromiseLike<DemoQueryResult<any>> {
       rangeSlice: this.rangeSlice,
       limitCount: this.limitCount,
       orderSpec: this.orderSpec,
-      formatOutput: (rows) => this.formatOutput(rows),
+      formatOutput: (rows, totalCount) => this.formatOutput(rows, totalCount),
     });
   }
 }
@@ -451,13 +494,14 @@ class DemoSupabaseAdapterImpl {
       rangeSlice: { from: number; to: number } | null;
       limitCount: number | null;
       orderSpec: { column: string; ascending: boolean } | null;
-      formatOutput: (rows: RowRecord[]) => DemoQueryResult<any>;
+      formatOutput: (rows: RowRecord[], totalCount?: number) => DemoQueryResult<any>;
     }
   ): DemoQueryResult<any> {
     const rows = this.getTableRows(table);
 
     if (spec.operation === 'select') {
       let filtered = rows.filter(spec.matchesFilters);
+      const totalMatched = filtered.length;
       if (spec.orderSpec) {
         const { column, ascending } = spec.orderSpec;
         filtered = [...filtered].sort((a, b) => {
@@ -480,7 +524,7 @@ class DemoSupabaseAdapterImpl {
       if (spec.limitCount !== null) {
         filtered = filtered.slice(0, spec.limitCount);
       }
-      return spec.formatOutput(filtered);
+      return spec.formatOutput(filtered, totalMatched);
     }
 
     if (spec.operation === 'insert') {
@@ -491,6 +535,14 @@ class DemoSupabaseAdapterImpl {
         const item = deepClone(rawItem || {});
         if (NUMERIC_ID_TABLES.has(table) && (item.id === undefined || item.id === null)) {
           item.id = this.nextNumericId(rows);
+        }
+        if (table === 'activity_logs') {
+          if (!item.id) {
+            item.id = `demo-act-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          }
+          if (!item.created_at) {
+            item.created_at = new Date().toISOString();
+          }
         }
 
         if (
@@ -511,9 +563,23 @@ class DemoSupabaseAdapterImpl {
         inserted.push(item);
       }
 
+      if (table === 'activity_logs' && rows.length > MAX_DEMO_ACTIVITY_LOGS) {
+        rows.splice(0, rows.length - MAX_DEMO_ACTIVITY_LOGS);
+      }
+
       this.persistDatabase();
       inserted.forEach((row) => this.emitRealtime(table, 'INSERT', row, {}));
       return spec.formatOutput(inserted);
+    }
+
+    if (table === 'activity_logs' && (spec.operation === 'update' || spec.operation === 'delete')) {
+      return {
+        data: null,
+        error: {
+          code: '42501',
+          message: 'Log aktivitas bersifat append-only dan tidak dapat diubah atau dihapus.',
+        },
+      };
     }
 
     if (spec.operation === 'update') {

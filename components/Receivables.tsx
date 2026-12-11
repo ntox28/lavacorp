@@ -1,6 +1,6 @@
 
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type StoreInfo } from '../types';
+import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type StoreInfo, type UserLevel } from '../types';
 import { CurrencyDollarIcon, CreditCardIcon, ChartBarIcon, EllipsisVerticalIcon, FilterIcon, MagnifyingGlassIcon, ReceiptTaxIcon, PencilIcon, CheckIcon, BellIcon, ExclamationTriangleIcon, ClipboardIcon, CalendarDaysIcon, ArrowUpTrayIcon, TrashIcon } from './Icons';
 import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME, formatInsufficientCashMessage, checkBackdateAgainstOpening } from './cashFlowUtils';
 import Pagination from './Pagination';
@@ -18,10 +18,32 @@ const ITEMS_PER_PAGE = 20;
 
 type DisplayReceivable = ReceivableItem & { isUnprocessed?: boolean; isLegacy?: boolean; legacyData?: LegacyReceivable };
 
+type ReceivableQuickFilter = 'all' | 'overdue' | 'due_today' | 'due_soon' | 'ready_pickup' | 'ready_unpaid';
+
 // --- START: Reusable Components ---
 
 const getLocalDateString = (date: Date = new Date()): string => {
   return date.toISOString().substring(0, 10);
+};
+
+const parseYmdToUtcDay = (ymd?: string): number | null => {
+  if (!ymd) return null;
+  const clean = ymd.slice(0, 10);
+  const parts = clean.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+  return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+};
+
+const getDiffDaysFromToday = (targetYmd: string | undefined, todayYmd: string): number | null => {
+  const targetMs = parseYmdToUtcDay(targetYmd);
+  const todayMs = parseYmdToUtcDay(todayYmd);
+  if (targetMs === null || todayMs === null) return null;
+  return Math.round((targetMs - todayMs) / 86400000);
+};
+
+const getReceivableRemaining = (item: Pick<ReceivableItem, 'amount' | 'discount' | 'payments'>): number => {
+  const paid = item.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
+  return Math.max(0, item.amount - (item.discount || 0) - paid);
 };
 
 const formatCurrency = (value: number) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(value);
@@ -44,11 +66,25 @@ interface StatCardProps {
 
 const StatCard: React.FC<StatCardProps> = ({ icon, title, value, onClick, gradient, tooltip }) => (
   <div 
-    className={`p-6 rounded-xl shadow-lg text-white ${gradient} ${onClick ? 'transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1' : ''}`}
+    className={`min-w-0 p-2.5 md:p-6 rounded-xl shadow-md md:shadow-lg text-white ${gradient} ${onClick ? 'transition-all duration-300 cursor-pointer hover:shadow-xl hover:-translate-y-1' : ''}`}
     onClick={onClick}
     title={tooltip}
   >
-    <div className="flex justify-between items-start gap-4">
+    {/* Mobile (< md): judul+ikon sejajar atas, nominal lebar penuh 1 baris agar tidak patah */}
+    <div className="md:hidden">
+      <div className="flex items-center justify-between gap-1.5">
+        <p className="text-[11px] font-medium text-white/90 leading-tight truncate">{title}</p>
+        <div className="p-1 rounded-full bg-black/20 flex-shrink-0">
+          {React.cloneElement(icon, { className: "h-3.5 w-3.5 text-white" })}
+        </div>
+      </div>
+      <p className="text-[15px] sm:text-base font-bold text-white mt-1.5 whitespace-nowrap tabular-nums tracking-tight truncate leading-tight">
+        {value}
+      </p>
+    </div>
+
+    {/* Desktop (md: ke atas — 100% utuh seperti semula) */}
+    <div className="hidden md:flex justify-between items-start gap-4">
         <div className="flex-1 min-w-0">
           <p className="text-lg font-medium text-white/90 truncate">{title}</p>
           <p className="text-2xl lg:text-3xl font-bold text-white mt-1 truncate">{value}</p>
@@ -2111,7 +2147,7 @@ const ReceivablesNotificationPopup: React.FC<{
                                     e.stopPropagation();
                                     onDismiss(item.id);
                                 }} 
-                                className="absolute top-1 right-1 text-gray-400 hover:text-gray-600 opacity-0 group-hover:opacity-100 transition-opacity text-lg" 
+                                className="absolute top-1 right-1 text-gray-400 hover:text-gray-600 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity text-lg" 
                                 aria-label="Tutup notifikasi"
                             >
                                 &times;
@@ -2202,6 +2238,8 @@ interface ReceivablesProps {
   cashTransfers?: CashTransferRecord[];
   accountBalancesMeta?: Record<string, AccountBalanceMeta>;
   currentUserName?: string;
+  userLevel?: UserLevel;
+  isTenantOwner?: boolean;
   paymentMethods: PaymentMethod[];
   storeInfo?: StoreInfo;
   onUpdateInitialCash: (amount: number) => void;
@@ -2272,11 +2310,12 @@ const priceLevelMap: Record<CustomerData['level'], keyof ProductData['price']> =
 
 
 const Receivables: React.FC<ReceivablesProps> = ({ 
-    receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], accountBalancesMeta = {}, currentUserName, paymentMethods, storeInfo,
+    receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], accountBalancesMeta = {}, currentUserName, userLevel, isTenantOwner = false, paymentMethods, storeInfo,
     onProcessPayment, onPayUnprocessedOrder, onBulkProcessPayment, onUpdateInitialCash, onUpdateCashDrawerInitial, onSetorCash, onDeleteCashDrawerLog, onUpdateDueDate, onBulkUpdateDueDate, notificationSettings,
     legacyReceivables, onPayLegacyReceivable,
     isDemoMode = false, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory
 }) => {
+  const canViewBillingInfo = Boolean(isTenantOwner || userLevel === 'Admin' || userLevel === 'Kasir');
   const storeBrand = resolveStoreBranding(storeInfo);
   const storeName = storeBrand.displayName;
   const storeShortTitle = storeBrand.receiptHeaderTitle;
@@ -2292,6 +2331,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
   );
   const [selectedOrder, setSelectedOrder] = useState<DisplayReceivable | null>(null);
   const [actionsMenu, setActionsMenu] = useState<string | null>(null);
+  const [mobileActionsCardId, setMobileActionsCardId] = useState<string | null>(null);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
   const [isFilterVisible, setIsFilterVisible] = useState(true);
   const [isBulkPayModalOpen, setBulkPayModalOpen] = useState(false);
@@ -2329,11 +2369,15 @@ const Receivables: React.FC<ReceivablesProps> = ({
   const [filterStatus, setFilterStatus] = useState<string>('Belum Lunas');
   const [filterStartDate, setFilterStartDate] = useState(defaultStartDate);
   const [filterEndDate, setFilterEndDate] = useState('');
+  const [quickFilter, setQuickFilter] = useState<ReceivableQuickFilter>('all');
   const [isSearchingHistory, setIsSearchingHistory] = useState(false);
   const [historySearchStatus, setHistorySearchStatus] = useState<{
     tone: 'info' | 'success' | 'empty' | 'error';
     message: string;
   } | null>(null);
+
+  const dueSoonThresholdDays = Math.max(1, Number(notificationSettings?.receivableDueSoonDays ?? 3));
+  const todayYmd = getLocalDateString();
 
   useEffect(() => {
     setCustomerSearchText(filterCustomer);
@@ -2391,7 +2435,13 @@ const Receivables: React.FC<ReceivablesProps> = ({
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [filterSearch, filterCustomer, filterStatus, filterStartDate, filterEndDate]);
+  }, [filterSearch, filterCustomer, filterStatus, filterStartDate, filterEndDate, quickFilter]);
+
+  useEffect(() => {
+    if (!canViewBillingInfo && quickFilter !== 'all' && quickFilter !== 'ready_pickup') {
+      setQuickFilter('all');
+    }
+  }, [canViewBillingInfo, quickFilter]);
 
   const customerFilterOptions = useMemo(() => {
     const map = new Map<string, { name: string; totalCount: number; unpaidCount: number; unpaidAmount: number }>();
@@ -2425,8 +2475,98 @@ const Receivables: React.FC<ReceivablesProps> = ({
     return customerFilterOptions.filter(c => c.name.toLowerCase().includes(query));
   }, [customerFilterOptions, customerSearchText, hasTypedCustomerFilter]);
 
+  const matchesQuickFilter = useCallback(
+    (item: DisplayReceivable, mode: ReceivableQuickFilter): boolean => {
+      if (mode === 'all') return true;
+      if (!canViewBillingInfo && mode !== 'ready_pickup') return true;
+      const isUnpaid = item.paymentStatus === 'Belum Lunas';
+      const isReadyPickup = item.productionStatus === 'Siap Ambil';
+      const diffDays = getDiffDaysFromToday(item.due, todayYmd);
+
+      switch (mode) {
+        case 'overdue':
+          return isUnpaid && diffDays !== null && diffDays < 0;
+        case 'due_today':
+          return isUnpaid && diffDays === 0;
+        case 'due_soon':
+          return isUnpaid && diffDays !== null && diffDays >= 0 && diffDays <= dueSoonThresholdDays;
+        case 'ready_pickup':
+          return isReadyPickup;
+        case 'ready_unpaid':
+          return isReadyPickup && isUnpaid;
+        default:
+          return true;
+      }
+    },
+    [todayYmd, dueSoonThresholdDays, canViewBillingInfo]
+  );
+
+  const quickFilterCounts = useMemo(() => {
+    const lowerCaseSearch = filterSearch.trim().toLowerCase();
+    let overdue = 0;
+    let dueToday = 0;
+    let dueSoon = 0;
+    let readyPickup = 0;
+    let readyUnpaid = 0;
+
+    for (let i = 0; i < allDisplayItems.length; i += 1) {
+      const item = allDisplayItems[i];
+      if (lowerCaseSearch && !item.id.toLowerCase().includes(lowerCaseSearch) && !item.customer.toLowerCase().includes(lowerCaseSearch)) {
+        continue;
+      }
+      if (filterCustomer && item.customer !== filterCustomer) {
+        continue;
+      }
+
+      const isReadyPickup = item.productionStatus === 'Siap Ambil';
+      if (isReadyPickup) {
+        readyPickup += 1;
+      }
+      if (canViewBillingInfo) {
+        const isUnpaid = item.paymentStatus === 'Belum Lunas';
+        const diffDays = getDiffDaysFromToday(item.due, todayYmd);
+        if (isUnpaid && diffDays !== null) {
+          if (diffDays < 0) overdue += 1;
+          if (diffDays === 0) dueToday += 1;
+          if (diffDays >= 0 && diffDays <= dueSoonThresholdDays) dueSoon += 1;
+        }
+        if (isReadyPickup && isUnpaid) {
+          readyUnpaid += 1;
+        }
+      }
+    }
+
+    return { overdue, dueToday, dueSoon, readyPickup, readyUnpaid };
+  }, [allDisplayItems, filterSearch, filterCustomer, todayYmd, dueSoonThresholdDays, canViewBillingInfo]);
+
+  const handleSelectQuickFilter = useCallback(
+    (nextMode: ReceivableQuickFilter) => {
+      if (!canViewBillingInfo && nextMode !== 'all' && nextMode !== 'ready_pickup') {
+        return;
+      }
+      if (nextMode === 'all' || nextMode === quickFilter) {
+        setQuickFilter('all');
+        setFilterStatus('Belum Lunas');
+        setFilterStartDate(defaultStartDate);
+        setFilterEndDate('');
+        return;
+      }
+      setQuickFilter(nextMode);
+      // Buka batas tanggal otomatis agar nota lama (>30 hari) yang lewat tempo / siap ambil tidak tersembunyi
+      setFilterStartDate('');
+      setFilterEndDate('');
+      if (nextMode === 'ready_pickup') {
+        setFilterStatus('');
+      } else {
+        setFilterStatus('Belum Lunas');
+      }
+    },
+    [quickFilter, defaultStartDate, canViewBillingInfo]
+  );
+
   const filteredItems = useMemo(() => {
     const lowerCaseSearch = filterSearch.trim().toLowerCase();
+    const isQuickActive = quickFilter !== 'all';
 
     return allDisplayItems.filter(item => {
       // Lookup O(1) cepat menggunakan Map
@@ -2439,17 +2579,28 @@ const Receivables: React.FC<ReceivablesProps> = ({
       if (filterCustomer && item.customer !== filterCustomer) {
         return false;
       }
-      if (filterStatus && item.paymentStatus !== filterStatus) {
-        return false;
-      }
-      if (filterStartDate && orderDate && orderDate < filterStartDate) {
-        return false;
-      }
-      if (filterEndDate && orderDate && orderDate > filterEndDate) {
-        return false;
+      if (isQuickActive) {
+        if (!matchesQuickFilter(item, quickFilter)) {
+          return false;
+        }
+      } else {
+        if (filterStatus && item.paymentStatus !== filterStatus) {
+          return false;
+        }
+        if (filterStartDate && orderDate && orderDate < filterStartDate) {
+          return false;
+        }
+        if (filterEndDate && orderDate && orderDate > filterEndDate) {
+          return false;
+        }
       }
       return true;
     }).sort((a, b) => {
+        if (quickFilter === 'overdue' || quickFilter === 'due_today' || quickFilter === 'due_soon') {
+          const dueCmp = (a.due || '9999-12-31').localeCompare(b.due || '9999-12-31');
+          if (dueCmp !== 0) return dueCmp;
+        }
+
         // Primary sort: non-legacy items first
         if (a.isLegacy && !b.isLegacy) return 1;
         if (!a.isLegacy && b.isLegacy) return -1;
@@ -2459,7 +2610,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
         const idB = b.isLegacy ? b.legacyData!.id.toString() : b.id;
         return idB.localeCompare(idA, undefined, { numeric: true });
     });
-  }, [allDisplayItems, ordersMap, filterSearch, filterCustomer, filterStatus, filterStartDate, filterEndDate]);
+  }, [allDisplayItems, ordersMap, filterSearch, filterCustomer, filterStatus, filterStartDate, filterEndDate, quickFilter, matchesQuickFilter]);
   
   const paginatedItems = useMemo(() => {
     const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
@@ -2472,6 +2623,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
   
   // Tombol "Tampilkan Semua": menampilkan SEMUA status (Lunas & Belum Lunas) dalam 30 hari terakhir secara default agar tetap cepat & anti-freeze
   const handleShowAllLast30Days = () => {
+    setQuickFilter('all');
     setFilterSearch('');
     setFilterCustomer('');
     setFilterStatus('');
@@ -2481,6 +2633,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
   };
 
   const handleDefaultFilters = () => {
+    setQuickFilter('all');
     setFilterSearch('');
     setFilterCustomer('');
     setFilterStatus('Belum Lunas');
@@ -2496,6 +2649,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
 
     if (isKeywordLookup) {
       // Saat mencari nota lama (mis. INV-1234), buka filter tanggal & status agar nota Lunas/lama langsung tampil
+      setQuickFilter('all');
       setFilterStatus('');
       setFilterStartDate('');
       setFilterEndDate('');
@@ -3858,13 +4012,13 @@ const Receivables: React.FC<ReceivablesProps> = ({
 
   return (
     <>
-      <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4 mb-6">
+      <div className="hidden md:block bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4 mb-6">
         <h2 className="text-xl font-bold text-gray-900">Pembayaran</h2>
         <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
           Kelola tagihan, pelunasan nota, piutang pelanggan, serta kas laci dan setoran harian.
         </p>
       </div>
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-6 mb-8">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 md:gap-6 mb-4 md:mb-8">
         <StatCard 
             icon={<CurrencyDollarIcon />} 
             title="Kas Awal Periode" 
@@ -3897,14 +4051,16 @@ const Receivables: React.FC<ReceivablesProps> = ({
             onClick={() => setSummaryModal({ type: 'expenses', title: 'Pengeluaran dari Kas Laci Hari Ini' })}
             tooltip="Total dana yang keluar dari kas laci untuk kebutuhan hari ini"
         />
-        <StatCard 
-            icon={<CurrencyDollarIcon />} 
-            title="Kas Akhir (Laci)" 
-            value={formatCurrency(finalCash)}
-            gradient="bg-gradient-to-br from-fuchsia-500 to-purple-500"
-            onClick={() => setSummaryModal({ type: 'finalCash', title: 'Rincian Kas Akhir Laci (Akumulatif)' })}
-            tooltip="Perkiraan saldo kas yang tersisa di laci saat ini"
-        />
+        <div className="col-span-2 md:col-span-1">
+          <StatCard 
+              icon={<CurrencyDollarIcon />} 
+              title="Kas Akhir (Laci)" 
+              value={formatCurrency(finalCash)}
+              gradient="bg-gradient-to-br from-fuchsia-500 to-purple-500"
+              onClick={() => setSummaryModal({ type: 'finalCash', title: 'Rincian Kas Akhir Laci (Akumulatif)' })}
+              tooltip="Perkiraan saldo kas yang tersisa di laci saat ini"
+          />
+        </div>
     </div>
 
       <div className="bg-white p-3.5 sm:p-6 rounded-xl shadow-md min-w-0">
@@ -3954,10 +4110,105 @@ const Receivables: React.FC<ReceivablesProps> = ({
             </div>
         </div>
 
+        <div className="flex flex-wrap md:flex-nowrap items-center gap-1.5 md:gap-2 md:overflow-x-auto md:whitespace-nowrap pb-1.5 mb-3">
+          {([
+            {
+              key: 'all' as ReceivableQuickFilter,
+              label: 'Semua',
+              count: null,
+              activeClass: 'bg-gray-800 text-white border-gray-800',
+              idleClass: 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-gray-200',
+              badgeActive: 'bg-white/20 text-white',
+              badgeIdle: 'bg-gray-200 text-gray-700',
+            },
+            {
+              key: 'overdue' as ReceivableQuickFilter,
+              label: 'Lewat Jatuh Tempo',
+              count: quickFilterCounts.overdue,
+              activeClass: 'bg-rose-600 text-white border-rose-600',
+              idleClass: quickFilterCounts.overdue > 0 ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+              badgeActive: 'bg-white/20 text-white',
+              badgeIdle: quickFilterCounts.overdue > 0 ? 'bg-rose-100 text-rose-800' : 'bg-gray-200 text-gray-600',
+            },
+            {
+              key: 'due_today' as ReceivableQuickFilter,
+              label: 'Jatuh Tempo Hari Ini',
+              count: quickFilterCounts.dueToday,
+              activeClass: 'bg-orange-600 text-white border-orange-600',
+              idleClass: quickFilterCounts.dueToday > 0 ? 'bg-orange-50 text-orange-700 border-orange-200 hover:bg-orange-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+              badgeActive: 'bg-white/20 text-white',
+              badgeIdle: quickFilterCounts.dueToday > 0 ? 'bg-orange-100 text-orange-800' : 'bg-gray-200 text-gray-600',
+            },
+            {
+              key: 'due_soon' as ReceivableQuickFilter,
+              label: `Mepet (≤${dueSoonThresholdDays}h)`,
+              count: quickFilterCounts.dueSoon,
+              activeClass: 'bg-amber-600 text-white border-amber-600',
+              idleClass: quickFilterCounts.dueSoon > 0 ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+              badgeActive: 'bg-white/20 text-white',
+              badgeIdle: quickFilterCounts.dueSoon > 0 ? 'bg-amber-100 text-amber-900' : 'bg-gray-200 text-gray-600',
+            },
+            {
+              key: 'ready_pickup' as ReceivableQuickFilter,
+              label: 'Siap Ambil',
+              count: quickFilterCounts.readyPickup,
+              activeClass: 'bg-teal-600 text-white border-teal-600',
+              idleClass: quickFilterCounts.readyPickup > 0 ? 'bg-teal-50 text-teal-700 border-teal-200 hover:bg-teal-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+              badgeActive: 'bg-white/20 text-white',
+              badgeIdle: quickFilterCounts.readyPickup > 0 ? 'bg-teal-100 text-teal-800' : 'bg-gray-200 text-gray-600',
+            },
+            {
+              key: 'ready_unpaid' as ReceivableQuickFilter,
+              label: 'Siap Ambil & Belum Lunas',
+              count: quickFilterCounts.readyUnpaid,
+              activeClass: 'bg-pink-600 text-white border-pink-600',
+              idleClass: quickFilterCounts.readyUnpaid > 0 ? 'bg-pink-50 text-pink-700 border-pink-200 hover:bg-pink-100' : 'bg-gray-50 text-gray-500 border-gray-200 hover:bg-gray-100',
+              badgeActive: 'bg-white/20 text-white',
+              badgeIdle: quickFilterCounts.readyUnpaid > 0 ? 'bg-pink-100 text-pink-800' : 'bg-gray-200 text-gray-600',
+            },
+          ])
+            .filter(chip => canViewBillingInfo || chip.key === 'all' || chip.key === 'ready_pickup')
+            .map(chip => {
+            const isActive = quickFilter === chip.key;
+            return (
+              <button
+                key={chip.key}
+                type="button"
+                onClick={() => handleSelectQuickFilter(chip.key)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors shrink-0 ${
+                  isActive ? chip.activeClass : chip.idleClass
+                }`}
+              >
+                <span>{chip.label}</span>
+                {chip.count !== null && (
+                  <span className={`px-1.5 py-0.5 rounded-md text-[11px] font-bold tabular-nums ${isActive ? chip.badgeActive : chip.badgeIdle}`}>
+                    {chip.count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {quickFilter !== 'all' && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600 bg-gray-50 border border-gray-200 rounded-lg px-3 py-1.5">
+            <span>
+              Filter cepat aktif: <b className="text-gray-800">{filteredItems.length} nota</b> (batas tanggal 30 hari dibuka otomatis agar nota lama tetap terlihat).
+            </span>
+            <button
+              type="button"
+              onClick={() => handleSelectQuickFilter('all')}
+              className="text-pink-600 font-semibold hover:underline whitespace-nowrap"
+            >
+              Reset ke Default
+            </button>
+          </div>
+        )}
+
         {isFilterVisible && (
             <div className="bg-gray-50 p-4 rounded-lg mb-4 border">
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-3">
-                    <div className="flex gap-1.5 md:col-span-2">
+                    <div className="flex flex-col sm:flex-row gap-1.5 md:col-span-2">
                         <input
                             type="text"
                             placeholder="Cari No. Nota (mis. INV-1234) / pelanggan..."
@@ -4098,13 +4349,37 @@ const Receivables: React.FC<ReceivablesProps> = ({
                             </ul>
                         )}
                     </div>
-                    <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="p-2 border rounded-md bg-white text-sm">
+                    <select
+                        value={filterStatus}
+                        onChange={e => {
+                            const val = e.target.value;
+                            setFilterStatus(val);
+                            if (quickFilter !== 'all') setQuickFilter('all');
+                        }}
+                        className="p-2 border rounded-md bg-white text-sm"
+                    >
                         <option value="">Semua Status</option>
                         <option value="Lunas">Lunas</option>
                         <option value="Belum Lunas">Belum Lunas</option>
                     </select>
-                    <input type="date" value={filterStartDate} onChange={e => setFilterStartDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500 bg-white" />
-                    <input type="date" value={filterEndDate} onChange={e => setFilterEndDate(e.target.value)} className="p-2 border rounded-md text-sm text-gray-500 bg-white" />
+                    <input
+                        type="date"
+                        value={filterStartDate}
+                        onChange={e => {
+                            setFilterStartDate(e.target.value);
+                            if (quickFilter !== 'all') setQuickFilter('all');
+                        }}
+                        className="p-2 border rounded-md text-sm text-gray-500 bg-white"
+                    />
+                    <input
+                        type="date"
+                        value={filterEndDate}
+                        onChange={e => {
+                            setFilterEndDate(e.target.value);
+                            if (quickFilter !== 'all') setQuickFilter('all');
+                        }}
+                        className="p-2 border rounded-md text-sm text-gray-500 bg-white"
+                    />
                 </div>
                 {historySearchStatus && (
                     <div
@@ -4221,7 +4496,271 @@ const Receivables: React.FC<ReceivablesProps> = ({
             </div>
         )}
         
-        <div className="overflow-x-auto">
+        {/* Mobile Card List (< md) — bebas scroll horizontal, tanpa bergantung hover, patuh canViewBillingInfo */}
+        <div className="md:hidden space-y-2.5">
+          {paginatedItems.length > 0 ? (
+            paginatedItems.map(item => {
+              const order = ordersMap.get(item.id);
+              const rawDate = item.isLegacy ? item.legacyData?.order_date : (order?.orderDate || item.due);
+              const orderDate = rawDate ? new Date(rawDate).toLocaleDateString('id-ID') : 'N/A';
+              const dueDiffDays =
+                canViewBillingInfo && item.paymentStatus === 'Belum Lunas'
+                  ? getDiffDaysFromToday(item.due, todayYmd)
+                  : null;
+              const remainingAmount =
+                canViewBillingInfo && item.paymentStatus === 'Belum Lunas'
+                  ? getReceivableRemaining(item)
+                  : 0;
+              const isActionsExpanded = mobileActionsCardId === item.id;
+
+              return (
+                <div
+                  key={item.id}
+                  className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2.5"
+                >
+                  {/* Header: No. Nota, Pelanggan & Status */}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold text-gray-900 truncate">{item.id}</p>
+                      <p className="text-sm font-semibold text-gray-800 leading-snug break-words mt-0.5">
+                        {item.customer}
+                      </p>
+                      <p className="text-[11px] text-gray-500 mt-0.5">Order: {orderDate}</p>
+                    </div>
+                    <div className="flex flex-col items-end gap-1 flex-shrink-0">
+                      <span
+                        className={`px-2 py-0.5 inline-flex text-[11px] leading-4 font-semibold rounded-full ${getProductionStatusColor(item.productionStatus)}`}
+                      >
+                        {item.productionStatus}
+                      </span>
+                      {canViewBillingInfo && (
+                        <span
+                          className={`px-2 py-0.5 inline-flex text-[11px] leading-4 font-semibold rounded-full ${getPaymentStatusColor(item.paymentStatus)}`}
+                        >
+                          {item.paymentStatus}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Informasi Tagihan & Jatuh Tempo (khusus peran berhak canViewBillingInfo) */}
+                  {canViewBillingInfo && (
+                    <div className="bg-gray-50 rounded-lg p-2.5 border border-gray-100 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-[11px] text-gray-500">Total Tagihan</p>
+                          <p className="text-sm font-bold text-gray-900 tabular-nums">
+                            {formatCurrency(item.amount)}
+                          </p>
+                          {item.paymentStatus === 'Belum Lunas' &&
+                            remainingAmount > 0 &&
+                            remainingAmount < item.amount && (
+                              <p className="text-[11px] font-semibold text-rose-600 tabular-nums">
+                                Sisa {formatCurrency(remainingAmount)}
+                              </p>
+                            )}
+                        </div>
+                        <div className="text-right min-w-0">
+                          <p className="text-[11px] text-gray-500">Jatuh Tempo</p>
+                          {editingDueDateId === item.id ? (
+                            <div className="flex items-center justify-end gap-1 mt-1">
+                              <input
+                                type="date"
+                                value={newDueDate}
+                                onChange={(e) => setNewDueDate(e.target.value)}
+                                className="p-1 border rounded-md text-xs bg-white w-[126px]"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleSaveDueDate(item.id)}
+                                className="min-h-[30px] min-w-[30px] inline-flex items-center justify-center text-green-700 bg-green-100 rounded-md"
+                                aria-label="Simpan jatuh tempo"
+                              >
+                                <CheckIcon className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingDueDateId(null)}
+                                className="min-h-[30px] min-w-[30px] inline-flex items-center justify-center text-red-700 bg-red-100 rounded-md text-base leading-none"
+                                aria-label="Batal ubah jatuh tempo"
+                              >
+                                &times;
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center justify-end gap-1 mt-0.5">
+                              <span
+                                className={`text-xs font-semibold tabular-nums ${
+                                  item.paymentStatus === 'Lunas' ? 'text-gray-400 line-through' : 'text-gray-800'
+                                }`}
+                              >
+                                {new Date(item.due).toLocaleDateString('id-ID')}
+                              </span>
+                              {dueDiffDays !== null && dueDiffDays < 0 && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700">
+                                  Lewat {Math.abs(dueDiffDays)}h
+                                </span>
+                              )}
+                              {dueDiffDays === 0 && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-orange-100 text-orange-700">
+                                  Hari ini
+                                </span>
+                              )}
+                              {dueDiffDays !== null && dueDiffDays > 0 && dueDiffDays <= dueSoonThresholdDays && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800">
+                                  H-{dueDiffDays}
+                                </span>
+                              )}
+                              {item.paymentStatus !== 'Lunas' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditDueDate(item)}
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] leading-tight font-semibold text-blue-700 bg-blue-50 border border-blue-200 whitespace-nowrap"
+                                  aria-label={`Ubah jatuh tempo ${item.id}`}
+                                >
+                                  <PencilIcon className="h-2.5 w-2.5 flex-shrink-0" />
+                                  <span>Ubah</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Baris Tombol Aksi Mobile (Ringkas 1 Baris, Tidak Membungkus 3 Baris) */}
+                  {((canViewBillingInfo && item.paymentStatus === 'Belum Lunas') || !item.isLegacy) && (
+                    <div
+                      className={`grid gap-1.5 pt-0.5 ${
+                        canViewBillingInfo && item.paymentStatus === 'Belum Lunas' && !item.isLegacy
+                          ? 'grid-cols-2'
+                          : 'grid-cols-1'
+                      }`}
+                    >
+                      {canViewBillingInfo && item.paymentStatus === 'Belum Lunas' && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenPaymentModal(item)}
+                          className="h-8 px-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 active:bg-pink-800 text-white text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center transition-colors"
+                        >
+                          Bayar
+                        </button>
+                      )}
+                      {!item.isLegacy && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setMobileActionsCardId(prev => (prev === item.id ? null : item.id))
+                          }
+                          aria-expanded={isActionsExpanded}
+                          className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1 transition-colors ${
+                            isActionsExpanded
+                              ? 'bg-gray-800 text-white border-gray-800'
+                              : 'bg-gray-50 text-gray-700 border-gray-300 hover:bg-gray-100'
+                          }`}
+                        >
+                          <EllipsisVerticalIcon className="h-3.5 w-3.5 flex-shrink-0" />
+                          <span>{isActionsExpanded ? 'Tutup Opsi' : 'Opsi Nota'}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Panel Opsi Inline di Dalam Kartu (Ringkas 1 Baris per Tombol) */}
+                  {!item.isLegacy && isActionsExpanded && (
+                    <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-gray-100">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handlePrintReceipt(item);
+                          setMobileActionsCardId(null);
+                        }}
+                        className="h-8 px-2 rounded-lg border border-gray-200 bg-white text-gray-700 text-[11px] font-medium whitespace-nowrap truncate hover:bg-gray-50"
+                      >
+                        Cetak Struk
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handlePrintDotMatrixNota(item);
+                          setMobileActionsCardId(null);
+                        }}
+                        className="h-8 px-2 rounded-lg border border-gray-200 bg-white text-gray-700 text-[11px] font-medium whitespace-nowrap truncate hover:bg-gray-50"
+                      >
+                        Cetak Nota
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleCopyWhatsApp(item);
+                          setMobileActionsCardId(null);
+                        }}
+                        className="h-8 px-2 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1"
+                      >
+                        <ClipboardIcon className="h-3 w-3 flex-shrink-0" />
+                        <span>Salin WA</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleCopyOrderInfo(item);
+                          setMobileActionsCardId(null);
+                        }}
+                        className="h-8 px-2 rounded-lg border border-blue-200 bg-blue-50 text-blue-800 text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1"
+                      >
+                        <BellIcon className="h-3 w-3 flex-shrink-0" />
+                        <span>Info Order</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleSendWhatsApp(item);
+                          setMobileActionsCardId(null);
+                        }}
+                        className="h-8 px-2 rounded-lg border border-gray-200 bg-gray-50 text-gray-700 text-[11px] font-medium whitespace-nowrap truncate"
+                      >
+                        Buka WA
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handlePreviewInvoice(item);
+                          setMobileActionsCardId(null);
+                        }}
+                        className="h-8 px-2 rounded-lg border border-gray-200 bg-white text-gray-700 text-[11px] font-medium whitespace-nowrap truncate hover:bg-gray-50"
+                      >
+                        Invoice
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          ) : (
+            <div className="text-center py-8 px-4 text-gray-500 bg-gray-50 rounded-xl border border-gray-200">
+              <p className="text-sm">Tidak ada data piutang yang cocok dengan filter saat ini.</p>
+              {!isDemoMode && !isFullHistoryLoaded && onSearchHistory && (filterSearch.trim() || filterCustomer || (filterStartDate && filterStartDate < defaultStartDate)) && (
+                <button
+                  type="button"
+                  onClick={() => void handleSearchAcrossHistory()}
+                  disabled={isSearchingHistory}
+                  className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:bg-pink-300"
+                >
+                  <MagnifyingGlassIcon className="h-3.5 w-3.5" />
+                  <span>
+                    {isSearchingHistory
+                      ? 'Mencari di riwayat database...'
+                      : `Cari "${filterSearch.trim() || filterCustomer || 'periode ini'}" di riwayat database`}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Desktop Table (md: ke atas — 100% utuh seperti semula) */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="min-w-full bg-white">
             <thead className="bg-gray-50">
               <tr>
@@ -4240,6 +4779,8 @@ const Receivables: React.FC<ReceivablesProps> = ({
                 const order = ordersMap.get(item.id);
                 const rawDate = item.isLegacy ? item.legacyData?.order_date : (order?.orderDate || item.due);
                 const orderDate = rawDate ? new Date(rawDate).toLocaleDateString('id-ID') : 'N/A';
+                const dueDiffDays = canViewBillingInfo && item.paymentStatus === 'Belum Lunas' ? getDiffDaysFromToday(item.due, todayYmd) : null;
+                const remainingAmount = canViewBillingInfo && item.paymentStatus === 'Belum Lunas' ? getReceivableRemaining(item) : 0;
 
                 return (
                   <tr key={item.id} className="hover:bg-gray-50">
@@ -4264,10 +4805,25 @@ const Receivables: React.FC<ReceivablesProps> = ({
                           <button onClick={() => setEditingDueDateId(null)} className="p-1 text-red-600 hover:bg-red-100 rounded-full">&times;</button>
                         </div>
                       ) : (
-                        <div className={`flex items-center space-x-2 group ${item.paymentStatus === 'Lunas' ? 'text-gray-400' : ''}`}>
+                        <div className={`flex items-center space-x-1.5 group ${item.paymentStatus === 'Lunas' ? 'text-gray-400' : ''}`}>
                           <span className={item.paymentStatus === 'Lunas' ? 'line-through' : ''}>
                             {new Date(item.due).toLocaleDateString('id-ID')}
                           </span>
+                          {canViewBillingInfo && dueDiffDays !== null && dueDiffDays < 0 && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700">
+                              Lewat {Math.abs(dueDiffDays)}h
+                            </span>
+                          )}
+                          {canViewBillingInfo && dueDiffDays === 0 && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-orange-100 text-orange-700">
+                              Hari ini
+                            </span>
+                          )}
+                          {canViewBillingInfo && dueDiffDays !== null && dueDiffDays > 0 && dueDiffDays <= dueSoonThresholdDays && (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800">
+                              H-{dueDiffDays}
+                            </span>
+                          )}
                           {item.paymentStatus !== 'Lunas' && (
                             <button onClick={() => handleStartEditDueDate(item)} className="p-1 text-gray-400 hover:text-blue-600 opacity-0 group-hover:opacity-100 transition-opacity">
                               <PencilIcon className="h-4 w-4" />
@@ -4276,7 +4832,14 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         </div>
                       )}
                     </td>
-                     <td className="py-4 px-4 whitespace-nowrap text-right font-semibold">{formatCurrency(item.amount)}</td>
+                     <td className="py-4 px-4 whitespace-nowrap text-right font-semibold">
+                      <div>{formatCurrency(item.amount)}</div>
+                      {canViewBillingInfo && item.paymentStatus === 'Belum Lunas' && remainingAmount > 0 && remainingAmount < item.amount && (
+                        <div className="text-[11px] font-semibold text-rose-600">
+                          Sisa {formatCurrency(remainingAmount)}
+                        </div>
+                      )}
+                    </td>
                     <td className="py-4 px-4 whitespace-nowrap">
                        <div className="flex items-center space-x-2">
                           <span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${getPaymentStatusColor(item.paymentStatus)}`}>

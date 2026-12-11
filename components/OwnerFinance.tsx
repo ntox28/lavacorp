@@ -1829,24 +1829,52 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
           Akun Anda tidak memiliki akses ke tab mana pun pada Owner Dashboard. Hubungi Administrator melalui menu Pengaturan → Manajemen Pengguna &amp; Akses.
         </div>
       ) : (
-        <div className="bg-white border border-slate-200 rounded-xl px-4">
-          <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tab Owner Dashboard">
-            {accessibleTabs.map(tab => (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setActiveTab(tab.key)}
-                className={`${
-                  activeTab === tab.key
-                    ? 'border-pink-600 text-pink-600'
-                    : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
-                } whitespace-nowrap py-3.5 px-1 border-b-2 font-semibold text-sm transition-colors`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </nav>
-        </div>
+        <>
+          {/* Mobile Tabs (< md): grid 2 kolom rapi seperti Produksi */}
+          <div className="md:hidden bg-white border border-slate-200 rounded-xl p-2">
+            <div className="grid grid-cols-2 gap-1.5" role="tablist" aria-label="Tab Owner Dashboard">
+              {accessibleTabs.map((tab, idx) => {
+                const isLastOdd = accessibleTabs.length % 2 === 1 && idx === accessibleTabs.length - 1;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === tab.key}
+                    onClick={() => setActiveTab(tab.key)}
+                    className={`${isLastOdd ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
+                      activeTab === tab.key
+                        ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
+          <div className="hidden md:block bg-white border border-slate-200 rounded-xl px-4">
+            <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tab Owner Dashboard">
+              {accessibleTabs.map(tab => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setActiveTab(tab.key)}
+                  className={`${
+                    activeTab === tab.key
+                      ? 'border-pink-600 text-pink-600'
+                      : 'border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300'
+                  } whitespace-nowrap py-3.5 px-1 border-b-2 font-semibold text-sm transition-colors`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </nav>
+          </div>
+        </>
       )}
 
       {/* TAB 1: RINGKASAN & ANALISIS TERPADU (EXECUTIVE OVERVIEW + REKAP KUMULATIF + ANALISIS BISNIS) */}

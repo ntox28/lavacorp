@@ -56,6 +56,7 @@ export const ALL_MENU_PERMISSION_KEYS: readonly string[] = [
   'settings/paymentMethods',
   'settings/userManagement',
   'settings/notifications',
+  'settings/activityLogs',
 ] as const;
 
 export type SeededMenuPermissions = {

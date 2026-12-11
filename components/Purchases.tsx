@@ -624,8 +624,8 @@ const Purchases: React.FC<PurchasesProps> = ({
   };
 
   return (
-    <div className="space-y-6">
-      <div className="bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4">
+    <div className="space-y-3.5 md:space-y-6">
+      <div className="hidden md:block bg-white rounded-xl shadow-sm border border-gray-200 px-4 py-3.5 sm:px-6 sm:py-4">
         <h2 className="text-xl font-bold text-gray-900">Pembelian / Barang Masuk</h2>
         <p className="text-xs sm:text-sm text-gray-600 mt-0.5">
           Catat belanja bahan atau barang dari pemasok beserta status pembayaran lunas atau tempo.
@@ -633,38 +633,38 @@ const Purchases: React.FC<PurchasesProps> = ({
       </div>
 
       {/* Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-5">
         <div
-          className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-pink-500 to-rose-600"
+          className="min-w-0 p-2.5 md:p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-pink-500 to-rose-600"
           title="Total nilai belanja barang atau bahan masuk pada periode terpilih"
         >
-          <p className="text-sm font-medium text-white/90">Total Pembelian ({monthFilter || 'Semua'})</p>
-          <p className="text-2xl font-bold mt-1">{formatCurrency(monthlyStats.total)}</p>
+          <p className="text-[11px] md:text-sm font-medium text-white/90 truncate">Total Pembelian ({monthFilter || 'Semua'})</p>
+          <p className="text-[15px] sm:text-base md:text-2xl font-bold mt-1 whitespace-nowrap tabular-nums tracking-tight md:tracking-normal truncate">{formatCurrency(monthlyStats.total)}</p>
         </div>
         <div
-          className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-emerald-500 to-green-600"
+          className="min-w-0 p-2.5 md:p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-emerald-500 to-green-600"
           title="Total nilai pembelian barang masuk yang sudah dibayar lunas"
         >
-          <p className="text-sm font-medium text-white/90">Pembelian Lunas</p>
-          <p className="text-2xl font-bold mt-1">{formatCurrency(monthlyStats.cashPaid)}</p>
+          <p className="text-[11px] md:text-sm font-medium text-white/90 truncate">Pembelian Lunas</p>
+          <p className="text-[15px] sm:text-base md:text-2xl font-bold mt-1 whitespace-nowrap tabular-nums tracking-tight md:tracking-normal truncate">{formatCurrency(monthlyStats.cashPaid)}</p>
         </div>
         <div
-          className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-amber-500 to-orange-600"
+          className="min-w-0 p-2.5 md:p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-amber-500 to-orange-600"
           title="Total nilai pembelian barang masuk dengan pembayaran tempo atau belum lunas"
         >
-          <p className="text-sm font-medium text-white/90">Pembelian Kredit / Tempo</p>
-          <p className="text-2xl font-bold mt-1">{formatCurrency(monthlyStats.creditTotal)}</p>
+          <p className="text-[11px] md:text-sm font-medium text-white/90 truncate">Pembelian Kredit / Tempo</p>
+          <p className="text-[15px] sm:text-base md:text-2xl font-bold mt-1 whitespace-nowrap tabular-nums tracking-tight md:tracking-normal truncate">{formatCurrency(monthlyStats.creditTotal)}</p>
         </div>
         <div
-          className="p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-between"
+          className="min-w-0 p-2.5 md:p-5 rounded-xl shadow-md text-white bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-between gap-2"
           title="Jumlah faktur atau catatan barang masuk pada periode terpilih"
         >
-          <div>
-            <p className="text-sm font-medium text-white/90">Total Faktur Masuk</p>
-            <p className="text-2xl font-bold mt-1">{monthlyStats.count} Faktur</p>
+          <div className="min-w-0">
+            <p className="text-[11px] md:text-sm font-medium text-white/90 truncate">Total Faktur Masuk</p>
+            <p className="text-[15px] sm:text-base md:text-2xl font-bold mt-1 whitespace-nowrap tabular-nums truncate">{monthlyStats.count} Faktur</p>
           </div>
-          <div className="p-3 bg-black/20 rounded-full">
-            <TruckIcon className="h-7 w-7 text-white" />
+          <div className="p-1.5 md:p-3 bg-black/20 rounded-full flex-shrink-0">
+            <TruckIcon className="h-4 w-4 md:h-7 md:w-7 text-white" />
           </div>
         </div>
       </div>

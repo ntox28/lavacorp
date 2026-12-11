@@ -3003,18 +3003,131 @@ const MasterData: React.FC<MasterDataProps> = ({
     );
   };
 
+  const renderMobileCardActions = (item: any, label: string) => {
+    if (!canEdit && !canDelete) return null;
+    return (
+      <div className="flex items-center gap-1.5 pt-2 border-t border-gray-100">
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() => handleOpenEditModal(item)}
+            className="flex-1 min-h-[36px] px-2.5 py-1.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-semibold inline-flex items-center justify-center gap-1"
+            title="Ubah data acuan"
+          >
+            <PencilIcon className="h-3.5 w-3.5" />
+            <span>Edit</span>
+          </button>
+        )}
+        {canDelete && (
+          <button
+            type="button"
+            onClick={() => handleDeleteRow(item.id, label)}
+            className="flex-1 min-h-[36px] px-2.5 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 text-xs font-semibold inline-flex items-center justify-center gap-1"
+            title="Hapus data acuan"
+          >
+            <TrashIcon className="h-3.5 w-3.5" />
+            <span>Hapus</span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
   const renderContent = () => {
     const showActions = canEdit || canDelete;
     const Table: React.FC<{headers: string[], children: React.ReactNode}> = ({headers, children}) => (
-        <div className="overflow-x-auto"><table className="min-w-full bg-white"><thead className="bg-gray-100"><tr>{headers.map(h => (<th key={h} className={`py-3 px-4 text-xs font-medium text-gray-500 uppercase tracking-wider ${h === 'Aksi' ? 'text-right' : 'text-left'}`}>{h}</th>))}</tr></thead><tbody className="divide-y divide-gray-200">{children}</tbody></table></div>
+        <div className="hidden md:block overflow-x-auto"><table className="min-w-full bg-white"><thead className="bg-gray-100"><tr>{headers.map(h => (<th key={h} className={`py-3 px-4 text-xs font-medium text-gray-500 uppercase tracking-wider ${h === 'Aksi' ? 'text-right' : 'text-left'}`}>{h}</th>))}</tr></thead><tbody className="divide-y divide-gray-200">{children}</tbody></table></div>
     );
     const Td: React.FC<{children:React.ReactNode, className?: string}> = ({children, className}) => (<td className={`py-4 px-4 whitespace-nowrap text-sm ${className}`}>{children}</td>);
+    const formatIdr = (val: number) =>
+      new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(val);
+    const MobileEmpty = () => (
+      <div className="md:hidden text-center py-8 px-4 text-sm text-gray-500 bg-white rounded-xl border border-gray-200">
+        Belum ada data yang sesuai pada tab ini.
+      </div>
+    );
 
     switch (activeTab) {
-      case 'products':
+      case 'products': {
+        const pageProducts = paginatedData as ProductData[];
         return (
+          <>
+            {pageProducts.length > 0 ? (
+              <div className="md:hidden space-y-2.5">
+                {pageProducts.map((product) => {
+                  const effective = resolveEffectiveProductCost(product.id, productCostMetadata, productCostGroups);
+                  const matchedCat = categories.find(c => c.name === product.category);
+                  const catUnit = matchedCat?.unitType === 'Per Luas' ? 'm²' : 'pcs';
+                  return (
+                    <div
+                      key={product.id}
+                      className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm font-bold text-gray-900 leading-snug break-words min-w-0 flex-1">
+                          {product.name}
+                        </p>
+                        <div className="flex flex-col items-end gap-1 flex-shrink-0">
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 text-gray-700 max-w-[140px] truncate">
+                            {product.category || '-'}
+                          </span>
+                          {!matchedCat && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800">
+                              Belum terdaftar
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1 text-[11px]">
+                        <span className="px-1.5 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700 tabular-nums">
+                          EC: <b>{product.price.endCustomer / 1000}k</b>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700 tabular-nums">
+                          R: <b>{product.price.retail / 1000}k</b>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700 tabular-nums">
+                          G: <b>{product.price.grosir / 1000}k</b>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700 tabular-nums">
+                          S: <b>{product.price.reseller / 1000}k</b>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700 tabular-nums">
+                          C: <b>{product.price.corporate / 1000}k</b>
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs pt-0.5">
+                        <span className="text-gray-500">Est. HPP:</span>
+                        {effective.costPrice > 0 ? (
+                          <div className="flex flex-wrap items-center justify-end gap-1">
+                            <span className="font-semibold text-amber-700 tabular-nums">
+                              {formatIdr(effective.costPrice)}/{catUnit}
+                            </span>
+                            {effective.source === 'group' && effective.group ? (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-indigo-50 text-indigo-700 font-medium">
+                                Grup: {effective.group.name}
+                              </span>
+                            ) : (
+                              <span className="text-[10px] text-gray-400">(Manual)</span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-gray-400 italic">Belum diisi</span>
+                        )}
+                      </div>
+
+                      {renderMobileCardActions(product, product.name)}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <MobileEmpty />
+            )}
+
             <Table headers={[...( ["Nama Layanan/Produk", "Kategori", "Harga (EC/R/G/S/C)", "Est. HPP"] ), ...(showActions ? ["Aksi"] : [])]}>
-            {(paginatedData as ProductData[]).map((product) => {
+            {pageProducts.map((product) => {
                 const effective = resolveEffectiveProductCost(product.id, productCostMetadata, productCostGroups);
                 const matchedCat = categories.find(c => c.name === product.category);
                 const catUnit = matchedCat?.unitType === 'Per Luas' ? 'm²' : 'pcs';
@@ -3056,17 +3169,90 @@ const MasterData: React.FC<MasterDataProps> = ({
                 );
             })}
             </Table>
+          </>
         );
-      case 'categories':
+      }
+      case 'categories': {
+        const pageCategories = paginatedData as CategoryData[];
         return (
-          <Table headers={[...( ["Nama Kategori", "Tipe Satuan"] ), ...(showActions ? ["Aksi"] : [])]}>
-              {(paginatedData as CategoryData[]).map((cat) => (<tr key={cat.id} className="hover:bg-gray-50"><Td className="font-medium text-gray-900">{cat.name}</Td><Td className="text-gray-500">{cat.unitType}</Td>{renderActionButtons(cat, cat.name)}</tr>))}
-          </Table>
-      );
-      case 'finishings':
+          <>
+            {pageCategories.length > 0 ? (
+              <div className="md:hidden space-y-2">
+                {pageCategories.map((cat) => (
+                  <div
+                    key={cat.id}
+                    className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-bold text-gray-900 break-words min-w-0 flex-1">
+                        {cat.name}
+                      </p>
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 text-gray-700 flex-shrink-0">
+                        {cat.unitType}
+                      </span>
+                    </div>
+                    {renderMobileCardActions(cat, cat.name)}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <MobileEmpty />
+            )}
+
+            <Table headers={[...( ["Nama Kategori", "Tipe Satuan"] ), ...(showActions ? ["Aksi"] : [])]}>
+                {pageCategories.map((cat) => (<tr key={cat.id} className="hover:bg-gray-50"><Td className="font-medium text-gray-900">{cat.name}</Td><Td className="text-gray-500">{cat.unitType}</Td>{renderActionButtons(cat, cat.name)}</tr>))}
+            </Table>
+          </>
+        );
+      }
+      case 'finishings': {
+        const pageFinishings = paginatedData as FinishingData[];
         return (
+          <>
+            {pageFinishings.length > 0 ? (
+              <div className="md:hidden space-y-2.5">
+                {pageFinishings.map((f) => {
+                  const relatedCategories = f.categoryIds && f.categoryIds.length > 0
+                    ? f.categoryIds.map(id => categories.find(c => c.id === id)?.name).filter(Boolean).join(', ')
+                    : 'Semua Kategori';
+                  const finCost = finishingCostMetadata[f.id]?.costPrice || 0;
+                  return (
+                    <div
+                      key={f.id}
+                      className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm font-bold text-gray-900 break-words min-w-0 flex-1">
+                          {f.name}
+                        </p>
+                        <span className="text-xs font-bold text-gray-800 tabular-nums flex-shrink-0">
+                          {formatIdr(f.price)}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600">
+                        <span>
+                          HPP:{' '}
+                          {finCost > 0 ? (
+                            <b className="text-indigo-700 tabular-nums">{formatIdr(finCost)}</b>
+                          ) : (
+                            <span className="text-gray-400">-</span>
+                          )}
+                        </span>
+                        <span className="text-[11px] text-gray-500 break-words">
+                          {relatedCategories}
+                        </span>
+                      </div>
+                      {renderMobileCardActions(f, f.name)}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <MobileEmpty />
+            )}
+
             <Table headers={[...( ["Nama Finishing", "Harga Jual", "HPP Modal", "Kategori Terkait"] ), ...(showActions ? ["Aksi"] : [])]}>
-                {(paginatedData as FinishingData[]).map((f) => {
+                {pageFinishings.map((f) => {
                     const relatedCategories = f.categoryIds && f.categoryIds.length > 0
                         ? f.categoryIds.map(id => categories.find(c => c.id === id)?.name).filter(Boolean).join(', ')
                         : <span className="text-gray-400 italic">Semua Kategori</span>;
@@ -3087,25 +3273,91 @@ const MasterData: React.FC<MasterDataProps> = ({
                     );
                 })}
             </Table>
-      );
-      case 'customers':
-        return (
-            <Table headers={[...( ["Nama Pelanggan", "Kontak", "Level Harga", "Tanggal Bergabung"] ), ...(showActions ? ["Aksi"] : [])]}>
-                {(paginatedData as CustomerData[]).map((c) => (<tr key={c.id} className="hover:bg-gray-50"><Td className="font-medium text-gray-900">{c.name}</Td><Td className="text-gray-500">{c.contact}</Td><Td className="text-gray-500"><span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${
-                    c.level === 'Corporate' ? 'bg-cyan-100 text-cyan-800' :
-                    c.level === 'Reseller' ? 'bg-teal-100 text-teal-800' :
-                    c.level === 'Grosir' ? 'bg-yellow-100 text-yellow-800' :
-                    c.level === 'Retail' ? 'bg-fuchsia-100 text-fuchsia-800' :
-                    'bg-pink-100 text-pink-800'
-                }`}>{c.level}</span></Td><Td className="text-gray-500">{new Date(c.joinDate).toLocaleDateString('id-ID')}</Td>{renderActionButtons(c, c.name)}</tr>))}
-            </Table>
-      );
-      case 'suppliers':
-        return (
-            <Table headers={[...( ["Nama Supplier", "Narahubung", "Telepon", "Spesialisasi"] ), ...(showActions ? ["Aksi"] : [])]}>
-              {(paginatedData as SupplierData[]).map((s) => (<tr key={s.id} className="hover:bg-gray-50"><Td className="font-medium text-gray-900">{s.name}</Td><Td className="text-gray-500">{s.contactPerson}</Td><Td className="text-gray-500">{s.phone}</Td><Td className="text-gray-500">{s.specialty}</Td>{renderActionButtons(s, s.name)}</tr>))}
-            </Table>
+          </>
         );
+      }
+      case 'customers': {
+        const pageCustomers = paginatedData as CustomerData[];
+        const getLevelClass = (level: string) =>
+          level === 'Corporate' ? 'bg-cyan-100 text-cyan-800' :
+          level === 'Reseller' ? 'bg-teal-100 text-teal-800' :
+          level === 'Grosir' ? 'bg-yellow-100 text-yellow-800' :
+          level === 'Retail' ? 'bg-fuchsia-100 text-fuchsia-800' :
+          'bg-pink-100 text-pink-800';
+        return (
+          <>
+            {pageCustomers.length > 0 ? (
+              <div className="md:hidden space-y-2.5">
+                {pageCustomers.map((c) => (
+                  <div
+                    key={c.id}
+                    className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-bold text-gray-900 break-words">{c.name}</p>
+                        <p className="text-xs text-gray-600 mt-0.5 break-all">{c.contact || '-'}</p>
+                      </div>
+                      <span className={`px-2 py-0.5 inline-flex text-[11px] leading-4 font-semibold rounded-full flex-shrink-0 ${getLevelClass(c.level)}`}>
+                        {c.level}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-gray-500">
+                      Bergabung: {new Date(c.joinDate).toLocaleDateString('id-ID')}
+                    </p>
+                    {renderMobileCardActions(c, c.name)}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <MobileEmpty />
+            )}
+
+            <Table headers={[...( ["Nama Pelanggan", "Kontak", "Level Harga", "Tanggal Bergabung"] ), ...(showActions ? ["Aksi"] : [])]}>
+                {pageCustomers.map((c) => (<tr key={c.id} className="hover:bg-gray-50"><Td className="font-medium text-gray-900">{c.name}</Td><Td className="text-gray-500">{c.contact}</Td><Td className="text-gray-500"><span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${getLevelClass(c.level)}`}>{c.level}</span></Td><Td className="text-gray-500">{new Date(c.joinDate).toLocaleDateString('id-ID')}</Td>{renderActionButtons(c, c.name)}</tr>))}
+            </Table>
+          </>
+        );
+      }
+      case 'suppliers': {
+        const pageSuppliers = paginatedData as SupplierData[];
+        return (
+          <>
+            {pageSuppliers.length > 0 ? (
+              <div className="md:hidden space-y-2.5">
+                {pageSuppliers.map((s) => (
+                  <div
+                    key={s.id}
+                    className="bg-white border border-gray-200 rounded-xl p-3 shadow-sm space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm font-bold text-gray-900 break-words min-w-0 flex-1">
+                        {s.name}
+                      </p>
+                      {s.specialty && (
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-gray-100 text-gray-700 flex-shrink-0 max-w-[140px] truncate">
+                          {s.specialty}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-gray-600 space-y-0.5">
+                      <p>PIC: <span className="font-medium text-gray-800">{s.contactPerson || '-'}</span></p>
+                      <p>Telp: <span className="font-medium text-gray-800 break-all">{s.phone || '-'}</span></p>
+                    </div>
+                    {renderMobileCardActions(s, s.name)}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <MobileEmpty />
+            )}
+
+            <Table headers={[...( ["Nama Supplier", "Narahubung", "Telepon", "Spesialisasi"] ), ...(showActions ? ["Aksi"] : [])]}>
+              {pageSuppliers.map((s) => (<tr key={s.id} className="hover:bg-gray-50"><Td className="font-medium text-gray-900">{s.name}</Td><Td className="text-gray-500">{s.contactPerson}</Td><Td className="text-gray-500">{s.phone}</Td><Td className="text-gray-500">{s.specialty}</Td>{renderActionButtons(s, s.name)}</tr>))}
+            </Table>
+          </>
+        );
+      }
       case 'karyawan': {
         const pageEmployees = paginatedData as EmployeeData[];
         const pageEmpIds = pageEmployees.map(e => e.id);
@@ -3146,7 +3398,76 @@ const MasterData: React.FC<MasterDataProps> = ({
                   </div>
                 </div>
               )}
-              <div className="overflow-x-auto">
+
+              {/* Mobile Cards Karyawan (< md) */}
+              {pageEmployees.length > 0 ? (
+                <div className="md:hidden space-y-2.5">
+                  {canDelete && (
+                    <label className="flex items-center gap-2.5 px-3 py-2 rounded-lg bg-white border border-gray-200 text-xs font-semibold text-gray-700">
+                      <input
+                        type="checkbox"
+                        checked={allPageSelected}
+                        onChange={() => {
+                          if (allPageSelected) {
+                            setSelectedEmployeeIds(prev => prev.filter(id => !pageEmpIds.includes(id)));
+                          } else {
+                            setSelectedEmployeeIds(prev => Array.from(new Set([...prev, ...pageEmpIds])));
+                          }
+                        }}
+                        className="h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500"
+                      />
+                      <span>Pilih semua karyawan di halaman ini</span>
+                    </label>
+                  )}
+                  {pageEmployees.map((e) => {
+                    const isChecked = selectedEmployeeIds.includes(e.id);
+                    return (
+                      <div
+                        key={e.id}
+                        className={`border rounded-xl p-3 shadow-sm space-y-2 ${
+                          isChecked ? 'bg-pink-50/50 border-pink-300' : 'bg-white border-gray-200'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                            {canDelete && (
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() =>
+                                  setSelectedEmployeeIds(prev =>
+                                    prev.includes(e.id) ? prev.filter(id => id !== e.id) : [...prev, e.id]
+                                  )
+                                }
+                                aria-label={`Pilih karyawan ${e.name}`}
+                                className="mt-0.5 h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500 flex-shrink-0"
+                              />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-bold text-gray-900 break-words">{e.name}</p>
+                              <p className="text-xs text-gray-600 mt-0.5 break-all">{e.contact || '-'}</p>
+                            </div>
+                          </div>
+                          {e.division && (
+                            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 text-gray-700 flex-shrink-0">
+                              {e.division}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-gray-500">
+                          Bergabung: {new Date(e.joinDate).toLocaleDateString('id-ID')}
+                        </p>
+                        {renderMobileCardActions(e, e.name)}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <MobileEmpty />
+              )}
+
+              {/* Desktop Table Karyawan (md: ke atas — 100% utuh seperti semula) */}
+              <div className="hidden md:block overflow-x-auto">
                 <table className="min-w-full bg-white">
                   <thead className="bg-gray-100">
                     <tr>
@@ -3320,15 +3641,40 @@ const MasterData: React.FC<MasterDataProps> = ({
         </div>
       </div>
       
-      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 border-b pb-2.5 mb-2.5">
+      {/* Mobile Tabs (< md): grid 2 kolom rapi seperti Produksi */}
+      <div className="md:hidden grid grid-cols-2 gap-1.5 border-b border-gray-200 pb-2.5 mb-2.5" role="tablist" aria-label="Tabs Data Master">
+        {accessibleTabs.map((tab, idx) => {
+          const isLastOdd = accessibleTabs.length % 2 === 1 && idx === accessibleTabs.length - 1;
+          return (
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.key}
+              onClick={() => setActiveTab(tab.key)}
+              title={MASTER_DATA_TAB_DESCRIPTIONS[tab.key]}
+              className={`${isLastOdd ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
+                activeTab === tab.key
+                  ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                  : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
+      <div className="hidden md:flex flex-wrap items-center gap-1.5 sm:gap-2 border-b pb-2.5 mb-2.5">
         {accessibleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
       </div>
       {MASTER_DATA_TAB_DESCRIPTIONS[activeTab] && (
         <p className="text-xs text-gray-500 mb-3">{MASTER_DATA_TAB_DESCRIPTIONS[activeTab]}</p>
       )}
 
-      <div className="flex flex-wrap items-center gap-2 mb-3">
-        <div className="relative flex-1 min-w-0 sm:min-w-[220px] max-w-md">
+      <div className="flex flex-col md:flex-row md:flex-wrap md:items-center gap-2 mb-3">
+        <div className="relative w-full md:w-auto flex-1 min-w-0 sm:min-w-[220px] max-w-md">
           <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
               <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
           </div>
@@ -3352,7 +3698,7 @@ const MasterData: React.FC<MasterDataProps> = ({
             onClick={() => void handleRunMasterServerSearch()}
             disabled={isSearchingServer}
             title="Cari data produk atau layanan berdasarkan nama maupun kategori"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+            className="w-full md:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
           >
             {isSearchingServer ? (
               <span className="h-4 w-4 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />

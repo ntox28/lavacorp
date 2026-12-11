@@ -6,6 +6,7 @@ import { resolveStoreBranding } from './storeBrandingUtils';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 import { getLockedTooltip, isMenuAllowed, isMenuHiddenByDeveloper } from '../src/utils/planAccess';
 import BranchTeamChatDrawer from './BranchTeamChatDrawer';
+import PWAInstallButton from './PWAInstallButton';
 
 // --- Notification Pop-up Component ---
 // This component renders the notification list when the bell icon is clicked.
@@ -326,6 +327,9 @@ const Header: React.FC<HeaderProps> = ({
             </button>
           )
         )}
+
+        {/* Mobile-only official PWA install trigger (hidden on desktop & when standalone) */}
+        <PWAInstallButton variant="header" />
 
         {/* Mobile search trigger for existing CommandPalette */}
         <button

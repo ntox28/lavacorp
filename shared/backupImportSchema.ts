@@ -38,6 +38,7 @@ export const ACTIVE_APP_SETTINGS_KEYS = new Set<string>([
   'paymentMethods',
   'finishingSpaceRules',
   'inventoryCheckStatus',
+  'stockOpnameLogs',
   'productCostGroups',
   'bankInstallments',
   'initialCash',

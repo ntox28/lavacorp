@@ -3517,7 +3517,44 @@ const Expenses: React.FC<ExpensesProps> = ({
                 Catat dan tinjau pengeluaran usaha agar biaya operasional dan kas tetap terkontrol.
               </p>
             </div>
-            <div className="border-b border-gray-200">
+            {/* Mobile Tabs (< md): grid 2 kolom rapi seperti Produksi */}
+            <div className="md:hidden grid grid-cols-2 gap-1.5 pb-2.5 border-b border-gray-200" role="tablist" aria-label="Tabs Pengeluaran">
+              {visibleTabs.map((tab, idx) => {
+                const tabKey = `expenses/${tab.key}`;
+                const isLocked = !isTabAllowed(tabKey, accessCtx);
+                const badgeLabel = isLocked ? getLockedBadgeLabel(tabKey, accessCtx) : '';
+                const isLastOdd = visibleTabs.length % 2 === 1 && idx === visibleTabs.length - 1;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={!isLocked && activeTab === tab.key}
+                    disabled={isLocked}
+                    title={isLocked ? getLockedTooltip(tabKey, accessCtx) : tab.label}
+                    onClick={() => !isLocked && setActiveTab(tab.key)}
+                    className={`${isLastOdd ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-1 leading-tight text-center transition-colors ${
+                      isLocked
+                        ? 'bg-gray-50 text-gray-400 border-gray-200 opacity-75 cursor-not-allowed'
+                        : activeTab === tab.key
+                          ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                          : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    <span className="truncate">{tab.label}</span>
+                    {isLocked && (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold bg-gray-200/80 text-gray-500 px-1 py-0.5 rounded flex-shrink-0">
+                        <LockClosedIcon className="h-2.5 w-2.5" />
+                        <span>{badgeLabel}</span>
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
+            <div className="hidden md:block border-b border-gray-200">
               <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
                 {visibleTabs.map(tab => {
                   const tabKey = `expenses/${tab.key}`;

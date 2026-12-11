@@ -5,6 +5,8 @@ import {
   type InventoryCondition,
   type InventoryItemMeta,
   type InventoryCheckStatus,
+  type StockOpnameRecord,
+  type StockOpnameSubmission,
   type NotificationSettings,
   type ProductCostGroup,
   type PurchaseRecord,
@@ -32,7 +34,9 @@ import {
 
 const ITEMS_PER_PAGE = 20;
 
-type InventoryViewTab = InventoryCategory | 'Semua' | 'Waste';
+type InventoryViewTab = InventoryCategory | 'Semua' | 'Opname' | 'Waste';
+type InventoryQuickFilter = 'all' | 'unchecked7d' | 'lowStock' | 'needsAttention';
+type OpnameScope = InventoryCategory | 'Semua' | 'BelumDicek7h';
 
 const INVENTORY_TABS: { key: InventoryViewTab; label: string; hint: string }[] = [
   { key: 'Bahan Baku', label: 'Bahan Baku', hint: 'Flexy, Sticker, Kertas, Tinta, Laminasi' },
@@ -40,6 +44,7 @@ const INVENTORY_TABS: { key: InventoryViewTab; label: string; hint: string }[] =
   { key: 'Kebersihan', label: 'Kebersihan', hint: 'Sapu Ijuk, Sapu Lidi, Pel, Pembersih' },
   { key: 'Lain-Lain', label: 'Lain-Lain', hint: 'Perlengkapan kantor & produksi lainnya' },
   { key: 'Semua', label: 'Semua', hint: 'Gabungan seluruh kategori' },
+  { key: 'Opname', label: 'Opname / Cek Fisik', hint: 'Riwayat cek fisik cepat & selisih stok sistem vs fisik' },
   { key: 'Waste', label: 'Waste / Reprint', hint: 'Log ringan bahan terbuang, cetak ulang, atau reject (tanpa potong stok otomatis)' },
 ];
 
@@ -97,6 +102,23 @@ const formatDaysAgoLabel = (iso?: string): string => {
   if (diff === 0) return 'Hari ini';
   if (diff === 1) return 'Kemarin (1 hari lalu)';
   return `${diff} hari lalu`;
+};
+
+const isItemUnchecked7d = (meta?: InventoryItemMeta): boolean => {
+  const diff = getDaysDiffFromNow(meta?.updatedAt);
+  return diff === null || diff >= 7;
+};
+
+const toLocalDateTimeInputValue = (date: Date): string => {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+};
+
+const formatSignedDiffLabel = (diff: number, unit: string): string => {
+  const rounded = Number((Number(diff) || 0).toFixed(2));
+  if (rounded === 0) return 'Cocok (0)';
+  const sign = rounded > 0 ? '+' : '';
+  return `${sign}${rounded} ${unit}`;
 };
 
 // Modal for viewing history
@@ -1299,11 +1321,588 @@ const WastePricingProfilesModal: React.FC<{
   );
 };
 
+interface BatchRowDraft {
+  physicalStock: string;
+  condition: InventoryCondition;
+  notes: string;
+}
+
+const StockOpnameModal: React.FC<{
+  inventory: InventoryItem[];
+  inventoryMetadata: Record<number, InventoryItemMeta>;
+  initialItem?: InventoryItem | null;
+  initialScope?: OpnameScope;
+  currentUserName?: string;
+  onClose: () => void;
+  onSubmit: (submission: StockOpnameSubmission) => Promise<void>;
+}> = ({
+  inventory,
+  inventoryMetadata,
+  initialItem = null,
+  initialScope = 'Bahan Baku',
+  currentUserName,
+  onClose,
+  onSubmit,
+}) => {
+  const [mode, setMode] = useState<'single' | 'batch'>(initialItem ? 'single' : 'batch');
+  const [checkedAtLocal, setCheckedAtLocal] = useState<string>(() => toLocalDateTimeInputValue(new Date()));
+  const [checkedBy, setCheckedBy] = useState<string>(currentUserName || '');
+  const [applyStockAdjustment, setApplyStockAdjustment] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+
+  // Single-item mode state
+  const [selectedItemId, setSelectedItemId] = useState<number>(() => initialItem?.id ?? inventory[0]?.id ?? 0);
+  const selectedItem = useMemo(
+    () => inventory.find(i => i.id === selectedItemId) || null,
+    [inventory, selectedItemId]
+  );
+  const [singlePhysicalStock, setSinglePhysicalStock] = useState<string>(() =>
+    initialItem ? String(initialItem.stock) : inventory[0] ? String(inventory[0].stock) : ''
+  );
+  const [singleCondition, setSingleCondition] = useState<InventoryCondition>(() =>
+    initialItem
+      ? inventoryMetadata[initialItem.id]?.condition || 'Baik'
+      : inventory[0]
+      ? inventoryMetadata[inventory[0].id]?.condition || 'Baik'
+      : 'Baik'
+  );
+  const [singleNotes, setSingleNotes] = useState<string>('');
+
+  // Batch mode state
+  const [batchScope, setBatchScope] = useState<OpnameScope>(initialScope);
+  const [batchSearch, setBatchSearch] = useState<string>('');
+  const [batchDrafts, setBatchDrafts] = useState<Record<number, BatchRowDraft>>({});
+
+  const handleSelectSingleItem = (nextId: number) => {
+    setSelectedItemId(nextId);
+    const nextItem = inventory.find(i => i.id === nextId);
+    if (nextItem) {
+      setSinglePhysicalStock(String(nextItem.stock));
+      setSingleCondition(inventoryMetadata[nextItem.id]?.condition || 'Baik');
+      setSingleNotes('');
+    }
+  };
+
+  const batchItems = useMemo(() => {
+    const q = batchSearch.trim().toLowerCase();
+    return inventory.filter(item => {
+      const meta = inventoryMetadata[item.id];
+      const cat: InventoryCategory = meta?.category || 'Bahan Baku';
+      if (batchScope === 'BelumDicek7h') {
+        if (!isItemUnchecked7d(meta)) return false;
+      } else if (batchScope !== 'Semua' && cat !== batchScope) {
+        return false;
+      }
+      if (q) {
+        return (
+          item.name.toLowerCase().includes(q) ||
+          item.sku.toLowerCase().includes(q) ||
+          cat.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [inventory, inventoryMetadata, batchScope, batchSearch]);
+
+  const updateBatchDraft = (item: InventoryItem, patch: Partial<BatchRowDraft>) => {
+    setBatchDrafts(prev => {
+      const existing = prev[item.id] || {
+        physicalStock: '',
+        condition: inventoryMetadata[item.id]?.condition || 'Baik',
+        notes: '',
+      };
+      return {
+        ...prev,
+        [item.id]: { ...existing, ...patch },
+      };
+    });
+  };
+
+  const handlePrefillVisibleWithSystemStock = () => {
+    setBatchDrafts(prev => {
+      const next = { ...prev };
+      batchItems.forEach(item => {
+        if (!next[item.id] || next[item.id].physicalStock.trim() === '') {
+          next[item.id] = {
+            physicalStock: String(item.stock),
+            condition: next[item.id]?.condition || inventoryMetadata[item.id]?.condition || 'Baik',
+            notes: next[item.id]?.notes || '',
+          };
+        }
+      });
+      return next;
+    });
+  };
+
+  const preparedEntries = useMemo(() => {
+    if (mode === 'single') {
+      if (!selectedItem || singlePhysicalStock.trim() === '') return [];
+      const parsed = Number(singlePhysicalStock);
+      if (isNaN(parsed) || parsed < 0) return [];
+      const physical = Number(parsed.toFixed(2));
+      const system = Number(Number(selectedItem.stock || 0).toFixed(2));
+      return [
+        {
+          item: selectedItem,
+          systemStock: system,
+          physicalStock: physical,
+          diff: Number((physical - system).toFixed(2)),
+          condition: singleCondition,
+          notes: singleNotes.trim(),
+        },
+      ];
+    }
+
+    const list: Array<{
+      item: InventoryItem;
+      systemStock: number;
+      physicalStock: number;
+      diff: number;
+      condition: InventoryCondition;
+      notes: string;
+    }> = [];
+
+    inventory.forEach(item => {
+      const draft = batchDrafts[item.id];
+      if (!draft || draft.physicalStock.trim() === '') return;
+      const parsed = Number(draft.physicalStock);
+      if (isNaN(parsed) || parsed < 0) return;
+      const physical = Number(parsed.toFixed(2));
+      const system = Number(Number(item.stock || 0).toFixed(2));
+      list.push({
+        item,
+        systemStock: system,
+        physicalStock: physical,
+        diff: Number((physical - system).toFixed(2)),
+        condition: draft.condition,
+        notes: draft.notes.trim(),
+      });
+    });
+    return list;
+  }, [mode, selectedItem, singlePhysicalStock, singleCondition, singleNotes, inventory, batchDrafts]);
+
+  const diffEntries = useMemo(() => preparedEntries.filter(e => e.diff !== 0), [preparedEntries]);
+
+  const singleDiff = useMemo(() => {
+    if (!selectedItem || singlePhysicalStock.trim() === '') return null;
+    const parsed = Number(singlePhysicalStock);
+    if (isNaN(parsed) || parsed < 0) return null;
+    return Number((Number(parsed.toFixed(2)) - Number(Number(selectedItem.stock || 0).toFixed(2))).toFixed(2));
+  }, [selectedItem, singlePhysicalStock]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (preparedEntries.length === 0) {
+      alert('Isi minimal 1 hasil stok fisik yang valid (angka >= 0).');
+      return;
+    }
+    setIsSaving(true);
+    try {
+      const parsedDate = checkedAtLocal ? new Date(checkedAtLocal) : new Date();
+      await onSubmit({
+        entries: preparedEntries.map(entry => ({
+          inventoryId: entry.item.id,
+          physicalStock: entry.physicalStock,
+          condition: entry.condition,
+          notes: entry.notes || undefined,
+        })),
+        applyStockAdjustment,
+        checkedAt: isNaN(parsedDate.getTime()) ? new Date().toISOString() : parsedDate.toISOString(),
+        checkedBy: checkedBy.trim() || currentUserName || 'Petugas',
+      });
+      onClose();
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/60 flex justify-center items-center z-50 p-3 sm:p-4">
+      <div className="bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col">
+        {/* Header */}
+        <div className="px-5 py-4 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-lg font-bold text-gray-800">Cek Fisik / Stock Opname Cepat</h3>
+            <p className="text-xs text-gray-500">
+              Catat hasil hitung fisik bahan/roll/stok, hitung selisih otomatis, dan sinkronkan stok bila diperlukan.
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg border border-gray-200 bg-gray-50 p-0.5 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setMode('single')}
+              className={`px-3 py-1.5 rounded-md transition-colors ${
+                mode === 'single' ? 'bg-white text-emerald-700 shadow-sm' : 'text-gray-600 hover:text-gray-800'
+              }`}
+            >
+              1 Barang
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('batch')}
+              className={`px-3 py-1.5 rounded-md transition-colors ${
+                mode === 'batch' ? 'bg-white text-emerald-700 shadow-sm' : 'text-gray-600 hover:text-gray-800'
+              }`}
+            >
+              Cek Cepat Batch
+            </button>
+          </div>
+        </div>
+
+        <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0">
+          <div className="p-5 space-y-4 overflow-y-auto flex-1">
+            {/* Waktu & Pemeriksa */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-gray-50 p-3 rounded-lg border border-gray-200">
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Tanggal &amp; Jam Cek Fisik</label>
+                <input
+                  type="datetime-local"
+                  value={checkedAtLocal}
+                  onChange={e => setCheckedAtLocal(e.target.value)}
+                  required
+                  className="w-full p-2 border rounded-lg bg-white text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Pemeriksa</label>
+                <input
+                  type="text"
+                  value={checkedBy}
+                  onChange={e => setCheckedBy(e.target.value)}
+                  placeholder="Nama petugas pemeriksa"
+                  className="w-full p-2 border rounded-lg bg-white text-sm"
+                />
+              </div>
+            </div>
+
+            {inventory.length === 0 ? (
+              <div className="text-center py-10 text-sm text-gray-500">
+                Belum ada data barang di inventori untuk dilakukan cek fisik.
+              </div>
+            ) : mode === 'single' ? (
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Pilih Barang / Bahan</label>
+                  <select
+                    value={selectedItemId}
+                    onChange={e => handleSelectSingleItem(Number(e.target.value))}
+                    className="w-full p-2.5 border rounded-lg bg-white text-sm font-medium"
+                  >
+                    {inventory.map(item => {
+                      const cat = inventoryMetadata[item.id]?.category || 'Bahan Baku';
+                      return (
+                        <option key={item.id} value={item.id}>
+                          {item.name} ({item.sku}) — {cat} · Stok sistem: {item.stock} {item.unit}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                {selectedItem && (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                        <p className="text-[11px] font-semibold uppercase text-slate-500">Stok Sistem</p>
+                        <p className="text-lg font-extrabold text-slate-800 mt-1">
+                          {selectedItem.stock} <span className="text-xs font-semibold text-slate-500">{selectedItem.unit}</span>
+                        </p>
+                      </div>
+                      <div className="p-3 rounded-lg bg-white border border-emerald-300">
+                        <label className="block text-[11px] font-semibold uppercase text-emerald-700 mb-1">
+                          Hasil Stok Fisik ({selectedItem.unit})
+                        </label>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={singlePhysicalStock}
+                          onChange={e => setSinglePhysicalStock(e.target.value)}
+                          placeholder="0"
+                          required
+                          className="w-full p-1.5 border rounded font-bold text-base text-gray-900 focus:ring-emerald-500 focus:border-emerald-500"
+                        />
+                      </div>
+                      <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 flex flex-col justify-between">
+                        <p className="text-[11px] font-semibold uppercase text-slate-500">Selisih (Fisik - Sistem)</p>
+                        <div className="mt-1">
+                          {singleDiff === null ? (
+                            <span className="text-xs text-gray-400">Masukkan angka fisik</span>
+                          ) : (
+                            <span
+                              className={`inline-flex px-2.5 py-1 rounded-full text-xs font-bold ${
+                                singleDiff === 0
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : singleDiff < 0
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-sky-100 text-sky-800'
+                              }`}
+                            >
+                              {formatSignedDiffLabel(singleDiff, selectedItem.unit)}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Kondisi Fisik</label>
+                        <select
+                          value={singleCondition}
+                          onChange={e => setSingleCondition(e.target.value as InventoryCondition)}
+                          className="w-full p-2 border rounded-lg bg-white text-sm"
+                        >
+                          <option value="Baik">Baik</option>
+                          <option value="Perlu Restock">Perlu Restock</option>
+                          <option value="Rusak / Perlu Ganti">Rusak / Perlu Ganti</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan Singkat (Opsional)</label>
+                        <input
+                          type="text"
+                          value={singleNotes}
+                          onChange={e => setSingleNotes(e.target.value)}
+                          placeholder="Mis. 1 roll tersisa setengah, sudut bahan terlipat"
+                          className="w-full p-2 border rounded-lg text-sm"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={batchScope}
+                      onChange={e => setBatchScope(e.target.value as OpnameScope)}
+                      className="p-2 border rounded-lg bg-white text-xs sm:text-sm font-medium"
+                    >
+                      <option value="BelumDicek7h">Belum Dicek ≥ 7 Hari</option>
+                      <option value="Bahan Baku">Bahan Baku</option>
+                      <option value="ATK">ATK</option>
+                      <option value="Kebersihan">Kebersihan</option>
+                      <option value="Lain-Lain">Lain-Lain</option>
+                      <option value="Semua">Semua Kategori</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={batchSearch}
+                      onChange={e => setBatchSearch(e.target.value)}
+                      placeholder="Cari barang / SKU..."
+                      className="p-2 border rounded-lg text-xs sm:text-sm w-44 sm:w-52"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePrefillVisibleWithSystemStock}
+                      disabled={batchItems.length === 0}
+                      className="px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-emerald-800 text-xs font-semibold hover:bg-emerald-100 disabled:opacity-50"
+                      title="Isi kolom fisik kosong dengan angka stok sistem agar tinggal ubah yang berselisih"
+                    >
+                      Isi Kosong = Sistem
+                    </button>
+                    <span className="text-xs font-semibold text-gray-600">
+                      Diisi: <b className="text-emerald-700">{preparedEntries.length}</b> · Selisih: <b className="text-rose-700">{diffEntries.length}</b>
+                    </span>
+                  </div>
+                </div>
+
+                <div className="border border-gray-200 rounded-lg overflow-x-auto max-h-64 overflow-y-auto">
+                  <table className="min-w-full text-xs">
+                    <thead className="bg-gray-50 sticky top-0 z-10">
+                      <tr>
+                        <th className="py-2 px-3 text-left font-semibold text-gray-600">Barang / SKU</th>
+                        <th className="py-2 px-2 text-right font-semibold text-gray-600 whitespace-nowrap">Sistem</th>
+                        <th className="py-2 px-2 text-left font-semibold text-gray-600 whitespace-nowrap">Stok Fisik</th>
+                        <th className="py-2 px-2 text-left font-semibold text-gray-600 whitespace-nowrap">Selisih</th>
+                        <th className="py-2 px-2 text-left font-semibold text-gray-600 whitespace-nowrap">Kondisi</th>
+                        <th className="py-2 px-2 text-left font-semibold text-gray-600">Catatan</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200">
+                      {batchItems.map(item => {
+                        const meta = inventoryMetadata[item.id];
+                        const draft = batchDrafts[item.id];
+                        const rawVal = draft?.physicalStock ?? '';
+                        const parsed = rawVal.trim() !== '' ? Number(rawVal) : NaN;
+                        const rowDiff = !isNaN(parsed) && parsed >= 0
+                          ? Number((Number(parsed.toFixed(2)) - Number(Number(item.stock || 0).toFixed(2))).toFixed(2))
+                          : null;
+                        const rowCondition: InventoryCondition = draft?.condition || meta?.condition || 'Baik';
+                        const overdue = isItemUnchecked7d(meta);
+
+                        return (
+                          <tr key={item.id} className={rawVal.trim() !== '' ? 'bg-emerald-50/40' : 'hover:bg-gray-50'}>
+                            <td className="py-2 px-3">
+                              <p className="font-semibold text-gray-800">{item.name}</p>
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-gray-500">
+                                <span>{item.sku}</span>
+                                <span>·</span>
+                                <span className={overdue ? 'text-rose-600 font-semibold' : ''}>
+                                  {formatDaysAgoLabel(meta?.updatedAt)}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="py-2 px-2 text-right font-bold text-gray-700 whitespace-nowrap">
+                              {item.stock} {item.unit}
+                            </td>
+                            <td className="py-2 px-2 whitespace-nowrap">
+                              <div className="flex items-center gap-1">
+                                <input
+                                  type="number"
+                                  step="any"
+                                  min="0"
+                                  value={rawVal}
+                                  onChange={e => updateBatchDraft(item, { physicalStock: e.target.value })}
+                                  placeholder={String(item.stock)}
+                                  className="w-20 p-1.5 border rounded bg-white text-xs font-semibold focus:ring-emerald-500 focus:border-emerald-500"
+                                />
+                                <span className="text-[11px] text-gray-500">{item.unit}</span>
+                              </div>
+                            </td>
+                            <td className="py-2 px-2 whitespace-nowrap">
+                              {rowDiff === null ? (
+                                <span className="text-gray-400">-</span>
+                              ) : (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                    rowDiff === 0
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : rowDiff < 0
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : 'bg-sky-100 text-sky-800'
+                                  }`}
+                                >
+                                  {formatSignedDiffLabel(rowDiff, item.unit)}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2 whitespace-nowrap">
+                              <select
+                                value={rowCondition}
+                                onChange={e => updateBatchDraft(item, { condition: e.target.value as InventoryCondition })}
+                                className="p-1 border rounded bg-white text-[11px]"
+                              >
+                                <option value="Baik">Baik</option>
+                                <option value="Perlu Restock">Perlu Restock</option>
+                                <option value="Rusak / Perlu Ganti">Rusak / Perlu Ganti</option>
+                              </select>
+                            </td>
+                            <td className="py-2 px-2">
+                              <input
+                                type="text"
+                                value={draft?.notes ?? ''}
+                                onChange={e => updateBatchDraft(item, { notes: e.target.value })}
+                                placeholder="Catatan singkat"
+                                className="w-32 sm:w-40 p-1 border rounded bg-white text-[11px]"
+                              />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {batchItems.length === 0 && (
+                        <tr>
+                          <td colSpan={6} className="py-8 text-center text-gray-500">
+                            Tidak ada barang yang cocok pada cakupan ini.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="text-[11px] text-gray-500">
+                  Tip: Hanya baris yang kolom <b>Stok Fisik</b>-nya diisi yang akan direkam ke riwayat opname.
+                </p>
+              </div>
+            )}
+
+            {/* Opsi Sinkronisasi Stok + Pratinjau Selisih */}
+            <div className={`p-3.5 rounded-xl border ${applyStockAdjustment ? 'bg-indigo-50 border-indigo-300' : 'bg-slate-50 border-slate-200'}`}>
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={applyStockAdjustment}
+                  onChange={e => setApplyStockAdjustment(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                />
+                <div className="text-xs">
+                  <span className="font-bold text-gray-800">Sesuaikan stok sistem mengikuti hasil stok fisik</span>
+                  <p className="text-gray-600 mt-0.5">
+                    {applyStockAdjustment
+                      ? diffEntries.length > 0
+                        ? `Stok sistem akan diperbarui pada ${diffEntries.length} barang yang berselisih. HPP & transaksi penjualan/pembelian berjalan tidak ikut berubah.`
+                        : 'Tidak ada selisih stok pada data yang diisi; hanya tanggal cek fisik & riwayat opname yang tersimpan.'
+                      : 'Mode catat audit saja: riwayat opname & tanggal cek fisik tersimpan tanpa mengubah angka stok sistem (HPP & transaksi berjalan tetap aman).'}
+                  </p>
+                </div>
+              </label>
+
+              {applyStockAdjustment && diffEntries.length > 0 && (
+                <div className="mt-2.5 pt-2.5 border-t border-indigo-200 flex flex-wrap gap-1.5">
+                  {diffEntries.slice(0, 6).map(entry => (
+                    <span
+                      key={entry.item.id}
+                      className="inline-flex items-center px-2 py-0.5 rounded bg-white border border-indigo-200 text-[11px] font-medium text-indigo-900"
+                    >
+                      <b>{entry.item.name}:</b>&nbsp;{entry.systemStock} → {entry.physicalStock} {entry.item.unit} (
+                      {entry.diff > 0 ? `+${entry.diff}` : entry.diff})
+                    </span>
+                  ))}
+                  {diffEntries.length > 6 && (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-100 text-[11px] font-semibold text-indigo-800">
+                      +{diffEntries.length - 6} barang lain
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Footer */}
+          <div className="px-5 py-3.5 border-t border-gray-200 bg-gray-50 rounded-b-xl flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs text-gray-600">
+              Siap simpan: <b>{preparedEntries.length}</b> barang
+              {diffEntries.length > 0 && (
+                <>
+                  {' '}· <span className="text-rose-700 font-semibold">{diffEntries.length} berselisih</span>
+                </>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isSaving}
+                className="px-4 py-2 rounded-lg bg-white border border-gray-300 text-gray-700 text-sm font-semibold hover:bg-gray-100 disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={isSaving || preparedEntries.length === 0}
+                className="px-4 py-2 rounded-lg bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {isSaving ? 'Menyimpan...' : `Simpan Cek Fisik (${preparedEntries.length})`}
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
 interface InventoryProps {
   inventory: InventoryItem[];
   purchases: PurchaseRecord[];
   inventoryMetadata: Record<number, InventoryItemMeta>;
   inventoryCheckStatus: InventoryCheckStatus;
+  stockOpnameLogs?: StockOpnameRecord[];
   wasteRecords?: WasteRecord[];
   wasteItemProfiles?: Record<number, WasteItemProfile>;
   productCostGroups?: ProductCostGroup[];
@@ -1315,6 +1914,8 @@ interface InventoryProps {
   onUpdateInventoryItem: (updatedItem: InventoryItem, meta?: Partial<InventoryItemMeta>) => Promise<void>;
   onDeleteInventoryItem: (id: number) => Promise<void>;
   onConfirmInventoryCheck: (category?: InventoryCategory | 'Semua') => Promise<void>;
+  onRecordStockOpname?: (submission: StockOpnameSubmission) => Promise<void>;
+  onDeleteStockOpnameRecord?: (id: string) => Promise<void>;
   onAddWasteRecord?: (record: Omit<WasteRecord, 'id' | 'createdAt'>) => Promise<void>;
   onDeleteWasteRecord?: (id: string) => Promise<void>;
   onSaveWasteItemProfile?: (inventoryId: number, profile: Omit<WasteItemProfile, 'updatedAt' | 'updatedBy'>) => Promise<void>;
@@ -1327,6 +1928,7 @@ const Inventory: React.FC<InventoryProps> = ({
   purchases,
   inventoryMetadata,
   inventoryCheckStatus,
+  stockOpnameLogs = [],
   wasteRecords = [],
   wasteItemProfiles = {},
   productCostGroups = [],
@@ -1338,6 +1940,8 @@ const Inventory: React.FC<InventoryProps> = ({
   onUpdateInventoryItem,
   onDeleteInventoryItem,
   onConfirmInventoryCheck,
+  onRecordStockOpname,
+  onDeleteStockOpnameRecord,
   onAddWasteRecord,
   onDeleteWasteRecord,
   onSaveWasteItemProfile,
@@ -1350,12 +1954,21 @@ const Inventory: React.FC<InventoryProps> = ({
   );
   const [activeTab, setActiveTab] = useState<InventoryViewTab>('Bahan Baku');
   const [conditionFilter, setConditionFilter] = useState<'Semua' | InventoryCondition>('Semua');
+  const [quickFilter, setQuickFilter] = useState<InventoryQuickFilter>('all');
   const [historyItem, setHistoryItem] = useState<InventoryItem | null>(null);
   const [useStockItem, setUseStockItem] = useState<InventoryItem | null>(null);
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [isAddWasteOpen, setIsAddWasteOpen] = useState(false);
   const [isWasteProfilesOpen, setIsWasteProfilesOpen] = useState(false);
+  const [opnameModalState, setOpnameModalState] = useState<{
+    open: boolean;
+    item: InventoryItem | null;
+    scope: OpnameScope;
+  }>({ open: false, item: null, scope: 'Bahan Baku' });
+  const [opnameMonthFilter, setOpnameMonthFilter] = useState<string>(getUtcDateStr().slice(0, 7));
+  const [opnameCategoryFilter, setOpnameCategoryFilter] = useState<'Semua' | InventoryCategory>('Semua');
+  const [opnameOnlyDiff, setOpnameOnlyDiff] = useState<boolean>(false);
   const [wasteMonthFilter, setWasteMonthFilter] = useState<string>(getUtcDateStr().slice(0, 7));
   const [wasteGroupFilter, setWasteGroupFilter] = useState<'Semua' | WasteGroup>('Semua');
   const [searchQuery, setSearchQuery] = useState('');
@@ -1364,7 +1977,7 @@ const Inventory: React.FC<InventoryProps> = ({
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, activeTab, conditionFilter, wasteMonthFilter, wasteGroupFilter]);
+  }, [searchQuery, activeTab, conditionFilter, quickFilter, opnameMonthFilter, opnameCategoryFilter, opnameOnlyDiff, wasteMonthFilter, wasteGroupFilter]);
 
   const inventoryMap = useMemo(() => {
     const map = new Map<number, InventoryItem>();
@@ -1387,6 +2000,7 @@ const Inventory: React.FC<InventoryProps> = ({
       'Kebersihan': 0,
       'Lain-Lain': 0,
       'Semua': inventory.length,
+      'Opname': stockOpnameLogs.filter(o => (o.checkedDate || '').startsWith(currentMonthPrefix)).length,
       'Waste': wasteRecords.filter(w => (w.date || '').startsWith(currentMonthPrefix)).length,
     };
     inventory.forEach(item => {
@@ -1394,7 +2008,61 @@ const Inventory: React.FC<InventoryProps> = ({
       counts[cat] = (counts[cat] || 0) + 1;
     });
     return counts;
-  }, [inventory, inventoryMetadata, wasteRecords, currentMonthPrefix]);
+  }, [inventory, inventoryMetadata, stockOpnameLogs, wasteRecords, currentMonthPrefix]);
+
+  const filteredOpnameLogs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return [...stockOpnameLogs]
+      .filter(log => {
+        if (opnameMonthFilter && opnameMonthFilter !== 'all' && !(log.checkedDate || '').startsWith(opnameMonthFilter)) {
+          return false;
+        }
+        if (opnameCategoryFilter !== 'Semua' && log.category !== opnameCategoryFilter) {
+          return false;
+        }
+        if (opnameOnlyDiff && Number(log.diff || 0) === 0) {
+          return false;
+        }
+        if (q) {
+          return (
+            (log.itemName || '').toLowerCase().includes(q) ||
+            (log.sku || '').toLowerCase().includes(q) ||
+            (log.checkedBy || '').toLowerCase().includes(q) ||
+            (log.notes || '').toLowerCase().includes(q) ||
+            (log.category || '').toLowerCase().includes(q)
+          );
+        }
+        return true;
+      })
+      .sort((a, b) => (b.checkedAt || '').localeCompare(a.checkedAt || ''));
+  }, [stockOpnameLogs, opnameMonthFilter, opnameCategoryFilter, opnameOnlyDiff, searchQuery]);
+
+  const paginatedOpnameLogs = useMemo(() => {
+    const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
+    return filteredOpnameLogs.slice(startIndex, startIndex + ITEMS_PER_PAGE);
+  }, [filteredOpnameLogs, currentPage]);
+
+  const opnameSummary = useMemo(() => {
+    let diffCount = 0;
+    let shortageCount = 0;
+    let surplusCount = 0;
+    let adjustedCount = 0;
+    filteredOpnameLogs.forEach(log => {
+      const d = Number(log.diff || 0);
+      if (d !== 0) diffCount += 1;
+      if (d < 0) shortageCount += 1;
+      if (d > 0) surplusCount += 1;
+      if (log.stockAdjusted) adjustedCount += 1;
+    });
+    return {
+      periodCount: filteredOpnameLogs.length,
+      allTimeCount: stockOpnameLogs.length,
+      diffCount,
+      shortageCount,
+      surplusCount,
+      adjustedCount,
+    };
+  }, [filteredOpnameLogs, stockOpnameLogs.length]);
 
   const wasteRecordsInMonth = useMemo(() => {
     return wasteRecords.filter(w => {
@@ -1472,13 +2140,37 @@ const Inventory: React.FC<InventoryProps> = ({
     return { text: 'Tersedia', color: 'bg-cyan-100 text-cyan-800' };
   };
 
+  const itemsInActiveTab = useMemo(() => {
+    if (activeTab === 'Waste' || activeTab === 'Opname') return [];
+    if (activeTab === 'Semua') return inventory;
+    return inventory.filter(item => getItemCategory(item) === activeTab);
+  }, [inventory, inventoryMetadata, activeTab]);
+
+  const quickFilterCounts = useMemo(() => {
+    let unchecked7d = 0;
+    let lowStock = 0;
+    let needsAttention = 0;
+    itemsInActiveTab.forEach(item => {
+      if (isItemUnchecked7d(inventoryMetadata[item.id])) unchecked7d += 1;
+      if (item.stock <= notificationSettings.lowStockThreshold) lowStock += 1;
+      if (getItemCondition(item) !== 'Baik') needsAttention += 1;
+    });
+    return {
+      all: itemsInActiveTab.length,
+      unchecked7d,
+      lowStock,
+      needsAttention,
+    };
+  }, [itemsInActiveTab, inventoryMetadata, notificationSettings.lowStockThreshold]);
+
   const filteredInventory = useMemo(() => {
     const lowerCaseQuery = searchQuery.trim().toLowerCase();
-    return inventory.filter(item => {
-      const cat = getItemCategory(item);
+    return itemsInActiveTab.filter(item => {
       const cond = getItemCondition(item);
-      if (activeTab !== 'Semua' && cat !== activeTab) return false;
       if (conditionFilter !== 'Semua' && cond !== conditionFilter) return false;
+      if (quickFilter === 'unchecked7d' && !isItemUnchecked7d(inventoryMetadata[item.id])) return false;
+      if (quickFilter === 'lowStock' && item.stock > notificationSettings.lowStockThreshold) return false;
+      if (quickFilter === 'needsAttention' && cond === 'Baik') return false;
       if (lowerCaseQuery) {
         const notes = (inventoryMetadata[item.id]?.notes || '').toLowerCase();
         return (
@@ -1489,7 +2181,18 @@ const Inventory: React.FC<InventoryProps> = ({
       }
       return true;
     });
-  }, [inventory, inventoryMetadata, activeTab, conditionFilter, searchQuery]);
+  }, [itemsInActiveTab, inventoryMetadata, conditionFilter, quickFilter, notificationSettings.lowStockThreshold, searchQuery]);
+
+  const openOpnameModal = (item: InventoryItem | null = null, scopeOverride?: OpnameScope) => {
+    const defaultScope: OpnameScope =
+      scopeOverride ||
+      (quickFilter === 'unchecked7d'
+        ? 'BelumDicek7h'
+        : activeTab === 'Semua' || activeTab === 'Waste' || activeTab === 'Opname'
+        ? 'Bahan Baku'
+        : activeTab);
+    setOpnameModalState({ open: true, item, scope: defaultScope });
+  };
 
   const paginatedInventory = useMemo(() => {
     const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
@@ -1577,7 +2280,7 @@ const Inventory: React.FC<InventoryProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 lg:flex-shrink-0">
-            {activeTab !== 'Semua' && activeTab !== 'Waste' && (
+            {activeTab !== 'Semua' && activeTab !== 'Waste' && activeTab !== 'Opname' && (
               <button
                 type="button"
                 disabled={isConfirmingCheck}
@@ -1631,21 +2334,93 @@ const Inventory: React.FC<InventoryProps> = ({
                   </button>
                 )}
               </div>
+            ) : activeTab === 'Opname' ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {onRecordStockOpname && (
+                  <button
+                    type="button"
+                    onClick={() => openOpnameModal(null, 'BelumDicek7h')}
+                    className="inline-flex items-center bg-emerald-600 text-white px-4 py-2 rounded-lg font-bold text-sm hover:bg-emerald-700 transition-colors"
+                  >
+                    <CheckCircleIcon className="h-5 w-5 mr-1.5" /> Mulai Cek Fisik / Opname
+                  </button>
+                )}
+              </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => setIsAddOpen(true)}
-                className="inline-flex items-center bg-pink-600 text-white px-4 py-2 rounded-lg font-bold text-sm hover:bg-pink-700 transition-colors"
-              >
-                <PlusCircleIcon className="h-5 w-5 mr-1.5" /> Tambah Barang
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {onRecordStockOpname && (
+                  <button
+                    type="button"
+                    onClick={() => openOpnameModal(null)}
+                    className="inline-flex items-center bg-emerald-600 text-white px-3.5 py-2 rounded-lg font-bold text-sm hover:bg-emerald-700 transition-colors"
+                  >
+                    <CheckCircleIcon className="h-4 w-4 mr-1.5" /> Cek Fisik / Opname
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsAddOpen(true)}
+                  className="inline-flex items-center bg-pink-600 text-white px-4 py-2 rounded-lg font-bold text-sm hover:bg-pink-700 transition-colors"
+                >
+                  <PlusCircleIcon className="h-5 w-5 mr-1.5" /> Tambah Barang
+                </button>
+              </div>
             )}
           </div>
 
-          <nav className="-mb-px flex space-x-5 overflow-x-auto" aria-label="Tabs Kategori Inventori">
+          {/* Mobile Tabs (< md): grid 2 kolom rapi seperti Produksi */}
+          <div className="md:hidden grid grid-cols-2 gap-1.5 pb-2.5" role="tablist" aria-label="Tabs Kategori Inventori">
+            {INVENTORY_TABS.map((tab, idx) => {
+              const isActive = activeTab === tab.key;
+              const isInvCat = tab.key !== 'Semua' && tab.key !== 'Waste' && tab.key !== 'Opname';
+              const tabInfo = isInvCat ? inventoryCheckStatus.byCategory?.[tab.key as InventoryCategory] : undefined;
+              const tabDays = isInvCat ? getDaysDiffFromNow(tabInfo?.checkedAt) : null;
+              const needsAlert = isInvCat && (tabDays === null || tabDays >= 7);
+              const isLastOdd = INVENTORY_TABS.length % 2 === 1 && idx === INVENTORY_TABS.length - 1;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => setActiveTab(tab.key)}
+                  title={tab.hint}
+                  className={`${isLastOdd ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold flex items-center justify-between gap-1.5 transition-colors ${
+                    isActive
+                      ? tab.key === 'Waste'
+                        ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
+                        : tab.key === 'Opname'
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                          : 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                      : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  <span className="truncate">{tab.label}</span>
+                  <span className="inline-flex items-center gap-1 flex-shrink-0">
+                    <span
+                      className={`px-1.5 py-0.5 text-[10px] rounded-full tabular-nums ${
+                        isActive ? 'bg-white/20 text-white' : 'bg-gray-200 text-gray-700'
+                      }`}
+                    >
+                      {categoryCounts[tab.key]}
+                    </span>
+                    {needsAlert && (
+                      <span
+                        className={`h-2 w-2 rounded-full inline-block ${isActive ? 'bg-amber-300' : 'bg-rose-500'}`}
+                        title="Belum dicek atau sudah >= 7 hari"
+                      />
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
+          <nav className="hidden md:flex -mb-px space-x-5 overflow-x-auto" aria-label="Tabs Kategori Inventori">
             {INVENTORY_TABS.map(tab => {
               const isActive = activeTab === tab.key;
-              const isInvCat = tab.key !== 'Semua' && tab.key !== 'Waste';
+              const isInvCat = tab.key !== 'Semua' && tab.key !== 'Waste' && tab.key !== 'Opname';
               const tabInfo = isInvCat ? inventoryCheckStatus.byCategory?.[tab.key as InventoryCategory] : undefined;
               const tabDays = isInvCat ? getDaysDiffFromNow(tabInfo?.checkedAt) : null;
               const needsAlert = isInvCat && (tabDays === null || tabDays >= 7);
@@ -1658,6 +2433,8 @@ const Inventory: React.FC<InventoryProps> = ({
                     isActive
                       ? tab.key === 'Waste'
                         ? 'border-rose-600 text-rose-600'
+                        : tab.key === 'Opname'
+                        ? 'border-emerald-600 text-emerald-600'
                         : 'border-pink-600 text-pink-600'
                       : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
                   } whitespace-nowrap py-3 px-1 border-b-2 font-semibold text-sm flex items-center space-x-1.5 transition-colors`}
@@ -1668,6 +2445,8 @@ const Inventory: React.FC<InventoryProps> = ({
                       isActive
                         ? tab.key === 'Waste'
                           ? 'bg-rose-100 text-rose-700'
+                          : tab.key === 'Opname'
+                          ? 'bg-emerald-100 text-emerald-700'
                           : 'bg-pink-100 text-pink-700'
                         : 'bg-gray-100 text-gray-600'
                     }`}
@@ -1863,8 +2642,261 @@ const Inventory: React.FC<InventoryProps> = ({
                 )}
               </div>
             </div>
+          ) : activeTab === 'Opname' ? (
+            <div className="space-y-4">
+              {/* Ringkasan Opname (murni operasional, tanpa nominal Rp/HPP) */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200">
+                  <p className="text-emerald-800 font-semibold">
+                    Total Cek Fisik ({opnameMonthFilter === 'all' ? 'Semua Periode' : opnameMonthFilter})
+                  </p>
+                  <p className="text-xl font-extrabold text-emerald-900 mt-1">{opnameSummary.periodCount} catatan</p>
+                  <p className="text-[11px] text-emerald-700 mt-1">
+                    {opnameSummary.allTimeCount} total riwayat tersimpan di cabang ini
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200">
+                  <p className="text-rose-800 font-semibold">Terdapat Selisih Stok</p>
+                  <p className="text-xl font-extrabold text-rose-900 mt-1">{opnameSummary.diffCount} catatan</p>
+                  <p className="text-[11px] text-rose-700 mt-1">
+                    Kurang: {opnameSummary.shortageCount} · Lebih: {opnameSummary.surplusCount}
+                  </p>
+                </div>
+                <div className="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200">
+                  <p className="text-indigo-800 font-semibold">Status Penyesuaian Stok</p>
+                  <p className="text-xl font-extrabold text-indigo-900 mt-1">{opnameSummary.adjustedCount} disesuaikan</p>
+                  <p className="text-[11px] text-indigo-700 mt-1">
+                    Catat audit saja: {Math.max(0, opnameSummary.periodCount - opnameSummary.adjustedCount)} catatan
+                  </p>
+                </div>
+              </div>
+
+              {/* Filter Pencarian, Kategori, Bulan & Hanya Selisih */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="relative w-full lg:w-1/3">
+                  <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                    <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="Cari barang, SKU, pemeriksa, catatan..."
+                    value={searchQuery}
+                    onChange={e => setSearchQuery(e.target.value)}
+                    className="w-full pl-10 pr-4 py-2 border rounded-lg focus:ring-emerald-500 focus:border-emerald-500 text-sm"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOpnameOnlyDiff(prev => !prev)}
+                    className={`px-3 py-2 rounded-lg border text-xs font-bold transition-colors ${
+                      opnameOnlyDiff
+                        ? 'bg-rose-600 border-rose-600 text-white'
+                        : 'bg-white border-gray-300 text-gray-700 hover:bg-gray-50'
+                    }`}
+                  >
+                    {opnameOnlyDiff ? 'Menampilkan: Hanya Selisih' : 'Hanya Selisih'}
+                  </button>
+                  <select
+                    value={opnameCategoryFilter}
+                    onChange={e => setOpnameCategoryFilter(e.target.value as 'Semua' | InventoryCategory)}
+                    className="p-2 border rounded-lg bg-white text-sm"
+                    aria-label="Filter Kategori Opname"
+                  >
+                    <option value="Semua">Semua Kategori</option>
+                    <option value="Bahan Baku">Bahan Baku</option>
+                    <option value="ATK">ATK</option>
+                    <option value="Kebersihan">Kebersihan</option>
+                    <option value="Lain-Lain">Lain-Lain</option>
+                  </select>
+                  <input
+                    type="month"
+                    value={opnameMonthFilter === 'all' ? '' : opnameMonthFilter}
+                    onChange={e => setOpnameMonthFilter(e.target.value || 'all')}
+                    className="p-2 border rounded-lg bg-white text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setOpnameMonthFilter(opnameMonthFilter === 'all' ? currentMonthPrefix : 'all')}
+                    className="px-3 py-2 rounded-lg border text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                  >
+                    {opnameMonthFilter === 'all' ? 'Bulan Ini' : 'Semua Bulan'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="min-w-full bg-white text-sm">
+                  <thead className="bg-gray-50">
+                    <tr>
+                      <th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Waktu Cek</th>
+                      <th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Barang / SKU</th>
+                      <th className="py-3 px-4 text-right text-xs font-medium text-gray-500 uppercase whitespace-nowrap">Sistem → Fisik</th>
+                      <th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Selisih</th>
+                      <th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Kondisi &amp; Catatan</th>
+                      <th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Status Stok</th>
+                      <th className="py-3 px-4 text-left text-xs font-medium text-gray-500 uppercase">Pemeriksa</th>
+                      {onDeleteStockOpnameRecord && (
+                        <th className="py-3 px-4 text-center text-xs font-medium text-gray-500 uppercase">Aksi</th>
+                      )}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-200">
+                    {paginatedOpnameLogs.map(log => (
+                      <tr key={log.id} className="hover:bg-gray-50">
+                        <td className="py-3 px-4 whitespace-nowrap text-xs text-gray-700">
+                          {formatDateTimeID(log.checkedAt)}
+                        </td>
+                        <td className="py-3 px-4">
+                          <p className="font-semibold text-gray-800">{log.itemName}</p>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-xs text-gray-500">
+                            <span>{log.sku}</span>
+                            <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-semibold ${CATEGORY_BADGE_CLASS[log.category] || 'bg-slate-100 text-slate-700'}`}>
+                              {log.category}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-right text-xs">
+                          <span className="text-gray-500">{log.systemStock}</span>
+                          <span className="mx-1 text-gray-400">→</span>
+                          <span className="font-bold text-gray-900">{log.physicalStock}</span>
+                          <span className="ml-1 text-gray-500">{log.unit}</span>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 inline-flex text-xs font-bold rounded-full ${
+                              log.diff === 0
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : log.diff < 0
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-sky-100 text-sky-800'
+                            }`}
+                          >
+                            {formatSignedDiffLabel(log.diff, log.unit)}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4">
+                          <span className={`px-2 py-0.5 inline-flex text-[11px] font-semibold rounded-full ${CONDITION_BADGE_CLASS[log.condition] || 'bg-slate-100 text-slate-700'}`}>
+                            {log.condition}
+                          </span>
+                          {log.notes && <p className="text-xs text-gray-500 italic mt-0.5">{log.notes}</p>}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {log.stockAdjusted ? (
+                            <span className="px-2 py-0.5 inline-flex text-[11px] font-semibold rounded-full bg-indigo-100 text-indigo-800">
+                              Stok Disesuaikan
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 inline-flex text-[11px] font-semibold rounded-full bg-slate-100 text-slate-700">
+                              Catat Saja
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-xs text-gray-600">{log.checkedBy || '-'}</td>
+                        {onDeleteStockOpnameRecord && (
+                          <td className="py-3 px-4 whitespace-nowrap text-center">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (window.confirm(`Hapus riwayat opname "${log.itemName}" (${formatDateTimeID(log.checkedAt)})?`)) {
+                                  void onDeleteStockOpnameRecord(log.id);
+                                }
+                              }}
+                              className="p-1 text-red-600 hover:bg-red-50 rounded"
+                              title="Hapus Riwayat Opname"
+                            >
+                              <TrashIcon className="h-4 w-4" />
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {paginatedOpnameLogs.length === 0 && (
+                  <div className="text-center py-12 text-gray-500 text-sm">
+                    <p>Belum ada riwayat cek fisik / stock opname yang cocok pada periode ini.</p>
+                    {onRecordStockOpname && (
+                      <button
+                        type="button"
+                        onClick={() => openOpnameModal(null, 'BelumDicek7h')}
+                        className="mt-2 text-emerald-600 font-semibold hover:underline"
+                      >
+                        + Mulai Cek Fisik Pertama
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <Pagination
+                totalItems={filteredOpnameLogs.length}
+                itemsPerPage={ITEMS_PER_PAGE}
+                currentPage={currentPage}
+                onPageChange={setCurrentPage}
+              />
+            </div>
           ) : (
             <>
+          {/* Quick Filter Chips (1 baris rapi di mobile & desktop) */}
+          <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1 mb-3">
+            <button
+              type="button"
+              onClick={() => setQuickFilter('all')}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+                quickFilter === 'all'
+                  ? 'bg-pink-600 text-white border-pink-600'
+                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+              }`}
+            >
+              Semua ({quickFilterCounts.all})
+            </button>
+            <button
+              type="button"
+              onClick={() => setQuickFilter(quickFilter === 'unchecked7d' ? 'all' : 'unchecked7d')}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+                quickFilter === 'unchecked7d'
+                  ? 'bg-rose-600 text-white border-rose-600'
+                  : quickFilterCounts.unchecked7d > 0
+                  ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
+                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+              }`}
+            >
+              Belum Dicek ≥ 7 Hari ({quickFilterCounts.unchecked7d})
+            </button>
+            <button
+              type="button"
+              onClick={() => setQuickFilter(quickFilter === 'lowStock' ? 'all' : 'lowStock')}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+                quickFilter === 'lowStock'
+                  ? 'bg-amber-600 text-white border-amber-600'
+                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+              }`}
+            >
+              Stok Menipis ({quickFilterCounts.lowStock})
+            </button>
+            <button
+              type="button"
+              onClick={() => setQuickFilter(quickFilter === 'needsAttention' ? 'all' : 'needsAttention')}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+                quickFilter === 'needsAttention'
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+              }`}
+            >
+              Perlu Restock / Rusak ({quickFilterCounts.needsAttention})
+            </button>
+            {quickFilter === 'unchecked7d' && quickFilterCounts.unchecked7d > 0 && onRecordStockOpname && (
+              <button
+                type="button"
+                onClick={() => openOpnameModal(null, 'BelumDicek7h')}
+                className="ml-auto px-3 py-1.5 rounded-full text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 transition-colors"
+              >
+                Opname Semua Belum Dicek
+              </button>
+            )}
+          </div>
+
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
             <div className="relative w-full md:w-1/3">
               <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
@@ -1913,6 +2945,8 @@ const Inventory: React.FC<InventoryProps> = ({
                   const category = getItemCategory(item);
                   const condition = getItemCondition(item);
                   const stockBadge = getStockBadge(item.stock);
+                  const daysSinceCheck = getDaysDiffFromNow(meta?.updatedAt);
+                  const isOverdueCheck = daysSinceCheck === null || daysSinceCheck >= 7;
                   return (
                     <tr key={item.id} className="hover:bg-gray-50">
                       <td className="py-3.5 px-4">
@@ -1944,14 +2978,33 @@ const Inventory: React.FC<InventoryProps> = ({
                         {meta?.updatedAt ? (
                           <div>
                             <p className="font-medium text-gray-700">{formatDateTimeID(meta.updatedAt)}</p>
-                            {meta.updatedBy && <p className="text-[11px] text-gray-400">oleh {meta.updatedBy}</p>}
+                            <div className="flex items-center gap-1.5 mt-0.5">
+                              {meta.updatedBy && <span className="text-[11px] text-gray-400">oleh {meta.updatedBy}</span>}
+                              {isOverdueCheck && (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-bold">
+                                  {daysSinceCheck}h lalu
+                                </span>
+                              )}
+                            </div>
                           </div>
                         ) : (
-                          <span>-</span>
+                          <span className="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-semibold">
+                            Belum pernah dicek
+                          </span>
                         )}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap text-center">
                         <div className="inline-flex items-center space-x-1.5">
+                          {onRecordStockOpname && (
+                            <button
+                              type="button"
+                              onClick={() => openOpnameModal(item)}
+                              className="inline-flex items-center px-2.5 py-1 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded text-xs font-semibold"
+                              title="Cek Fisik / Opname Cepat"
+                            >
+                              Cek Fisik
+                            </button>
+                          )}
                           <button
                             onClick={() => setEditingItem(item)}
                             className="inline-flex items-center px-2.5 py-1 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 rounded text-xs font-semibold"
@@ -1994,16 +3047,32 @@ const Inventory: React.FC<InventoryProps> = ({
             {paginatedInventory.length === 0 && (
               <div className="text-center py-14 text-gray-500">
                 <p>
-                  Belum ada data barang pada tab <b>{activeTab}</b>
-                  {conditionFilter !== 'Semua' ? ` dengan kondisi "${conditionFilter}"` : ''}.
+                  {quickFilter !== 'all'
+                    ? 'Tidak ada barang yang cocok dengan filter cepat saat ini.'
+                    : (
+                      <>
+                        Belum ada data barang pada tab <b>{activeTab}</b>
+                        {conditionFilter !== 'Semua' ? ` dengan kondisi "${conditionFilter}"` : ''}.
+                      </>
+                    )}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setIsAddOpen(true)}
-                  className="mt-3 text-pink-600 font-semibold text-sm hover:underline"
-                >
-                  + Tambah barang di tab {activeTab === 'Semua' ? 'Bahan Baku' : activeTab}
-                </button>
+                {quickFilter !== 'all' ? (
+                  <button
+                    type="button"
+                    onClick={() => setQuickFilter('all')}
+                    className="mt-3 text-pink-600 font-semibold text-sm hover:underline"
+                  >
+                    Tampilkan Semua Barang
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setIsAddOpen(true)}
+                    className="mt-3 text-pink-600 font-semibold text-sm hover:underline"
+                  >
+                    + Tambah barang di tab {activeTab === 'Semua' ? 'Bahan Baku' : activeTab}
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -2019,6 +3088,17 @@ const Inventory: React.FC<InventoryProps> = ({
         </div>
       </div>
 
+      {opnameModalState.open && onRecordStockOpname && (
+        <StockOpnameModal
+          inventory={inventory}
+          inventoryMetadata={inventoryMetadata}
+          initialItem={opnameModalState.item}
+          initialScope={opnameModalState.scope}
+          currentUserName={currentUserName}
+          onClose={() => setOpnameModalState({ open: false, item: null, scope: 'Bahan Baku' })}
+          onSubmit={onRecordStockOpname}
+        />
+      )}
       {isAddWasteOpen && onAddWasteRecord && (
         <WasteFormModal
           inventory={inventory}
@@ -2063,7 +3143,7 @@ const Inventory: React.FC<InventoryProps> = ({
         <InventoryFormModal
           item={editingItem}
           meta={editingItem ? inventoryMetadata[editingItem.id] : undefined}
-          defaultCategory={activeTab === 'Semua' || activeTab === 'Waste' ? 'Bahan Baku' : activeTab}
+          defaultCategory={activeTab === 'Semua' || activeTab === 'Waste' || activeTab === 'Opname' ? 'Bahan Baku' : activeTab}
           onClose={() => {
             setIsAddOpen(false);
             setEditingItem(null);

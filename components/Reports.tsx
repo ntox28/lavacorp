@@ -134,9 +134,26 @@ const formatDaysAgoLabel = (iso?: string): string => {
 const ProminentStatCard: React.FC<{ icon: React.ReactElement<{ className?: string }>; title: string; value: string; gradient: string; tooltip?: string; }> = ({ icon, title, value, gradient, tooltip }) => (
   <div
     title={tooltip || 'Ringkasan nilai laporan sesuai indikator dan periode yang sedang aktif'}
-    className={`p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 hover:shadow-xl hover:-translate-y-1`}
+    className={`min-w-0 p-3 md:p-6 rounded-xl shadow-lg text-white ${gradient} transition-all duration-300 hover:shadow-xl hover:-translate-y-1`}
   >
-    <div className="flex justify-between items-start">
+    {/* Mobile (< md): ringkas 1 baris nominal penuh tanpa patah */}
+    <div className="md:hidden">
+      <div className="flex items-center justify-between gap-1.5">
+        <p className="text-[11px] font-medium text-white/90 leading-tight truncate">{title}</p>
+        <div className="p-1 rounded-full bg-black/20 flex-shrink-0">
+          {React.cloneElement(icon, { className: "h-3.5 w-3.5 text-white" })}
+        </div>
+      </div>
+      <p
+        className="text-[15px] sm:text-lg font-bold text-white mt-1.5 tabular-nums whitespace-nowrap tracking-tight truncate leading-tight"
+        title={value}
+      >
+        {value}
+      </p>
+    </div>
+
+    {/* Desktop (md: ke atas — 100% utuh seperti semula) */}
+    <div className="hidden md:flex justify-between items-start">
         <div>
           <p className="text-lg font-medium text-white/90">{title}</p>
           <p className="text-3xl lg:text-4xl font-bold text-white mt-1">{value}</p>
@@ -160,6 +177,18 @@ const TABS = [
     { key: 'dataPenjualanLama', label: 'Data Penjualan Lama' },
     { key: 'dataPiutangLama', label: 'Data Piutang Lama' },
 ];
+
+// Label ringkas khusus tombol tab mobile (< md) agar tidak terpotong aneh; Desktop tetap pakai TABS.label asli.
+const MOBILE_REPORT_TAB_LABELS: Record<string, string> = {
+    profitAndLoss: 'Laba Rugi',
+    sales: 'Penjualan',
+    categorySales: 'Per Kategori',
+    receivables: 'Piutang',
+    inventory: 'Stok',
+    assetsDebts: 'Neraca',
+    dataPenjualanLama: 'Penjualan Lama',
+    dataPiutangLama: 'Piutang Lama',
+};
 
 const REPORT_TAB_DESCRIPTIONS: Record<string, string> = {
     profitAndLoss: 'Pantau pendapatan, beban, dan estimasi laba/rugi pada periode terpilih (cut-off 07:00 WIB).',
@@ -1042,6 +1071,10 @@ const Reports: React.FC<ReportsProps> = (props) => {
         [roleTabs, accessCtx]
     );
     const [activeTab, setActiveTab] = useState(accessibleTabs.length > 0 ? accessibleTabs[0].key : '');
+    // Fase C: Mode Ringkas Monitoring (< md) — sembunyikan grafik besar secara default di HP, Desktop selalu tampil utuh.
+    const [showMobileRecapChart, setShowMobileRecapChart] = useState(false);
+    const [showMobilePnlChart, setShowMobilePnlChart] = useState(false);
+    const [showMobileCategoryChart, setShowMobileCategoryChart] = useState(false);
     const [currentPage, setCurrentPage] = useState(1);
     const [sortConfig, setSortConfig] = useState<{ key: string; order: 'asc' | 'desc' }>({ key: 'noNota', order: 'desc' });
     
@@ -3190,23 +3223,23 @@ const Reports: React.FC<ReportsProps> = (props) => {
     const renderFinalRecap = () => {
         const cashDiffVsEst = storeCashSnapshot.totalStoreLiquidCash - finalRecapData.finalBalance;
         return (
-        <div className="space-y-8">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="space-y-4 md:space-y-8">
+            <div className="flex flex-wrap items-center justify-between gap-2 md:gap-3">
                 <div>
-                    <h3 className="text-base font-bold text-gray-800">Ringkasan Kinerja Tahun {selectedYear}</h3>
-                    <p className="text-xs text-gray-500">
+                    <h3 className="text-sm md:text-base font-bold text-gray-800">Ringkasan Kinerja Tahun {selectedYear}</h3>
+                    <p className="hidden md:block text-xs text-gray-500">
                         4 kartu atas menampilkan kinerja periode tahun <strong>{selectedYear}</strong> &amp; saldo kumulatif; rincian lengkap semua periode berada di kolom kiri bawah.
                     </p>
                 </div>
                 <select 
                     value={selectedYear} 
                     onChange={e => setSelectedYear(Number(e.target.value))}
-                    className="p-2 border rounded-md bg-white text-sm font-semibold"
+                    className="p-1.5 md:p-2 border rounded-md bg-white text-xs md:text-sm font-semibold"
                 >
                     {years.map(year => <option key={year} value={year}>Tahun {year}</option>)}
                 </select>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+            <div className="grid grid-cols-2 md:grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-6">
                 <ProminentStatCard icon={<ShoppingCartIcon />} title={`Penjualan Bersih (${selectedYear})`} value={formatCurrency(finalRecapData.totalSalesThisYear)} gradient="bg-gradient-to-br from-violet-500 to-purple-500" />
                 <ProminentStatCard icon={<CreditCardIcon />} title={`Piutang Nota (${selectedYear})`} value={formatCurrency(finalRecapData.receivablesThisYearAmount)} gradient="bg-gradient-to-br from-rose-500 to-red-500" />
                 <ProminentStatCard icon={<ReceiptTaxIcon />} title={`Total Uang Keluar (${selectedYear})`} value={formatCurrency(finalRecapData.totalCashOutThisYear)} gradient="bg-gradient-to-br from-amber-500 to-orange-500" />
@@ -3319,9 +3352,27 @@ const Reports: React.FC<ReportsProps> = (props) => {
                         </div>
                     </div>
                 </div>
-                <div className="lg:col-span-3 h-96">
-                     <h4 className="font-bold text-lg mb-1">{`Grafik Kas Masuk Bulanan (${selectedYear})`}</h4>
-                     <p className="text-xs text-gray-500 mb-2">Menampilkan uang tunai/transfer masuk dari pembayaran order, pemasukan lama, dan suntik modal owner (bukan nilai omzet nota).</p>
+                {/* Toggle Grafik khusus Mobile (< md) — Desktop selalu tampil utuh */}
+                <div className="md:hidden">
+                    <button
+                        type="button"
+                        onClick={() => setShowMobileRecapChart(prev => !prev)}
+                        aria-expanded={showMobileRecapChart}
+                        className={`w-full min-h-[36px] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
+                            showMobileRecapChart
+                                ? 'bg-pink-50 border-pink-300 text-pink-700'
+                                : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                        }`}
+                    >
+                        <span>{`Grafik Kas Masuk Bulanan (${selectedYear})`}</span>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-black/5 flex-shrink-0">
+                            {showMobileRecapChart ? 'Sembunyikan' : 'Tampilkan'}
+                        </span>
+                    </button>
+                </div>
+                <div className={`${showMobileRecapChart ? 'block' : 'hidden md:block'} lg:col-span-3 h-72 md:h-96`}>
+                     <h4 className="font-bold text-base md:text-lg mb-1">{`Grafik Kas Masuk Bulanan (${selectedYear})`}</h4>
+                     <p className="hidden md:block text-xs text-gray-500 mb-2">Menampilkan uang tunai/transfer masuk dari pembayaran order, pemasukan lama, dan suntik modal owner (bukan nilai omzet nota).</p>
                      <ResponsiveContainer width="100%" height="90%">
                         <AreaChart data={finalRecapData.chartData} margin={{ top: 5, right: 20, left: -10, bottom: 5 }}>
                             <defs>
@@ -3365,50 +3416,54 @@ const Reports: React.FC<ReportsProps> = (props) => {
         });
 
         return (
-        <div className="space-y-8">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-                <div className="space-y-2">
+        <div className="space-y-4 md:space-y-8">
+            <div className="flex flex-wrap items-center justify-between gap-3 md:gap-4">
+                <div className="w-full md:w-auto space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                        <select value={pnlFilterType} onChange={e => setPnlFilterType(e.target.value as 'month' | 'year')} className="p-2 border rounded-md bg-white text-sm">
+                        <select value={pnlFilterType} onChange={e => setPnlFilterType(e.target.value as 'month' | 'year')} className="p-2 border rounded-md bg-white text-xs md:text-sm">
                             <option value="month">Per Bulan</option>
                             <option value="year">Per Tahun</option>
                         </select>
                         {pnlFilterType === 'month' ? (
-                            <input type="month" value={pnlSelectedMonth} onChange={e => setPnlSelectedMonth(e.target.value)} className="p-2 border rounded-md bg-white text-sm" />
+                            <input type="month" value={pnlSelectedMonth} onChange={e => setPnlSelectedMonth(e.target.value)} className="p-2 border rounded-md bg-white text-xs md:text-sm flex-1 md:flex-none" />
                         ) : (
-                            <select value={pnlSelectedYear} onChange={e => setPnlSelectedYear(Number(e.target.value))} className="p-2 border rounded-md bg-white text-sm">
+                            <select value={pnlSelectedYear} onChange={e => setPnlSelectedYear(Number(e.target.value))} className="p-2 border rounded-md bg-white text-xs md:text-sm flex-1 md:flex-none">
                                 {years.map(year => <option key={year} value={year}>{year}</option>)}
                             </select>
                         )}
-                        <div className="inline-flex rounded-md border bg-gray-100 p-0.5">
+                        <div className="grid grid-cols-2 w-full md:w-auto md:inline-flex rounded-md border bg-gray-100 p-0.5">
                             <button
                                 type="button"
                                 onClick={() => setPnlMode('cash')}
-                                className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${pnlMode === 'cash' ? 'bg-white text-pink-600 shadow-sm' : 'text-gray-600 hover:text-gray-900'}`}
+                                className={`px-2.5 md:px-3 py-1.5 text-xs font-semibold rounded transition-colors text-center ${pnlMode === 'cash' ? 'bg-white text-pink-600 shadow-sm' : 'text-gray-600 hover:text-gray-900'}`}
                             >
-                                Basis Kas (Arus Uang)
+                                <span className="md:hidden">Basis Kas</span>
+                                <span className="hidden md:inline">Basis Kas (Arus Uang)</span>
                             </button>
                             <button
                                 type="button"
                                 onClick={() => setPnlMode('accrual')}
-                                className={`px-3 py-1.5 text-xs font-semibold rounded transition-colors ${pnlMode === 'accrual' ? 'bg-white text-pink-600 shadow-sm' : 'text-gray-600 hover:text-gray-900'}`}
+                                className={`px-2.5 md:px-3 py-1.5 text-xs font-semibold rounded transition-colors text-center ${pnlMode === 'accrual' ? 'bg-white text-pink-600 shadow-sm' : 'text-gray-600 hover:text-gray-900'}`}
                             >
-                                Basis Nota / Kinerja (Akrual)
+                                <span className="md:hidden">Basis Nota</span>
+                                <span className="hidden md:inline">Basis Nota / Kinerja (Akrual)</span>
                             </button>
                         </div>
                     </div>
-                    <p className="text-xs text-gray-500">
+                    <p className="hidden md:block text-xs text-gray-500">
                         {pnlMode === 'cash'
                             ? 'Basis Kas: hanya menghitung uang masuk & keluar riil pada periode terpilih (Suntik Modal adalah pendanaan, bukan omzet).'
                             : 'Basis Nota: omzet nota terbit dikurangi belanja bahan (lunas + kredit), beban operasional, gaji owner & bunga bank.'}
                     </p>
                 </div>
-                <ProminentStatCard 
-                    icon={<ChartBarIcon />} 
-                    title={activeHeadlineTitle}
-                    value={formatCurrency(activeHeadlineProfit)} 
-                    gradient={activeHeadlineProfit >= 0 ? "bg-gradient-to-br from-green-500 to-emerald-500" : "bg-gradient-to-br from-rose-500 to-red-500"}
-                />
+                <div className="w-full md:w-auto">
+                    <ProminentStatCard 
+                        icon={<ChartBarIcon />} 
+                        title={activeHeadlineTitle}
+                        value={formatCurrency(activeHeadlineProfit)} 
+                        gradient={activeHeadlineProfit >= 0 ? "bg-gradient-to-br from-green-500 to-emerald-500" : "bg-gradient-to-br from-rose-500 to-red-500"}
+                    />
+                </div>
             </div>
 
             {pnlMode === 'accrual' ? (
@@ -3519,8 +3574,26 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 </div>
             ) : (
                 <>
-                    <div className="h-96">
-                        <h4 className="font-bold text-lg mb-2">Grafik Laba Rugi (Basis Kas)</h4>
+                    {/* Mode Ringkas (< md): sembunyikan Grafik Laba Rugi default di HP agar langsung fokus ke rincian pendapatan & pengeluaran */}
+                    <div className="md:hidden">
+                        <button
+                            type="button"
+                            onClick={() => setShowMobilePnlChart(prev => !prev)}
+                            aria-expanded={showMobilePnlChart}
+                            className={`w-full min-h-[36px] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
+                                showMobilePnlChart
+                                    ? 'bg-pink-50 border-pink-300 text-pink-700'
+                                    : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                            }`}
+                        >
+                            <span>Grafik Laba Rugi (Basis Kas)</span>
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-black/5 flex-shrink-0">
+                                {showMobilePnlChart ? 'Sembunyikan' : 'Tampilkan'}
+                            </span>
+                        </button>
+                    </div>
+                    <div className={`${showMobilePnlChart ? 'block' : 'hidden md:block'} h-72 md:h-96`}>
+                        <h4 className="font-bold text-base md:text-lg mb-2">Grafik Laba Rugi (Basis Kas)</h4>
                         <ResponsiveContainer width="100%" height="100%">
                             <AreaChart data={pnlChartData} margin={{ top: 5, right: 20, left: -10, bottom: 5 }}>
                                 <defs>
@@ -3579,7 +3652,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                             Indikator pendamping — tidak mengubah angka tutup buku / kas
                         </span>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-3">
                         <div className="bg-white/90 border border-amber-100 rounded-lg p-2.5">
                             <p className="text-[11px] text-gray-500">Omzet Order Selesai / Dikirim</p>
                             <p className="font-bold text-emerald-700 text-sm mt-0.5">{formatCurrency(pnlRealization.completedOrderValue)}</p>
@@ -3614,7 +3687,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                     <h4 className="font-bold text-base text-gray-800">Ringkasan Arus Kas Non-Operasional, Cicilan &amp; Tarik Owner</h4>
                     <span className="text-xs text-gray-500">Pembanding Basis Nota: <strong>{formatCurrency(pnlAccrualPerformance.accrualNetProfit)}</strong></span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 text-sm">
+                <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 md:gap-4 text-sm">
                     <div className="bg-white p-3 rounded-lg border">
                         <p className="text-xs text-gray-500">Bayar Tagihan Pemasok</p>
                         <p className="font-bold text-amber-700 mt-1">{formatCurrency(pnlNonOperational.supplierPaid)}</p>
@@ -3741,7 +3814,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                         <button onClick={handleResetSalesFilters} className="text-sm text-pink-600 hover:underline">Reset Filter</button>
                     </div>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 md:gap-4">
                      <ReportStatCard icon={<CurrencyDollarIcon />} title={totalSalesDiscount > 0 ? "Penjualan Bersih (Stlh Diskon)" : "Total Penjualan"} value={formatCurrency(totalSales)} gradient="bg-gradient-to-br from-green-500 to-emerald-500" />
                      <ReportStatCard icon={<ShoppingCartIcon />} title="Jumlah Transaksi" value={totalTransactions.toString()} gradient="bg-gradient-to-br from-blue-500 to-sky-500" />
                      <ReportStatCard icon={<CubeIcon />} title="Total Item Terjual" value={totalItems.toString()} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" />
@@ -3848,7 +3921,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                     </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="grid grid-cols-2 md:grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-4">
                     <ReportStatCard
                         icon={<CurrencyDollarIcon />}
                         title="Penjualan Bersih Periode"
@@ -3893,22 +3966,41 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 )}
 
                 {categorySalesReport.categories.length > 0 && (
-                    <div className="bg-white border rounded-xl p-4">
-                        <h4 className="font-bold text-gray-800 mb-3">Grafik Penjualan Bersih &amp; Estimasi Laba Kotor per Kategori</h4>
-                        <div className="h-72">
-                            <ResponsiveContainer width="100%" height="100%">
-                                <BarChart data={categorySalesReport.categories.map(c => ({ name: c.categoryName, 'Penjualan Bersih': Math.round(c.netSales), 'Estimasi Laba Kotor': Math.round(c.grossProfit) }))} margin={{ top: 5, right: 20, left: 0, bottom: 5 }}>
-                                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                                    <XAxis dataKey="name" tick={{ fontSize: 11 }} />
-                                    <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `Rp ${(Number(v) / 1000000).toFixed(1)} Jt`} />
-                                    <Tooltip formatter={(value: number) => formatCurrency(value)} />
-                                    <Legend />
-                                    <Bar dataKey="Penjualan Bersih" fill="#ec4899" radius={[6, 6, 0, 0]} />
-                                    <Bar dataKey="Estimasi Laba Kotor" fill="#10b981" radius={[6, 6, 0, 0]} />
-                                </BarChart>
-                            </ResponsiveContainer>
+                    <>
+                        <div className="md:hidden">
+                            <button
+                                type="button"
+                                onClick={() => setShowMobileCategoryChart(prev => !prev)}
+                                aria-expanded={showMobileCategoryChart}
+                                className={`w-full min-h-[36px] px-3 py-1.5 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
+                                    showMobileCategoryChart
+                                        ? 'bg-pink-50 border-pink-300 text-pink-700'
+                                        : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                                }`}
+                            >
+                                <span>Grafik Penjualan &amp; Margin per Kategori</span>
+                                <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-black/5 flex-shrink-0">
+                                    {showMobileCategoryChart ? 'Sembunyikan' : 'Tampilkan'}
+                                </span>
+                            </button>
                         </div>
-                    </div>
+                        <div className={`${showMobileCategoryChart ? 'block' : 'hidden md:block'} bg-white border rounded-xl p-4`}>
+                            <h4 className="font-bold text-gray-800 mb-3">Grafik Penjualan Bersih &amp; Estimasi Laba Kotor per Kategori</h4>
+                            <div className="h-72">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <BarChart data={categorySalesReport.categories.map(c => ({ name: c.categoryName, 'Penjualan Bersih': Math.round(c.netSales), 'Estimasi Laba Kotor': Math.round(c.grossProfit) }))} margin={{ top: 5, right: 20, left: 0, bottom: 5 }}>
+                                        <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                                        <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+                                        <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `Rp ${(Number(v) / 1000000).toFixed(1)} Jt`} />
+                                        <Tooltip formatter={(value: number) => formatCurrency(value)} />
+                                        <Legend />
+                                        <Bar dataKey="Penjualan Bersih" fill="#ec4899" radius={[6, 6, 0, 0]} />
+                                        <Bar dataKey="Estimasi Laba Kotor" fill="#10b981" radius={[6, 6, 0, 0]} />
+                                    </BarChart>
+                                </ResponsiveContainer>
+                            </div>
+                        </div>
+                    </>
                 )}
 
                 <div>
@@ -4153,7 +4245,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                         <button onClick={handleResetReceivablesFilters} className="text-sm text-pink-600 hover:underline">Reset Filter</button>
                     </div>
                 </div>
-                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                 <div className="grid grid-cols-2 md:grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-4">
                      <ReportStatCard icon={<UsersIcon />} title="Total Piutang Aktif (Global)" value={formatCurrency(globalActiveReceivables)} gradient="bg-gradient-to-br from-indigo-500 to-blue-500" />
                      <ReportStatCard icon={<ReceiptTaxIcon />} title="Sisa Tagihan (Filter)" value={formatCurrency(totalRemaining)} gradient="bg-gradient-to-br from-rose-500 to-red-500" />
                      <ReportStatCard icon={<ExclamationTriangleIcon />} title={`Overdue (${overdueItems.length} Nota)`} value={formatCurrency(overdueAmount)} gradient="bg-gradient-to-br from-amber-500 to-orange-600" />
@@ -4330,10 +4422,12 @@ const Reports: React.FC<ReportsProps> = (props) => {
                     </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5 md:gap-4">
                      <ReportStatCard icon={<CubeIcon />} title="Total Jenis Item (Filter)" value={totalItems.toString()} gradient="bg-gradient-to-br from-indigo-500 to-violet-500" />
                      <ReportStatCard icon={<ExclamationTriangleIcon />} title="Item Stok Menipis" value={lowStockItems.toString()} gradient="bg-gradient-to-br from-red-500 to-rose-500" />
-                     <ReportStatCard icon={<CheckCircleIcon />} title="Perlu Restock / Rusak" value={needsAttentionCount.toString()} gradient="bg-gradient-to-br from-amber-500 to-orange-500" />
+                     <div className="col-span-2 md:col-span-1">
+                         <ReportStatCard icon={<CheckCircleIcon />} title="Perlu Restock / Rusak" value={needsAttentionCount.toString()} gradient="bg-gradient-to-br from-amber-500 to-orange-500" />
+                     </div>
                 </div>
                  <div>
                     <h4 className="font-semibold mb-2">Daftar Stok Inventori</h4>
@@ -4438,22 +4532,62 @@ const Reports: React.FC<ReportsProps> = (props) => {
     const legacyReceivableFilteredTotal = filteredLegacyReceivables.reduce((s, r) => s + Number(r.amount || 0), 0);
 
     return (
-        <div className="bg-white p-6 rounded-xl shadow-md flex flex-col h-full">
-            <div className="mb-3">
+        <div className="bg-white p-3 md:p-6 rounded-xl shadow-md flex flex-col h-full">
+            <div className="hidden md:block mb-3">
                 <h2 className="text-xl font-bold text-gray-900">Laporan</h2>
                 <p className="text-xs text-gray-500 mt-0.5">
                     Lihat rekapitulasi kinerja, keuangan, penjualan, piutang, stok, dan neraca usaha.
                 </p>
             </div>
             {roleTabs.length > 1 && (
-                <div className="border-b border-gray-200 mb-4">
-                    <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
-                        {roleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
-                    </nav>
-                </div>
+                <>
+                    {/* Mobile Tabs (< md): grid 2 kolom rapi seperti Produksi dengan label ringkas */}
+                    <div className="md:hidden grid grid-cols-2 gap-1.5 pb-2.5 mb-3 border-b border-gray-200" role="tablist" aria-label="Tabs Laporan">
+                        {roleTabs.map((tab, idx) => {
+                            const fullKey = `reports/${tab.key}`;
+                            const isLocked = !isTabAllowed(fullKey, accessCtx);
+                            const badgeLabel = isLocked ? getLockedBadgeLabel(fullKey, accessCtx) : '';
+                            const isLastOdd = roleTabs.length % 2 === 1 && idx === roleTabs.length - 1;
+                            const mobileLabel = MOBILE_REPORT_TAB_LABELS[tab.key] || tab.label;
+                            return (
+                                <button
+                                    key={tab.key}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={!isLocked && activeTab === tab.key}
+                                    disabled={isLocked}
+                                    title={isLocked ? getLockedTooltip(fullKey, accessCtx) : REPORT_TAB_DESCRIPTIONS[tab.key]}
+                                    onClick={() => !isLocked && setActiveTab(tab.key)}
+                                    className={`${isLastOdd ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center justify-center gap-1 leading-tight text-center transition-colors ${
+                                        isLocked
+                                            ? 'bg-gray-50 text-gray-400 border-gray-200 opacity-75 cursor-not-allowed'
+                                            : activeTab === tab.key
+                                                ? 'bg-pink-600 text-white border-pink-600 shadow-sm'
+                                                : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                                    }`}
+                                >
+                                    <span className="truncate">{mobileLabel}</span>
+                                    {isLocked && (
+                                        <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold bg-gray-200/80 text-gray-500 px-1 py-0.5 rounded flex-shrink-0">
+                                            <LockClosedIcon className="h-2.5 w-2.5" />
+                                            <span>{badgeLabel}</span>
+                                        </span>
+                                    )}
+                                </button>
+                            );
+                        })}
+                    </div>
+
+                    {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
+                    <div className="hidden md:block border-b border-gray-200 mb-4">
+                        <nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">
+                            {roleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
+                        </nav>
+                    </div>
+                </>
             )}
             {REPORT_TAB_DESCRIPTIONS[activeTab] && (
-                <p className="text-xs text-gray-500 -mt-2 mb-3">
+                <p className="hidden md:block text-xs text-gray-500 -mt-2 mb-3">
                     {REPORT_TAB_DESCRIPTIONS[activeTab]}
                 </p>
             )}
@@ -4461,49 +4595,94 @@ const Reports: React.FC<ReportsProps> = (props) => {
             {!isDemoMode &&
                 (!isFullHistoryLoaded || isLoadingReportPeriod || isLoadingFullReportHistory || reportPeriodNotice) &&
                 ['profitAndLoss', 'sales', 'categorySales', 'assetsDebts'].includes(activeTab) && (
-                <div className="mb-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2 text-slate-700 min-w-0">
-                        {(isLoadingReportPeriod || isLoadingFullReportHistory) && (
-                            <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block shrink-0" aria-hidden="true" />
-                        )}
-                        <span className="truncate">
-                            {isLoadingFullReportHistory
-                                ? 'Memuat seluruh riwayat transaksi...'
-                                : isLoadingReportPeriod
-                                    ? `Memuat data laporan ${activeReportPeriod?.label || ''}...`
-                                    : reportPeriodNotice
-                                        ? reportPeriodNotice
-                                        : activeReportPeriod && !isActiveReportPeriodCovered
-                                            ? `Periode ${activeReportPeriod.label} di luar jendela 30 hari (${loadedCutoffYmd || 'default'}). Klik "Muat Periode" agar lengkap.`
-                                            : `Mode hemat aktif (sejak ${loadedCutoffYmd || '30 hari terakhir'}).`}
-                        </span>
+                <>
+                    {/* Mobile (< md): bar mode hemat ringkas tanpa terpotong */}
+                    <div className="md:hidden mb-3 px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5 text-[11px]">
+                        <div className="flex items-center gap-1.5 text-slate-700 leading-snug">
+                            {(isLoadingReportPeriod || isLoadingFullReportHistory) && (
+                                <span className="h-3 w-3 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block shrink-0" aria-hidden="true" />
+                            )}
+                            <span>
+                                {isLoadingFullReportHistory
+                                    ? 'Memuat seluruh riwayat...'
+                                    : isLoadingReportPeriod
+                                        ? `Memuat ${activeReportPeriod?.label || 'periode'}...`
+                                        : reportPeriodNotice
+                                            ? reportPeriodNotice
+                                            : activeReportPeriod && !isActiveReportPeriodCovered
+                                                ? `Periode ${activeReportPeriod.label} di luar jendela 30 hari.`
+                                                : `Mode hemat aktif (${loadedCutoffYmd || '30 hari terakhir'}).`}
+                            </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            {activeReportPeriod && !isActiveReportPeriodCovered && onLoadHistoryPeriod && (
+                                <button
+                                    type="button"
+                                    disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
+                                    onClick={() => void handleLoadActiveReportPeriod()}
+                                    className="px-2.5 py-1 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+                                >
+                                    {isLoadingReportPeriod ? 'Memuat...' : `Muat ${activeReportPeriod.label}`}
+                                </button>
+                            )}
+                            {!isFullHistoryLoaded && onLoadFullHistory && (
+                                <button
+                                    type="button"
+                                    disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
+                                    onClick={() => void handleLoadFullReportHistory()}
+                                    className="px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                                >
+                                    {isLoadingFullReportHistory ? 'Memuat...' : 'Muat Riwayat Penuh'}
+                                </button>
+                            )}
+                        </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                        {activeReportPeriod && !isActiveReportPeriodCovered && onLoadHistoryPeriod && (
-                            <button
-                                type="button"
-                                disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
-                                onClick={() => void handleLoadActiveReportPeriod()}
-                                className="px-2.5 py-1 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
-                            >
-                                {isLoadingReportPeriod ? 'Memuat...' : `Muat Periode (${activeReportPeriod.label})`}
-                            </button>
-                        )}
-                        {!isFullHistoryLoaded && onLoadFullHistory && (
-                            <button
-                                type="button"
-                                disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
-                                onClick={() => void handleLoadFullReportHistory()}
-                                className="px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
-                            >
-                                {isLoadingFullReportHistory ? 'Memuat...' : 'Muat Riwayat Penuh'}
-                            </button>
-                        )}
+
+                    {/* Desktop (md: ke atas — 100% utuh seperti semula) */}
+                    <div className="hidden md:flex mb-3 px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex items-center gap-2 text-slate-700 min-w-0">
+                            {(isLoadingReportPeriod || isLoadingFullReportHistory) && (
+                                <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-300 border-t-pink-600 animate-spin inline-block shrink-0" aria-hidden="true" />
+                            )}
+                            <span className="truncate">
+                                {isLoadingFullReportHistory
+                                    ? 'Memuat seluruh riwayat transaksi...'
+                                    : isLoadingReportPeriod
+                                        ? `Memuat data laporan ${activeReportPeriod?.label || ''}...`
+                                        : reportPeriodNotice
+                                            ? reportPeriodNotice
+                                            : activeReportPeriod && !isActiveReportPeriodCovered
+                                                ? `Periode ${activeReportPeriod.label} di luar jendela 30 hari (${loadedCutoffYmd || 'default'}). Klik "Muat Periode" agar lengkap.`
+                                                : `Mode hemat aktif (sejak ${loadedCutoffYmd || '30 hari terakhir'}).`}
+                            </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                            {activeReportPeriod && !isActiveReportPeriodCovered && onLoadHistoryPeriod && (
+                                <button
+                                    type="button"
+                                    disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
+                                    onClick={() => void handleLoadActiveReportPeriod()}
+                                    className="px-2.5 py-1 rounded-md bg-pink-600 text-white font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+                                >
+                                    {isLoadingReportPeriod ? 'Memuat...' : `Muat Periode (${activeReportPeriod.label})`}
+                                </button>
+                            )}
+                            {!isFullHistoryLoaded && onLoadFullHistory && (
+                                <button
+                                    type="button"
+                                    disabled={isLoadingReportPeriod || isLoadingFullReportHistory}
+                                    onClick={() => void handleLoadFullReportHistory()}
+                                    className="px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-700 font-semibold hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap"
+                                >
+                                    {isLoadingFullReportHistory ? 'Memuat...' : 'Muat Riwayat Penuh'}
+                                </button>
+                            )}
+                        </div>
                     </div>
-                </div>
+                </>
             )}
 
-            <div className="flex-1 overflow-y-auto min-h-[50vh] pr-2 pb-20">
+            <div className="flex-1 overflow-y-auto min-h-[50vh] pr-0 md:pr-2 pb-20">
                 {accessibleTabs.length === 0 && (
                     <div className="p-8 rounded-xl border border-gray-200 bg-gray-50 text-center text-gray-500 space-y-2">
                         <LockClosedIcon className="h-8 w-8 mx-auto text-gray-400" />
@@ -4530,7 +4709,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 )}
                 {activeTab === 'dataPenjualanLama' && (
                     <div className="space-y-6">
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5 md:gap-4">
                             <ReportStatCard
                                 icon={<CurrencyDollarIcon />}
                                 title="Total Pemasukan Data Lama"
@@ -4543,12 +4722,14 @@ const Reports: React.FC<ReportsProps> = (props) => {
                                 value={formatCurrency(legacyExpenseTotal)}
                                 gradient="bg-gradient-to-br from-rose-500 to-red-600"
                             />
-                            <ReportStatCard
-                                icon={<ChartBarIcon />}
-                                title="Selisih Bersih Data Lama"
-                                value={formatCurrency(legacyIncomeTotal - legacyExpenseTotal)}
-                                gradient="bg-gradient-to-br from-indigo-500 to-blue-600"
-                            />
+                            <div className="col-span-2 md:col-span-1">
+                                <ReportStatCard
+                                    icon={<ChartBarIcon />}
+                                    title="Selisih Bersih Data Lama"
+                                    value={formatCurrency(legacyIncomeTotal - legacyExpenseTotal)}
+                                    gradient="bg-gradient-to-br from-indigo-500 to-blue-600"
+                                />
+                            </div>
                         </div>
                         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                             <MonthlyLegacyDataForm 
@@ -4570,7 +4751,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 )}
                 {activeTab === 'dataPiutangLama' && (
                     <div className="space-y-6">
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5 md:gap-4">
                             <ReportStatCard
                                 icon={<ReceiptTaxIcon />}
                                 title="Total Piutang Lama (Semua)"
@@ -4583,12 +4764,14 @@ const Reports: React.FC<ReportsProps> = (props) => {
                                 value={formatCurrency(legacyReceivableFilteredTotal)}
                                 gradient="bg-gradient-to-br from-rose-500 to-red-600"
                             />
-                            <ReportStatCard
-                                icon={<UsersIcon />}
-                                title="Jumlah Nota Lama (Filter)"
-                                value={`${filteredLegacyReceivables.length} Nota`}
-                                gradient="bg-gradient-to-br from-indigo-500 to-blue-600"
-                            />
+                            <div className="col-span-2 md:col-span-1">
+                                <ReportStatCard
+                                    icon={<UsersIcon />}
+                                    title="Jumlah Nota Lama (Filter)"
+                                    value={`${filteredLegacyReceivables.length} Nota`}
+                                    gradient="bg-gradient-to-br from-indigo-500 to-blue-600"
+                                />
+                            </div>
                         </div>
 
                         <div className="flex flex-wrap justify-between items-center gap-2">

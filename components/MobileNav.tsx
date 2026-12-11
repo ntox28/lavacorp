@@ -19,6 +19,7 @@ import {
   isMenuAllowed,
   isMenuHiddenByDeveloper,
 } from '../src/utils/planAccess';
+import PWAInstallButton from './PWAInstallButton';
 
 interface MobileNavProps {
   activeMenu: MenuKey;
@@ -350,6 +351,14 @@ const MobileNav: React.FC<MobileNavProps> = ({
 
             {/* Scrollable Drawer Content */}
             <div className="flex-1 overflow-y-auto px-4 py-3.5 space-y-5">
+              {/* Tombol Instal Resmi PWA (otomatis tersembunyi saat sudah standalone) */}
+              {!normalizedQuery && (
+                <PWAInstallButton
+                  variant="drawer"
+                  onActionComplete={() => setIsDrawerOpen(false)}
+                />
+              )}
+
               {/* Pintasan Cepat */}
               {!normalizedQuery && quickShortcuts.length > 0 && (
                 <section>
