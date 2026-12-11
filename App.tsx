@@ -7614,7 +7614,20 @@ const App: React.FC = () => {
           }
       }
   }, [profile]);
-  const handleAddCategory = (c: Omit<CategoryData, 'id'>) => genericAddHandler('categories', c);
+  const handleAddCategory = useCallback(async (c: Omit<CategoryData, 'id'>) => {
+      const trimmedName = (c.name || '').trim();
+      if (!trimmedName) {
+          alert('Nama kategori tidak boleh kosong.');
+          return;
+      }
+      const normalizedNew = trimmedName.toLowerCase();
+      const duplicate = categories.find(item => (item.name || '').trim().toLowerCase() === normalizedNew);
+      if (duplicate) {
+          alert(`Kategori "${duplicate.name}" sudah ada di daftar kategori. Gunakan nama lain.`);
+          return;
+      }
+      await genericAddHandler('categories', { name: trimmedName, unitType: c.unitType });
+  }, [categories, genericAddHandler]);
   const handleAddFinishing = useCallback(async (f: Omit<FinishingData, 'id'>, costPrice?: number) => {
       const { data, error } = await supabase.from('finishings').insert(f).select().single();
       if (error) {
@@ -8159,7 +8172,119 @@ const App: React.FC = () => {
           });
       }
   }, [inventoryMetadata]);
-  const handleUpdateCategory = (c: CategoryData) => genericUpdateHandler('categories', c);
+  const handleUpdateCategory = useCallback(async (c: CategoryData): Promise<{ ok: boolean; error?: string; syncedProductsCount?: number }> => {
+      const trimmedName = (c.name || '').trim();
+      if (!trimmedName) {
+          const msg = 'Nama kategori tidak boleh kosong.';
+          alert(msg);
+          return { ok: false, error: msg };
+      }
+      const normalizedNew = trimmedName.toLowerCase();
+      const duplicate = categories.find(
+          item => item.id !== c.id && (item.name || '').trim().toLowerCase() === normalizedNew
+      );
+      if (duplicate) {
+          const msg = `Nama kategori "${duplicate.name}" sudah digunakan. Gunakan nama kategori lain.`;
+          alert(msg);
+          return { ok: false, error: msg };
+      }
+
+      const prevCategory = categories.find(item => item.id === c.id);
+      const oldName = prevCategory?.name;
+      const updatedPayload = { name: trimmedName, unitType: c.unitType };
+
+      const { error } = await supabase
+          .from('categories')
+          .update(updatedPayload)
+          .eq('id', c.id);
+      if (error) {
+          alert(`Gagal memperbarui kategori: ${error.message}`);
+          return { ok: false, error: error.message };
+      }
+
+      setCategories(prev => prev.map(item => (
+          item.id === c.id ? { ...item, ...updatedPayload } : item
+      )));
+
+      let syncedProductsCount = 0;
+      if (oldName !== undefined && oldName !== trimmedName) {
+          const effectiveBranchId = isDemoMode ? null : activeBranchIdRef.current;
+          const runProductSync = async (useBranchFilter: boolean) => {
+              let query = supabase
+                  .from('products')
+                  .update({ category: trimmedName })
+                  .eq('category', oldName);
+              if (useBranchFilter && effectiveBranchId) {
+                  query = query.eq('branch_id', effectiveBranchId);
+              }
+              return await query;
+          };
+
+          let { error: syncError } = await runProductSync(Boolean(effectiveBranchId));
+          if (syncError && effectiveBranchId && String(syncError.message || '').toLowerCase().includes('branch_id')) {
+              const retry = await runProductSync(false);
+              syncError = retry.error;
+          }
+
+          if (syncError) {
+              alert(`Nama kategori berhasil diperbarui, tetapi penyelarasan otomatis pada daftar produk gagal: ${syncError.message}`);
+              return { ok: false, error: syncError.message };
+          }
+
+          syncedProductsCount = products.filter(p => p.category === oldName).length;
+          setProducts(prev => prev.map(item => (
+              item.category === oldName ? { ...item, category: trimmedName } : item
+          )));
+      }
+
+      return { ok: true, syncedProductsCount };
+  }, [categories, products, isDemoMode]);
+
+  const handleBulkUpdateProductCategory = useCallback(async (
+      productIds: number[],
+      targetCategoryName: string
+  ): Promise<{ ok: boolean; updatedCount: number; error?: string }> => {
+      const uniqueIds = Array.from(new Set(productIds.filter(id => Number.isFinite(id))));
+      if (uniqueIds.length === 0) {
+          return { ok: false, updatedCount: 0, error: 'Pilih minimal satu produk terlebih dahulu.' };
+      }
+
+      const trimmedTarget = (targetCategoryName || '').trim();
+      const targetCategory = categories.find(c => c.name === trimmedTarget);
+      if (!targetCategory) {
+          return { ok: false, updatedCount: 0, error: 'Kategori tujuan tidak ditemukan pada daftar kategori aktif.' };
+      }
+
+      const effectiveBranchId = isDemoMode ? null : activeBranchIdRef.current;
+      const runBulkUpdate = async (useBranchFilter: boolean) => {
+          let query = supabase
+              .from('products')
+              .update({ category: targetCategory.name })
+              .in('id', uniqueIds);
+          if (useBranchFilter && effectiveBranchId) {
+              query = query.eq('branch_id', effectiveBranchId);
+          }
+          return await query;
+      };
+
+      let { error } = await runBulkUpdate(Boolean(effectiveBranchId));
+      if (error && effectiveBranchId && String(error.message || '').toLowerCase().includes('branch_id')) {
+          const retry = await runBulkUpdate(false);
+          error = retry.error;
+      }
+
+      if (error) {
+          return { ok: false, updatedCount: 0, error: error.message };
+      }
+
+      const idSet = new Set(uniqueIds);
+      setProducts(prev => prev.map(item => (
+          idSet.has(item.id) ? { ...item, category: targetCategory.name } : item
+      )));
+
+      return { ok: true, updatedCount: uniqueIds.length };
+  }, [categories, isDemoMode]);
+
   const handleDeleteCategory = (id: number) => genericDeleteHandler('categories', id);
   const handleUpdateFinishing = useCallback(async (f: FinishingData, costPrice?: number) => {
       const { error } = await supabase.from('finishings').update(f).eq('id', f.id);
@@ -8991,7 +9116,7 @@ const App: React.FC = () => {
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
       case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} onPayPayrollToExpense={handlePayPayrollToExpense} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
-      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
+      case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onBulkUpdateProductCategory={handleBulkUpdateProductCategory} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
       case 'reports': return <Reports allOrders={allOrders} unprocessedOrders={unprocessedOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
       case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} />;

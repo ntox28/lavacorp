@@ -52,8 +52,9 @@ interface MasterDataProps {
   onSaveProductCostGroup?: (group: Omit<ProductCostGroup, 'id' | 'updatedAt' | 'updatedBy'> & { id?: string }) => Promise<void>;
   onDeleteProductCostGroup?: (groupId: string, keepLastPriceAsManual?: boolean) => Promise<void>;
   onBulkUpdateProductCosts?: (updates: Array<{ productId: number; mode: 'group' | 'manual' | 'clear'; costGroupId?: string; costPrice?: number }>) => Promise<void>;
+  onBulkUpdateProductCategory?: (productIds: number[], targetCategoryName: string) => Promise<{ ok: boolean; updatedCount: number; error?: string }>;
   onAddCategory: (newCategory: Omit<CategoryData, 'id'>) => void;
-  onUpdateCategory: (updatedCategory: CategoryData) => void;
+  onUpdateCategory: (updatedCategory: CategoryData) => void | Promise<{ ok: boolean; error?: string; syncedProductsCount?: number } | void>;
   onDeleteCategory: (id: number) => void;
   onAddFinishing: (newFinishing: Omit<FinishingData, 'id'>, costPrice?: number) => void;
   onUpdateFinishing: (updatedFinishing: FinishingData, costPrice?: number) => void;
@@ -838,6 +839,630 @@ const BulkCostAssignModal: React.FC<{
               className="px-5 py-2 rounded-lg text-sm font-bold bg-pink-600 text-white hover:bg-pink-700 disabled:bg-pink-300"
             >
               {isApplying ? 'Menerapkan...' : `Terapkan ke ${selectedIds.size} Produk`}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// --- Category Form Component (with duplicate check, linked product info, and unit-type change guard) ---
+const CategoryForm: React.FC<{
+  categories: CategoryData[];
+  products: ProductData[];
+  productCostMetadata: Record<number, ProductCostMeta>;
+  costGroups: ProductCostGroup[];
+  initialData?: CategoryData | null;
+  onSubmit: (data: { name: string; unitType: 'Per Buah' | 'Per Luas' }) => void;
+}> = ({ categories, products, productCostMetadata, costGroups, initialData, onSubmit }) => {
+  const [name, setName] = useState(initialData?.name || '');
+  const [unitType, setUnitType] = useState<'Per Buah' | 'Per Luas'>(initialData?.unitType || 'Per Buah');
+  const [confirmUnitSwitch, setConfirmUnitSwitch] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const isEditing = Boolean(initialData && initialData.id !== undefined);
+
+  const linkedProducts = useMemo(() => {
+    if (!isEditing || !initialData?.name) return [];
+    return products.filter(p => p.category === initialData.name);
+  }, [isEditing, initialData, products]);
+
+  const costGroupById = useMemo(
+    () => new Map<string, ProductCostGroup>(costGroups.map(g => [g.id, g])),
+    [costGroups]
+  );
+
+  const isUnitTypeChanged = isEditing && initialData?.unitType !== unitType && linkedProducts.length > 0;
+
+  const costGroupMismatchCount = useMemo(() => {
+    if (!isUnitTypeChanged) return 0;
+    return linkedProducts.filter(p => {
+      const gid = productCostMetadata[p.id]?.costGroupId;
+      if (!gid) return false;
+      const grp = costGroupById.get(gid);
+      return Boolean(grp && grp.unitType !== unitType);
+    }).length;
+  }, [isUnitTypeChanged, linkedProducts, productCostMetadata, costGroupById, unitType]);
+
+  useEffect(() => {
+    setConfirmUnitSwitch(false);
+    setFormError(null);
+  }, [unitType, initialData?.id]);
+
+  const trimmedName = name.trim();
+  const duplicateCategory = useMemo(() => {
+    if (!trimmedName) return null;
+    const normalized = trimmedName.toLowerCase();
+    return categories.find(
+      c => c.id !== initialData?.id && (c.name || '').trim().toLowerCase() === normalized
+    ) || null;
+  }, [trimmedName, categories, initialData?.id]);
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!trimmedName) {
+      setFormError('Nama kategori wajib diisi.');
+      return;
+    }
+    if (duplicateCategory) {
+      setFormError(`Nama kategori "${duplicateCategory.name}" sudah digunakan. Silakan pilih nama lain.`);
+      return;
+    }
+    if (isUnitTypeChanged && !confirmUnitSwitch) {
+      setFormError('Centang konfirmasi perubahan tipe satuan terlebih dahulu sebelum menyimpan.');
+      return;
+    }
+    setFormError(null);
+    onSubmit({ name: trimmedName, unitType });
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-3">
+      <div>
+        <label className="block text-xs font-medium text-gray-600">Nama Kategori</label>
+        <input
+          name="name"
+          value={name}
+          onChange={e => {
+            setName(e.target.value);
+            if (formError) setFormError(null);
+          }}
+          placeholder="Nama Kategori Baru"
+          className={`mt-1 w-full p-2 border rounded-md ${duplicateCategory ? 'border-red-400 focus:ring-red-500 focus:border-red-500' : 'border-gray-300'}`}
+          required
+        />
+        {duplicateCategory && (
+          <p className="text-xs text-red-600 mt-1">
+            Kategori "{duplicateCategory.name}" sudah ada pada cabang ini.
+          </p>
+        )}
+      </div>
+
+      <div>
+        <label className="block text-xs font-medium text-gray-600">Tipe Satuan</label>
+        <select
+          name="unitType"
+          value={unitType}
+          onChange={e => setUnitType(e.target.value as 'Per Buah' | 'Per Luas')}
+          className="mt-1 w-full p-2 border border-gray-300 rounded-md bg-white"
+          required
+        >
+          <option value="Per Buah">Per Buah (Contoh: pcs, box, rim)</option>
+          <option value="Per Luas">Per Luas (Contoh: m²)</option>
+        </select>
+      </div>
+
+      {isEditing && (
+        <p className="text-xs text-blue-700 bg-blue-50 border border-blue-200 rounded-md px-3 py-2">
+          {linkedProducts.length > 0
+            ? `${linkedProducts.length} produk/layanan terhubung ke kategori ini dan akan otomatis ikut diperbarui bila nama kategori diubah.`
+            : 'Belum ada produk/layanan yang terhubung ke kategori ini.'}
+        </p>
+      )}
+
+      {isUnitTypeChanged && (
+        <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-2">
+          <p className="font-semibold">
+            Peringatan Perubahan Tipe Satuan ({initialData?.unitType} → {unitType})
+          </p>
+          <p>
+            Ada <strong>{linkedProducts.length} produk/layanan</strong> yang terhubung ke kategori ini. Mengubah tipe satuan akan memengaruhi perhitungan ukuran (P × L / m²), harga, dan estimasi HPP pada transaksi baru maupun laporan.
+          </p>
+          {costGroupMismatchCount > 0 && (
+            <p className="text-amber-800">
+              <strong>{costGroupMismatchCount} produk</strong> di kategori ini sedang tertaut ke Grup Modal Bahan dengan tipe satuan berbeda. Periksa kembali pengaturannya di <strong>Atur HPP Massal</strong> setelah disimpan.
+            </p>
+          )}
+          <label className="flex items-start gap-2 pt-1 cursor-pointer font-medium text-amber-950">
+            <input
+              type="checkbox"
+              checked={confirmUnitSwitch}
+              onChange={e => {
+                setConfirmUnitSwitch(e.target.checked);
+                if (formError) setFormError(null);
+              }}
+              className="mt-0.5 h-4 w-4 rounded border-amber-400 text-pink-600 focus:ring-pink-500"
+            />
+            <span>Saya memahami dampak perubahan tipe satuan ini dan ingin menyimpannya.</span>
+          </label>
+        </div>
+      )}
+
+      {formError && (
+        <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
+          {formError}
+        </p>
+      )}
+
+      <button
+        type="submit"
+        disabled={Boolean(duplicateCategory) || !trimmedName || (isUnitTypeChanged && !confirmUnitSwitch)}
+        className="w-full bg-pink-600 text-white py-2 rounded-lg font-semibold hover:bg-pink-700 disabled:bg-pink-300 mt-4"
+      >
+        {isEditing ? 'Simpan Perubahan' : 'Simpan'}
+      </button>
+    </form>
+  );
+};
+
+// --- Bulk Category Assignment Modal (Atur Kategori Massal Produk) ---
+const BulkCategoryAssignModal: React.FC<{
+  show: boolean;
+  onClose: () => void;
+  products: ProductData[];
+  categories: CategoryData[];
+  productCostMetadata: Record<number, ProductCostMeta>;
+  costGroups: ProductCostGroup[];
+  onBulkApply: (productIds: number[], targetCategoryName: string) => Promise<{ ok: boolean; updatedCount: number; error?: string }>;
+}> = ({ show, onClose, products, categories, productCostMetadata, costGroups, onBulkApply }) => {
+  const [search, setSearch] = useState('');
+  const [filterCategory, setFilterCategory] = useState<string>('ALL');
+  const [filterUnitType, setFilterUnitType] = useState<'ALL' | 'Per Buah' | 'Per Luas'>('ALL');
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [targetCategory, setTargetCategory] = useState<string>('');
+  const [confirmUnitChange, setConfirmUnitChange] = useState(false);
+  const [isApplying, setIsApplying] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const sortedCategories = useMemo(
+    () => [...categories].sort((a, b) => a.name.localeCompare(b.name, 'id-ID', { sensitivity: 'base' })),
+    [categories]
+  );
+
+  const categoryByName = useMemo(
+    () => new Map<string, CategoryData>(categories.map(c => [c.name, c])),
+    [categories]
+  );
+
+  const costGroupById = useMemo(
+    () => new Map<string, ProductCostGroup>(costGroups.map(g => [g.id, g])),
+    [costGroups]
+  );
+
+  useEffect(() => {
+    if (show) {
+      setSearch('');
+      setFilterCategory('ALL');
+      setFilterUnitType('ALL');
+      setSelectedIds(new Set());
+      setTargetCategory(sortedCategories[0]?.name || '');
+      setConfirmUnitChange(false);
+      setFeedback(null);
+    }
+  }, [show]);
+
+  useEffect(() => {
+    if (show && (!targetCategory || !categoryByName.has(targetCategory))) {
+      setTargetCategory(sortedCategories[0]?.name || '');
+    }
+  }, [show, targetCategory, categoryByName, sortedCategories]);
+
+  useEffect(() => {
+    setConfirmUnitChange(false);
+  }, [targetCategory, selectedIds]);
+
+  const unlinkedCount = useMemo(
+    () => products.filter(p => !p.category || !categoryByName.has(p.category)).length,
+    [products, categoryByName]
+  );
+
+  const filteredProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return products
+      .filter(p => {
+        const catInfo = categoryByName.get(p.category);
+        const isUnlinked = !p.category || !catInfo;
+        const unitType: 'Per Buah' | 'Per Luas' = catInfo?.unitType === 'Per Luas' ? 'Per Luas' : 'Per Buah';
+
+        if (filterCategory === '__UNLINKED__' && !isUnlinked) return false;
+        if (filterCategory !== 'ALL' && filterCategory !== '__UNLINKED__' && p.category !== filterCategory) return false;
+        if (filterUnitType !== 'ALL' && unitType !== filterUnitType) return false;
+
+        if (q) {
+          const matchName = p.name.toLowerCase().includes(q);
+          const matchCat = (p.category || '').toLowerCase().includes(q);
+          if (!matchName && !matchCat) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, 'id-ID', { sensitivity: 'base' }));
+  }, [products, categoryByName, search, filterCategory, filterUnitType]);
+
+  const targetCategoryObj = useMemo(
+    () => categoryByName.get(targetCategory) || null,
+    [categoryByName, targetCategory]
+  );
+
+  const selectionAnalysis = useMemo(() => {
+    const selectedProducts = products.filter(p => selectedIds.has(p.id));
+    if (!targetCategoryObj || selectedProducts.length === 0) {
+      return {
+        selectedCount: selectedProducts.length,
+        movableProducts: [] as ProductData[],
+        alreadySameCount: 0,
+        toAreaCount: 0,
+        toPieceCount: 0,
+        unitSwitchCount: 0,
+        costGroupMismatchCount: 0,
+      };
+    }
+
+    const movableProducts = selectedProducts.filter(p => p.category !== targetCategoryObj.name);
+    const alreadySameCount = selectedProducts.length - movableProducts.length;
+    let toAreaCount = 0;
+    let toPieceCount = 0;
+    let costGroupMismatchCount = 0;
+
+    movableProducts.forEach(p => {
+      const currentUnit: 'Per Buah' | 'Per Luas' = categoryByName.get(p.category)?.unitType === 'Per Luas' ? 'Per Luas' : 'Per Buah';
+      if (currentUnit !== targetCategoryObj.unitType) {
+        if (targetCategoryObj.unitType === 'Per Luas') {
+          toAreaCount += 1;
+        } else {
+          toPieceCount += 1;
+        }
+      }
+      const gid = productCostMetadata[p.id]?.costGroupId;
+      if (gid) {
+        const grp = costGroupById.get(gid);
+        if (grp && grp.unitType !== targetCategoryObj.unitType) {
+          costGroupMismatchCount += 1;
+        }
+      }
+    });
+
+    return {
+      selectedCount: selectedProducts.length,
+      movableProducts,
+      alreadySameCount,
+      toAreaCount,
+      toPieceCount,
+      unitSwitchCount: toAreaCount + toPieceCount,
+      costGroupMismatchCount,
+    };
+  }, [products, selectedIds, targetCategoryObj, categoryByName, productCostMetadata, costGroupById]);
+
+  if (!show) return null;
+
+  const toggleSelect = (id: number) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    if (feedback) setFeedback(null);
+  };
+
+  const selectAllFiltered = () => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      filteredProducts.forEach(p => next.add(p.id));
+      return next;
+    });
+    if (feedback) setFeedback(null);
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+  };
+
+  const requiresUnitConfirm = selectionAnalysis.unitSwitchCount > 0;
+
+  const handleApply = async () => {
+    if (!targetCategoryObj) {
+      setFeedback({ type: 'error', message: 'Pilih kategori tujuan terlebih dahulu.' });
+      return;
+    }
+    if (selectionAnalysis.movableProducts.length === 0) {
+      setFeedback({
+        type: 'error',
+        message: 'Semua produk yang dipilih sudah berada di kategori tujuan tersebut.',
+      });
+      return;
+    }
+    if (requiresUnitConfirm && !confirmUnitChange) {
+      setFeedback({
+        type: 'error',
+        message: 'Centang konfirmasi perubahan tipe satuan terlebih dahulu sebelum melanjutkan.',
+      });
+      return;
+    }
+
+    setIsApplying(true);
+    setFeedback(null);
+    try {
+      const targetIds = selectionAnalysis.movableProducts.map(p => p.id);
+      const res = await onBulkApply(targetIds, targetCategoryObj.name);
+      if (!res.ok) {
+        setFeedback({ type: 'error', message: res.error || 'Gagal memindahkan kategori produk.' });
+        return;
+      }
+      setSelectedIds(new Set());
+      setConfirmUnitChange(false);
+      setFeedback({
+        type: 'success',
+        message: `${res.updatedCount} produk/layanan berhasil dipindahkan ke kategori "${targetCategoryObj.name}" (${targetCategoryObj.unitType}).`,
+      });
+    } finally {
+      setIsApplying(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black bg-opacity-50 z-50 flex justify-center items-center p-4" onClick={onClose}>
+      <div className="bg-white rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col" onClick={e => e.stopPropagation()}>
+        <div className="flex justify-between items-center p-5 border-b">
+          <div>
+            <h3 className="text-lg font-bold text-gray-800">Atur Kategori Massal Produk</h3>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Pindahkan banyak produk/layanan sekaligus ke kategori tujuan atau rapikan produk yang kategorinya belum terhubung.
+            </p>
+          </div>
+          <button type="button" onClick={onClose} className="text-gray-500 hover:text-gray-800 text-2xl leading-none">&times;</button>
+        </div>
+
+        <div className="p-5 space-y-3 overflow-y-auto flex-1">
+          {unlinkedCount > 0 && (
+            <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+              <span>
+                Ditemukan <strong>{unlinkedCount} produk</strong> dengan kategori yang belum terdaftar / terputus dari daftar kategori aktif.
+              </span>
+              <button
+                type="button"
+                onClick={() => setFilterCategory(filterCategory === '__UNLINKED__' ? 'ALL' : '__UNLINKED__')}
+                className="px-2.5 py-1 rounded bg-amber-600 text-white font-semibold hover:bg-amber-700"
+              >
+                {filterCategory === '__UNLINKED__' ? 'Tampilkan Semua' : `Saring (${unlinkedCount})`}
+              </button>
+            </div>
+          )}
+
+          {/* Filter Row */}
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
+            <input
+              type="text"
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="Cari nama produk atau kategori..."
+              className="md:col-span-2 p-2 border rounded-md text-sm"
+            />
+            <select
+              value={filterCategory}
+              onChange={e => setFilterCategory(e.target.value)}
+              className="p-2 border rounded-md text-sm bg-white"
+            >
+              <option value="ALL">Semua Kategori ({products.length})</option>
+              <option value="__UNLINKED__">Kategori Tidak Terdaftar / Terputus ({unlinkedCount})</option>
+              {sortedCategories.map(c => (
+                <option key={c.id} value={c.name}>
+                  {c.name} ({c.unitType === 'Per Luas' ? 'm²' : 'pcs'})
+                </option>
+              ))}
+            </select>
+            <select
+              value={filterUnitType}
+              onChange={e => setFilterUnitType(e.target.value as 'ALL' | 'Per Buah' | 'Per Luas')}
+              className="p-2 border rounded-md text-sm bg-white"
+            >
+              <option value="ALL">Semua Tipe Satuan</option>
+              <option value="Per Buah">Per Buah (pcs)</option>
+              <option value="Per Luas">Per Luas (m²)</option>
+            </select>
+          </div>
+
+          {/* Bulk Selection Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={selectAllFiltered} className="px-2.5 py-1 rounded bg-gray-100 hover:bg-gray-200 font-medium text-gray-700">
+                Pilih Semua Tampil ({filteredProducts.length})
+              </button>
+              <button type="button" onClick={clearSelection} className="px-2.5 py-1 rounded bg-gray-100 hover:bg-gray-200 font-medium text-gray-700">
+                Bersihkan Pilihan
+              </button>
+            </div>
+            <span className="font-semibold text-pink-700">{selectedIds.size} produk dipilih</span>
+          </div>
+
+          {/* Product Checklist Table */}
+          <div className="border rounded-lg max-h-64 overflow-y-auto">
+            <table className="min-w-full text-xs">
+              <thead className="bg-gray-50 sticky top-0 z-10">
+                <tr>
+                  <th className="p-2 text-left w-8"></th>
+                  <th className="p-2 text-left text-gray-600">Nama Produk / Layanan</th>
+                  <th className="p-2 text-left text-gray-600">Kategori Saat Ini</th>
+                  <th className="p-2 text-left text-gray-600">Tipe Satuan</th>
+                  <th className="p-2 text-left text-gray-600">Grup Modal Bahan</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y">
+                {filteredProducts.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="p-6 text-center text-gray-400">
+                      Tidak ada produk yang cocok dengan filter saat ini.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredProducts.map(p => {
+                    const catInfo = categoryByName.get(p.category);
+                    const isUnlinked = !p.category || !catInfo;
+                    const unitType = catInfo?.unitType === 'Per Luas' ? 'Per Luas' : 'Per Buah';
+                    const checked = selectedIds.has(p.id);
+                    const gid = productCostMetadata[p.id]?.costGroupId;
+                    const linkedGroup = gid ? costGroupById.get(gid) : null;
+
+                    return (
+                      <tr
+                        key={p.id}
+                        onClick={() => toggleSelect(p.id)}
+                        className={`cursor-pointer hover:bg-pink-50/40 ${checked ? 'bg-pink-50' : ''}`}
+                      >
+                        <td className="p-2">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {}}
+                            className="h-4 w-4 text-pink-600 rounded"
+                          />
+                        </td>
+                        <td className="p-2 font-medium text-gray-800">{p.name}</td>
+                        <td className="p-2 text-gray-600">
+                          <span>{p.category || <em className="text-gray-400">(Kosong)</em>}</span>
+                          {isUnlinked && (
+                            <span className="ml-1.5 inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800">
+                              Belum Terdaftar
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-2">
+                          <span className={`inline-block px-2 py-0.5 rounded text-[11px] font-medium ${unitType === 'Per Luas' ? 'bg-indigo-50 text-indigo-700' : 'bg-gray-100 text-gray-700'}`}>
+                            {unitType === 'Per Luas' ? 'Per Luas (m²)' : 'Per Buah (pcs)'}
+                          </span>
+                        </td>
+                        <td className="p-2 text-gray-600">
+                          {linkedGroup ? (
+                            <span className="inline-block px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[11px]">
+                              {linkedGroup.name} ({linkedGroup.unitType === 'Per Luas' ? 'm²' : 'pcs'})
+                            </span>
+                          ) : (
+                            <span className="text-gray-400">-</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {feedback && (
+            <div
+              className={`p-3 rounded-lg text-xs border ${
+                feedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-red-700'
+              }`}
+            >
+              {feedback.message}
+            </div>
+          )}
+        </div>
+
+        {/* Action Panel */}
+        <div className="p-5 border-t bg-gray-50 rounded-b-xl space-y-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+            <div>
+              <label className="block text-xs font-semibold text-gray-700 mb-1">
+                Kategori Tujuan
+              </label>
+              {sortedCategories.length === 0 ? (
+                <p className="text-xs text-red-600">
+                  Belum ada kategori aktif. Tambahkan kategori terlebih dahulu di tab Kategori.
+                </p>
+              ) : (
+                <select
+                  value={targetCategory}
+                  onChange={e => setTargetCategory(e.target.value)}
+                  className="w-full p-2 border rounded-md bg-white text-sm"
+                >
+                  {sortedCategories.map(c => (
+                    <option key={c.id} value={c.name}>
+                      {c.name} — {c.unitType === 'Per Luas' ? 'Per Luas (m²)' : 'Per Buah (pcs)'}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+            <div className="text-xs text-gray-600">
+              {selectionAnalysis.selectedCount > 0 && targetCategoryObj ? (
+                <p>
+                  Siap memindahkan <strong>{selectionAnalysis.movableProducts.length} produk</strong> ke{' '}
+                  <strong>{targetCategoryObj.name}</strong> ({targetCategoryObj.unitType}).
+                  {selectionAnalysis.alreadySameCount > 0 && (
+                    <span className="text-gray-500"> ({selectionAnalysis.alreadySameCount} produk sudah berada di kategori ini.)</span>
+                  )}
+                </p>
+              ) : (
+                <p className="text-gray-500">Pilih produk pada daftar di atas lalu tentukan kategori tujuan.</p>
+              )}
+            </div>
+          </div>
+
+          {(selectionAnalysis.unitSwitchCount > 0 || selectionAnalysis.costGroupMismatchCount > 0) && targetCategoryObj && (
+            <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-1.5">
+              <p className="font-semibold">Peringatan Perbedaan Tipe Satuan</p>
+              {selectionAnalysis.unitSwitchCount > 0 && (
+                <p>
+                  Sebanyak <strong>{selectionAnalysis.unitSwitchCount} produk</strong> akan berpindah tipe satuan
+                  {selectionAnalysis.toAreaCount > 0 ? ` (${selectionAnalysis.toAreaCount} dari Per Buah ke Per Luas)` : ''}
+                  {selectionAnalysis.toPieceCount > 0 ? ` (${selectionAnalysis.toPieceCount} dari Per Luas ke Per Buah)` : ''}.
+                  Perubahan ini memengaruhi cara hitung ukuran (P × L / m²), harga, serta laporan transaksi baru.
+                </p>
+              )}
+              {selectionAnalysis.costGroupMismatchCount > 0 && (
+                <p>
+                  Terdapat <strong>{selectionAnalysis.costGroupMismatchCount} produk</strong> yang tertaut ke <strong>Grup Modal Bahan (HPP)</strong> dengan tipe satuan berbeda dari kategori tujuan ({targetCategoryObj.unitType}). Sebaiknya sesuaikan kembali lewat <strong>Atur HPP Massal</strong> setelah dipindahkan.
+                </p>
+              )}
+              {requiresUnitConfirm && (
+                <label className="flex items-start gap-2 pt-1 cursor-pointer font-medium text-amber-950">
+                  <input
+                    type="checkbox"
+                    checked={confirmUnitChange}
+                    onChange={e => setConfirmUnitChange(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-amber-400 text-pink-600 focus:ring-pink-500"
+                  />
+                  <span>Saya memahami perubahan tipe satuan ini dan ingin melanjutkan pemindahan kategori.</span>
+                </label>
+              )}
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-lg text-sm font-medium bg-gray-200 text-gray-700 hover:bg-gray-300"
+            >
+              Tutup
+            </button>
+            <button
+              type="button"
+              onClick={handleApply}
+              disabled={
+                isApplying ||
+                !targetCategoryObj ||
+                selectionAnalysis.movableProducts.length === 0 ||
+                (requiresUnitConfirm && !confirmUnitChange)
+              }
+              className="px-5 py-2 rounded-lg text-sm font-bold bg-pink-600 text-white hover:bg-pink-700 disabled:bg-pink-300"
+            >
+              {isApplying
+                ? 'Memindahkan...'
+                : `Pindahkan ${selectionAnalysis.movableProducts.length} Produk`}
             </button>
           </div>
         </div>
@@ -1912,7 +2537,7 @@ const MasterData: React.FC<MasterDataProps> = ({
     products, productCostMetadata = {}, productCostGroups = [], finishingCostMetadata = {}, categories, finishings, customers, suppliers, employees, salaries = [], attendance = [], payrollRecords = [], menuPermissions, userLevel, storeInfo,
     isDemoMode = false, onSearchMasterData,
     onAddProduct, onUpdateProduct, onDeleteProduct,
-    onSaveProductCostGroup, onDeleteProductCostGroup, onBulkUpdateProductCosts,
+    onSaveProductCostGroup, onDeleteProductCostGroup, onBulkUpdateProductCosts, onBulkUpdateProductCategory,
     onAddCategory, onUpdateCategory, onDeleteCategory,
     onAddFinishing, onUpdateFinishing, onDeleteFinishing,
     onAddCustomer, onUpdateCustomer, onDeleteCustomer, onBulkImportCustomers,
@@ -1926,6 +2551,7 @@ const MasterData: React.FC<MasterDataProps> = ({
   const [isImportExportModalOpen, setIsImportExportModalOpen] = useState(false);
   const [isCostGroupsModalOpen, setIsCostGroupsModalOpen] = useState(false);
   const [isBulkCostModalOpen, setIsBulkCostModalOpen] = useState(false);
+  const [isBulkCategoryModalOpen, setIsBulkCategoryModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedEmployeeIds, setSelectedEmployeeIds] = useState<number[]>([]);
@@ -2184,20 +2810,15 @@ const MasterData: React.FC<MasterDataProps> = ({
             return <ProductForm key={modalFormKey} categories={categories} costGroups={productCostGroups} initialData={editingItem} initialMeta={editingItem?.id ? productCostMetadata[editingItem.id] : undefined} onSubmit={handleSaveData} />;
         case 'categories':
             return (
-                <form key={modalFormKey} onSubmit={handleSubmit} className="space-y-3">
-                    <div>
-                        <label className="block text-xs font-medium text-gray-600">Nama Kategori</label>
-                        <input name="name" defaultValue={editingItem?.name || ''} placeholder="Nama Kategori Baru" className={commonInputClass} required />
-                    </div>
-                    <div>
-                        <label className="block text-xs font-medium text-gray-600">Tipe Satuan</label>
-                        <select name="unitType" defaultValue={editingItem?.unitType || 'Per Buah'} className={`${commonInputClass} bg-white`} required>
-                          <option value="Per Buah">Per Buah (Contoh: pcs, box, rim)</option>
-                          <option value="Per Luas">Per Luas (Contoh: m²)</option>
-                        </select>
-                    </div>
-                    {commonSubmitButton}
-                </form>
+                <CategoryForm
+                    key={modalFormKey}
+                    categories={categories}
+                    products={products}
+                    productCostMetadata={productCostMetadata}
+                    costGroups={productCostGroups}
+                    initialData={editingItem}
+                    onSubmit={handleSaveData}
+                />
             );
          case 'finishings':
             return (
@@ -2395,11 +3016,22 @@ const MasterData: React.FC<MasterDataProps> = ({
             <Table headers={[...( ["Nama Layanan/Produk", "Kategori", "Harga (EC/R/G/S/C)", "Est. HPP"] ), ...(showActions ? ["Aksi"] : [])]}>
             {(paginatedData as ProductData[]).map((product) => {
                 const effective = resolveEffectiveProductCost(product.id, productCostMetadata, productCostGroups);
-                const catUnit = categories.find(c => c.name === product.category)?.unitType === 'Per Luas' ? 'm²' : 'pcs';
+                const matchedCat = categories.find(c => c.name === product.category);
+                const catUnit = matchedCat?.unitType === 'Per Luas' ? 'm²' : 'pcs';
                 return (
                     <tr key={product.id} className="hover:bg-gray-50">
                         <Td className="font-medium text-gray-900">{product.name}</Td>
-                        <Td className="text-gray-500">{product.category}</Td>
+                        <Td className="text-gray-500">
+                            <span>{product.category || '-'}</span>
+                            {!matchedCat && (
+                                <span
+                                    className="ml-1.5 inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-100 text-amber-800"
+                                    title="Kategori produk ini belum terhubung ke daftar kategori aktif. Rapikan lewat Atur Kategori Massal."
+                                >
+                                    Belum terdaftar
+                                </span>
+                            )}
+                        </Td>
                         <Td className="text-gray-500 text-xs">{`${product.price.endCustomer/1000}k / ${product.price.retail/1000}k / ${product.price.grosir/1000}k / ${product.price.reseller/1000}k / ${product.price.corporate/1000}k`}</Td>
                         <Td className="text-xs">
                             {effective.costPrice > 0 ? (
@@ -2646,6 +3278,15 @@ const MasterData: React.FC<MasterDataProps> = ({
                 Atur HPP Massal
               </button>
             )}
+            {activeTab === 'products' && canEdit && onBulkUpdateProductCategory && (
+              <button
+                onClick={() => setIsBulkCategoryModalOpen(true)}
+                title="Pindahkan banyak produk sekaligus ke kategori tujuan yang dipilih"
+                className="bg-teal-600 text-white px-3.5 py-2 rounded-lg font-semibold text-sm hover:bg-teal-700 transition-colors"
+              >
+                Atur Kategori Massal
+              </button>
+            )}
             <button
               onClick={() => setIsImportExportModalOpen(true)}
               title="Impor data dari berkas atau ekspor data master ke format pendukung"
@@ -2826,6 +3467,18 @@ const MasterData: React.FC<MasterDataProps> = ({
           costGroups={productCostGroups}
           onBulkApply={onBulkUpdateProductCosts}
           onOpenCostGroupsModal={() => setIsCostGroupsModalOpen(true)}
+        />
+      )}
+
+      {onBulkUpdateProductCategory && (
+        <BulkCategoryAssignModal
+          show={isBulkCategoryModalOpen}
+          onClose={() => setIsBulkCategoryModalOpen(false)}
+          products={products}
+          categories={categories}
+          productCostMetadata={productCostMetadata}
+          costGroups={productCostGroups}
+          onBulkApply={onBulkUpdateProductCategory}
         />
       )}
 
