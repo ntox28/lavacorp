@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { Cog6ToothIcon, PlusCircleIcon, TrashIcon, PencilIcon, PrinterIcon, PlayIcon, ClipboardIcon, ShoppingCartIcon, WrenchScrewdriverIcon, CubeIcon, HomeIcon, MagnifyingGlassIcon, CurrencyDollarIcon, TagIcon } from './Icons';
+import { Cog6ToothIcon, PlusCircleIcon, TrashIcon, PencilIcon, PrinterIcon, PlayIcon, ClipboardIcon, ShoppingCartIcon, WrenchScrewdriverIcon, CubeIcon, HomeIcon, MagnifyingGlassIcon, CurrencyDollarIcon, TagIcon, ArrowDownTrayIcon } from './Icons';
 import { type SavedOrder, type OrderItemData, type ProductData, type FinishingData, type CategoryData, type KanbanData, type CardData, type CustomerData, type ReceivableItem, type Profile, type ProductCostMeta, type ProductCostGroup, type FinishingCostMeta, type StoreInfo, type PaymentMethod } from '../types';
 import MarkupInvoice from './MarkupInvoice';
 import {
@@ -14,6 +14,14 @@ import {
   resolveLockedOrderItemTotals,
 } from './reportUtils';
 import { escapeHtml } from './storeBrandingUtils';
+import {
+  buildEscPosSpkText,
+  downloadHtmlAsPdf,
+  generateQrDataUrl,
+  isAndroidDevice,
+  printHtmlViaIframe,
+  printViaRawBT,
+} from '../src/utils/pdfAndThermalPrint';
 
 const getInitialState = () => ({
   orderItems: [{ 
@@ -90,7 +98,7 @@ const SimulationModal: React.FC<{
   const calculateItemPrice = (item: OrderItemData): number =>
     calculateCanonicalOrderItemPrice(item, result.customer, productsMap, categoriesMap, customersMap, finishingsMap);
   
-  const handlePrint = () => {
+  const buildSimulationPrintContent = () => {
     const displayCustomerName = result.customer.split('(')[0].trim();
 
     const itemsHtml = result.orderItems.map((item, index) => {
@@ -142,12 +150,29 @@ const SimulationModal: React.FC<{
             </body>
         </html>
     `;
-    const printWindow = window.open('', '_blank');
-    if (printWindow) {
-        printWindow.document.write(printContent);
-        printWindow.document.close();
-        printWindow.focus();
-        printWindow.print();
+    return printContent;
+  };
+
+  const [isSavingSimPdf, setIsSavingSimPdf] = useState(false);
+
+  const handlePrint = () => {
+    void printHtmlViaIframe(buildSimulationPrintContent());
+  };
+
+  const handleSaveSimulationPdf = async () => {
+    if (isSavingSimPdf) return;
+    setIsSavingSimPdf(true);
+    try {
+      const res = await downloadHtmlAsPdf({
+        html: buildSimulationPrintContent(),
+        filename: `simulasi-harga-${result.orderDate || 'estimasi'}.pdf`,
+        orientation: 'portrait',
+      });
+      if (!res.ok) {
+        alert(res.error || 'Gagal menyimpan PDF simulasi.');
+      }
+    } finally {
+      setIsSavingSimPdf(false);
     }
   };
   
@@ -199,9 +224,18 @@ const SimulationModal: React.FC<{
                     <p className="font-bold text-2xl text-pink-600">{new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(result.totalPrice)}</p>
                 </div>
             </div>
-            <div className="border-t pt-4 mt-4 flex justify-end space-x-3">
-                <button onClick={onClose} className="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-semibold hover:bg-gray-300">Tutup</button>
-                <button onClick={handlePrint} className="flex items-center bg-gray-800 text-white px-6 py-2 rounded-lg font-bold hover:bg-gray-900">
+            <div className="border-t pt-4 mt-4 flex flex-wrap justify-end gap-2.5">
+                <button onClick={onClose} className="bg-gray-200 text-gray-700 px-5 py-2 rounded-lg font-semibold hover:bg-gray-300">Tutup</button>
+                <button
+                    type="button"
+                    disabled={isSavingSimPdf}
+                    onClick={() => void handleSaveSimulationPdf()}
+                    className="flex items-center bg-indigo-600 text-white px-5 py-2 rounded-lg font-bold hover:bg-indigo-700 disabled:bg-indigo-300"
+                >
+                    <ArrowDownTrayIcon className="h-4 w-4 mr-2" />
+                    {isSavingSimPdf ? 'Membuat PDF...' : 'Simpan PDF'}
+                </button>
+                <button onClick={handlePrint} className="flex items-center bg-gray-800 text-white px-5 py-2 rounded-lg font-bold hover:bg-gray-900">
                     <PrinterIcon className="h-4 w-4 mr-2" />
                     Cetak
                 </button>
@@ -941,8 +975,9 @@ const Sales: React.FC<SalesProps> = ({
       });
   };
   
-  const handlePrintSPK = (order: SavedOrder) => {
+  const handlePrintSPK = async (order: SavedOrder) => {
       const totalItems = order.orderItems.reduce((sum, item) => sum + item.qty, 0);
+      const qrDataUrl = await generateQrDataUrl(order.id, 96);
       const printContent = `
         <html>
   <head>
@@ -997,6 +1032,22 @@ const Sales: React.FC<SalesProps> = ({
         font-size: 10px;
         line-height: 1.1;
       }
+      .qr-box {
+        text-align: center;
+        margin-top: 6px;
+        padding-top: 4px;
+        border-top: 1px dashed black;
+      }
+      .qr-box img {
+        width: 24mm;
+        height: 24mm;
+        display: block;
+        margin: 2px auto;
+      }
+      .qr-caption {
+        font-size: 9px;
+        font-weight: bold;
+      }
     </style>
   </head>
   <body>
@@ -1049,21 +1100,50 @@ const Sales: React.FC<SalesProps> = ({
         <div class="attention-small center bold">SERAH TERIMA DI APLIKASI!!!</div>
         <div class="attention-small center">- - - - - - - - - - - - - - - - - - - - - - - - -</div>
       </div>
+      ${qrDataUrl ? `
+      <div class="qr-box">
+        <img src="${qrDataUrl}" alt="QR ${escapeHtml(order.id)}" />
+        <div class="qr-caption">Scan QR: ${escapeHtml(order.id)}</div>
+      </div>` : ''}
     </div>
   </body>
 </html>
       `;
-      const printWindow = window.open('', '_blank');
-      if (printWindow) {
-        printWindow.document.write(printContent);
-        printWindow.document.close();
-        printWindow.focus();
-        // Use a timeout to allow content to render before printing
-        setTimeout(() => {
-          printWindow.print();
-          printWindow.close();
-        }, 250);
-      }
+      await printHtmlViaIframe(printContent);
+  };
+
+  const handlePrintSPKRawBT = (order: SavedOrder) => {
+      const payload = buildEscPosSpkText({
+          storeName: storeInfo?.name || 'Workshop',
+          orderId: order.id,
+          customerName: order.customer,
+          orderDate: new Date(order.orderDate).toLocaleDateString('id-ID', {
+              day: 'numeric',
+              month: 'short',
+              year: 'numeric',
+          }),
+          items: order.orderItems.map((item) => {
+              const product = products.find((p) => p.id === item.productId);
+              const category = categories.find((c) => c.name === product?.category);
+              const isAreaBased = category?.unitType === 'Per Luas';
+              const sizeLabel =
+                  isAreaBased && parseFloat(item.length) > 0 && parseFloat(item.width) > 0
+                      ? `${item.length}x${item.width}m`
+                      : undefined;
+              return {
+                  description: item.description || undefined,
+                  productName: product?.name || 'Bahan',
+                  sizeLabel,
+                  quantity: item.qty,
+                  unitLabel: 'pcs',
+                  finishing:
+                      item.finishing && item.finishing !== 'Tanpa Finishing'
+                          ? item.finishing
+                          : undefined,
+              };
+          }),
+      });
+      printViaRawBT(payload);
   };
   
   const canAccessLegacyInput = profile?.level === 'Admin' || profile?.level === 'Kasir';
@@ -1594,7 +1674,18 @@ const Sales: React.FC<SalesProps> = ({
                       <div className="flex items-center justify-end space-x-2 mt-3 border-t pt-3">
                           <button onClick={() => handleEdit(order)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-blue-600 disabled:opacity-40" title="Edit"><PencilIcon className="h-4 w-4" /></button>
                           <button onClick={() => handleCopy(order)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-green-600 disabled:opacity-40" title="Salin Info"><ClipboardIcon className="h-4 w-4" /></button>
-                          <button onClick={() => handlePrintSPK(order)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-gray-800 disabled:opacity-40" title="Cetak SPK"><PrinterIcon className="h-4 w-4" /></button>
+                          <button onClick={() => void handlePrintSPK(order)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-gray-800 disabled:opacity-40" title="Cetak SPK"><PrinterIcon className="h-4 w-4" /></button>
+                          {isAndroidDevice() && (
+                            <button
+                              type="button"
+                              onClick={() => handlePrintSPKRawBT(order)}
+                              disabled={processingOrderId === order.id || deletingOrderId === order.id}
+                              className="md:hidden px-2 py-1 rounded border border-slate-300 bg-slate-50 text-slate-700 text-[11px] font-semibold hover:bg-slate-100 disabled:opacity-40"
+                              title="Cetak SPK Thermal langsung via RawBT Android"
+                            >
+                              RawBT
+                            </button>
+                          )}
                           <button onClick={() => void handleDelete(order.id)} disabled={processingOrderId === order.id || deletingOrderId === order.id} className="p-2 text-gray-500 hover:text-red-600 disabled:opacity-40" title="Hapus"><TrashIcon className="h-4 w-4" /></button>
                           <button
                             onClick={() => void handleProcessOrderClick(order.id)}

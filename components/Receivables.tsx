@@ -1,7 +1,7 @@
 
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type StoreInfo, type UserLevel } from '../types';
-import { CurrencyDollarIcon, CreditCardIcon, ChartBarIcon, EllipsisVerticalIcon, FilterIcon, MagnifyingGlassIcon, ReceiptTaxIcon, PencilIcon, CheckIcon, BellIcon, ExclamationTriangleIcon, ClipboardIcon, CalendarDaysIcon, ArrowUpTrayIcon, TrashIcon } from './Icons';
+import { CurrencyDollarIcon, CreditCardIcon, ChartBarIcon, EllipsisVerticalIcon, FilterIcon, MagnifyingGlassIcon, ReceiptTaxIcon, PencilIcon, CheckIcon, BellIcon, ExclamationTriangleIcon, ClipboardIcon, CalendarDaysIcon, ArrowUpTrayIcon, ArrowDownTrayIcon, PrinterIcon, TrashIcon } from './Icons';
 import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME, formatInsufficientCashMessage, checkBackdateAgainstOpening } from './cashFlowUtils';
 import Pagination from './Pagination';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
@@ -13,6 +13,14 @@ import {
   stampOrderItemsWithSnapshots,
 } from './reportUtils';
 import { escapeHtml, resolveStoreBranding } from './storeBrandingUtils';
+import {
+  buildEscPosReceiptText,
+  downloadHtmlAsPdf,
+  generateQrDataUrl,
+  isAndroidDevice,
+  printHtmlViaIframe,
+  printViaRawBT,
+} from '../src/utils/pdfAndThermalPrint';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -2352,6 +2360,9 @@ const Receivables: React.FC<ReceivablesProps> = ({
   const [isNotificationsOpen, setNotificationsOpen] = useState(false);
   const notificationRef = useRef<HTMLDivElement>(null);
   const [copyToast, setCopyToast] = useState<{ message: string; phone?: string; customer?: string } | null>(null);
+  const [docPreviewModal, setDocPreviewModal] = useState<{ title: string; filename: string; html: string } | null>(null);
+  const [isDownloadingDocPdf, setIsDownloadingDocPdf] = useState(false);
+  const docPreviewIframeRef = useRef<HTMLIFrameElement>(null);
 
   // Default filter: 30 hari terakhir & status Belum Lunas
   const defaultStartDate = useMemo(() => {
@@ -3044,12 +3055,13 @@ const Receivables: React.FC<ReceivablesProps> = ({
   }, [receivables, allOrders, today]);
   // --- END: Data calculations for Summary Modal ---
 
-  const handlePrintReceipt = (order: ReceivableItem) => {
+  const handlePrintReceipt = async (order: ReceivableItem) => {
     const fullOrder = ordersMap.get(order.id);
     if (!fullOrder) {
         alert("Detail order tidak ditemukan!");
         return;
     }
+    const qrDataUrl = await generateQrDataUrl(order.id, 104);
 
     const totalPaid = order.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
     const subtotal = order.amount;
@@ -3190,20 +3202,81 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         ${nonCashMethods.length > 0 ? '<p>Pembayaran hanya melalui rekening di atas.</p>' : ''}
                         <p class="bold">Terima Kasih</p>
                     </div>
+                    ${qrDataUrl ? `
+                    <div class="divider"></div>
+                    <div class="center" style="margin-top:4px;">
+                        <img src="${qrDataUrl}" alt="QR ${escapeHtml(order.id)}" style="width:24mm;height:24mm;display:block;margin:2px auto;" />
+                        <p style="font-size:10px;font-weight:bold;">Scan Nota: ${escapeHtml(order.id)}</p>
+                    </div>` : ''}
                 </div>
             </body>
         </html>
     `;
-    const printWindow = window.open('', '_blank');
-    if (printWindow) {
-        printWindow.document.write(printContent);
-        printWindow.document.close();
-        printWindow.focus();
-        setTimeout(() => {
-            printWindow.print();
-            printWindow.close();
-        }, 250);
+    await printHtmlViaIframe(printContent);
+  };
+
+  const handlePrintReceiptRawBT = (order: ReceivableItem) => {
+    const fullOrder = ordersMap.get(order.id);
+    if (!fullOrder) {
+        alert("Detail order tidak ditemukan!");
+        return;
     }
+    const totalPaid = order.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
+    const subtotal = order.amount;
+    const discount = order.discount || 0;
+    const netTotal = Math.max(0, subtotal - discount);
+    const remainingAmount = Math.max(0, netTotal - totalPaid);
+
+    const { itemTotals } = resolveLockedOrderItemTotals(
+        fullOrder.orderItems,
+        subtotal,
+        order.customer,
+        productsMap,
+        categoriesMap,
+        customersMap,
+        finishingsMap
+    );
+
+    const escPosItems = fullOrder.orderItems.map((item, index) => {
+        const product = products.find((p) => p.id === item.productId);
+        const category = categories.find((c) => c.name === product?.category);
+        const isArea = category?.unitType === 'Per Luas';
+        const parts: string[] = [];
+        if (isArea && parseFloat(item.length) > 0 && parseFloat(item.width) > 0) {
+            parts.push(`${item.length}x${item.width}m`);
+        }
+        parts.push(`${item.qty} pcs`);
+        if (item.finishing && item.finishing !== 'Tanpa Finishing') {
+            parts.push(item.finishing);
+        }
+        return {
+            name: `${index + 1}. ${item.description || product?.name || 'Item'}`,
+            detail: parts.join(' | '),
+            subtotal: itemTotals[index] ?? 0,
+        };
+    });
+
+    const payload = buildEscPosReceiptText({
+        storeName: storeShortTitle || storeName,
+        storeAddress: storeAddress || undefined,
+        storePhone: storePhone || undefined,
+        orderId: order.id,
+        customerName: order.customer,
+        orderDate: new Date(fullOrder.orderDate).toLocaleDateString('id-ID', {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+        }),
+        cashierName: currentUserName || 'Kasir',
+        items: escPosItems,
+        subtotal,
+        discount,
+        total: netTotal,
+        paid: totalPaid,
+        remaining: remainingAmount,
+        statusLabel: order.paymentStatus,
+    });
+    printViaRawBT(payload);
   };
   
   const handlePrintDotMatrixNota = (order: ReceivableItem) => {
@@ -3409,16 +3482,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
         </html>
     `;
     
-    const printWindow = window.open('', '_blank');
-    if (printWindow) {
-        printWindow.document.write(printContent);
-        printWindow.document.close();
-        printWindow.focus();
-        setTimeout(() => {
-            printWindow.print();
-            printWindow.close();
-        }, 250);
-    }
+    void printHtmlViaIframe(printContent);
   };
 
 
@@ -3636,16 +3700,16 @@ const Receivables: React.FC<ReceivablesProps> = ({
     setActionsMenu(null);
   };
   
-  const handlePreviewInvoice = (order: ReceivableItem) => {
+  const buildInvoiceHtml = (order: ReceivableItem): string | null => {
     const fullOrder = ordersMap.get(order.id);
     const customer = customers.find(c => c.name === order.customer);
 
     if (!fullOrder) {
         alert("Data order tidak lengkap.");
-        return;
+        return null;
     }
 
-    const formatDate = (dateString: string) => new Date(dateString).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
+    const formatDateLong = (dateString: string) => new Date(dateString).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' });
     const totalPaid = order.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
     const totalTagihan = order.amount;
     const sisaTagihan = totalTagihan - (order.discount || 0) - totalPaid;
@@ -3676,135 +3740,273 @@ const Receivables: React.FC<ReceivablesProps> = ({
 
         return `
             <tr>
-                <td class="p-3 text-center text-gray-600">${index + 1}</td>
-                <td class="p-3">
-                    <p class="font-medium text-gray-800">${escapeHtml(item.description || product?.name || 'Item')}</p>
-                    <p class="text-xs text-gray-500">${escapeHtml(materialAndFinishing)}</p>
+                <td class="col-center muted">${index + 1}</td>
+                <td>
+                    <div class="item-title">${escapeHtml(item.description || product?.name || 'Item')}</div>
+                    <div class="item-sub">${escapeHtml(materialAndFinishing)}</div>
                 </td>
-                <td class="p-3 text-center text-gray-600">${isAreaBased ? `${escapeHtml(String(item.length))}x${escapeHtml(String(item.width))} m` : '-'}</td>
-                <td class="p-3 text-center text-gray-600">${item.qty}</td>
-                <td class="p-3 text-right text-gray-600">${formatCurrency(hargaSatuanFinal)}</td>
-                <td class="p-3 text-right font-medium text-gray-800">${formatCurrency(displayJumlah)}</td>
+                <td class="col-center muted">${isAreaBased ? `${escapeHtml(String(item.length))}x${escapeHtml(String(item.width))} m` : '-'}</td>
+                <td class="col-center muted">${item.qty}</td>
+                <td class="col-right muted">${formatCurrency(hargaSatuanFinal)}</td>
+                <td class="col-right strong">${formatCurrency(displayJumlah)}</td>
             </tr>
         `;
     }).join('');
 
     const discountRow = (order.discount || 0) > 0 ? `
-        <div class="flex justify-between py-2 border-b border-gray-200">
-            <span class="text-gray-600">Diskon</span>
-            <span class="font-medium text-red-500">-${formatCurrency(order.discount!)}</span>
+        <div class="sum-row">
+            <span class="muted">Diskon</span>
+            <span class="discount">-${formatCurrency(order.discount!)}</span>
         </div>
     ` : '';
-    
-    const printContent = `
+
+    return `
         <!DOCTYPE html>
         <html lang="id">
         <head>
             <meta charset="UTF-8">
             <meta name="viewport" content="width=device-width, initial-scale=1.0">
             <title>Invoice ${escapeHtml(order.id)}</title>
-            <script src="https://cdn.tailwindcss.com"></script>
             <style>
+                * { box-sizing: border-box; }
+                body {
+                    margin: 0;
+                    padding: 20px;
+                    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+                    color: #1f2937;
+                    background: #ffffff;
+                    font-size: 13px;
+                    line-height: 1.45;
+                }
+                .invoice-card {
+                    max-width: 760px;
+                    margin: 0 auto;
+                    background: #ffffff;
+                }
+                .inv-header {
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: flex-start;
+                    gap: 16px;
+                    padding-bottom: 14px;
+                    border-bottom: 2px solid #e5e7eb;
+                }
+                .brand-wrap {
+                    display: flex;
+                    align-items: flex-start;
+                    gap: 12px;
+                    max-width: 66%;
+                }
+                .brand-logo {
+                    width: 48px;
+                    height: 48px;
+                    border-radius: 8px;
+                    object-fit: contain;
+                    border: 1px solid #e5e7eb;
+                    background: #f9fafb;
+                    flex-shrink: 0;
+                }
+                .brand-name { font-size: 20px; font-weight: 700; color: #111827; margin: 0; }
+                .brand-slogan { font-size: 11px; font-weight: 600; color: #db2777; margin: 2px 0 0; }
+                .brand-meta { font-size: 11px; color: #6b7280; margin: 6px 0 0; }
+                .inv-title-wrap { text-align: right; }
+                .inv-title { font-size: 26px; font-weight: 800; color: #1f2937; margin: 0; letter-spacing: 0.5px; }
+                .inv-no { font-size: 13px; color: #6b7280; margin: 4px 0 0; }
+                .inv-meta {
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: flex-start;
+                    margin-top: 16px;
+                    font-size: 13px;
+                }
+                .meta-label { font-weight: 700; color: #4b5563; margin: 0 0 2px; }
+                .meta-cust { font-weight: 600; color: #111827; margin: 0; }
+                .meta-sub { font-size: 11px; color: #6b7280; margin: 2px 0 0; }
+                table { width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 12.5px; }
+                thead th {
+                    background: #f9fafb;
+                    color: #4b5563;
+                    font-weight: 600;
+                    padding: 10px 8px;
+                    text-align: left;
+                    border-bottom: 1px solid #e5e7eb;
+                }
+                tbody td {
+                    padding: 10px 8px;
+                    border-bottom: 1px solid #f3f4f6;
+                    vertical-align: top;
+                }
+                .col-center { text-align: center !important; }
+                .col-right { text-align: right !important; }
+                .muted { color: #4b5563; }
+                .strong { font-weight: 600; color: #111827; }
+                .item-title { font-weight: 600; color: #111827; }
+                .item-sub { font-size: 11px; color: #6b7280; margin-top: 2px; }
+                .summary-wrap { display: flex; justify-content: flex-end; margin-top: 16px; }
+                .summary-box { width: 320px; max-width: 100%; }
+                .sum-row {
+                    display: flex;
+                    justify-content: space-between;
+                    padding: 7px 0;
+                    border-bottom: 1px solid #e5e7eb;
+                }
+                .discount { color: #ef4444; font-weight: 600; }
+                .paid { color: #10b981; font-weight: 600; }
+                .sum-final {
+                    display: flex;
+                    justify-content: space-between;
+                    padding: 10px 12px;
+                    background: #f9fafb;
+                    border-radius: 6px;
+                    margin-top: 8px;
+                    font-size: 15px;
+                    font-weight: 700;
+                }
+                .sum-final-amount { color: #db2777; }
+                .inv-footer {
+                    margin-top: 28px;
+                    padding-top: 14px;
+                    border-top: 1px solid #e5e7eb;
+                    font-size: 11px;
+                    color: #6b7280;
+                }
+                .bank-list { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 4px; }
                 @media print {
-                    body {
-                        -webkit-print-color-adjust: exact;
-                        print-color-adjust: exact;
-                    }
-                    .no-print {
-                        display: none !important;
-                    }
+                    body { padding: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
                 }
             </style>
         </head>
-        <body class="bg-gray-100 flex flex-col items-center p-4">
-            <div class="w-full max-w-4xl bg-white text-gray-800 p-8 font-sans shadow-lg" style="width: 800px;">
-                <header class="flex justify-between items-start pb-4 border-b-2 border-gray-200">
-                    <div class="w-2/3 flex items-start gap-3">
-                        ${storeLogoUrl ? `<img src="${escapeHtml(storeLogoUrl)}" alt="${escapeHtml(storeName)}" class="w-12 h-12 rounded-lg object-contain border border-gray-200 bg-gray-50 flex-shrink-0" />` : ''}
+        <body>
+            <div class="invoice-card">
+                <header class="inv-header">
+                    <div class="brand-wrap">
+                        ${storeLogoUrl ? `<img src="${escapeHtml(storeLogoUrl)}" alt="${escapeHtml(storeName)}" class="brand-logo" />` : ''}
                         <div>
-                            <h1 class="text-2xl font-bold text-gray-900">
-                                ${escapeHtml(storeName)}
-                            </h1>
-                            ${storeSlogan ? `<p class="text-xs font-medium text-pink-600 mt-0.5">${escapeHtml(storeSlogan)}</p>` : ''}
-                            <p class="text-xs mt-1.5 text-gray-500">
+                            <h1 class="brand-name">${escapeHtml(storeName)}</h1>
+                            ${storeSlogan ? `<p class="brand-slogan">${escapeHtml(storeSlogan)}</p>` : ''}
+                            <p class="brand-meta">
                                 ${storeAddress ? `${escapeHtml(storeAddress)}<br/>` : ''}
                                 ${[storeEmail ? `Email: ${escapeHtml(storeEmail)}` : '', storePhone ? `Telp/WA: ${escapeHtml(storePhone)}` : ''].filter(Boolean).join(' | ')}
                             </p>
                         </div>
                     </div>
-                    <div class="w-1/3 text-right">
-                        <h2 class="text-3xl font-bold text-gray-800 uppercase">INVOICE</h2>
-                        <p class="text-sm text-gray-500 mt-1">${escapeHtml(order.id)}</p>
+                    <div class="inv-title-wrap">
+                        <h2 class="inv-title">INVOICE</h2>
+                        <p class="inv-no">${escapeHtml(order.id)}</p>
                     </div>
                 </header>
 
-                <section class="flex justify-between mt-4 text-sm">
+                <section class="inv-meta">
                     <div>
-                        <p class="font-bold text-gray-600">Ditagihkan kepada:</p>
-                        <p class="font-semibold text-gray-800">${escapeHtml(customer?.name || order.customer || 'N/A')}</p>
-                        <div class="text-xs mt-0 text-gray-500">${escapeHtml(customer?.contact || '')}</div>
+                        <p class="meta-label">Ditagihkan kepada:</p>
+                        <p class="meta-cust">${escapeHtml(customer?.name || order.customer || 'N/A')}</p>
+                        ${customer?.contact ? `<p class="meta-sub">${escapeHtml(customer.contact)}</p>` : ''}
                     </div>
-                    <div class="text-right">
-                        <p><span class="font-bold text-gray-600">Tanggal,</span> ${formatDate(fullOrder.orderDate)}</p>
+                    <div style="text-align:right;">
+                        <p style="margin:0;"><span class="meta-label">Tanggal:</span> ${formatDateLong(fullOrder.orderDate)}</p>
                     </div>
                 </section>
 
-                <section class="mt-6">
-                    <table class="w-full text-sm text-left">
-                        <thead class="bg-gray-50">
-                            <tr>
-                                <th class="p-3 font-semibold text-gray-600 w-1/12 text-center">No.</th>
-                                <th class="p-3 font-semibold text-gray-600 w-5/12">Deskripsi</th>
-                                <th class="p-3 font-semibold text-gray-600 w-2/12 text-center">Ukuran</th>
-                                <th class="p-3 font-semibold text-gray-600 w-1/12 text-center">Qty</th>
-                                <th class="p-3 font-semibold text-gray-600 w-1/12 text-right">Harga Satuan</th>
-                                <th class="p-3 font-semibold text-gray-600 w-2/12 text-right">Jumlah</th>
-                            </tr>
-                        </thead>
-                        <tbody class="divide-y divide-gray-100">
-                            ${itemsHtml}
-                        </tbody>
-                    </table>
-                </section>
+                <table>
+                    <thead>
+                        <tr>
+                            <th class="col-center" style="width:7%;">No.</th>
+                            <th style="width:41%;">Deskripsi</th>
+                            <th class="col-center" style="width:15%;">Ukuran</th>
+                            <th class="col-center" style="width:8%;">Qty</th>
+                            <th class="col-right" style="width:14%;">Harga Satuan</th>
+                            <th class="col-right" style="width:15%;">Jumlah</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${itemsHtml}
+                    </tbody>
+                </table>
 
-                <section class="flex justify-end mt-4">
-                    <div class="w-full max-w-sm text-sm">
-                        <div class="flex justify-between py-2 border-b border-gray-200">
-                            <span class="text-gray-600">Subtotal</span>
-                            <span class="font-medium text-gray-800">${formatCurrency(totalTagihan)}</span>
+                <section class="summary-wrap">
+                    <div class="summary-box">
+                        <div class="sum-row">
+                            <span class="muted">Subtotal</span>
+                            <span class="strong">${formatCurrency(totalTagihan)}</span>
                         </div>
                         ${discountRow}
-                        <div class="flex justify-between py-2 border-b border-gray-200">
-                            <span class="text-gray-600">Sudah Dibayar</span>
-                            <span class="font-medium text-green-500">${formatCurrency(totalPaid)}</span>
+                        <div class="sum-row">
+                            <span class="muted">Sudah Dibayar</span>
+                            <span class="paid">${formatCurrency(totalPaid)}</span>
                         </div>
-                        <div class="flex justify-between py-3 bg-gray-50 px-3 rounded-md mt-2">
-                            <span class="font-bold text-lg text-gray-800">Sisa Tagihan</span>
-                            <span class="font-bold text-lg text-pink-500">${formatCurrency(sisaTagihan)}</span>
+                        <div class="sum-final">
+                            <span>Sisa Tagihan</span>
+                            <span class="sum-final-amount">${formatCurrency(sisaTagihan)}</span>
                         </div>
                     </div>
                 </section>
 
-                <footer class="mt-8 pt-4 border-t border-gray-200 text-xs text-gray-500">
-                    <p class="font-bold">Informasi Pembayaran:</p>
-                    <p>Pembayaran resmi hanya melalui rekening yang tertera di bawah ini.</p>
-                    <div class="flex flex-wrap gap-4 mt-1">
-                        ${banks.map(b => `<p><span class="font-semibold">${escapeHtml(b.name)}:</span> ${escapeHtml(b.details)}</p>`).join('')}
+                <footer class="inv-footer">
+                    <p style="font-weight:700; margin:0 0 2px;">Informasi Pembayaran:</p>
+                    <p style="margin:0;">Pembayaran resmi hanya melalui rekening yang tertera di bawah ini.</p>
+                    <div class="bank-list">
+                        ${banks.map(b => `<span><strong>${escapeHtml(b.name)}:</strong> ${escapeHtml(b.details)}</span>`).join('')}
                     </div>
                 </footer>
-            </div>
-            <div class="no-print mt-4 text-center">
-                <button onclick="window.print()" class="bg-pink-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-pink-700">Cetak atau Simpan PDF</button>
             </div>
         </body>
         </html>
     `;
+  };
 
-    const previewWindow = window.open('', '_blank');
-    if (previewWindow) {
-        previewWindow.document.write(printContent);
-        previewWindow.document.close();
-        previewWindow.focus();
+  const handlePreviewInvoice = (order: ReceivableItem) => {
+    const html = buildInvoiceHtml(order);
+    if (!html) return;
+    setDocPreviewModal({
+        title: `Invoice ${order.id}`,
+        filename: `invoice-${order.id}.pdf`,
+        html,
+    });
+  };
+
+  const handleDownloadInvoicePdfDirect = async (order: ReceivableItem) => {
+    const html = buildInvoiceHtml(order);
+    if (!html || isDownloadingDocPdf) return;
+    setIsDownloadingDocPdf(true);
+    try {
+        const res = await downloadHtmlAsPdf({
+            html,
+            filename: `invoice-${order.id}.pdf`,
+            orientation: 'portrait',
+        });
+        if (!res.ok) {
+            alert(res.error || 'Gagal menyimpan file PDF invoice.');
+        }
+    } finally {
+        setIsDownloadingDocPdf(false);
+    }
+  };
+
+  const handleTriggerDocPreviewPrint = () => {
+    if (!docPreviewModal) return;
+    const win = docPreviewIframeRef.current?.contentWindow;
+    if (win) {
+        win.focus();
+        win.print();
+    } else {
+        void printHtmlViaIframe(docPreviewModal.html);
+    }
+  };
+
+  const handleSaveDocPreviewPdf = async () => {
+    if (!docPreviewModal || isDownloadingDocPdf) return;
+    setIsDownloadingDocPdf(true);
+    try {
+        const res = await downloadHtmlAsPdf({
+            html: docPreviewModal.html,
+            filename: docPreviewModal.filename,
+            orientation: 'portrait',
+        });
+        if (!res.ok) {
+            alert(res.error || 'Gagal menyimpan file PDF.');
+        }
+    } finally {
+        setIsDownloadingDocPdf(false);
     }
   };
 
@@ -4001,12 +4203,12 @@ const Receivables: React.FC<ReceivablesProps> = ({
                 </body>
             </html>`;
         
-        const printWindow = window.open('', '_blank');
-        if (printWindow) {
-          printWindow.document.write(printContent);
-          printWindow.document.close();
-          printWindow.focus();
-        }
+        const safeCustomerSlug = filterCustomer.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+        setDocPreviewModal({
+            title: `${reportTitle} - ${filterCustomer}`,
+            filename: `laporan-piutang-${safeCustomerSlug || 'pelanggan'}.pdf`,
+            html: printContent,
+        });
     };
 
 
@@ -4673,7 +4875,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          handlePrintReceipt(item);
+                          void handlePrintReceipt(item);
                           setMobileActionsCardId(null);
                         }}
                         className="h-8 px-2 rounded-lg border border-gray-200 bg-white text-gray-700 text-[11px] font-medium whitespace-nowrap truncate hover:bg-gray-50"
@@ -4730,8 +4932,33 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         }}
                         className="h-8 px-2 rounded-lg border border-gray-200 bg-white text-gray-700 text-[11px] font-medium whitespace-nowrap truncate hover:bg-gray-50"
                       >
-                        Invoice
+                        Preview Invoice
                       </button>
+                      <button
+                        type="button"
+                        disabled={isDownloadingDocPdf}
+                        onClick={() => {
+                          void handleDownloadInvoicePdfDirect(item);
+                          setMobileActionsCardId(null);
+                        }}
+                        className="h-8 px-2 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-800 text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1 disabled:opacity-50"
+                      >
+                        <ArrowDownTrayIcon className="h-3 w-3 flex-shrink-0" />
+                        <span>Simpan PDF</span>
+                      </button>
+                      {isAndroidDevice() && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handlePrintReceiptRawBT(item);
+                            setMobileActionsCardId(null);
+                          }}
+                          className="h-8 px-2 rounded-lg border border-slate-300 bg-slate-100 text-slate-800 text-[11px] font-semibold whitespace-nowrap truncate hover:bg-slate-200"
+                          title="Cetak struk thermal langsung via RawBT Android"
+                        >
+                          Thermal RawBT
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -4872,7 +5099,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                                   aria-orientation="vertical"
                               >
                                   <div className="py-1" role="none">
-                                      <a href="#" onClick={(e) => { e.preventDefault(); handlePrintReceipt(item); setActionsMenu(null); }} className="text-gray-700 block px-4 py-2 text-sm hover:bg-gray-100" role="menuitem">Cetak Struk</a>
+                                      <a href="#" onClick={(e) => { e.preventDefault(); void handlePrintReceipt(item); setActionsMenu(null); }} className="text-gray-700 block px-4 py-2 text-sm hover:bg-gray-100" role="menuitem">Cetak Struk</a>
                                       <a href="#" onClick={(e) => { e.preventDefault(); handlePrintDotMatrixNota(item); setActionsMenu(null); }} className="text-gray-700 block px-4 py-2 text-sm hover:bg-gray-100" role="menuitem">Cetak Nota (dot matrix)</a>
                                       <a href="#" onClick={(e) => { e.preventDefault(); handleCopyWhatsApp(item); }} className="text-emerald-700 font-semibold block px-4 py-2 text-sm hover:bg-emerald-50 flex items-center" role="menuitem">
                                           <ClipboardIcon className="h-4 w-4 mr-2 text-emerald-600" />
@@ -5049,6 +5276,60 @@ const Receivables: React.FC<ReceivablesProps> = ({
             onClose={() => setBulkDueDateModalOpen(false)}
             onConfirm={handleConfirmBulkDueDateUpdate}
         />
+    )}
+    {docPreviewModal && (
+      <div
+        className="fixed inset-0 bg-black/70 z-[70] flex justify-center items-center p-3 sm:p-4"
+        onClick={() => setDocPreviewModal(null)}
+      >
+        <div
+          className="bg-white rounded-xl shadow-2xl w-full max-w-4xl h-[90vh] flex flex-col overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex flex-wrap justify-between items-center gap-2.5 px-4 sm:px-6 py-3.5 border-b bg-slate-50">
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-bold text-slate-900 truncate">{docPreviewModal.title}</h3>
+              <p className="text-[11px] sm:text-xs text-slate-500">
+                Simpan PDF untuk mengunduh file langsung, atau Cetak untuk mengirim ke printer.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isDownloadingDocPdf}
+                onClick={() => void handleSaveDocPreviewPdf()}
+                className="inline-flex items-center px-3.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:bg-indigo-300 shadow"
+              >
+                <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" />
+                {isDownloadingDocPdf ? 'Membuat PDF...' : 'Simpan PDF'}
+              </button>
+              <button
+                type="button"
+                onClick={handleTriggerDocPreviewPrint}
+                className="inline-flex items-center px-4 py-2 rounded-lg bg-pink-600 text-white text-xs font-bold hover:bg-pink-700 shadow"
+              >
+                <PrinterIcon className="h-4 w-4 mr-1.5" />
+                Cetak
+              </button>
+              <button
+                type="button"
+                onClick={() => setDocPreviewModal(null)}
+                className="px-3 py-2 rounded-lg bg-slate-200 text-slate-700 text-xs font-semibold hover:bg-slate-300"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+          <div className="flex-1 bg-slate-200 p-2 sm:p-4 overflow-hidden">
+            <iframe
+              ref={docPreviewIframeRef}
+              title={docPreviewModal.title}
+              srcDoc={docPreviewModal.html}
+              className="w-full h-full bg-white rounded-lg shadow border border-slate-300"
+            />
+          </div>
+        </div>
+      </div>
     )}
     {copyToast && (
       <div className="fixed bottom-6 right-6 z-50 max-w-md bg-emerald-900 text-white p-4 rounded-2xl shadow-2xl border-2 border-emerald-400 flex items-start space-x-3">

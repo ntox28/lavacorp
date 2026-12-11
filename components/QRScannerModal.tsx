@@ -1,0 +1,839 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    type InventoryItem,
+    type KanbanData,
+    type MenuKey,
+    type ProductData,
+    type ReceivableItem,
+    type SavedOrder,
+} from '../types';
+import { useWakeLock } from '../src/hooks/useWakeLock';
+import {
+    CameraIcon,
+    CheckCircleIcon,
+    CubeIcon,
+    DocumentTextIcon,
+    ExclamationTriangleIcon,
+    MagnifyingGlassIcon,
+    QrCodeIcon,
+    XMarkIcon,
+} from './Icons';
+
+interface BarcodeDetectorResultLike {
+    rawValue?: string;
+}
+
+interface BarcodeDetectorLike {
+    detect: (source: ImageBitmapSource) => Promise<BarcodeDetectorResultLike[]>;
+}
+
+interface BarcodeDetectorConstructorLike {
+    new (options?: { formats?: string[] }): BarcodeDetectorLike;
+    getSupportedFormats?: () => Promise<string[]>;
+}
+
+export interface QRScannerModalProps {
+    isOpen: boolean;
+    onClose: () => void;
+    activeBranchName?: string | null;
+    allOrders: SavedOrder[];
+    unprocessedOrders: SavedOrder[];
+    receivables: ReceivableItem[];
+    kanbanData: KanbanData;
+    inventory: InventoryItem[];
+    products: ProductData[];
+    canViewBillingInfo: boolean;
+    allowedMenus: string[];
+    onSelectOrderInReceivables: (orderId: string) => void;
+    onNavigateMenu: (menu: MenuKey) => void;
+}
+
+type ScanMatch =
+    | {
+          kind: 'order';
+          order: SavedOrder | null;
+          receivable: ReceivableItem | null;
+          orderId: string;
+          customer: string;
+          orderDate: string;
+          productionLabel: string;
+          isUnprocessed: boolean;
+          rawCode: string;
+      }
+    | {
+          kind: 'inventory';
+          item: InventoryItem;
+          rawCode: string;
+      }
+    | {
+          kind: 'not_found';
+          rawCode: string;
+      };
+
+const formatCurrency = (val: number) =>
+    new Intl.NumberFormat('id-ID', {
+        style: 'currency',
+        currency: 'IDR',
+        minimumFractionDigits: 0,
+        maximumFractionDigits: 0,
+    }).format(Math.round(val || 0));
+
+function normalizeScannedCode(raw: string): string {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+
+    // Support URL-encoded QR payloads such as https://.../?nota=NM-001 or #NM-001
+    try {
+        if (/^https?:\/\//i.test(trimmed)) {
+            const url = new URL(trimmed);
+            const param =
+                url.searchParams.get('nota') ||
+                url.searchParams.get('order') ||
+                url.searchParams.get('id') ||
+                url.searchParams.get('sku');
+            if (param) return param.trim();
+            const lastSeg = url.pathname.split('/').filter(Boolean).pop();
+            if (lastSeg) return decodeURIComponent(lastSeg).trim();
+        }
+    } catch {
+        // Fallback to raw trimmed string
+    }
+
+    return trimmed.replace(/^#/, '').trim();
+}
+
+const QRScannerModal: React.FC<QRScannerModalProps> = ({
+    isOpen,
+    onClose,
+    activeBranchName,
+    allOrders,
+    unprocessedOrders,
+    receivables,
+    kanbanData,
+    inventory,
+    products,
+    canViewBillingInfo,
+    allowedMenus,
+    onSelectOrderInReceivables,
+    onNavigateMenu,
+}) => {
+    // Auto-keep screen awake while scanner modal is open
+    const wakeLock = useWakeLock({ autoAcquire: isOpen });
+
+    const videoRef = useRef<HTMLVideoElement | null>(null);
+    const streamRef = useRef<MediaStream | null>(null);
+    const rafRef = useRef<number | null>(null);
+    const html5QrRef = useRef<{ stop: () => Promise<void>; clear: () => void } | null>(null);
+    const html5ContainerId = useMemo(() => `nala-qr-reader-${Math.random().toString(36).slice(2, 8)}`, []);
+    const isProcessingRef = useRef(false);
+
+    const [cameraStatus, setCameraStatus] = useState<'idle' | 'starting' | 'active' | 'fallback' | 'error'>('idle');
+    const [engineLabel, setEngineLabel] = useState<string>('');
+    const [cameraError, setCameraError] = useState<string | null>(null);
+    const [manualInput, setManualInput] = useState<string>('');
+    const [matchResult, setMatchResult] = useState<ScanMatch | null>(null);
+    const [scanNonce, setScanNonce] = useState<number>(0);
+
+    const hasReceivablesMenu = allowedMenus.includes('receivables');
+    const hasProductionMenu = allowedMenus.includes('production');
+    const hasSalesMenu = allowedMenus.includes('sales');
+    const hasInventoryMenu = allowedMenus.includes('inventory');
+
+    const productNameById = useMemo(() => {
+        const map = new Map<number, string>();
+        products.forEach((p) => map.set(p.id, p.name));
+        return map;
+    }, [products]);
+
+    const resolveProductionLabel = useCallback(
+        (orderId: string, receivable: ReceivableItem | null, isUnprocessed: boolean): string => {
+            if (isUnprocessed) return 'Belum Diproses (Order Masuk)';
+            const upper = orderId.toUpperCase();
+            if (kanbanData.queue.some((c) => c.id.toUpperCase() === upper)) return 'Dalam Antrian';
+            if (kanbanData.printing.some((c) => c.id.toUpperCase() === upper)) return 'Proses Cetak';
+            if (kanbanData.warehouse.some((c) => c.id.toUpperCase() === upper)) return 'Siap Ambil';
+            if (kanbanData.delivered.some((c) => c.id.toUpperCase() === upper)) return 'Telah Dikirim';
+            if (receivable?.productionStatus) return receivable.productionStatus;
+            return 'Tercatat di Sistem';
+        },
+        [kanbanData]
+    );
+
+    const stopCamera = useCallback(async () => {
+        if (rafRef.current !== null) {
+            cancelAnimationFrame(rafRef.current);
+            rafRef.current = null;
+        }
+        if (streamRef.current) {
+            streamRef.current.getTracks().forEach((track) => {
+                try {
+                    track.stop();
+                } catch {
+                    // Ignore
+                }
+            });
+            streamRef.current = null;
+        }
+        if (videoRef.current) {
+            videoRef.current.srcObject = null;
+        }
+        if (html5QrRef.current) {
+            const instance = html5QrRef.current;
+            html5QrRef.current = null;
+            try {
+                await instance.stop();
+            } catch {
+                // Ignore if already stopped
+            }
+            try {
+                instance.clear();
+            } catch {
+                // Ignore
+            }
+        }
+    }, []);
+
+    const lookupCode = useCallback(
+        (rawInput: string) => {
+            const code = normalizeScannedCode(rawInput);
+            if (!code) return;
+            const upper = code.toUpperCase();
+
+            // 1. Search processed orders & receivables in active branch
+            const matchedOrder =
+                allOrders.find((o) => o.id.toUpperCase() === upper) ||
+                allOrders.find((o) => o.id.toUpperCase().includes(upper)) ||
+                null;
+            const matchedUnprocessed =
+                unprocessedOrders.find((o) => o.id.toUpperCase() === upper) ||
+                unprocessedOrders.find((o) => o.id.toUpperCase().includes(upper)) ||
+                null;
+            const matchedReceivable =
+                receivables.find((r) => r.id.toUpperCase() === upper) ||
+                (matchedOrder ? receivables.find((r) => r.id.toUpperCase() === matchedOrder.id.toUpperCase()) : null) ||
+                null;
+
+            if (matchedOrder || matchedUnprocessed || matchedReceivable) {
+                const orderObj = matchedOrder || matchedUnprocessed;
+                const isUnprocessed = Boolean(matchedUnprocessed && !matchedOrder && !matchedReceivable);
+                const resolvedId = orderObj?.id || matchedReceivable?.id || code;
+                const resolvedCustomer = orderObj?.customer || matchedReceivable?.customer || 'Pelanggan';
+                const resolvedDate = orderObj?.orderDate || matchedReceivable?.due || '-';
+
+                setMatchResult({
+                    kind: 'order',
+                    order: orderObj,
+                    receivable: matchedReceivable,
+                    orderId: resolvedId,
+                    customer: resolvedCustomer,
+                    orderDate: resolvedDate,
+                    productionLabel: resolveProductionLabel(resolvedId, matchedReceivable, isUnprocessed),
+                    isUnprocessed,
+                    rawCode: code,
+                });
+                return;
+            }
+
+            // 2. Search inventory SKU (only when user has access to inventory)
+            if (hasInventoryMenu) {
+                const matchedInventory =
+                    inventory.find((item) => item.sku && item.sku.toUpperCase() === upper) ||
+                    inventory.find((item) => item.sku && item.sku.toUpperCase().includes(upper)) ||
+                    null;
+
+                if (matchedInventory) {
+                    setMatchResult({
+                        kind: 'inventory',
+                        item: matchedInventory,
+                        rawCode: code,
+                    });
+                    return;
+                }
+            }
+
+            setMatchResult({
+                kind: 'not_found',
+                rawCode: code,
+            });
+        },
+        [allOrders, unprocessedOrders, receivables, inventory, hasInventoryMenu, resolveProductionLabel]
+    );
+
+    const handleCodeDetected = useCallback(
+        (rawCode: string) => {
+            if (isProcessingRef.current) return;
+            const normalized = normalizeScannedCode(rawCode);
+            if (!normalized) return;
+            isProcessingRef.current = true;
+            try {
+                if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+                    navigator.vibrate(45);
+                }
+            } catch {
+                // Ignore vibration restrictions
+            }
+            void stopCamera();
+            setCameraStatus('idle');
+            setManualInput(normalized);
+            lookupCode(normalized);
+        },
+        [lookupCode, stopCamera]
+    );
+
+    // Start camera scanner whenever modal is open and no matchResult is displayed
+    useEffect(() => {
+        if (!isOpen) {
+            isProcessingRef.current = false;
+            setMatchResult(null);
+            setManualInput('');
+            setCameraError(null);
+            setCameraStatus('idle');
+            void stopCamera();
+            return;
+        }
+        if (matchResult) {
+            return;
+        }
+
+        let cancelled = false;
+        isProcessingRef.current = false;
+
+        const startScanner = async () => {
+            setCameraError(null);
+            setCameraStatus('starting');
+
+            if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+                setCameraStatus('error');
+                setCameraError('Kamera tidak tersedia di perangkat/browser ini. Gunakan kolom input kode di bawah.');
+                return;
+            }
+
+            // Engine 1: Native BarcodeDetector API (fast, zero bundle overhead)
+            const BarcodeDetectorCtor = (
+                window as unknown as { BarcodeDetector?: BarcodeDetectorConstructorLike }
+            ).BarcodeDetector;
+
+            if (typeof BarcodeDetectorCtor === 'function') {
+                try {
+                    const wantedFormats = ['qr_code', 'code_128', 'code_39', 'ean_13', 'ean_8', 'upc_a', 'upc_e'];
+                    let formats = wantedFormats;
+                    if (typeof BarcodeDetectorCtor.getSupportedFormats === 'function') {
+                        const supported = await BarcodeDetectorCtor.getSupportedFormats();
+                        const filtered = wantedFormats.filter((f) => supported.includes(f));
+                        if (filtered.length > 0) formats = filtered;
+                    }
+
+                    const detector = new BarcodeDetectorCtor({ formats });
+                    const stream = await navigator.mediaDevices.getUserMedia({
+                        video: {
+                            facingMode: { ideal: 'environment' },
+                            width: { ideal: 1280 },
+                            height: { ideal: 720 },
+                        },
+                        audio: false,
+                    });
+
+                    if (cancelled) {
+                        stream.getTracks().forEach((t) => t.stop());
+                        return;
+                    }
+
+                    streamRef.current = stream;
+                    const videoEl = videoRef.current;
+                    if (videoEl) {
+                        videoEl.srcObject = stream;
+                        videoEl.setAttribute('playsinline', 'true');
+                        await videoEl.play();
+                    }
+
+                    setEngineLabel('BarcodeDetector');
+                    setCameraStatus('active');
+
+                    let lastDetectTs = 0;
+                    const detectLoop = async (ts: number) => {
+                        if (cancelled || isProcessingRef.current) return;
+                        if (videoRef.current && videoRef.current.readyState >= 2 && ts - lastDetectTs >= 180) {
+                            lastDetectTs = ts;
+                            try {
+                                const results = await detector.detect(videoRef.current);
+                                const firstValue = results.find((r) => r.rawValue && r.rawValue.trim())?.rawValue;
+                                if (firstValue) {
+                                    handleCodeDetected(firstValue);
+                                    return;
+                                }
+                            } catch {
+                                // Ignore single-frame detection errors
+                            }
+                        }
+                        rafRef.current = requestAnimationFrame((nextTs) => {
+                            void detectLoop(nextTs);
+                        });
+                    };
+
+                    rafRef.current = requestAnimationFrame((ts) => {
+                        void detectLoop(ts);
+                    });
+                    return;
+                } catch (nativeErr) {
+                    // If user denied camera permission, do not retry fallback
+                    if (
+                        nativeErr instanceof DOMException &&
+                        (nativeErr.name === 'NotAllowedError' || nativeErr.name === 'PermissionDeniedError')
+                    ) {
+                        if (!cancelled) {
+                            setCameraStatus('error');
+                            setCameraError(
+                                'Izin kamera ditolak. Aktifkan izin kamera pada browser atau ketik kode nota/SKU secara manual.'
+                            );
+                        }
+                        return;
+                    }
+                    // Otherwise fall through to html5-qrcode dynamic fallback
+                }
+            }
+
+            // Engine 2: Dynamic import html5-qrcode fallback (iOS Safari / Firefox / Desktop)
+            try {
+                if (!cancelled) {
+                    setEngineLabel('html5-qrcode');
+                    setCameraStatus('fallback');
+                }
+                // Wait one paint so the fallback container div mounts in the DOM
+                await new Promise((res) => setTimeout(res, 60));
+                if (cancelled) return;
+
+                const { Html5Qrcode } = await import('html5-qrcode');
+                if (cancelled) return;
+
+                const containerEl = document.getElementById(html5ContainerId);
+                if (!containerEl) {
+                    throw new Error('Area kamera tidak ditemukan.');
+                }
+
+                const qrInstance = new Html5Qrcode(html5ContainerId, { verbose: false });
+                html5QrRef.current = qrInstance;
+
+                await qrInstance.start(
+                    { facingMode: 'environment' },
+                    {
+                        fps: 10,
+                        qrbox: { width: 220, height: 220 },
+                        aspectRatio: 1.333,
+                    },
+                    (decodedText) => {
+                        handleCodeDetected(decodedText);
+                    },
+                    () => {
+                        // Frame without barcode — ignore
+                    }
+                );
+            } catch (fallbackErr) {
+                if (!cancelled) {
+                    const msg =
+                        fallbackErr instanceof Error && /permission|notallowed/i.test(fallbackErr.message)
+                            ? 'Izin kamera ditolak. Aktifkan izin kamera atau masukkan kode nota/SKU secara manual.'
+                            : 'Kamera belum dapat diakses pada perangkat ini. Anda tetap bisa mengetik atau menempel kode nota/SKU di bawah.';
+                    setCameraStatus('error');
+                    setCameraError(msg);
+                }
+            }
+        };
+
+        void startScanner();
+
+        return () => {
+            cancelled = true;
+            void stopCamera();
+        };
+    }, [isOpen, matchResult, scanNonce, html5ContainerId, handleCodeDetected, stopCamera]);
+
+    // Close on Escape
+    useEffect(() => {
+        if (!isOpen) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') {
+                onClose();
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [isOpen, onClose]);
+
+    if (!isOpen) return null;
+
+    const handleManualSubmit = (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!manualInput.trim()) return;
+        void stopCamera();
+        setCameraStatus('idle');
+        lookupCode(manualInput);
+    };
+
+    const handleRescan = () => {
+        setMatchResult(null);
+        setManualInput('');
+        setScanNonce((n) => n + 1);
+    };
+
+    // Billing calculations (strictly rendered only when canViewBillingInfo is true)
+    const billingSummary = (() => {
+        if (!canViewBillingInfo || !matchResult || matchResult.kind !== 'order') return null;
+        const rec = matchResult.receivable;
+        const ord = matchResult.order;
+        const grossTotal = rec ? rec.amount : ord?.totalPrice || 0;
+        const discount = rec?.discount || 0;
+        const netTotal = Math.max(0, grossTotal - discount);
+        const totalPaid = (rec?.payments || []).reduce((sum, p) => sum + (p.amount || 0), 0);
+        const remaining = Math.max(0, netTotal - totalPaid);
+        const statusLabel = rec
+            ? rec.paymentStatus
+            : matchResult.isUnprocessed
+            ? 'Belum Diproses'
+            : 'Belum Lunas';
+        return { netTotal, totalPaid, remaining, statusLabel };
+    })();
+
+    return (
+        <div
+            className="fixed inset-0 z-[80] bg-black/70 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+            onClick={onClose}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Scan QR & Barcode Nota atau SKU"
+        >
+            <div
+                className="bg-white w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl shadow-2xl overflow-hidden max-h-[92dvh] flex flex-col"
+                onClick={(e) => e.stopPropagation()}
+            >
+                {/* Header */}
+                <div className="flex items-center justify-between px-4 py-3.5 border-b bg-slate-50">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-pink-100 text-pink-600 flex items-center justify-center flex-shrink-0">
+                            <QrCodeIcon className="h-5 w-5" />
+                        </div>
+                        <div className="min-w-0">
+                            <h3 className="text-sm font-bold text-slate-900 truncate">Scan QR / Barcode</h3>
+                            <p className="text-[11px] text-slate-500 truncate">
+                                {activeBranchName ? `Cabang: ${activeBranchName}` : 'Nota, SPK, atau SKU Inventori'}
+                                {wakeLock.isActive ? ' · Layar terjaga' : ''}
+                            </p>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200"
+                        aria-label="Tutup pemindai"
+                    >
+                        <XMarkIcon className="h-5 w-5" />
+                    </button>
+                </div>
+
+                {/* Body */}
+                <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                    {!matchResult ? (
+                        <>
+                            {/* Camera Viewport */}
+                            <div className="relative rounded-xl overflow-hidden bg-slate-950 border border-slate-800 aspect-[4/3] flex items-center justify-center">
+                                {cameraStatus === 'fallback' ? (
+                                    <div id={html5ContainerId} className="w-full h-full" />
+                                ) : (
+                                    <video
+                                        ref={videoRef}
+                                        muted
+                                        playsInline
+                                        className={`w-full h-full object-cover ${cameraStatus === 'active' ? 'block' : 'hidden'}`}
+                                    />
+                                )}
+
+                                {/* Scanning guide frame */}
+                                {cameraStatus === 'active' && (
+                                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
+                                        <div className="w-52 h-52 rounded-2xl border-2 border-pink-400/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.4)] relative">
+                                            <span className="absolute -top-0.5 -left-0.5 w-6 h-6 border-t-4 border-l-4 border-pink-500 rounded-tl-xl" />
+                                            <span className="absolute -top-0.5 -right-0.5 w-6 h-6 border-t-4 border-r-4 border-pink-500 rounded-tr-xl" />
+                                            <span className="absolute -bottom-0.5 -left-0.5 w-6 h-6 border-b-4 border-l-4 border-pink-500 rounded-bl-xl" />
+                                            <span className="absolute -bottom-0.5 -right-0.5 w-6 h-6 border-b-4 border-r-4 border-pink-500 rounded-br-xl" />
+                                        </div>
+                                        <span className="mt-3 px-2.5 py-1 rounded-full bg-black/65 text-white text-[11px] font-medium">
+                                            Arahkan kamera ke QR SPK / Struk / Barcode SKU
+                                        </span>
+                                    </div>
+                                )}
+
+                                {cameraStatus === 'starting' && (
+                                    <div className="text-center px-4 text-slate-200 space-y-2">
+                                        <CameraIcon className="h-8 w-8 mx-auto text-pink-400 animate-pulse" />
+                                        <p className="text-xs font-medium">Menyiapkan kamera pemindai...</p>
+                                    </div>
+                                )}
+
+                                {cameraStatus === 'error' && (
+                                    <div className="text-center px-5 py-6 text-slate-200 space-y-2.5">
+                                        <ExclamationTriangleIcon className="h-8 w-8 mx-auto text-amber-400" />
+                                        <p className="text-xs leading-relaxed text-slate-200">{cameraError}</p>
+                                        <button
+                                            type="button"
+                                            onClick={() => setScanNonce((n) => n + 1)}
+                                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700"
+                                        >
+                                            Coba Aktifkan Kamera Lagi
+                                        </button>
+                                    </div>
+                                )}
+
+                                {engineLabel && (cameraStatus === 'active' || cameraStatus === 'fallback') && (
+                                    <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded bg-black/60 text-[10px] font-medium text-slate-200">
+                                        {engineLabel}
+                                    </span>
+                                )}
+                            </div>
+
+                            {/* Manual Lookup Form */}
+                            <form onSubmit={handleManualSubmit} className="space-y-2">
+                                <label className="block text-xs font-semibold text-slate-700">
+                                    Atau ketik / tempel Nomor Nota atau SKU
+                                </label>
+                                <div className="flex gap-2">
+                                    <div className="relative flex-1">
+                                        <input
+                                            type="text"
+                                            value={manualInput}
+                                            onChange={(e) => setManualInput(e.target.value)}
+                                            placeholder="Contoh: NM-2026... atau SKU-01"
+                                            className="w-full pl-3 pr-3 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-pink-500"
+                                        />
+                                    </div>
+                                    <button
+                                        type="submit"
+                                        disabled={!manualInput.trim()}
+                                        className="px-4 py-2.5 rounded-xl bg-pink-600 text-white text-xs font-bold hover:bg-pink-700 disabled:bg-slate-300 flex items-center gap-1.5 flex-shrink-0"
+                                    >
+                                        <MagnifyingGlassIcon className="h-4 w-4" />
+                                        Cari
+                                    </button>
+                                </div>
+                            </form>
+                        </>
+                    ) : matchResult.kind === 'order' ? (
+                        /* Quick Detail Card: Order / SPK */
+                        <div className="space-y-3.5">
+                            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5 text-emerald-700 text-xs font-bold">
+                                        <CheckCircleIcon className="h-4 w-4 flex-shrink-0" />
+                                        <span>Nota Ditemukan</span>
+                                    </div>
+                                    <p className="text-base font-extrabold text-slate-900 mt-0.5 break-all">
+                                        {matchResult.orderId}
+                                    </p>
+                                    <p className="text-xs text-slate-600 mt-0.5">
+                                        Pelanggan: <span className="font-semibold text-slate-800">{matchResult.customer}</span>
+                                    </p>
+                                    <p className="text-[11px] text-slate-500">Tanggal: {matchResult.orderDate}</p>
+                                </div>
+                                <span className="px-2.5 py-1 rounded-full bg-white border border-emerald-200 text-[11px] font-bold text-emerald-800 whitespace-nowrap">
+                                    {matchResult.productionLabel}
+                                </span>
+                            </div>
+
+                            {/* Order items (visible to all authorized roles including Produksi) */}
+                            {matchResult.order && matchResult.order.orderItems.length > 0 && (
+                                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                                    <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                                        Rincian Item Produksi ({matchResult.order.orderItems.length})
+                                    </p>
+                                    <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+                                        {matchResult.order.orderItems.map((item, idx) => {
+                                            const prodName = item.productId ? productNameById.get(item.productId) : null;
+                                            const hasSize = Boolean(item.length && item.width);
+                                            return (
+                                                <div
+                                                    key={item.id ?? idx}
+                                                    className="bg-white rounded-lg border border-slate-200 p-2.5 text-xs space-y-0.5"
+                                                >
+                                                    <div className="flex items-start justify-between gap-2">
+                                                        <p className="font-bold text-slate-900">
+                                                            {idx + 1}. {item.description || prodName || 'Item Cetak'}
+                                                        </p>
+                                                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold text-[11px] whitespace-nowrap">
+                                                            {item.qty} pcs
+                                                        </span>
+                                                    </div>
+                                                    {prodName && (
+                                                        <p className="text-[11px] text-slate-600">Bahan: {prodName}</p>
+                                                    )}
+                                                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+                                                        {hasSize && (
+                                                            <span>
+                                                                Ukuran: {item.length} × {item.width} m
+                                                            </span>
+                                                        )}
+                                                        {item.finishing && <span>Finishing: {item.finishing}</span>}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Billing Info — STRICTLY GATED by canViewBillingInfo */}
+                            {canViewBillingInfo && billingSummary && (
+                                <div className="rounded-xl border border-pink-200 bg-pink-50/60 p-3 space-y-1.5">
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-[11px] font-bold uppercase tracking-wider text-pink-700">
+                                            Ringkasan Tagihan
+                                        </span>
+                                        <span
+                                            className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                                billingSummary.statusLabel === 'Lunas'
+                                                    ? 'bg-emerald-100 text-emerald-700'
+                                                    : 'bg-amber-100 text-amber-800'
+                                            }`}
+                                        >
+                                            {billingSummary.statusLabel}
+                                        </span>
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-2 pt-1 text-xs">
+                                        <div className="bg-white rounded-lg p-2 border border-pink-100">
+                                            <p className="text-[10px] text-slate-500">Total</p>
+                                            <p className="font-bold text-slate-900 tabular-nums">
+                                                {formatCurrency(billingSummary.netTotal)}
+                                            </p>
+                                        </div>
+                                        <div className="bg-white rounded-lg p-2 border border-pink-100">
+                                            <p className="text-[10px] text-slate-500">Dibayar</p>
+                                            <p className="font-bold text-emerald-700 tabular-nums">
+                                                {formatCurrency(billingSummary.totalPaid)}
+                                            </p>
+                                        </div>
+                                        <div className="bg-white rounded-lg p-2 border border-pink-100">
+                                            <p className="text-[10px] text-slate-500">Sisa</p>
+                                            <p className="font-bold text-red-600 tabular-nums">
+                                                {formatCurrency(billingSummary.remaining)}
+                                            </p>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Action Buttons */}
+                            <div className="flex flex-wrap gap-2 pt-1">
+                                {canViewBillingInfo && hasReceivablesMenu && !matchResult.isUnprocessed && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            onSelectOrderInReceivables(matchResult.orderId);
+                                            onClose();
+                                        }}
+                                        className="flex-1 min-w-[140px] py-2.5 px-3 rounded-xl bg-pink-600 text-white text-xs font-bold hover:bg-pink-700 flex items-center justify-center gap-1.5"
+                                    >
+                                        <DocumentTextIcon className="h-4 w-4" />
+                                        Buka di Pembayaran
+                                    </button>
+                                )}
+                                {hasSalesMenu && matchResult.isUnprocessed && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            onNavigateMenu('sales');
+                                            onClose();
+                                        }}
+                                        className="flex-1 min-w-[140px] py-2.5 px-3 rounded-xl bg-pink-600 text-white text-xs font-bold hover:bg-pink-700 flex items-center justify-center gap-1.5"
+                                    >
+                                        <DocumentTextIcon className="h-4 w-4" />
+                                        Buka di Order
+                                    </button>
+                                )}
+                                {hasProductionMenu && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            onNavigateMenu('production');
+                                            onClose();
+                                        }}
+                                        className="flex-1 min-w-[130px] py-2.5 px-3 rounded-xl bg-slate-800 text-white text-xs font-bold hover:bg-slate-900 flex items-center justify-center gap-1.5"
+                                    >
+                                        Buka Produksi
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={handleRescan}
+                                    className="w-full py-2 px-3 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50"
+                                >
+                                    Scan Kode Lain
+                                </button>
+                            </div>
+                        </div>
+                    ) : matchResult.kind === 'inventory' ? (
+                        /* Quick Detail Card: Inventory SKU */
+                        <div className="space-y-3.5">
+                            <div className="p-3.5 rounded-xl bg-sky-50 border border-sky-200 space-y-1">
+                                <div className="flex items-center gap-1.5 text-sky-700 text-xs font-bold">
+                                    <CubeIcon className="h-4 w-4" />
+                                    <span>Item Inventori Ditemukan</span>
+                                </div>
+                                <p className="text-base font-extrabold text-slate-900">{matchResult.item.name}</p>
+                                <p className="text-xs text-slate-600">
+                                    SKU: <span className="font-mono font-bold text-slate-800">{matchResult.item.sku}</span> ·{' '}
+                                    {matchResult.item.type}
+                                </p>
+                            </div>
+                            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 flex items-center justify-between">
+                                <span className="text-xs text-slate-600">Stok Tercatat Saat Ini</span>
+                                <span className="text-lg font-extrabold text-slate-900 tabular-nums">
+                                    {matchResult.item.stock} <span className="text-xs font-semibold text-slate-500">{matchResult.item.unit}</span>
+                                </span>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                                {hasInventoryMenu && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            onNavigateMenu('inventory');
+                                            onClose();
+                                        }}
+                                        className="flex-1 py-2.5 px-3 rounded-xl bg-pink-600 text-white text-xs font-bold hover:bg-pink-700"
+                                    >
+                                        Buka Halaman Inventori
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={handleRescan}
+                                    className="flex-1 py-2.5 px-3 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold hover:bg-slate-50"
+                                >
+                                    Scan Kode Lain
+                                </button>
+                            </div>
+                        </div>
+                    ) : (
+                        /* Not Found State */
+                        <div className="space-y-3.5 text-center py-3">
+                            <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mx-auto">
+                                <ExclamationTriangleIcon className="h-6 w-6" />
+                            </div>
+                            <div className="space-y-1">
+                                <h4 className="text-sm font-bold text-slate-900">Data Tidak Ditemukan di Cabang Aktif</h4>
+                                <p className="text-xs text-slate-600">
+                                    Kode <span className="font-mono font-bold text-slate-900">{matchResult.rawCode}</span> tidak cocok dengan nomor nota atau SKU yang termuat pada cabang ini.
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={handleRescan}
+                                className="w-full py-2.5 px-4 rounded-xl bg-pink-600 text-white text-xs font-bold hover:bg-pink-700"
+                            >
+                                Scan Ulang / Cari Kode Lain
+                            </button>
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+};
+
+export default QRScannerModal;

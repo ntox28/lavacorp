@@ -10,6 +10,7 @@ import Pagination from './Pagination';
 import { resolveStoreBranding } from './storeBrandingUtils';
 import { isTabAllowed, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 import { isDateRangeCovered } from '../src/utils/supabaseRangeQuery';
+import { downloadHtmlAsPdf } from '../src/utils/pdfAndThermalPrint';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -581,8 +582,8 @@ const AssetsAndDebts: React.FC<{
     const netWorth = totalAllAssets - totalAllDebts;
 
     return (
-        <div className="space-y-6">
-            <div className="bg-slate-50 border border-slate-200 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+        <div className="space-y-4 md:space-y-6">
+            <div className="hidden md:flex bg-slate-50 border border-slate-200 rounded-lg px-4 py-3 flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                 <span>
                     <strong>Laporan Neraca Posisi Keuangan (Read-Only):</strong> Data dirangkum otomatis dari transaksi sistem.
                     Pengelolaan &amp; input <strong>Aset Tetap</strong> serta <strong>Hutang Manual</strong> dilakukan di menu{' '}
@@ -591,47 +592,47 @@ const AssetsAndDebts: React.FC<{
                 <span className="font-semibold text-slate-500">Siap Cetak PDF &amp; Export Excel di bagian bawah</span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div className="bg-gray-50 p-5 rounded-lg border text-center">
-                    <h3 className="text-sm font-semibold text-gray-600">Total Kekayaan Bersih (Total Aset - Semua Kewajiban)</h3>
-                    <p className={`text-2xl font-bold mt-1 ${netWorth >= 0 ? 'text-green-600' : 'text-red-600'}`}>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 md:gap-4">
+                <div className="bg-gray-50 p-3.5 md:p-5 rounded-lg border text-center">
+                    <h3 className="text-xs md:text-sm font-semibold text-gray-600">Total Kekayaan Bersih (Total Aset - Semua Kewajiban)</h3>
+                    <p className={`text-xl md:text-2xl font-bold mt-1 tabular-nums whitespace-nowrap ${netWorth >= 0 ? 'text-green-600' : 'text-red-600'}`}>
                         {formatCurrency(netWorth)}
                     </p>
                     <p className="text-[11px] text-gray-500 mt-1">
                         Aset Lancar + Tetap dikurangi Hutang &amp; Hak Owner
                     </p>
                 </div>
-                <div className="bg-emerald-50 p-5 rounded-lg border border-emerald-200 text-center">
-                    <h3 className="text-sm font-semibold text-emerald-800">Total Aset Usaha</h3>
-                    <p className="text-2xl font-bold mt-1 text-emerald-700">{formatCurrency(totalAllAssets)}</p>
+                <div className="bg-emerald-50 p-3.5 md:p-5 rounded-lg border border-emerald-200 text-center">
+                    <h3 className="text-xs md:text-sm font-semibold text-emerald-800">Total Aset Usaha</h3>
+                    <p className="text-xl md:text-2xl font-bold mt-1 text-emerald-700 tabular-nums whitespace-nowrap">{formatCurrency(totalAllAssets)}</p>
                     <p className="text-[11px] text-emerald-700/80 mt-1">
                         Lancar {formatCurrency(totalCurrentAssetsAuto)} + Tetap {formatCurrency(totalFixedAssets)}
                     </p>
                 </div>
-                <div className="bg-red-50 p-5 rounded-lg border border-red-200 text-center">
-                    <h3 className="text-sm font-semibold text-red-700">Total Hutang &amp; Kewajiban</h3>
-                    <p className="text-2xl font-bold mt-1 text-red-600">{formatCurrency(totalAllDebts)}</p>
+                <div className="bg-red-50 p-3.5 md:p-5 rounded-lg border border-red-200 text-center">
+                    <h3 className="text-xs md:text-sm font-semibold text-red-700">Total Hutang &amp; Kewajiban</h3>
+                    <p className="text-xl md:text-2xl font-bold mt-1 text-red-600 tabular-nums whitespace-nowrap">{formatCurrency(totalAllDebts)}</p>
                     <p className="text-[11px] text-red-700/80 mt-1">
                         Bank/Manual {formatCurrency(totalDebts)} • Pemasok {formatCurrency(totalSupplierDebt)} • Owner {formatCurrency(ownerBalanceSummary.totalOwnerObligations)}
                     </p>
                 </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5 md:gap-8">
                 <div className="space-y-4">
-                    <h3 className="text-xl font-bold text-gray-800">Aktiva (Aset Usaha)</h3>
+                    <h3 className="text-base md:text-xl font-bold text-gray-800">Aktiva (Aset Usaha)</h3>
                     {/* Blok Aset Lancar Otomatis */}
-                    <div className="border border-cyan-200 rounded-lg p-3.5 bg-cyan-50/40 space-y-2">
-                        <div className="flex items-center justify-between">
-                            <h4 className="text-xs font-bold uppercase tracking-wide text-cyan-900">
+                    <div className="border border-cyan-200 rounded-lg p-3 md:p-3.5 bg-cyan-50/40 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                            <h4 className="min-w-0 text-xs font-bold uppercase tracking-wide text-cyan-900 leading-snug">
                                 Aset Lancar Toko (Otomatis dari Sistem)
                             </h4>
-                            <span className="text-xs font-bold text-cyan-800">{formatCurrency(totalCurrentAssetsAuto)}</span>
+                            <span className="text-xs font-bold text-cyan-800 whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(totalCurrentAssetsAuto)}</span>
                         </div>
                         <div className="space-y-1.5 text-xs bg-white border border-cyan-100 rounded-md p-2.5">
-                            <div className="flex justify-between">
+                            <div className="flex justify-between gap-2">
                                 <span className="text-gray-600">Kas Laci Aktif</span>
-                                <span className="font-semibold text-gray-800">{formatCurrency(cashSnapshot.cashDrawerBalance)}</span>
+                                <span className="font-semibold text-gray-800 whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(cashSnapshot.cashDrawerBalance)}</span>
                             </div>
                             <div className="flex justify-between">
                                 <span className="text-gray-600">Rekening Bank / QRIS / E-Wallet</span>
@@ -652,16 +653,16 @@ const AssetsAndDebts: React.FC<{
                     </div>
 
                     <div className="space-y-2 max-h-96 overflow-y-auto pr-2 border rounded-lg p-3 bg-gray-50/40">
-                        <div className="flex items-center justify-between px-1 pb-1 border-b border-gray-200">
-                            <span className="text-xs font-bold uppercase tracking-wide text-gray-600">
+                        <div className="flex items-center justify-between gap-2 px-1 pb-1 border-b border-gray-200">
+                            <span className="min-w-0 text-xs font-bold uppercase tracking-wide text-gray-600 leading-snug">
                                 Aset Tetap / Inventaris ({assets.length} item)
                             </span>
-                            <span className="text-xs font-bold text-green-700">{formatCurrency(totalFixedAssets)}</span>
+                            <span className="text-xs font-bold text-green-700 whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(totalFixedAssets)}</span>
                         </div>
                         {assets.length > 0 ? assets.map(item => (
-                            <div key={item.id} className="bg-white border p-3 rounded-lg flex justify-between items-center">
-                                <p className="font-semibold text-gray-800 text-sm">{item.name}</p>
-                                <p className="text-sm text-green-600 font-bold tabular-nums">{formatCurrency(item.value)}</p>
+                            <div key={item.id} className="bg-white border p-3 rounded-lg flex justify-between items-center gap-2">
+                                <p className="font-semibold text-gray-800 text-sm min-w-0">{item.name}</p>
+                                <p className="text-sm text-green-600 font-bold tabular-nums whitespace-nowrap flex-shrink-0">{formatCurrency(item.value)}</p>
                             </div>
                         )) : (
                             <p className="text-xs text-gray-500 text-center py-4">Belum ada aset tetap yang dicatat.</p>
@@ -669,31 +670,31 @@ const AssetsAndDebts: React.FC<{
                     </div>
 
                     <div className="p-3.5 bg-green-50 border border-green-200 rounded-lg space-y-1">
-                        <div className="flex justify-between text-xs text-gray-600">
+                        <div className="flex justify-between gap-2 text-xs text-gray-600">
                             <span>Aset Lancar (Kas Riil + Piutang)</span>
-                            <span>{formatCurrency(totalCurrentAssetsAuto)}</span>
+                            <span className="whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(totalCurrentAssetsAuto)}</span>
                         </div>
-                        <div className="flex justify-between text-xs text-gray-600">
+                        <div className="flex justify-between gap-2 text-xs text-gray-600">
                             <span>Aset Tetap / Inventaris</span>
-                            <span>{formatCurrency(totalFixedAssets)}</span>
+                            <span className="whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(totalFixedAssets)}</span>
                         </div>
-                        <div className="flex justify-between font-bold text-lg text-green-900 border-t border-green-200 pt-1">
+                        <div className="flex justify-between gap-2 font-bold text-base md:text-lg text-green-900 border-t border-green-200 pt-1">
                             <span>Total Semua Aset</span>
-                            <span>{formatCurrency(totalAllAssets)}</span>
+                            <span className="whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(totalAllAssets)}</span>
                         </div>
                     </div>
                 </div>
 
                 <div className="space-y-4">
-                    <h3 className="text-xl font-bold text-gray-800">Pasiva (Hutang &amp; Kewajiban)</h3>
+                    <h3 className="text-base md:text-xl font-bold text-gray-800">Pasiva (Hutang &amp; Kewajiban)</h3>
 
                     {/* Daftar 1: Hutang Pemasok Otomatis (Rekap per Supplier dari Pembelian Kredit) */}
                     <div className="border border-amber-200 rounded-lg p-3 bg-amber-50/40 space-y-2">
-                        <div className="flex items-center justify-between">
-                            <h4 className="text-xs font-bold uppercase tracking-wide text-amber-900">
+                        <div className="flex items-center justify-between gap-2">
+                            <h4 className="min-w-0 text-xs font-bold uppercase tracking-wide text-amber-900 leading-snug">
                                 Hutang Pemasok (Otomatis dari Pembelian Kredit)
                             </h4>
-                            <span className="text-xs font-bold text-amber-800">{formatCurrency(totalSupplierDebt)}</span>
+                            <span className="text-xs font-bold text-amber-800 whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(totalSupplierDebt)}</span>
                         </div>
                         {supplierDebtGroups.length > 0 ? (
                             <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
@@ -750,26 +751,26 @@ const AssetsAndDebts: React.FC<{
 
                     {/* Daftar 2: Kewajiban ke Owner (Otomatis Owner Dashboard) */}
                     <div className="border border-pink-200 rounded-lg p-3 bg-pink-50/40 space-y-2">
-                        <div className="flex items-center justify-between">
-                            <h4 className="text-xs font-bold uppercase tracking-wide text-pink-900">
+                        <div className="flex items-center justify-between gap-2">
+                            <h4 className="min-w-0 text-xs font-bold uppercase tracking-wide text-pink-900 leading-snug">
                                 Kewajiban ke Owner (Otomatis Owner Dashboard)
                             </h4>
-                            <span className="text-xs font-bold text-pink-800">{formatCurrency(ownerBalanceSummary.totalOwnerObligations)}</span>
+                            <span className="text-xs font-bold text-pink-800 whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(ownerBalanceSummary.totalOwnerObligations)}</span>
                         </div>
                         <div className="space-y-1.5 text-xs bg-white border border-pink-100 rounded-md p-2.5">
-                            <div className="flex justify-between">
+                            <div className="flex justify-between gap-2">
                                 <span className="text-gray-600">Gaji Owner Terhutang (Accrual)</span>
-                                <span className="font-semibold text-pink-700">{formatCurrency(ownerBalanceSummary.pendingAccruedSalary)}</span>
+                                <span className="font-semibold text-pink-700 whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(ownerBalanceSummary.pendingAccruedSalary)}</span>
                             </div>
-                            <div className="flex justify-between">
+                            <div className="flex justify-between gap-2">
                                 <span className="text-gray-600">Bonus Owner Siap Cair (Belum Ditarik)</span>
-                                <span className="font-semibold text-pink-700">{formatCurrency(ownerBalanceSummary.bonusPayable)}</span>
+                                <span className="font-semibold text-pink-700 whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(ownerBalanceSummary.bonusPayable)}</span>
                             </div>
                             <div className="border-t pt-1.5 mt-1 text-[11px] text-gray-500 space-y-0.5">
                                 <p className="font-semibold text-gray-600">Info Saldo Pos Internal Toko (Bukan Hutang):</p>
-                                <div className="flex justify-between">
+                                <div className="flex flex-wrap justify-between gap-1">
                                     <span>Cadangan Usaha • Investasi Mesin • Buffer</span>
-                                    <span className="font-medium text-gray-700">
+                                    <span className="font-medium text-gray-700 tabular-nums">
                                         {formatCurrency(ownerBalanceSummary.reserveBalance)} / {formatCurrency(ownerBalanceSummary.equipmentBalance)} / {formatCurrency(ownerBalanceSummary.bufferBalance)}
                                     </span>
                                 </div>
@@ -779,11 +780,11 @@ const AssetsAndDebts: React.FC<{
 
                     {/* Daftar 3: Hutang Terdaftar / Cicilan Bank */}
                     <div className="space-y-2 max-h-72 overflow-y-auto pr-2 border rounded-lg p-3 bg-gray-50/40">
-                        <div className="flex items-center justify-between px-1 pb-1 border-b border-gray-200">
-                            <span className="text-xs font-bold uppercase tracking-wide text-gray-600">
+                        <div className="flex items-center justify-between gap-2 px-1 pb-1 border-b border-gray-200">
+                            <span className="min-w-0 text-xs font-bold uppercase tracking-wide text-gray-600 leading-snug">
                                 Hutang Terdaftar (Bank / Leasing / Saldo Awal)
                             </span>
-                            <span className="text-xs font-bold text-red-600">{formatCurrency(totalDebts)}</span>
+                            <span className="text-xs font-bold text-red-600 whitespace-nowrap flex-shrink-0 tabular-nums">{formatCurrency(totalDebts)}</span>
                         </div>
                         {debts.length > 0 ? debts.map(item => {
                             const isSupplierMatch = supplierNamesLowerSet.has(item.name.trim().toLowerCase());
@@ -973,6 +974,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
     const [printPreviewDoc, setPrintPreviewDoc] = useState<{ title: string; html: string; canExportExcel?: boolean } | null>(null);
     const [isExportingExcel, setIsExportingExcel] = useState(false);
     const [isPreparingPrint, setIsPreparingPrint] = useState(false);
+    const [isDownloadingPdf, setIsDownloadingPdf] = useState(false);
     const printIframeRef = useRef<HTMLIFrameElement>(null);
 
     const storeCashSnapshot = useMemo(
@@ -1957,6 +1959,28 @@ const Reports: React.FC<ReportsProps> = (props) => {
         if (win) {
             win.focus();
             win.print();
+        }
+    };
+
+    const handleSavePreviewPdf = async () => {
+        if (!printPreviewDoc || isDownloadingPdf) return;
+        setIsDownloadingPdf(true);
+        try {
+            const safeSlug = printPreviewDoc.title
+                .toLowerCase()
+                .replace(/[^a-z0-9]+/g, '-')
+                .replace(/^-+|-+$/g, '');
+            const filename = `${safeSlug || 'laporan'}-${getCurrentLocalDateStr()}.pdf`;
+            const res = await downloadHtmlAsPdf({
+                html: printPreviewDoc.html,
+                filename,
+                orientation: 'portrait',
+            });
+            if (!res.ok) {
+                alert(res.error || 'Gagal menyimpan file PDF.');
+            }
+        } finally {
+            setIsDownloadingPdf(false);
         }
     };
 
@@ -4682,7 +4706,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                 </>
             )}
 
-            <div className="flex-1 overflow-y-auto min-h-[50vh] pr-0 md:pr-2 pb-20">
+            <div className="flex-1 overflow-y-auto min-h-[50vh] pr-0 md:pr-2 pb-36 md:pb-20">
                 {accessibleTabs.length === 0 && (
                     <div className="p-8 rounded-xl border border-gray-200 bg-gray-50 text-center text-gray-500 space-y-2">
                         <LockClosedIcon className="h-8 w-8 mx-auto text-gray-400" />
@@ -4847,7 +4871,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
             </div>
             
             {(activeTab === 'sales' || activeTab === 'categorySales' || activeTab === 'receivables' || activeTab === 'profitAndLoss' || activeTab === 'inventory' || activeTab === 'assetsDebts' || activeTab === 'dataPenjualanLama' || activeTab === 'dataPiutangLama') && (
-                <div className="fixed bottom-8 right-8 flex flex-col items-end gap-2.5 z-10">
+                <div className="fixed bottom-4 right-3 md:bottom-8 md:right-8 flex flex-col items-end gap-2 md:gap-2.5 z-10">
                     {(isExportingExcel || isPreparingPrint) && (
                         <div
                             role="status"
@@ -4872,19 +4896,19 @@ const Reports: React.FC<ReportsProps> = (props) => {
                                 }
                             }, 30);
                         }}
-                        className="bg-blue-600 text-white p-3 rounded-full shadow-lg hover:bg-blue-700 transition-transform hover:scale-110 disabled:opacity-60 disabled:hover:scale-100"
+                        className="bg-blue-600 text-white p-2.5 md:p-3 rounded-full shadow-lg hover:bg-blue-700 transition-transform hover:scale-110 disabled:opacity-60 disabled:hover:scale-100"
                         title={isPreparingPrint ? 'Menyiapkan pratinjau cetak...' : 'Preview & Cetak Laporan'}
                     >
-                        <PrinterIcon className="h-6 w-6" />
+                        <PrinterIcon className="h-5 w-5 md:h-6 md:w-6" />
                     </button>
                     <button 
                         type="button"
                         disabled={isExportingExcel || isPreparingPrint}
                         onClick={() => void handleExport()} 
-                        className="bg-green-600 text-white p-3 rounded-full shadow-lg hover:bg-green-700 transition-transform hover:scale-110 disabled:opacity-60 disabled:hover:scale-100"
+                        className="bg-green-600 text-white p-2.5 md:p-3 rounded-full shadow-lg hover:bg-green-700 transition-transform hover:scale-110 disabled:opacity-60 disabled:hover:scale-100"
                         title={isExportingExcel ? 'Menyiapkan file Excel...' : 'Unduh tampilan laporan yang sedang aktif ke dalam berkas Excel'}
                     >
-                        <ArrowDownTrayIcon className="h-6 w-6" />
+                        <ArrowDownTrayIcon className="h-5 w-5 md:h-6 md:w-6" />
                     </button>
                 </div>
             )}
@@ -4900,12 +4924,12 @@ const Reports: React.FC<ReportsProps> = (props) => {
                     >
                         <div className="flex flex-wrap justify-between items-center gap-3 px-6 py-4 border-b bg-slate-50">
                             <div>
-                                <h3 className="text-base font-bold text-slate-900">Preview Cetak: {printPreviewDoc.title}</h3>
+                                <h3 className="text-base font-bold text-slate-900">Preview Dokumen: {printPreviewDoc.title}</h3>
                                 <p className="text-xs text-slate-500">
-                                    Gunakan tombol Cetak / Simpan PDF untuk mencetak ke printer atau simpan sebagai PDF.
+                                    Pilih Simpan PDF untuk mengunduh file PDF langsung, atau Cetak untuk mengirim ke printer.
                                 </p>
                             </div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                                 {printPreviewDoc.canExportExcel && (
                                     <button
                                         type="button"
@@ -4913,15 +4937,23 @@ const Reports: React.FC<ReportsProps> = (props) => {
                                         onClick={() => void handleExport()}
                                         className="inline-flex items-center px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:bg-emerald-300"
                                     >
-                                        <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> {isExportingExcel ? 'Menyiapkan Excel...' : 'Download Excel'}
+                                        <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> {isExportingExcel ? 'Menyiapkan Excel...' : 'Excel'}
                                     </button>
                                 )}
+                                <button
+                                    type="button"
+                                    disabled={isDownloadingPdf}
+                                    onClick={() => void handleSavePreviewPdf()}
+                                    className="inline-flex items-center px-3.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:bg-indigo-300 shadow"
+                                >
+                                    <ArrowDownTrayIcon className="h-4 w-4 mr-1.5" /> {isDownloadingPdf ? 'Membuat PDF...' : 'Simpan PDF'}
+                                </button>
                                 <button
                                     type="button"
                                     onClick={handleTriggerPrint}
                                     className="inline-flex items-center px-4 py-2 rounded-lg bg-pink-600 text-white text-xs font-bold hover:bg-pink-700 shadow"
                                 >
-                                    <PrinterIcon className="h-4 w-4 mr-1.5" /> Cetak / Simpan PDF
+                                    <PrinterIcon className="h-4 w-4 mr-1.5" /> Cetak
                                 </button>
                                 <button
                                     type="button"

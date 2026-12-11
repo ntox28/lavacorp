@@ -20,6 +20,7 @@ import BranchesManager from './BranchesManager';
 import TenantBillingPanel from './TenantBillingPanel';
 import BackupImportPanel from './BackupImportPanel';
 import ActivityLogPanel from './ActivityLogPanel';
+import DeviceNotificationPanel from './DeviceNotificationPanel';
 import { ALL_MENU_ITEMS } from '../constants';
 import { isTabAllowed, isMenuHiddenByDeveloper, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 import {
@@ -744,6 +745,9 @@ const NotificationSettingsManager: React.FC<{
     getAccessToken: () => Promise<string | null>;
     tenantPlan?: string | null;
     supportContact?: string;
+    currentUserId?: string | null;
+    currentUserLevel?: UserLevel;
+    userMenuPermissions?: string[];
 }> = ({
     settings,
     onSave,
@@ -755,6 +759,9 @@ const NotificationSettingsManager: React.FC<{
     getAccessToken,
     tenantPlan,
     supportContact,
+    currentUserId,
+    currentUserLevel,
+    userMenuPermissions = [],
 }) => {
     const [localSettings, setLocalSettings] = useState(settings);
     const [chatSettings, setChatSettings] = useState<BranchChatSettings>(DEFAULT_BRANCH_CHAT_SETTINGS);
@@ -1566,6 +1573,19 @@ const NotificationSettingsManager: React.FC<{
                 )}
             </div>
         </div>
+
+        {/* Pengaturan Perangkat Lokal (Browser Notification, Lencana & Pola Getar PWA — 0 perubahan skema DB) */}
+        <DeviceNotificationPanel
+            variant="card"
+            scope={{
+                tenantId: effectiveTenantId || null,
+                branchId: effectiveBranchId || null,
+                userId: currentUserId || null,
+            }}
+            userLevel={currentUserLevel}
+            isTenantOwner={!isDemoMode && canEditNotifications}
+            menuPermissions={userMenuPermissions}
+        />
 
         {/* Bagian Bawah (Lebar Penuh): Pengingat Otomatis & Asisten AI Chat Tim */}
         <div className="bg-white border border-gray-200 rounded-xl p-5">
@@ -4275,6 +4295,9 @@ const Settings: React.FC<SettingsProps> = ({
                                     ? platformBranding?.supportContact
                                     : ''
                             }
+                            currentUserId={currentUser?.id || null}
+                            currentUserLevel={currentUserLevel}
+                            userMenuPermissions={menuPermissions[currentUserLevel] || []}
                         />
                     )}
 

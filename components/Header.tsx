@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ArrowPathIcon, BellIcon, BuildingStorefrontIcon, ChartBarIcon, Cog6ToothIcon, LockClosedIcon, MagnifyingGlassIcon, UserCircleIcon } from './Icons';
+import { ArrowPathIcon, BellIcon, BuildingStorefrontIcon, ChartBarIcon, Cog6ToothIcon, LockClosedIcon, MagnifyingGlassIcon, QrCodeIcon, UserCircleIcon } from './Icons';
 import { type BranchItem, type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem, type NotificationItem, type StoreInfo, type TenantMenuOverrides } from '../types';
 import CommandPalette from './CommandPalette';
 import { resolveStoreBranding } from './storeBrandingUtils';
@@ -7,6 +7,7 @@ import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 import { getLockedTooltip, isMenuAllowed, isMenuHiddenByDeveloper } from '../src/utils/planAccess';
 import BranchTeamChatDrawer from './BranchTeamChatDrawer';
 import PWAInstallButton from './PWAInstallButton';
+import DeviceNotificationPanel from './DeviceNotificationPanel';
 
 // --- Notification Pop-up Component ---
 // This component renders the notification list when the bell icon is clicked.
@@ -14,7 +15,13 @@ const NotificationsPopup: React.FC<{
     notifications: NotificationItem[];
     onDismiss: (id: string) => void;
     onClosePopup: () => void;
-}> = ({ notifications, onDismiss, onClosePopup }) => {
+    currentUser: Profile;
+    activeBranch: BranchItem | null;
+    isTenantOwner: boolean;
+    isDemoMode: boolean;
+    menuPermissions: string[];
+}> = ({ notifications, onDismiss, onClosePopup, currentUser, activeBranch, isTenantOwner, isDemoMode, menuPermissions }) => {
+    const [showMobileDeviceSettings, setShowMobileDeviceSettings] = useState(false);
     
     // Calculates readable relative time (e.g., "5 menit lalu").
     const timeAgo = (isoDate: string) => {
@@ -37,10 +44,36 @@ const NotificationsPopup: React.FC<{
         className="absolute top-full right-0 mt-2 w-[min(20rem,calc(100vw-1.5rem))] max-w-sm bg-white rounded-lg shadow-lg border z-50"
         aria-label="Notification Popup"
     >
-        <div className="p-3 border-b">
+        <div className="p-3 border-b flex items-center justify-between gap-2">
             <h3 className="font-semibold text-gray-800">Notifikasi</h3>
+            <button
+                type="button"
+                onClick={() => setShowMobileDeviceSettings(prev => !prev)}
+                className={`md:hidden text-[11px] font-semibold px-2 py-1 rounded-md border transition-colors ${
+                    showMobileDeviceSettings
+                        ? 'bg-pink-50 text-pink-700 border-pink-200'
+                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                }`}
+            >
+                {showMobileDeviceSettings ? 'Daftar Notif' : 'Atur HP & Getar'}
+            </button>
         </div>
-        <div className="py-2 max-h-96 overflow-y-auto">
+        {showMobileDeviceSettings ? (
+            <div className="md:hidden max-h-[70vh] overflow-y-auto">
+                <DeviceNotificationPanel
+                    variant="compact"
+                    scope={{
+                        tenantId: isDemoMode ? 'demo-tenant' : currentUser.tenantId || null,
+                        branchId: isDemoMode ? 'demo-branch' : activeBranch?.id || null,
+                        userId: currentUser.id,
+                    }}
+                    userLevel={currentUser.level}
+                    isTenantOwner={!isDemoMode && isTenantOwner}
+                    menuPermissions={menuPermissions}
+                />
+            </div>
+        ) : null}
+        <div className={`${showMobileDeviceSettings ? 'hidden md:block' : 'block'} py-2 max-h-96 overflow-y-auto`}>
             {notifications.length > 0 ? (
                 notifications.map(item => (
                     <div 
@@ -55,7 +88,7 @@ const NotificationsPopup: React.FC<{
                     >
                         <div className={`flex items-start p-2 rounded-md relative group ${item.onNavigate ? 'cursor-pointer hover:bg-gray-100' : ''}`}>
                             <div className="flex-shrink-0 mt-1">{item.icon}</div>
-                            <div className="ml-3 flex-1">
+                            <div className="ml-3 flex-1 pr-5">
                                 <p className="text-sm text-gray-700 leading-tight">{item.text}</p>
                                 <p className="text-xs text-gray-500 mt-1">{timeAgo(item.time)}</p>
                             </div>
@@ -64,7 +97,7 @@ const NotificationsPopup: React.FC<{
                                     e.stopPropagation();
                                     onDismiss(item.id);
                                 }} 
-                                className="absolute top-1 right-1 text-gray-400 hover:text-gray-600 opacity-0 group-hover:opacity-100 transition-opacity text-lg" 
+                                className="absolute top-1 right-1 text-gray-400 hover:text-gray-600 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity text-lg" 
                                 aria-label="Tutup notifikasi"
                             >
                                 &times;
@@ -118,6 +151,7 @@ interface HeaderProps {
   menuOverrides?: TenantMenuOverrides;
   canSeeSettings?: boolean;
   isTenantSuspended?: boolean;
+  onOpenQRScanner?: () => void;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -135,7 +169,7 @@ const Header: React.FC<HeaderProps> = ({
     notifications, onDismissNotification, storeInfo, resolvedLogoUrl,
     branches = [], activeBranch = null, isTenantOwner = false, isSwitchingBranch = false,
     isSyncingWorkspace = false, onSwitchBranch, onSyncWorkspace, isDemoMode = false,
-    activeMenu, plan, menuOverrides, canSeeSettings, isTenantSuspended = false
+    activeMenu, plan, menuOverrides, canSeeSettings, isTenantSuspended = false, onOpenQRScanner
 }) => {
   const [isNotificationsOpen, setNotificationsOpen] = useState(false);
   const [isProfileOpen, setProfileOpen] = useState(false);
@@ -331,6 +365,19 @@ const Header: React.FC<HeaderProps> = ({
         {/* Mobile-only official PWA install trigger (hidden on desktop & when standalone) */}
         <PWAInstallButton variant="header" />
 
+        {/* Mobile-only QR / Barcode scanner trigger */}
+        {onOpenQRScanner && (
+          <button
+            type="button"
+            onClick={onOpenQRScanner}
+            className="md:hidden min-h-[44px] min-w-[44px] flex items-center justify-center text-gray-500 hover:text-pink-600 hover:bg-gray-100 rounded-full focus:outline-none"
+            aria-label="Scan QR atau Barcode"
+            title="Scan QR / Barcode"
+          >
+            <QrCodeIcon className="h-6 w-6" />
+          </button>
+        )}
+
         {/* Mobile search trigger for existing CommandPalette */}
         <button
           type="button"
@@ -371,7 +418,14 @@ const Header: React.FC<HeaderProps> = ({
           >
             <BellIcon />
             {notifications.length > 0 && (
-              <span className="absolute top-1.5 right-1.5 h-2.5 w-2.5 bg-red-500 rounded-full border-2 border-white"></span>
+              <>
+                {/* Desktop (md: ke atas — 100% utuh titik merah seperti semula) */}
+                <span className="hidden md:block absolute top-1.5 right-1.5 h-2.5 w-2.5 bg-red-500 rounded-full border-2 border-white"></span>
+                {/* Mobile (< md): counter angka notifikasi */}
+                <span className="md:hidden absolute top-1 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold leading-none flex items-center justify-center border-2 border-white tabular-nums">
+                  {notifications.length > 99 ? '99+' : notifications.length}
+                </span>
+              </>
             )}
           </button>
           {isNotificationsOpen && (
@@ -379,6 +433,11 @@ const Header: React.FC<HeaderProps> = ({
               notifications={notifications} 
               onDismiss={onDismissNotification} 
               onClosePopup={() => setNotificationsOpen(false)}
+              currentUser={currentUser}
+              activeBranch={activeBranch}
+              isTenantOwner={isTenantOwner}
+              isDemoMode={isDemoMode}
+              menuPermissions={menuPermissions}
             />
           )}
         </div>
@@ -453,6 +512,7 @@ const Header: React.FC<HeaderProps> = ({
         onSelectOrderFromSearch={onSelectOrderFromSearch}
         isSearchDataLoading={isSearchDataLoading}
         isDemoMode={isDemoMode}
+        onOpenQRScanner={onOpenQRScanner}
       />
     </>
   );

@@ -1,6 +1,6 @@
 
 
-import React, { Suspense, useState, useCallback, useEffect, useMemo } from 'react';
+import React, { Suspense, useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import Sidebar from './components/Sidebar';
 import Dashboard from './components/Dashboard';
 import Sales from './components/Sales';
@@ -15,6 +15,8 @@ import CashFlow from './components/CashFlow';
 import Settings from './components/Settings';
 import Header from './components/Header';
 import MobileNav from './components/MobileNav';
+import QRScannerModal from './components/QRScannerModal';
+import { useWakeLock } from './src/hooks/useWakeLock';
 import Payroll from './components/Payroll';
 import Login from './components/Login';
 import TenantSelector from './components/TenantSelector';
@@ -212,6 +214,16 @@ const createDefaultCashDrawerState = (openingCash = 0): CashDrawerState => ({
 import { MENU_ITEMS, ALL_BRANCHES_REPORT_MENU_ITEM, ALL_PERMISSIONS_LIST } from './constants';
 import { createNewTenantMenuPermissions } from './shared/menuPermissionKeys';
 import { ShoppingCartIcon, ExclamationTriangleIcon, CreditCardIcon, KeyIcon, EyeIcon, EyeSlashIcon } from './components/Icons';
+import {
+  canRoleViewBillingNotifications,
+  clearAppBadge,
+  DEVICE_NOTIFICATION_PREFS_EVENT,
+  dispatchDeviceNotification,
+  getAllowedDeviceNotificationEvents,
+  loadDeviceNotificationPrefs,
+  syncAppBadge,
+  type DeviceNotificationPrefs,
+} from './src/utils/deviceNotifications';
 
 const normalizePathname = (rawPath: string): string => {
   const trimmed = (rawPath || '/').replace(/\/+$/, '');
@@ -580,6 +592,7 @@ const App: React.FC = () => {
   const [tenantInfo, setTenantInfo] = useState<TenantInfo | null>(null);
   const [branches, setBranches] = useState<BranchItem[]>([]);
   const [activeBranchId, setActiveBranchId] = useState<string | null>(null);
+  const [isQRScannerOpen, setQRScannerOpen] = useState<boolean>(false);
   const [isOwnerFlag, setIsOwnerFlag] = useState<boolean>(false);
   const [isSwitchingBranch, setIsSwitchingBranch] = useState<boolean>(false);
   const activeBranchIdRef = React.useRef<string | null>(null);
@@ -644,6 +657,10 @@ const App: React.FC = () => {
     return active;
   });
   demoModeClientFlag = isDemoMode;
+
+  const screenWakeLock = useWakeLock({
+    resetKey: `${isDemoMode ? 'demo' : profile?.id || 'anon'}:${isDemoMode ? 'demo' : activeBranchId || 'none'}`,
+  });
 
   useEffect(() => {
     activeBranchIdRef.current = activeBranchId;
@@ -4247,14 +4264,31 @@ const App: React.FC = () => {
   );
 
   useEffect(() => {
-      if (!profile) return;
+      if (!profile) {
+          setNotifications([]);
+          return;
+      }
 
       const generateNotifications = () => {
           const newNotifications: NotificationItem[] = [];
           const now = new Date();
+          const ctx = {
+              isDemoMode,
+              plan: tenantInfo?.plan,
+              menuOverrides: tenantInfo?.menuOverrides,
+          };
+          const rolePerms = (menuPermissions[profile.level] || []).filter(perm =>
+              isMenuAllowed(perm.split('/')[0], ctx)
+          );
+          const hasMenuAccess = (menuKey: string): boolean =>
+              rolePerms.includes(menuKey) || rolePerms.some(p => p.startsWith(`${menuKey}/`));
+          const effectiveOwnerForNotif = !isDemoMode && Boolean(
+              tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : isOwnerFlag || profile.level === 'Admin'
+          );
+          const canViewBilling = canRoleViewBillingNotifications(profile.level, effectiveOwnerForNotif);
 
-          // 1. Low Stock Alert
-          if (notificationSettings.lowStockAlert) {
+          // 1. Low Stock Alert (hanya untuk peran dengan akses menu Inventori)
+          if (notificationSettings.lowStockAlert && hasMenuAccess('inventory')) {
               inventory.forEach(item => {
                   if (item.stock <= notificationSettings.lowStockThreshold) {
                       newNotifications.push({
@@ -4271,64 +4305,66 @@ const App: React.FC = () => {
           
           // 2. Receivables Alerts moved to Receivables.tsx
           
-          // 3. New Orders in Queue Alert
-          if (notificationSettings.newOrderInQueueAlert && unprocessedOrders.length > 0) {
+          // 3. New Orders in Queue Alert (hanya untuk peran dengan akses Produksi atau Order)
+          if (notificationSettings.newOrderInQueueAlert && unprocessedOrders.length > 0 && (hasMenuAccess('production') || hasMenuAccess('sales'))) {
               newNotifications.push({
                   id: 'new-orders-summary',
                   icon: <ShoppingCartIcon className="h-5 w-5 text-blue-500" />,
                   text: `Ada ${unprocessedOrders.length} order baru di antrian produksi.`,
                   time: now.toISOString(),
                   type: 'info',
-                  onNavigate: () => navigateTo('production'),
+                  onNavigate: () => navigateTo(hasMenuAccess('production') ? 'production' : 'sales'),
               });
           }
 
-          // 4. Upcoming / Overdue Supplier Bills & Bank Installments
-          const todayLocal = new Date().toISOString().substring(0, 10);
-          supplierBills.forEach(bill => {
-              if (bill.status === 'Belum Lunas' && bill.dueDate) {
-                  const diffDays = Math.ceil((new Date(bill.dueDate).getTime() - new Date(todayLocal).getTime()) / (1000 * 60 * 60 * 24));
-                  if (diffDays < 0) {
-                      newNotifications.push({
-                          id: `sup-overdue-${bill.id}`,
-                          icon: <ExclamationTriangleIcon className="h-5 w-5 text-red-500" />,
-                          text: `Tagihan pemasok '${bill.supplierName}' (${bill.invoiceNumber}) telah jatuh tempo.`,
-                          time: now.toISOString(),
-                          type: 'warning',
-                          onNavigate: () => navigateTo('expenses'),
-                      });
-                  } else if (diffDays <= 3) {
-                      newNotifications.push({
-                          id: `sup-soon-${bill.id}`,
-                          icon: <CreditCardIcon className="h-5 w-5 text-amber-500" />,
-                          text: `Tagihan pemasok '${bill.supplierName}' jatuh tempo dalam ${diffDays} hari.`,
-                          time: now.toISOString(),
-                          type: 'info',
-                          onNavigate: () => navigateTo('expenses'),
-                      });
+          // 4. Upcoming / Overdue Supplier Bills & Bank Installments (strictly canViewBilling & akses Pengeluaran)
+          if (canViewBilling && hasMenuAccess('expenses')) {
+              const todayLocal = new Date().toISOString().substring(0, 10);
+              supplierBills.forEach(bill => {
+                  if (bill.status === 'Belum Lunas' && bill.dueDate) {
+                      const diffDays = Math.ceil((new Date(bill.dueDate).getTime() - new Date(todayLocal).getTime()) / (1000 * 60 * 60 * 24));
+                      if (diffDays < 0) {
+                          newNotifications.push({
+                              id: `sup-overdue-${bill.id}`,
+                              icon: <ExclamationTriangleIcon className="h-5 w-5 text-red-500" />,
+                              text: `Tagihan pemasok '${bill.supplierName}' (${bill.invoiceNumber}) telah jatuh tempo.`,
+                              time: now.toISOString(),
+                              type: 'warning',
+                              onNavigate: () => navigateTo('expenses'),
+                          });
+                      } else if (diffDays <= 3) {
+                          newNotifications.push({
+                              id: `sup-soon-${bill.id}`,
+                              icon: <CreditCardIcon className="h-5 w-5 text-amber-500" />,
+                              text: `Tagihan pemasok '${bill.supplierName}' jatuh tempo dalam ${diffDays} hari.`,
+                              time: now.toISOString(),
+                              type: 'info',
+                              onNavigate: () => navigateTo('expenses'),
+                          });
+                      }
                   }
-              }
-          });
-          bankInstallments.forEach(inst => {
-              if (inst.status === 'Aktif' && inst.nextDueDate) {
-                  const diffDays = Math.ceil((new Date(inst.nextDueDate).getTime() - new Date(todayLocal).getTime()) / (1000 * 60 * 60 * 24));
-                  if (diffDays <= 3) {
-                      newNotifications.push({
-                          id: `bank-due-${inst.id}`,
-                          icon: <CreditCardIcon className="h-5 w-5 text-purple-500" />,
-                          text: diffDays < 0
-                              ? `Cicilan bank '${inst.name}' melewati tanggal jatuh tempo.`
-                              : `Cicilan bank '${inst.name}' jatuh tempo dalam ${diffDays} hari.`,
-                          time: now.toISOString(),
-                          type: diffDays < 0 ? 'warning' : 'info',
-                          onNavigate: () => navigateTo('expenses'),
-                      });
+              });
+              bankInstallments.forEach(inst => {
+                  if (inst.status === 'Aktif' && inst.nextDueDate) {
+                      const diffDays = Math.ceil((new Date(inst.nextDueDate).getTime() - new Date(todayLocal).getTime()) / (1000 * 60 * 60 * 24));
+                      if (diffDays <= 3) {
+                          newNotifications.push({
+                              id: `bank-due-${inst.id}`,
+                              icon: <CreditCardIcon className="h-5 w-5 text-purple-500" />,
+                              text: diffDays < 0
+                                  ? `Cicilan bank '${inst.name}' melewati tanggal jatuh tempo.`
+                                  : `Cicilan bank '${inst.name}' jatuh tempo dalam ${diffDays} hari.`,
+                              time: now.toISOString(),
+                              type: diffDays < 0 ? 'warning' : 'info',
+                              onNavigate: () => navigateTo('expenses'),
+                          });
+                      }
                   }
-              }
-          });
+              });
+          }
           
-          // 5. Inventory Check Reminder (if >= 7 days or never checked)
-          if (inventory.length > 0) {
+          // 5. Inventory Check Reminder (hanya untuk peran dengan akses Inventori)
+          if (inventory.length > 0 && hasMenuAccess('inventory')) {
               const lastChecked = inventoryCheckStatus.lastCheckedAt;
               if (!lastChecked) {
                   newNotifications.push({
@@ -4358,11 +4394,215 @@ const App: React.FC = () => {
       };
 
       generateNotifications();
-  }, [inventory, inventoryCheckStatus, unprocessedOrders, supplierBills, bankInstallments, notificationSettings, profile, navigateTo]);
+  }, [inventory, inventoryCheckStatus, unprocessedOrders, supplierBills, bankInstallments, notificationSettings, profile, navigateTo, menuPermissions, isDemoMode, tenantInfo?.plan, tenantInfo?.menuOverrides, tenantInfo?.ownerUserId, isOwnerFlag]);
 
   const handleDismissNotification = useCallback((id: string) => {
       setNotifications(prev => prev.filter(n => n.id !== id));
   }, []);
+
+  // --- Fase D1-A: App Badging API + Notifikasi Browser & Getar Per Kejadian (0 Perubahan Skema DB) ---
+  const notifScopeRef = useRef<string>('');
+  const notifHydratedRef = useRef<boolean>(false);
+  const seenOrderIdsRef = useRef<Set<string>>(new Set());
+  const seenPaymentKeysRef = useRef<Set<string>>(new Set());
+  const seenReadyIdsRef = useRef<Set<string>>(new Set());
+  const seenAlertIdsRef = useRef<Set<string>>(new Set());
+  const [deviceNotifPrefs, setDeviceNotifPrefs] = useState<DeviceNotificationPrefs>(() =>
+      loadDeviceNotificationPrefs({ tenantId: null, branchId: null, userId: null })
+  );
+
+  const deviceNotifScope = useMemo(
+      () => ({
+          tenantId: isDemoMode ? 'demo-tenant' : tenantInfo?.id || profile?.tenantId || null,
+          branchId: isDemoMode ? 'demo-branch' : activeBranchId || null,
+          userId: profile?.id || null,
+      }),
+      [isDemoMode, tenantInfo?.id, profile?.tenantId, activeBranchId, profile?.id]
+  );
+
+  useEffect(() => {
+      const refreshPrefs = () => {
+          setDeviceNotifPrefs(loadDeviceNotificationPrefs(deviceNotifScope));
+      };
+      refreshPrefs();
+      window.addEventListener(DEVICE_NOTIFICATION_PREFS_EVENT, refreshPrefs);
+      return () => window.removeEventListener(DEVICE_NOTIFICATION_PREFS_EVENT, refreshPrefs);
+  }, [deviceNotifScope]);
+
+  // Sinkronisasi lencana ikon aplikasi (App Badging API) & bersihkan saat logout / pindah cabang
+  useEffect(() => {
+      if (!profile || isSwitchingBranch) {
+          void clearAppBadge();
+          return;
+      }
+      void syncAppBadge(notifications.length);
+  }, [profile, isSwitchingBranch, notifications.length]);
+
+  // Deteksi kejadian baru (realtime / sinkronisasi) saat aplikasi aktif/latar belakang dengan deduplikasi per cabang/akun
+  useEffect(() => {
+      const scopeKey = `${deviceNotifScope.tenantId || 'default'}:${deviceNotifScope.branchId || 'default'}:${deviceNotifScope.userId || 'anon'}:${profile?.level || ''}`;
+
+      if (!profile || isSwitchingBranch) {
+          notifHydratedRef.current = false;
+          notifScopeRef.current = '';
+          seenOrderIdsRef.current = new Set();
+          seenPaymentKeysRef.current = new Set();
+          seenReadyIdsRef.current = new Set();
+          seenAlertIdsRef.current = new Set();
+          return;
+      }
+
+      if (!hasLoadedInitialData || isLoading) {
+          return;
+      }
+
+      const currentOrderIds = unprocessedOrders.map(o => o.id);
+      const currentPaymentEntries: Array<{ key: string; orderId: string; customer: string; amount: number }> = [];
+      receivables.forEach(r => {
+          (r.payments || []).forEach((p, idx) => {
+              const pKey = `${r.id}:${p.id || `${p.date || ''}-${p.amount}-${idx}`}`;
+              currentPaymentEntries.push({
+                  key: pKey,
+                  orderId: r.id,
+                  customer: r.customer,
+                  amount: Number(p.amount || 0),
+              });
+          });
+      });
+      const currentReadyCards = boardData.warehouse || [];
+      const currentAlertIds = notifications.map(n => n.id);
+
+      // Saat sesi baru / pindah cabang / hidrasi pertama: catat baseline tanpa memicu spam notifikasi
+      if (!notifHydratedRef.current || notifScopeRef.current !== scopeKey) {
+          notifScopeRef.current = scopeKey;
+          notifHydratedRef.current = true;
+          seenOrderIdsRef.current = new Set(currentOrderIds);
+          seenPaymentKeysRef.current = new Set(currentPaymentEntries.map(e => e.key));
+          seenReadyIdsRef.current = new Set(currentReadyCards.map(c => c.id));
+          seenAlertIdsRef.current = new Set(currentAlertIds);
+          return;
+      }
+
+      const ctx = {
+          isDemoMode,
+          plan: tenantInfo?.plan,
+          menuOverrides: tenantInfo?.menuOverrides,
+      };
+      const rolePerms = (menuPermissions[profile.level] || []).filter(perm =>
+          isMenuAllowed(perm.split('/')[0], ctx)
+      );
+      const effectiveOwnerForNotif = !isDemoMode && Boolean(
+          tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : isOwnerFlag || profile.level === 'Admin'
+      );
+      const allowedEvents = getAllowedDeviceNotificationEvents({
+          userLevel: profile.level,
+          isTenantOwner: effectiveOwnerForNotif,
+          menuPermissions: rolePerms,
+      });
+
+      // 1. Order baru masuk antrian (bebas nominal rupiah)
+      if (notificationSettings.newOrderInQueueAlert) {
+          const addedOrders = unprocessedOrders.filter(o => !seenOrderIdsRef.current.has(o.id));
+          if (addedOrders.length > 0) {
+              const first = addedOrders[0];
+              void dispatchDeviceNotification({
+                  eventType: 'new_order',
+                  title: addedOrders.length === 1 ? 'Order Baru Masuk' : `${addedOrders.length} Order Baru Masuk`,
+                  body: addedOrders.length === 1
+                      ? `Nota ${first.id} — ${first.customer}`
+                      : `Terbaru: Nota ${first.id} (${first.customer}) dan ${addedOrders.length - 1} lainnya.`,
+                  tag: `nala-new-order-${first.id}`,
+                  prefs: deviceNotifPrefs,
+                  allowedEvents,
+              });
+          }
+      }
+      seenOrderIdsRef.current = new Set(currentOrderIds);
+
+      // 2. Pembayaran baru masuk (hanya peran berhak canViewBilling & receivables)
+      const addedPayments = currentPaymentEntries.filter(
+          e => e.amount > 0 && !seenPaymentKeysRef.current.has(e.key)
+      );
+      if (addedPayments.length > 0) {
+          const latestPay = addedPayments[addedPayments.length - 1];
+          const formattedAmt = new Intl.NumberFormat('id-ID', {
+              style: 'currency',
+              currency: 'IDR',
+              minimumFractionDigits: 0,
+              maximumFractionDigits: 0,
+          }).format(Math.round(latestPay.amount));
+          void dispatchDeviceNotification({
+              eventType: 'payment_received',
+              title: addedPayments.length === 1 ? 'Pembayaran Masuk' : `${addedPayments.length} Pembayaran Masuk`,
+              body: `Nota ${latestPay.orderId} — ${latestPay.customer} (${formattedAmt})`,
+              tag: `nala-payment-${latestPay.key}`,
+              prefs: deviceNotifPrefs,
+              allowedEvents,
+          });
+      }
+      seenPaymentKeysRef.current = new Set(currentPaymentEntries.map(e => e.key));
+
+      // 3. Order selesai / siap ambil (bebas nominal rupiah)
+      const addedReady = currentReadyCards.filter(c => !seenReadyIdsRef.current.has(c.id));
+      if (addedReady.length > 0) {
+          const firstReady = addedReady[0];
+          void dispatchDeviceNotification({
+              eventType: 'order_ready',
+              title: addedReady.length === 1 ? 'Order Siap Ambil' : `${addedReady.length} Order Siap Ambil`,
+              body: `Nota ${firstReady.id} — ${firstReady.customer}`,
+              tag: `nala-ready-${firstReady.id}`,
+              prefs: deviceNotifPrefs,
+              allowedEvents,
+          });
+      }
+      seenReadyIdsRef.current = new Set(currentReadyCards.map(c => c.id));
+
+      // 4. Peringatan baru stok menipis atau tagihan/cicilan jatuh tempo (sudah tersaring peran)
+      const addedAlerts = notifications.filter(n => !seenAlertIdsRef.current.has(n.id));
+      const newLowStock = addedAlerts.find(n => n.id.startsWith('low-stock-'));
+      if (newLowStock) {
+          void dispatchDeviceNotification({
+              eventType: 'low_stock',
+              title: 'Peringatan Stok Menipis',
+              body: newLowStock.text,
+              tag: newLowStock.id,
+              prefs: deviceNotifPrefs,
+              allowedEvents,
+          });
+      }
+      const newBillDue = addedAlerts.find(
+          n => n.id.startsWith('sup-overdue-') || n.id.startsWith('sup-soon-') || n.id.startsWith('bank-due-')
+      );
+      if (newBillDue) {
+          void dispatchDeviceNotification({
+              eventType: 'bill_due',
+              title: 'Pengingat Jatuh Tempo',
+              body: newBillDue.text,
+              tag: newBillDue.id,
+              prefs: deviceNotifPrefs,
+              allowedEvents,
+          });
+      }
+      seenAlertIdsRef.current = new Set(currentAlertIds);
+  }, [
+      profile,
+      isSwitchingBranch,
+      hasLoadedInitialData,
+      isLoading,
+      unprocessedOrders,
+      receivables,
+      boardData.warehouse,
+      notifications,
+      notificationSettings.newOrderInQueueAlert,
+      deviceNotifScope,
+      deviceNotifPrefs,
+      menuPermissions,
+      isDemoMode,
+      tenantInfo?.plan,
+      tenantInfo?.menuOverrides,
+      tenantInfo?.ownerUserId,
+      isOwnerFlag,
+  ]);
 
   // --- Data Handlers ---
   const handleCreateTeamMember = useCallback(async (payload: {
@@ -9404,6 +9644,7 @@ const App: React.FC = () => {
     setActiveMenu(menu);
   };
   const handleLogout = async () => {
+    void clearAppBadge();
     clearWorkspaceSessionCache();
     if (isDemoMode) {
       handleExitDemoMode();
@@ -10184,6 +10425,7 @@ const App: React.FC = () => {
           onSwitchBranch={handleSwitchBranch}
           onSyncWorkspace={() => void handleManualSyncWorkspace()}
           isDemoMode={isDemoMode}
+          onOpenQRScanner={() => setQRScannerOpen(true)}
           activeMenu={activeMenu}
           plan={tenantInfo?.plan}
           menuOverrides={tenantInfo?.menuOverrides}
@@ -10341,7 +10583,37 @@ const App: React.FC = () => {
         isSyncingWorkspace={isSyncingWorkspace}
         onSwitchBranch={handleSwitchBranch}
         onSyncWorkspace={() => void handleManualSyncWorkspace()}
+        onOpenQRScanner={() => setQRScannerOpen(true)}
+        isWakeLockSupported={screenWakeLock.isSupported}
+        isWakeLockActive={screenWakeLock.isActive || screenWakeLock.isDesired}
+        onToggleWakeLock={() => void screenWakeLock.toggle()}
       />
+      {profile && (
+        <QRScannerModal
+          isOpen={isQRScannerOpen}
+          onClose={() => setQRScannerOpen(false)}
+          activeBranchName={isDemoMode ? 'Mode Demo' : activeBranch?.name || displayStoreInfo.name}
+          allOrders={allOrders}
+          unprocessedOrders={unprocessedOrders}
+          receivables={receivables}
+          kanbanData={boardData}
+          inventory={inventory}
+          products={products}
+          canViewBillingInfo={Boolean((!isDemoMode && isTenantOwner) || profile.level === 'Admin' || profile.level === 'Kasir')}
+          allowedMenus={(menuPermissions[profile.level] || [])
+            .map((perm) => perm.split('/')[0])
+            .filter((mainKey) => {
+              if (mainKey === 'ownerFinance' && !isDemoMode && !isTenantOwner) return false;
+              return isMenuAllowed(mainKey, {
+                isDemoMode,
+                plan: tenantInfo?.plan,
+                menuOverrides: tenantInfo?.menuOverrides,
+              });
+            })}
+          onSelectOrderInReceivables={handleSelectOrderFromGlobalSearch}
+          onNavigateMenu={handleMenuClick}
+        />
+      )}
     </div>
   );
 };

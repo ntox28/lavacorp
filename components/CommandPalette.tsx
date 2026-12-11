@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { type Profile, type MenuKey, type SavedOrder, type CustomerData, type ProductData, type ExpenseItem, type EmployeeData, type SupplierData, type InventoryItem } from '../types';
-import { ShoppingCartIcon, UserIcon, CubeIcon, ReceiptTaxIcon, CircleStackIcon, UsersIcon } from './Icons';
+import { ShoppingCartIcon, UserIcon, CubeIcon, ReceiptTaxIcon, CircleStackIcon, UsersIcon, QrCodeIcon } from './Icons';
 import { ALL_MENU_ITEMS } from '../constants';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 
@@ -50,6 +50,7 @@ interface CommandPaletteProps {
     onSelectOrderFromSearch?: (orderId: string) => void;
     isSearchDataLoading?: boolean;
     isDemoMode?: boolean;
+    onOpenQRScanner?: () => void;
 }
 
 const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -69,6 +70,7 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     onSelectOrderFromSearch,
     isSearchDataLoading = false,
     isDemoMode = false,
+    onOpenQRScanner,
 }) => {
     const [query, setQuery] = useState('');
     const [results, setResults] = useState<SearchResult[]>([]);
@@ -231,11 +233,20 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                 });
             }
         });
+        if (onOpenQRScanner && ['scan', 'qr', 'barcode', 'kamera', 'spk', 'nota'].some(k => lowerQuery.includes(k))) {
+            navActions.unshift({
+                id: 'action-qr-scanner',
+                icon: <QrCodeIcon className="h-5 w-5 text-pink-600" />,
+                label: 'Scan QR / Barcode (Kamera atau Manual)',
+                description: 'Pindai nomor nota, SPK, atau SKU inventori cabang aktif',
+                action: () => onOpenQRScanner(),
+            });
+        }
         if (navActions.length > 0) searchResults.push({ category: 'Navigasi', items: navActions });
 
         setResults(searchResults);
         setActiveIndex(0);
-    }, [allOrders, customers, products, expenses, employees, suppliers, inventory, menuPermissions, onNavigate, onSelectOrderFromSearch]);
+    }, [allOrders, customers, products, expenses, employees, suppliers, inventory, menuPermissions, onNavigate, onSelectOrderFromSearch, onOpenQRScanner]);
 
     const handleTriggerArchiveSearch = async () => {
         const trimmed = query.trim();
@@ -331,6 +342,21 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                     />
                     {isSearchDataLoading && (
                         <span className="ml-2 h-4 w-4 rounded-full border-2 border-gray-200 border-t-pink-600 animate-spin flex-shrink-0" aria-hidden="true" />
+                    )}
+                    {onOpenQRScanner && (
+                        <button
+                            type="button"
+                            onMouseDown={(e) => {
+                                e.preventDefault();
+                                onClose();
+                                onOpenQRScanner();
+                            }}
+                            className="ml-2 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-pink-200 bg-pink-50 text-pink-700 hover:bg-pink-100 text-xs font-semibold flex-shrink-0 transition-colors"
+                            title="Buka pemindai QR / Barcode"
+                        >
+                            <QrCodeIcon className="h-4 w-4" />
+                            <span className="hidden sm:inline">Scan QR</span>
+                        </button>
                     )}
                 </div>
                 {isSearchDataLoading && debouncedQuery.trim() && (

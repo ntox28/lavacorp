@@ -8,8 +8,10 @@ import {
   HomeIcon,
   LockClosedIcon,
   MagnifyingGlassIcon,
+  QrCodeIcon,
   ShoppingCartIcon,
   Squares2X2Icon,
+  SunIcon,
   WrenchScrewdriverIcon,
 } from './Icons';
 import { resolveStoreBranding } from './storeBrandingUtils';
@@ -39,6 +41,10 @@ interface MobileNavProps {
   isSyncingWorkspace?: boolean;
   onSwitchBranch?: (branchId: string) => void;
   onSyncWorkspace?: () => void;
+  onOpenQRScanner?: () => void;
+  isWakeLockSupported?: boolean;
+  isWakeLockActive?: boolean;
+  onToggleWakeLock?: () => void;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -89,6 +95,10 @@ const MobileNav: React.FC<MobileNavProps> = ({
   isSyncingWorkspace = false,
   onSwitchBranch,
   onSyncWorkspace,
+  onOpenQRScanner,
+  isWakeLockSupported = false,
+  isWakeLockActive = false,
+  onToggleWakeLock,
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [menuSearch, setMenuSearch] = useState('');
@@ -357,6 +367,74 @@ const MobileNav: React.FC<MobileNavProps> = ({
                   variant="drawer"
                   onActionComplete={() => setIsDrawerOpen(false)}
                 />
+              )}
+
+              {/* Alat Cepat HP: Scan QR/Barcode & Screen Wake Lock */}
+              {!normalizedQuery && (onOpenQRScanner || onToggleWakeLock) && (
+                <section>
+                  <h2 className="text-xs font-semibold text-gray-500 mb-2 px-0.5">
+                    Alat Cepat Perangkat
+                  </h2>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {onOpenQRScanner && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsDrawerOpen(false);
+                          onOpenQRScanner();
+                        }}
+                        className="min-h-[52px] px-3 py-2.5 rounded-xl border border-pink-200 bg-pink-50 text-pink-800 hover:bg-pink-100 active:bg-pink-200 flex items-center gap-2.5 text-left transition-colors"
+                      >
+                        <QrCodeIcon className="h-5 w-5 text-pink-600 flex-shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold leading-tight truncate">Scan QR / SKU</p>
+                          <p className="text-[10px] text-pink-700/80 truncate">Nota &amp; SPK</p>
+                        </div>
+                      </button>
+                    )}
+                    {onToggleWakeLock && (
+                      <button
+                        type="button"
+                        onClick={onToggleWakeLock}
+                        disabled={!isWakeLockSupported}
+                        className={`min-h-[52px] px-3 py-2.5 rounded-xl border flex items-center gap-2.5 text-left transition-colors ${
+                          !isWakeLockSupported
+                            ? 'border-gray-200 bg-gray-50 text-gray-400 cursor-not-allowed'
+                            : isWakeLockActive
+                            ? 'border-amber-300 bg-amber-50 text-amber-900 shadow-xs'
+                            : 'border-gray-200 bg-gray-50 text-gray-800 hover:bg-gray-100'
+                        }`}
+                        title={
+                          !isWakeLockSupported
+                            ? 'Browser perangkat ini belum mendukung layar tetap menyala'
+                            : isWakeLockActive
+                            ? 'Matikan mode layar tetap menyala'
+                            : 'Jaga layar tetap menyala saat kasir/produksi'
+                        }
+                      >
+                        <SunIcon
+                          className={`h-5 w-5 flex-shrink-0 ${
+                            !isWakeLockSupported
+                              ? 'text-gray-400'
+                              : isWakeLockActive
+                              ? 'text-amber-500'
+                              : 'text-gray-500'
+                          }`}
+                        />
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold leading-tight truncate">Layar Menyala</p>
+                          <p className="text-[10px] truncate opacity-80">
+                            {!isWakeLockSupported
+                              ? 'Tidak didukung'
+                              : isWakeLockActive
+                              ? 'Aktif (Tetap Nyala)'
+                              : 'Mati (Normal)'}
+                          </p>
+                        </div>
+                      </button>
+                    )}
+                  </div>
+                </section>
               )}
 
               {/* Pintasan Cepat */}
