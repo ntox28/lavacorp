@@ -3218,9 +3218,10 @@ const MasterData: React.FC<MasterDataProps> = ({
 
   const TabButton: React.FC<{tabKey: string; label: string}> = ({ tabKey, label }) => (
     <button
+      type="button"
       onClick={() => setActiveTab(tabKey)}
       title={MASTER_DATA_TAB_DESCRIPTIONS[tabKey]}
-      className={`px-4 py-2 text-sm font-medium rounded-md transition-colors duration-200 ${ activeTab === tabKey ? 'bg-pink-600 text-white shadow' : 'text-gray-600 hover:bg-gray-200' }`}
+      className={`px-3 sm:px-4 py-2 min-h-[38px] text-xs sm:text-sm font-medium rounded-md whitespace-nowrap transition-colors duration-200 ${ activeTab === tabKey ? 'bg-pink-600 text-white shadow' : 'text-gray-600 hover:bg-gray-200' }`}
     >
       {label}
     </button>
@@ -3250,61 +3251,76 @@ const MasterData: React.FC<MasterDataProps> = ({
       }
   };
 
+  const productBulkActionCount =
+    activeTab === 'products' && canEdit
+      ? Number(Boolean(onSaveProductCostGroup && onDeleteProductCostGroup)) +
+        Number(Boolean(onBulkUpdateProductCosts)) +
+        Number(Boolean(onBulkUpdateProductCategory))
+      : 0;
+  const shouldSpanAddButtonOnMobile = productBulkActionCount % 2 === 1;
+
   return (
-    <div className="bg-white p-6 rounded-xl shadow-md flex flex-col">
-      <div className="flex flex-wrap gap-3 justify-between items-center mb-4">
+    <div className="bg-white p-4 sm:p-6 rounded-xl shadow-md flex flex-col min-w-0">
+      <div className="flex flex-wrap gap-3 justify-between items-start sm:items-center mb-4">
         <div className="min-w-0">
           <h2 className="text-xl font-bold text-gray-900">Manajemen Data Master</h2>
           <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
             Kelola data acuan utama toko seperti produk, kategori, finishing, pelanggan, pemasok, dan karyawan.
           </p>
         </div>
-        <div className="flex flex-wrap gap-2 shrink-0">
+        <div className="grid grid-cols-2 gap-2 w-full sm:flex sm:flex-wrap sm:items-center sm:w-auto">
             {activeTab === 'products' && canEdit && onSaveProductCostGroup && onDeleteProductCostGroup && (
               <button
+                type="button"
                 onClick={() => setIsCostGroupsModalOpen(true)}
                 title="Kelola pengelompokan modal bahan agar estimasi HPP bahan sejenis lebih teratur"
-                className="bg-indigo-600 text-white px-3.5 py-2 rounded-lg font-semibold text-sm hover:bg-indigo-700 transition-colors"
+                className="bg-indigo-600 text-white px-3 sm:px-3.5 py-2 min-h-[40px] rounded-lg font-semibold text-xs sm:text-sm text-center leading-snug hover:bg-indigo-700 transition-colors"
               >
                 Grup Modal Bahan{productCostGroups.length > 0 ? ` (${productCostGroups.length})` : ''}
               </button>
             )}
             {activeTab === 'products' && canEdit && onBulkUpdateProductCosts && (
               <button
+                type="button"
                 onClick={() => setIsBulkCostModalOpen(true)}
                 title="Perbarui perhitungan atau pengaturan HPP beberapa produk sekaligus"
-                className="bg-amber-600 text-white px-3.5 py-2 rounded-lg font-semibold text-sm hover:bg-amber-700 transition-colors"
+                className="bg-amber-600 text-white px-3 sm:px-3.5 py-2 min-h-[40px] rounded-lg font-semibold text-xs sm:text-sm text-center leading-snug hover:bg-amber-700 transition-colors"
               >
                 Atur HPP Massal
               </button>
             )}
             {activeTab === 'products' && canEdit && onBulkUpdateProductCategory && (
               <button
+                type="button"
                 onClick={() => setIsBulkCategoryModalOpen(true)}
                 title="Pindahkan banyak produk sekaligus ke kategori tujuan yang dipilih"
-                className="bg-teal-600 text-white px-3.5 py-2 rounded-lg font-semibold text-sm hover:bg-teal-700 transition-colors"
+                className="bg-teal-600 text-white px-3 sm:px-3.5 py-2 min-h-[40px] rounded-lg font-semibold text-xs sm:text-sm text-center leading-snug hover:bg-teal-700 transition-colors"
               >
                 Atur Kategori Massal
               </button>
             )}
             <button
+              type="button"
               onClick={() => setIsImportExportModalOpen(true)}
               title="Impor data dari berkas atau ekspor data master ke format pendukung"
-              className="bg-gray-600 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-gray-700 transition-colors"
+              className="bg-gray-600 text-white px-3 sm:px-4 py-2 min-h-[40px] rounded-lg font-semibold text-xs sm:text-sm text-center leading-snug hover:bg-gray-700 transition-colors"
             >
               Impor dan Ekspor Data
             </button>
             <button
+              type="button"
               onClick={handleOpenAddModal}
               title="Tambah data baru sesuai tab data master yang sedang dibuka"
-              className="bg-pink-600 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-pink-700 transition-colors"
+              className={`bg-pink-600 text-white px-3 sm:px-4 py-2 min-h-[40px] rounded-lg font-semibold text-xs sm:text-sm text-center leading-snug hover:bg-pink-700 transition-colors ${
+                shouldSpanAddButtonOnMobile ? 'col-span-2 sm:col-span-1' : ''
+              }`}
             >
               + Tambah Baru
             </button>
         </div>
       </div>
       
-      <div className="flex space-x-2 border-b pb-2 mb-2.5 flex-wrap">
+      <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 border-b pb-2.5 mb-2.5">
         {accessibleTabs.map(tab => <TabButton key={tab.key} tabKey={tab.key} label={tab.label} />)}
       </div>
       {MASTER_DATA_TAB_DESCRIPTIONS[activeTab] && (
@@ -3312,7 +3328,7 @@ const MasterData: React.FC<MasterDataProps> = ({
       )}
 
       <div className="flex flex-wrap items-center gap-2 mb-3">
-        <div className="relative flex-1 min-w-[220px] max-w-md">
+        <div className="relative flex-1 min-w-0 sm:min-w-[220px] max-w-md">
           <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
               <MagnifyingGlassIcon className="h-5 w-5 text-gray-400" />
           </div>
@@ -3336,7 +3352,7 @@ const MasterData: React.FC<MasterDataProps> = ({
             onClick={() => void handleRunMasterServerSearch()}
             disabled={isSearchingServer}
             title="Cari data produk atau layanan berdasarkan nama maupun kategori"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-lg bg-pink-600 text-white text-sm font-semibold hover:bg-pink-700 disabled:bg-pink-300 whitespace-nowrap"
           >
             {isSearchingServer ? (
               <span className="h-4 w-4 rounded-full border-2 border-white/40 border-t-white animate-spin" aria-hidden="true" />

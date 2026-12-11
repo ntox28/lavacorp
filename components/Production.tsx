@@ -397,7 +397,7 @@ const Production: React.FC<ProductionProps> = ({
            <StatCard icon={<CubeIcon />} title="Siap Ambil Hari Ini" value={`${readyForPickupTodayCount} Item`} onClick={() => setActiveTab('warehouse')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" tooltip="Jumlah item pesanan yang sudah selesai dan siap diambil pelanggan hari ini" />
            <StatCard icon={<HomeIcon />} title="Terkirim Hari Ini" value={`${deliveredTodayCount} Nota`} onClick={() => setActiveTab('delivered')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" tooltip="Jumlah nota pesanan yang telah diserahkan atau dikirim pada hari ini" />
       </div>
-      <div className="bg-white p-6 rounded-xl shadow-md">
+      <div className="bg-white p-3.5 sm:p-6 rounded-xl shadow-md min-w-0">
         <div className="mb-3">
           <h2 className="text-xl font-bold text-gray-900">Status Produksi / Order</h2>
           <p className="text-xs sm:text-sm text-gray-500 mt-0.5">
@@ -410,7 +410,7 @@ const Production: React.FC<ProductionProps> = ({
 
         <div className="mt-4">
           <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
-              <div className="relative flex-1 min-w-[220px] max-w-md">
+              <div className="relative flex-1 min-w-0 sm:min-w-[220px] max-w-md">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none"><MagnifyingGlassIcon className="h-5 w-5 text-gray-400" /></div>
                 <input
                   type="text"

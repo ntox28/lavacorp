@@ -1966,15 +1966,15 @@ const CashFlow: React.FC<CashFlowProps> = ({
     };
 
     return (
-        <div className="bg-white p-6 rounded-xl shadow-md flex flex-col h-full">
+        <div className="bg-white p-3.5 sm:p-6 rounded-xl shadow-md flex flex-col h-full min-w-0">
             <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-                <div>
+                <div className="min-w-0">
                     <h2 className="text-xl font-bold text-gray-800">Arus Kas &amp; Buku Kas Toko</h2>
                     <p className="text-xs text-gray-500 mt-0.5">
                         Pantau arus uang masuk/keluar real-time per rekening, kas laci, mutasi antar akun, dan rekonsiliasi saldo.
                     </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                     <button
                         type="button"
                         onClick={handlePrint}

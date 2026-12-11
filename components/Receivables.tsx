@@ -2087,7 +2087,7 @@ const ReceivablesNotificationPopup: React.FC<{
     
     return (
     <div 
-        className="absolute top-full right-0 mt-2 w-80 max-w-sm bg-white rounded-lg shadow-lg border z-50"
+        className="absolute top-full right-0 mt-2 w-[min(20rem,calc(100vw-1.5rem))] max-w-sm bg-white rounded-lg shadow-lg border z-50"
         aria-label="Notification Popup"
     >
         <div className="p-3 border-b">
@@ -3907,7 +3907,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
         />
     </div>
 
-      <div className="bg-white p-6 rounded-xl shadow-md">
+      <div className="bg-white p-3.5 sm:p-6 rounded-xl shadow-md min-w-0">
         <div className="flex flex-wrap justify-between items-center gap-3 mb-4">
             <div className="min-w-0">
               <h2 className="text-xl font-bold">Daftar Pembayaran / Piutang</h2>
@@ -4200,7 +4200,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                             Laporan Pelanggan
                         </button>
                     </div>
-                    <div className="flex items-center space-x-3">
+                    <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                         <button
                             onClick={handleDefaultFilters}
                             title="Tampilkan daftar tagihan belum lunas dalam rentang 30 hari bawaan"
@@ -4208,7 +4208,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         >
                             Default (30 Hari Belum Lunas)
                         </button>
-                        <span className="text-gray-300">|</span>
+                        <span className="hidden sm:inline text-gray-300">|</span>
                         <button
                             onClick={handleShowAllLast30Days}
                             title="Tampilkan seluruh catatan pembayaran dan tagihan dalam 30 hari terakhir"

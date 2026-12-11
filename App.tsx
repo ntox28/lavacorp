@@ -9669,7 +9669,7 @@ const App: React.FC = () => {
             </div>
           </div>
         )}
-        <main className="flex-1 min-w-0 overflow-x-hidden overflow-y-auto bg-gray-100 p-3 sm:p-6 lg:p-8 pb-24 md:pb-8">
+        <main className="flex-1 min-w-0 overflow-x-hidden overflow-y-auto bg-gray-100 p-3 sm:p-6 lg:p-8 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-8">
           {isSwitchingBranch || isSyncingWorkspace ? (
             <WorkspaceSyncCard
               title={

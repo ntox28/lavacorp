@@ -62,49 +62,85 @@ const Pagination: React.FC<PaginationProps> = ({ totalItems, itemsPerPage, curre
   const pageNumbers = getPageNumbers();
 
   return (
-    <nav className="flex items-center justify-end space-x-1 mt-4" aria-label="Pagination">
-      <button
-        onClick={() => onPageChange(currentPage - 1)}
-        disabled={currentPage === 1}
-        className="px-3 py-2 text-sm font-medium text-gray-600 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
-        aria-label="Halaman Sebelumnya"
-      >
-        Sebelumnya
-      </button>
+    <nav className="mt-4 w-full max-w-full" aria-label="Pagination">
+      {/* Tampilan ringkas khusus Mobile (< sm) agar selalu berada di dalam bingkai kartu */}
+      <div className="flex sm:hidden items-center justify-between gap-2 w-full">
+        <button
+          type="button"
+          onClick={() => onPageChange(currentPage - 1)}
+          disabled={currentPage === 1}
+          className="px-3 py-2 min-h-[40px] text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+          aria-label="Halaman Sebelumnya"
+        >
+          &lsaquo; Sebelumnya
+        </button>
 
-      {pageNumbers.map((page, index) => {
-        if (typeof page === 'string') {
+        <span
+          className="text-xs font-semibold text-gray-600 tabular-nums text-center px-1 truncate"
+          aria-live="polite"
+        >
+          Hal {currentPage} / {totalPages}
+        </span>
+
+        <button
+          type="button"
+          onClick={() => onPageChange(currentPage + 1)}
+          disabled={currentPage === totalPages}
+          className="px-3 py-2 min-h-[40px] text-xs font-semibold text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+          aria-label="Halaman Berikutnya"
+        >
+          Berikutnya &rsaquo;
+        </button>
+      </div>
+
+      {/* Tampilan penuh Tablet & Desktop (sm:+) tetap mempertahankan tombol bernomor */}
+      <div className="hidden sm:flex sm:flex-wrap items-center justify-end gap-1 w-full">
+        <button
+          type="button"
+          onClick={() => onPageChange(currentPage - 1)}
+          disabled={currentPage === 1}
+          className="px-3 py-2 text-sm font-medium text-gray-600 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
+          aria-label="Halaman Sebelumnya"
+        >
+          Sebelumnya
+        </button>
+
+        {pageNumbers.map((page, index) => {
+          if (typeof page === 'string') {
+            return (
+              <span key={`dots-${index}`} className="px-3 py-2 text-sm font-medium text-gray-600">
+                ...
+              </span>
+            );
+          }
+
           return (
-            <span key={`dots-${index}`} className="px-3 py-2 text-sm font-medium text-gray-600">
-              ...
-            </span>
+            <button
+              type="button"
+              key={page}
+              onClick={() => onPageChange(page)}
+              className={`px-3 py-2 text-sm font-medium border border-gray-300 rounded-md ${
+                currentPage === page
+                  ? 'bg-pink-600 text-white border-pink-600 z-10'
+                  : 'bg-white text-gray-600 hover:bg-gray-50'
+              }`}
+              aria-current={currentPage === page ? 'page' : undefined}
+            >
+              {page}
+            </button>
           );
-        }
+        })}
 
-        return (
-          <button
-            key={page}
-            onClick={() => onPageChange(page)}
-            className={`px-3 py-2 text-sm font-medium border border-gray-300 rounded-md ${
-              currentPage === page
-                ? 'bg-pink-600 text-white border-pink-600 z-10'
-                : 'bg-white text-gray-600 hover:bg-gray-50'
-            }`}
-            aria-current={currentPage === page ? 'page' : undefined}
-          >
-            {page}
-          </button>
-        );
-      })}
-
-      <button
-        onClick={() => onPageChange(currentPage + 1)}
-        disabled={currentPage === totalPages}
-        className="px-3 py-2 text-sm font-medium text-gray-600 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
-        aria-label="Halaman Berikutnya"
-      >
-        Berikutnya
-      </button>
+        <button
+          type="button"
+          onClick={() => onPageChange(currentPage + 1)}
+          disabled={currentPage === totalPages}
+          className="px-3 py-2 text-sm font-medium text-gray-600 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
+          aria-label="Halaman Berikutnya"
+        >
+          Berikutnya
+        </button>
+      </div>
     </nav>
   );
 };

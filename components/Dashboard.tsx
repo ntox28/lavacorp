@@ -1216,8 +1216,8 @@ const Dashboard: React.FC<DashboardProps> = ({
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 sm:gap-6 min-w-0">
             {/* Baris 1 Kiri: 10 Aktivitas Pembayaran Terbaru Hari Ini (4 Kolom Ringkas) */}
             <div className="min-w-0 bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-gray-200 flex flex-col">
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div>
+              <div className="flex flex-wrap items-start sm:items-center justify-between gap-2 mb-3">
+                <div className="min-w-0 flex-1">
                   <h3
                     className="font-bold text-base text-gray-800"
                     title="Catatan pembayaran masuk terbaru yang baru saja diproses hari ini"
@@ -1235,10 +1235,10 @@ const Dashboard: React.FC<DashboardProps> = ({
                   <table className="min-w-full text-xs sm:text-sm">
                     <thead className="bg-gray-50">
                       <tr>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">No. Nota</th>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">Pelanggan</th>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">Sumber Dana</th>
-                        <th className="py-2 px-2.5 text-right font-medium text-gray-600">Nominal</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600">No. Nota</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600">Pelanggan</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600">Sumber Dana</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-right font-medium text-gray-600">Nominal</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 tabular-nums">
@@ -1257,19 +1257,19 @@ const Dashboard: React.FC<DashboardProps> = ({
                               : undefined
                           }
                         >
-                          <td className="py-2 px-2.5 font-semibold text-gray-800 whitespace-nowrap">
+                          <td className="py-2 px-2 sm:px-2.5 font-semibold text-gray-800 whitespace-nowrap">
                             {payment.orderId}
                           </td>
-                          <td className="py-2 px-2.5">
-                            <p className="text-gray-800 truncate max-w-[160px]" title={payment.customer}>
+                          <td className="py-2 px-2 sm:px-2.5">
+                            <p className="text-gray-800 truncate max-w-[110px] sm:max-w-[160px]" title={payment.customer}>
                               {payment.customer}
                             </p>
                           </td>
-                          <td className="py-2 px-2.5 whitespace-nowrap text-gray-600">
+                          <td className="py-2 px-2 sm:px-2.5 whitespace-nowrap text-gray-600">
                             {payment.source || '-'}
                           </td>
                           <td
-                            className={`py-2 px-2.5 text-right font-semibold whitespace-nowrap ${
+                            className={`py-2 px-2 sm:px-2.5 text-right font-semibold whitespace-nowrap ${
                               payment.amount < 0 ? 'text-rose-600' : 'text-emerald-600'
                             }`}
                           >
@@ -1289,8 +1289,8 @@ const Dashboard: React.FC<DashboardProps> = ({
 
             {/* Baris 1 Kanan: 10 Pengeluaran Operasional Terakhir (Seragam Kasir, Tanpa Aksi & Tanpa Saldo) */}
             <div className="min-w-0 bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-gray-200 flex flex-col">
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div>
+              <div className="flex flex-wrap items-start sm:items-center justify-between gap-2 mb-3">
+                <div className="min-w-0 flex-1">
                   <h3 className="font-bold text-base text-gray-800">10 Pengeluaran Operasional Terakhir</h3>
                   <p className="text-xs text-gray-500">
                     Riwayat operasional terbaru dari data termuat (tanpa saldo &amp; transaksi khusus Owner).
@@ -1303,10 +1303,10 @@ const Dashboard: React.FC<DashboardProps> = ({
                   <table className="min-w-full text-xs sm:text-sm">
                     <thead className="bg-gray-50">
                       <tr>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">Tanggal</th>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">Nama</th>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">Kategori &amp; Sumber</th>
-                        <th className="py-2 px-2.5 text-right font-medium text-gray-600">Jumlah</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600">Tanggal</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600">Nama</th>
+                        <th className="hidden sm:table-cell py-2 px-2.5 text-left font-medium text-gray-600">Kategori &amp; Sumber</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-right font-medium text-gray-600">Jumlah</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 tabular-nums">
@@ -1316,11 +1316,11 @@ const Dashboard: React.FC<DashboardProps> = ({
                         const expYmd = String(exp.date || '').slice(0, 10);
                         return (
                           <tr key={exp.id} className="hover:bg-gray-50/70 transition-colors">
-                            <td className="py-2 px-2.5 whitespace-nowrap text-gray-500">
+                            <td className="py-2 px-2 sm:px-2.5 whitespace-nowrap text-gray-500">
                               {formatShortDateIdUtc(expYmd)}
                             </td>
-                            <td className="py-2 px-2.5">
-                              <p className="font-medium text-gray-900 truncate max-w-[170px]" title={exp.name}>
+                            <td className="py-2 px-2 sm:px-2.5 min-w-0">
+                              <p className="font-medium text-gray-900 truncate max-w-[140px] sm:max-w-[170px]" title={exp.name}>
                                 {exp.name}
                               </p>
                               {meta?.purchaseId && (
@@ -1329,12 +1329,12 @@ const Dashboard: React.FC<DashboardProps> = ({
                                 </span>
                               )}
                               {meta?.notes && (
-                                <p className="text-[11px] text-gray-400 truncate max-w-[170px]" title={meta.notes}>
+                                <p className="text-[11px] text-gray-400 truncate max-w-[140px] sm:max-w-[170px]" title={meta.notes}>
                                   {meta.notes}
                                 </p>
                               )}
                             </td>
-                            <td className="py-2 px-2.5">
+                            <td className="hidden sm:table-cell py-2 px-2.5">
                               <p className="text-gray-700 truncate max-w-[160px]" title={exp.category}>
                                 {exp.category}
                               </p>
@@ -1351,7 +1351,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                                 {meta?.fundingAccountName ? ` • ${meta.fundingAccountName}` : ''}
                               </span>
                             </td>
-                            <td className="py-2 px-2.5 text-right font-semibold text-red-600 whitespace-nowrap">
+                            <td className="py-2 px-2 sm:px-2.5 text-right font-semibold text-red-600 whitespace-nowrap">
                               {formatCurrency(exp.amount)}
                             </td>
                           </tr>
@@ -1369,8 +1369,8 @@ const Dashboard: React.FC<DashboardProps> = ({
 
             {/* Baris 2 Kiri: 10 Piutang Terbanyak per Pelanggan */}
             <div className="min-w-0 bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-gray-200 flex flex-col">
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div>
+              <div className="flex flex-wrap items-start sm:items-center justify-between gap-2 mb-3">
+                <div className="min-w-0 flex-1">
                   <h3 className="font-bold text-base text-gray-800">10 Daftar Piutang Terbanyak</h3>
                   <p className="text-xs text-gray-500">
                     Akumulasi seluruh piutang belum lunas per pelanggan (Sistem + Legacy). Klik baris untuk buka di Piutang.
@@ -1383,9 +1383,9 @@ const Dashboard: React.FC<DashboardProps> = ({
                   <table className="min-w-full text-xs sm:text-sm">
                     <thead className="bg-gray-50">
                       <tr>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600 w-8">#</th>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">Pelanggan</th>
-                        <th className="py-2 px-2.5 text-right font-medium text-gray-600">Total Piutang</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600 w-7 sm:w-8">#</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600">Pelanggan</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-right font-medium text-gray-600">Total Piutang</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 tabular-nums">
@@ -1404,15 +1404,15 @@ const Dashboard: React.FC<DashboardProps> = ({
                               : undefined
                           }
                         >
-                          <td className="py-2 px-2.5 text-gray-500 font-medium">{idx + 1}</td>
-                          <td className="py-2 px-2.5">
-                            <p className="font-semibold text-gray-800 truncate max-w-[220px]">{row.customer}</p>
+                          <td className="py-2 px-2 sm:px-2.5 text-gray-500 font-medium">{idx + 1}</td>
+                          <td className="py-2 px-2 sm:px-2.5 min-w-0">
+                            <p className="font-semibold text-gray-800 truncate max-w-[155px] sm:max-w-[220px]">{row.customer}</p>
                             <p className="text-[11px] text-gray-500">
                               {row.invoiceCount} nota aktif
                               {row.legacyCount > 0 ? ` (${row.legacyCount} legacy)` : ''}
                             </p>
                           </td>
-                          <td className="py-2 px-2.5 text-right font-bold text-amber-700 whitespace-nowrap">
+                          <td className="py-2 px-2 sm:px-2.5 text-right font-bold text-amber-700 whitespace-nowrap">
                             {formatCurrency(row.totalRemaining)}
                           </td>
                         </tr>
@@ -1429,8 +1429,8 @@ const Dashboard: React.FC<DashboardProps> = ({
 
             {/* Baris 2 Kanan: 10 Piutang Terlama per Nota */}
             <div className="min-w-0 bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-gray-200 flex flex-col">
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div>
+              <div className="flex flex-wrap items-start sm:items-center justify-between gap-2 mb-3">
+                <div className="min-w-0 flex-1">
                   <h3 className="font-bold text-base text-gray-800">10 Daftar Piutang Terlama</h3>
                   <p className="text-xs text-gray-500">
                     Nota belum lunas paling lama berdasarkan tanggal pemesanan (Sistem + Legacy). Klik baris untuk buka di Piutang.
@@ -1443,9 +1443,9 @@ const Dashboard: React.FC<DashboardProps> = ({
                   <table className="min-w-full text-xs sm:text-sm">
                     <thead className="bg-gray-50">
                       <tr>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">Pelanggan</th>
-                        <th className="py-2 px-2.5 text-left font-medium text-gray-600">Tgl Pesan</th>
-                        <th className="py-2 px-2.5 text-right font-medium text-gray-600">Total Tagihan</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600">Pelanggan</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-left font-medium text-gray-600">Tgl Pesan</th>
+                        <th className="py-2 px-2 sm:px-2.5 text-right font-medium text-gray-600">Total Tagihan</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100 tabular-nums">
@@ -1464,8 +1464,8 @@ const Dashboard: React.FC<DashboardProps> = ({
                               : undefined
                           }
                         >
-                          <td className="py-2 px-2.5">
-                            <p className="font-semibold text-gray-800 truncate max-w-[200px]">{row.customer}</p>
+                          <td className="py-2 px-2 sm:px-2.5 min-w-0">
+                            <p className="font-semibold text-gray-800 truncate max-w-[140px] sm:max-w-[200px]">{row.customer}</p>
                             <p className="text-[11px] text-gray-500 flex items-center gap-1.5">
                               <span>{row.orderId}</span>
                               {row.isLegacy && (
@@ -1475,7 +1475,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                               )}
                             </p>
                           </td>
-                          <td className="py-2 px-2.5 whitespace-nowrap">
+                          <td className="py-2 px-2 sm:px-2.5 whitespace-nowrap">
                             <p className="text-gray-700 font-medium">
                               {row.orderDate ? formatShortDateIdUtc(row.orderDate) : '-'}
                             </p>
@@ -1483,7 +1483,7 @@ const Dashboard: React.FC<DashboardProps> = ({
                               <p className="text-[10px] text-gray-400">Tgl jatuh tempo</p>
                             )}
                           </td>
-                          <td className="py-2 px-2.5 text-right font-bold text-rose-700 whitespace-nowrap">
+                          <td className="py-2 px-2 sm:px-2.5 text-right font-bold text-rose-700 whitespace-nowrap">
                             {formatCurrency(row.remainingAmount)}
                           </td>
                         </tr>

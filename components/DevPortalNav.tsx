@@ -395,7 +395,7 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
         </header>
 
         {/* Main Viewport Content */}
-        <main className="flex-1 min-w-0 px-3.5 py-4 pb-24 md:px-6 lg:px-8 md:py-6 md:pb-8">
+        <main className="flex-1 min-w-0 px-3.5 py-4 pb-[calc(6rem+env(safe-area-inset-bottom))] md:px-6 lg:px-8 md:py-6 md:pb-8">
           <div className="max-w-7xl mx-auto min-w-0">{children}</div>
         </main>
       </div>
