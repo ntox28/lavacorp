@@ -16,6 +16,14 @@ import {
   saveDeviceNotificationPrefs,
   vibrateForEvent,
 } from '../src/utils/deviceNotifications';
+import {
+  ensureWebPushSubscribed,
+  getCurrentBrowserPushSubscription,
+  isWebPushSupported,
+  sendServerTestWebPush,
+  syncExistingWebPushSubscription,
+  unsubscribeWebPush,
+} from '../src/utils/webPushClient';
 
 interface DeviceNotificationPanelProps {
   scope: DeviceNotificationScope;
@@ -23,6 +31,7 @@ interface DeviceNotificationPanelProps {
   isTenantOwner?: boolean;
   menuPermissions: string[];
   variant?: 'card' | 'compact';
+  isDemoMode?: boolean;
 }
 
 const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
@@ -31,6 +40,7 @@ const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
   isTenantOwner,
   menuPermissions,
   variant = 'card',
+  isDemoMode = false,
 }) => {
   const [prefs, setPrefs] = useState<DeviceNotificationPrefs>(() =>
     loadDeviceNotificationPrefs(scope)
@@ -38,6 +48,7 @@ const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
   const [permission, setPermission] = useState(() => getBrowserNotificationPermission());
   const [feedback, setFeedback] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
   const [isTesting, setIsTesting] = useState(false);
+  const [hasWebPushSub, setHasWebPushSub] = useState(false);
 
   const allowedEvents = useMemo(
     () =>
@@ -71,6 +82,20 @@ const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
     return () => window.removeEventListener(DEVICE_NOTIFICATION_PREFS_EVENT, syncPrefs);
   }, [scope.tenantId, scope.branchId, scope.userId]);
 
+  useEffect(() => {
+    let active = true;
+    if (isDemoMode || !isWebPushSupported()) {
+      setHasWebPushSub(false);
+      return;
+    }
+    void getCurrentBrowserPushSubscription().then((sub) => {
+      if (active) setHasWebPushSub(Boolean(sub));
+    });
+    return () => {
+      active = false;
+    };
+  }, [isDemoMode, scope.tenantId, scope.branchId, scope.userId, permission]);
+
   const updatePrefs = (next: DeviceNotificationPrefs) => {
     setPrefs(next);
     saveDeviceNotificationPrefs(scope, next);
@@ -81,13 +106,38 @@ const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
     const result = await requestBrowserNotificationPermission();
     setPermission(result);
     if (result === 'granted') {
-      updatePrefs({ ...prefs, browserEnabled: true });
+      const nextPrefs = { ...prefs, browserEnabled: true };
+      updatePrefs(nextPrefs);
+      if (!isDemoMode && isWebPushSupported()) {
+        const pushRes = await ensureWebPushSubscribed({
+          branchId: scope.branchId,
+          eventPrefs: nextPrefs.events,
+          isDemoMode,
+        });
+        if (pushRes.ok) {
+          setHasWebPushSub(true);
+          setFeedback({
+            type: 'success',
+            text: 'Izin notifikasi & Web Push aktif. Notifikasi akan tetap masuk walau aplikasi ditutup.',
+          });
+          return;
+        }
+        if (pushRes.status === 'not_configured' || pushRes.status === 'schema_not_ready') {
+          setFeedback({
+            type: 'info',
+            text: 'Izin notifikasi browser aktif (Web Push saat aplikasi ditutup menunggu konfigurasi server).',
+          });
+          return;
+        }
+      }
       setFeedback({
         type: 'success',
         text: 'Izin notifikasi browser aktif untuk perangkat ini.',
       });
     } else if (result === 'denied') {
       updatePrefs({ ...prefs, browserEnabled: false });
+      void unsubscribeWebPush({ branchId: scope.branchId, isDemoMode });
+      setHasWebPushSub(false);
       setFeedback({
         type: 'error',
         text: 'Izin notifikasi ditolak browser. Aktifkan ulang lewat ikon gembok / pengaturan situs browser.',
@@ -124,7 +174,34 @@ const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
         }
       }
     }
-    updatePrefs({ ...prefs, browserEnabled: checked });
+    const nextPrefs = { ...prefs, browserEnabled: checked };
+    updatePrefs(nextPrefs);
+
+    if (isDemoMode || !isWebPushSupported()) return;
+
+    if (checked) {
+      const pushRes = await ensureWebPushSubscribed({
+        branchId: scope.branchId,
+        eventPrefs: nextPrefs.events,
+        isDemoMode,
+      });
+      if (pushRes.ok) {
+        setHasWebPushSub(true);
+        setFeedback({
+          type: 'success',
+          text: 'Notifikasi perangkat & Web Push aktif untuk cabang ini.',
+        });
+      } else if (pushRes.status === 'not_configured' || pushRes.status === 'schema_not_ready') {
+        setHasWebPushSub(false);
+        setFeedback({
+          type: 'info',
+          text: 'Notifikasi saat aplikasi terbuka aktif. Web Push saat aplikasi ditutup menunggu aktivasi server.',
+        });
+      }
+    } else {
+      await unsubscribeWebPush({ branchId: scope.branchId, isDemoMode });
+      setHasWebPushSub(false);
+    }
   };
 
   const handleToggleVibrate = (checked: boolean) => {
@@ -136,13 +213,27 @@ const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
   };
 
   const handleToggleEvent = (eventKey: DeviceNotificationEventType, checked: boolean) => {
-    updatePrefs({
+    const nextPrefs: DeviceNotificationPrefs = {
       ...prefs,
       events: {
         ...prefs.events,
         [eventKey]: checked,
       },
-    });
+    };
+    updatePrefs(nextPrefs);
+
+    if (
+      !isDemoMode &&
+      nextPrefs.browserEnabled &&
+      permission === 'granted' &&
+      (eventKey === 'new_order' || eventKey === 'payment_received' || eventKey === 'order_ready')
+    ) {
+      void syncExistingWebPushSubscription({
+        branchId: scope.branchId,
+        eventPrefs: nextPrefs.events,
+        isDemoMode,
+      });
+    }
   };
 
   const handleSendTest = async () => {
@@ -161,7 +252,40 @@ const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
         forceTest: true,
       });
 
-      if (res.notified && res.vibrated) {
+      let webPushSent = false;
+      if (!isDemoMode && prefs.browserEnabled && permission === 'granted' && isWebPushSupported()) {
+        let sub = await getCurrentBrowserPushSubscription();
+        if (!sub) {
+          const ensureRes = await ensureWebPushSubscribed({
+            branchId: scope.branchId,
+            eventPrefs: prefs.events,
+            isDemoMode,
+          });
+          if (ensureRes.ok) {
+            sub = await getCurrentBrowserPushSubscription();
+            setHasWebPushSub(Boolean(sub));
+          }
+        }
+        if (sub) {
+          const pushTest = await sendServerTestWebPush({
+            branchId: scope.branchId,
+            isDemoMode,
+          });
+          if (pushTest.ok) {
+            webPushSent = true;
+            setHasWebPushSub(true);
+          }
+        }
+      }
+
+      if (webPushSent) {
+        setFeedback({
+          type: 'success',
+          text: res.vibrated
+            ? 'Notifikasi tes, pola getar & Web Push server berhasil dikirim.'
+            : 'Notifikasi tes & Web Push server berhasil dikirim.',
+        });
+      } else if (res.notified && res.vibrated) {
         setFeedback({ type: 'success', text: 'Notifikasi tes & pola getar berhasil dikirim.' });
       } else if (res.notified) {
         setFeedback({
@@ -210,7 +334,9 @@ const DeviceNotificationPanel: React.FC<DeviceNotificationPanelProps> = ({
           <div className="min-w-0">
             <p className="font-bold text-gray-800 leading-tight">Notifikasi &amp; Getar Perangkat</p>
             <p className="text-[11px] text-gray-500 leading-tight mt-0.5">
-              Khusus HP ini · disaring sesuai peran Anda
+              {!isDemoMode && hasWebPushSub
+                ? 'Web Push aktif · tetap masuk saat aplikasi ditutup'
+                : 'Khusus HP ini · disaring sesuai peran Anda'}
             </p>
           </div>
           <span

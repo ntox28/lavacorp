@@ -21,6 +21,16 @@ import {
   writeAdminAuditLog,
 } from './server/services/subscriptionService.js';
 import {
+  checkPushSchemaStatus,
+  dispatchOperationalWebPush,
+  getWebPushPublicConfig,
+  removePushSubscription,
+  sendTestPushForUser,
+  upsertPushSubscription,
+  validatePushSubscriptionPayload,
+  type OperationalPushEventType,
+} from './server/services/webPushService.js';
+import {
   ACTIVE_APP_SETTINGS_KEYS,
   BACKUP_TABLE_SPEC_MAP,
   IMPORTABLE_TABLES_ALLOWLIST,
@@ -7555,6 +7565,226 @@ export function createApiApp(): express.Express {
     } catch (err: unknown) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal memperbarui izin AI tenant.',
+      });
+    }
+  });
+
+  // --- Web Push Subscriptions & Operational Push Dispatch (Fase D2-A) ---
+  app.get('/api/push/config', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const pub = getWebPushPublicConfig();
+      if (!pub.configured) {
+        return res.json({
+          configured: false,
+          publicKey: null,
+          schemaNotReady: false,
+        });
+      }
+
+      const schema = await checkPushSchemaStatus(ctx.adminClient);
+      return res.json({
+        configured: true,
+        publicKey: pub.publicKey,
+        schemaNotReady: schema.schemaNotReady,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal membaca konfigurasi Web Push.',
+      });
+    }
+  });
+
+  app.post('/api/push/subscribe', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: false });
+      if (!ctx) return;
+
+      const pub = getWebPushPublicConfig();
+      if (!pub.configured) {
+        return res.status(503).json({
+          ok: false,
+          configured: false,
+          error: 'Kunci VAPID Web Push belum dikonfigurasi di server.',
+        });
+      }
+
+      const requestedBranchId = typeof req.body?.branchId === 'string' ? req.body.branchId : undefined;
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (!branchRes.ok) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const validated = validatePushSubscriptionPayload(req.body);
+      if (!('value' in validated)) {
+        return res.status(400).json({ error: validated.error });
+      }
+
+      const saveRes = await upsertPushSubscription(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        branchId: branchRes.branch.id,
+        userId: ctx.callerUser.id,
+        userLevel: ctx.callerProfile.level,
+        input: validated.value,
+      });
+
+      if (!saveRes.ok) {
+        const status = saveRes.schemaNotReady ? 503 : 500;
+        return res.status(status).json({
+          ok: false,
+          schemaNotReady: Boolean(saveRes.schemaNotReady),
+          error: saveRes.error,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        branchId: branchRes.branch.id,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menyimpan langganan Web Push.',
+      });
+    }
+  });
+
+  app.post('/api/push/unsubscribe', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : undefined;
+      const removeRes = await removePushSubscription(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        userId: ctx.callerUser.id,
+        endpoint,
+      });
+
+      if (!removeRes.ok) {
+        return res.status(500).json({ error: removeRes.error });
+      }
+
+      return res.json({ ok: true, schemaNotReady: Boolean(removeRes.schemaNotReady) });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menghapus langganan Web Push.',
+      });
+    }
+  });
+
+  app.post('/api/push/test', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: false });
+      if (!ctx) return;
+
+      const requestedBranchId = typeof req.body?.branchId === 'string' ? req.body.branchId : undefined;
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (!branchRes.ok) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : undefined;
+      const testRes = await sendTestPushForUser(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        branchId: branchRes.branch.id,
+        branchName: branchRes.branch.name || ctx.tenant.name || 'Cabang',
+        userId: ctx.callerUser.id,
+        endpoint,
+      });
+
+      if (!testRes.configured || testRes.schemaNotReady) {
+        return res.status(503).json(testRes);
+      }
+      return res.status(testRes.ok ? 200 : 400).json(testRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal mengirim tes Web Push.',
+      });
+    }
+  });
+
+  app.post('/api/push/dispatch', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: false });
+      if (!ctx) return;
+
+      const rawEventType = typeof req.body?.eventType === 'string' ? req.body.eventType.trim() : '';
+      const allowedEventTypes: OperationalPushEventType[] = [
+        'new_order',
+        'payment_received',
+        'order_ready',
+      ];
+      if (!allowedEventTypes.includes(rawEventType as OperationalPushEventType)) {
+        return res.status(400).json({ error: 'Jenis kejadian Web Push tidak valid.' });
+      }
+      const eventType = rawEventType as OperationalPushEventType;
+
+      const orderId = typeof req.body?.orderId === 'string' ? req.body.orderId.trim().slice(0, 80) : '';
+      const customerName =
+        typeof req.body?.customerName === 'string' ? req.body.customerName.trim().slice(0, 120) : '';
+      if (!orderId) {
+        return res.status(400).json({ error: 'Nomor order wajib diisi.' });
+      }
+
+      const requestedBranchId = typeof req.body?.branchId === 'string' ? req.body.branchId : undefined;
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (!branchRes.ok) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const paymentAmount =
+        eventType === 'payment_received' && typeof req.body?.paymentAmount === 'number'
+          ? req.body.paymentAmount
+          : undefined;
+      const dedupeKey =
+        typeof req.body?.dedupeKey === 'string' ? req.body.dedupeKey.trim().slice(0, 120) : undefined;
+
+      const dispatchRes = await dispatchOperationalWebPush(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        tenantOwnerUserId: ctx.tenant.owner_user_id,
+        tenantPlan: ctx.tenant.plan,
+        tenantMenuOverrides: ctx.tenant.menuOverrides,
+        branchId: branchRes.branch.id,
+        branchName: branchRes.branch.name || ctx.tenant.name || 'Cabang',
+        callerUserId: ctx.callerUser.id,
+        callerLevel: ctx.callerProfile.level,
+        callerIsOwner: ctx.isOwner,
+        eventType,
+        orderId,
+        customerName: customerName || 'Pelanggan',
+        paymentAmount,
+        dedupeKey,
+        excludeCaller: true,
+      });
+
+      if (!dispatchRes.ok && dispatchRes.reason === 'caller_not_allowed') {
+        return res.status(403).json({ error: 'Peran Anda tidak berwenang memicu notifikasi pembayaran.' });
+      }
+
+      return res.json(dispatchRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal mengirim Web Push operasional.',
       });
     }
   });

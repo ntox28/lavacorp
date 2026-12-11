@@ -17,6 +17,11 @@ import Header from './components/Header';
 import MobileNav from './components/MobileNav';
 import QRScannerModal from './components/QRScannerModal';
 import { useWakeLock } from './src/hooks/useWakeLock';
+import {
+  dispatchOperationalWebPushClient,
+  syncExistingWebPushSubscription,
+  unsubscribeWebPush,
+} from './src/utils/webPushClient';
 import Payroll from './components/Payroll';
 import Login from './components/Login';
 import TenantSelector from './components/TenantSelector';
@@ -4438,6 +4443,18 @@ const App: React.FC = () => {
       void syncAppBadge(notifications.length);
   }, [profile, isSwitchingBranch, notifications.length]);
 
+  // Sinkronisasi otomatis langganan Web Push saat pindah cabang (Owner) atau muat ulang sesi
+  useEffect(() => {
+      if (isDemoMode || !profile?.id || !activeBranchId || isSwitchingBranch || !deviceNotifPrefs.browserEnabled) {
+          return;
+      }
+      void syncExistingWebPushSubscription({
+          branchId: activeBranchId,
+          eventPrefs: deviceNotifPrefs.events,
+          isDemoMode,
+      });
+  }, [isDemoMode, profile?.id, activeBranchId, isSwitchingBranch, deviceNotifPrefs.browserEnabled]);
+
   // Deteksi kejadian baru (realtime / sinkronisasi) saat aplikasi aktif/latar belakang dengan deduplikasi per cabang/akun
   useEffect(() => {
       const scopeKey = `${deviceNotifScope.tenantId || 'default'}:${deviceNotifScope.branchId || 'default'}:${deviceNotifScope.userId || 'anon'}:${profile?.level || ''}`;
@@ -5538,6 +5555,14 @@ const App: React.FC = () => {
                       if (seqError) console.error('Failed to update sequence:', seqError.message);
                   }
                   setAllOrders(prev => (prev.some(o => o.id === data.id) ? prev : [...prev, data as SavedOrder]));
+                  dispatchOperationalWebPushClient({
+                      isDemoMode,
+                      branchId: activeBranchId,
+                      eventType: 'new_order',
+                      orderId: data.id,
+                      customerName: data.customer,
+                      dedupeKey: `order-${data.id}`,
+                  });
                   return { ok: true, savedId: data.id };
               }
               lastError = error;
@@ -5552,7 +5577,7 @@ const App: React.FC = () => {
           alert(msg);
           return { ok: false, error: msg };
       }
-  }, [tenantInfo?.status, allocateNextNotaNumber, syncAppSequenceFallback]);
+  }, [tenantInfo?.status, allocateNextNotaNumber, syncAppSequenceFallback, isDemoMode, activeBranchId]);
 
   const handleSaveLegacyOrder = useCallback(async (legacyOrder: SavedOrder): Promise<{ ok: boolean; savedId?: string; error?: string }> => {
     if (tenantInfo?.status === 'suspended') {
@@ -5989,8 +6014,17 @@ const App: React.FC = () => {
           beforeData: { totalPaid: prevPaid, discount: prevDiscount, amount: receivable.amount, paymentStatus: prevPaymentStatus },
           afterData: { totalPaid, discount, amount: finalTotalAmount, paymentStatus: newPaymentStatus, paidAmount: paymentDetails.amount, method: paymentDetails.methodName },
         });
+        dispatchOperationalWebPushClient({
+          isDemoMode,
+          branchId: activeBranchId,
+          eventType: 'payment_received',
+          orderId,
+          customerName: receivable.customer,
+          paymentAmount: paymentDetails.amount,
+          dedupeKey: `${orderId}-${updatedPayments.length}-${paymentDetails.date}-${paymentDetails.amount}`,
+        });
     }
-  }, [receivables, recordActivityLog]);
+  }, [receivables, recordActivityLog, isDemoMode, activeBranchId]);
   
   const handlePayUnprocessedOrder = useCallback(async (orderId: string, paymentDetails: Payment, newDiscount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => {
     const order = allOrders.find(o => o.id === orderId);
@@ -6046,8 +6080,17 @@ const App: React.FC = () => {
           beforeData: { totalPaid: 0, discount: 0, amount: order.totalPrice, paymentStatus: 'Order Baru' },
           afterData: { totalPaid, discount: newDiscount, amount: finalTotalAmount, paymentStatus: newPaymentStatus, method: paymentDetails.methodName },
         });
+        dispatchOperationalWebPushClient({
+          isDemoMode,
+          branchId: activeBranchId,
+          eventType: 'payment_received',
+          orderId: order.id,
+          customerName: order.customer,
+          paymentAmount: paymentDetails.amount,
+          dedupeKey: `${order.id}-1-${paymentDetails.date}-${paymentDetails.amount}`,
+        });
     }
-  }, [allOrders, notificationSettings, recordActivityLog]);
+  }, [allOrders, notificationSettings, recordActivityLog, isDemoMode, activeBranchId]);
 
   const handleUpdateReceivableDueDate = useCallback(async (orderId: string, newDueDate: string) => {
     const prevRec = receivables.find(r => r.id === orderId);
@@ -8004,8 +8047,18 @@ const App: React.FC = () => {
         beforeData: { productionStatus: fromLabel },
         afterData: { productionStatus: nextStatus },
       });
+      if (to === 'warehouse' && from !== 'warehouse') {
+        dispatchOperationalWebPushClient({
+          isDemoMode,
+          branchId: activeBranchId,
+          eventType: 'order_ready',
+          orderId,
+          customerName: targetRec?.customer || 'Pelanggan',
+          dedupeKey: `${orderId}-ready`,
+        });
+      }
     }
-  }, [receivables, recordActivityLog]);
+  }, [receivables, recordActivityLog, isDemoMode, activeBranchId]);
 
   const handleDeliverOrder = useCallback(async (orderId: string, deliveryNote: string) => {
     const targetRec = receivables.find(r => r.id === orderId);
@@ -9651,6 +9704,11 @@ const App: React.FC = () => {
       return;
     }
     try {
+      await unsubscribeWebPush({
+        branchId: activeBranchId,
+        isDemoMode: false,
+        timeoutMs: 2000,
+      }).catch(() => {});
       // @FIX: Corrected method call for compatibility.
       await prodSupabase.auth.signOut();
     } finally {

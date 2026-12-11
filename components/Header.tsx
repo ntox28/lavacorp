@@ -70,6 +70,7 @@ const NotificationsPopup: React.FC<{
                     userLevel={currentUser.level}
                     isTenantOwner={!isDemoMode && isTenantOwner}
                     menuPermissions={menuPermissions}
+                    isDemoMode={isDemoMode}
                 />
             </div>
         ) : null}

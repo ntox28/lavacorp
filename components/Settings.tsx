@@ -1585,6 +1585,7 @@ const NotificationSettingsManager: React.FC<{
             userLevel={currentUserLevel}
             isTenantOwner={!isDemoMode && canEditNotifications}
             menuPermissions={userMenuPermissions}
+            isDemoMode={isDemoMode}
         />
 
         {/* Bagian Bawah (Lebar Penuh): Pengingat Otomatis & Asisten AI Chat Tim */}
