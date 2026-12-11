@@ -132,12 +132,21 @@ export async function resolveTenantByQuery(rawInput: string): Promise<ResolveTen
 
     // Jika status 503 (mis. service role key belum diset di lokal), coba fallback client query
     if (res.status !== 503) {
+      const explicitError =
+        typeof data?.error === 'string' && data.error.trim() ? data.error.trim() : '';
+      if (res.status >= 500) {
+        return {
+          ok: false,
+          error:
+            explicitError ||
+            'Layanan verifikasi toko sedang mengalami gangguan server. Silakan coba lagi beberapa saat.',
+        };
+      }
       return {
         ok: false,
         error:
-          typeof data?.error === 'string' && data.error.trim()
-            ? data.error.trim()
-            : 'Toko percetakan tidak ditemukan. Periksa kembali kode atau nama toko Anda.',
+          explicitError ||
+          'Toko percetakan tidak ditemukan. Periksa kembali kode atau nama toko Anda.',
       };
     }
   } catch {

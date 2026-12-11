@@ -1,11 +1,70 @@
-import { createRequire } from 'module';
 import type * as WebPushModule from 'web-push';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { isMenuAllowed } from '../../src/utils/planAccess.js';
-import type { MenuPermissions, TenantMenuOverrides } from '../../types.js';
+import { PROTECTED_TENANT_MENU_KEY_SET } from '../../shared/menuPermissionKeys.js';
+import type { MenuKey, MenuPermissions, TenantMenuOverrides } from '../../types.js';
 
-const require = createRequire(import.meta.url);
-const webpush = require('web-push') as typeof WebPushModule;
+type WebPushRuntime = typeof WebPushModule;
+let cachedWebPush: WebPushRuntime | null = null;
+
+async function loadWebPush(): Promise<WebPushRuntime> {
+  if (cachedWebPush) return cachedWebPush;
+  const mod = (await import('web-push')) as WebPushRuntime & {
+    default?: WebPushRuntime;
+  };
+  const resolved =
+    typeof mod.sendNotification === 'function'
+      ? mod
+      : mod.default && typeof mod.default.sendNotification === 'function'
+        ? mod.default
+        : mod;
+  cachedWebPush = resolved;
+  return resolved;
+}
+
+const TRIAL_ALLOWED_MENUS = new Set<string>([
+  'dashboard',
+  'sales',
+  'production',
+  'receivables',
+  'expenses',
+  'masterData',
+  'settings',
+]);
+
+const BASIC_ALLOWED_MENUS = new Set<string>([
+  'dashboard',
+  'sales',
+  'production',
+  'receivables',
+  'expenses',
+  'inventory',
+  'masterData',
+  'settings',
+]);
+
+const PRO_LOCKED_MENUS = new Set<string>(['ownerFinance', 'managementData']);
+
+function isMenuAllowedForServer(
+  menuKey: string,
+  plan?: string | null,
+  menuOverrides?: TenantMenuOverrides | null
+): boolean {
+  const key = String(menuKey) as MenuKey;
+  if (menuOverrides && typeof menuOverrides === 'object') {
+    if (!PROTECTED_TENANT_MENU_KEY_SET.has(key) && menuOverrides[key] === false) {
+      return false;
+    }
+    if (menuOverrides[key] === true) {
+      return true;
+    }
+  }
+  if (key === 'allBranchesReport') return true;
+  const normalizedPlan = (plan || '').trim().toLowerCase();
+  if (normalizedPlan === 'enterprise') return true;
+  if (normalizedPlan === 'pro') return !PRO_LOCKED_MENUS.has(key);
+  if (normalizedPlan === 'basic') return BASIC_ALLOWED_MENUS.has(key);
+  return TRIAL_ALLOWED_MENUS.has(key);
+}
 
 export type OperationalPushEventType = 'new_order' | 'payment_received' | 'order_ready';
 
@@ -91,15 +150,22 @@ function getVapidConfig(): { publicKey: string; privateKey: string; subject: str
 
 let vapidConfiguredKey = '';
 
-function ensureVapidConfigured(): { ok: true; publicKey: string } | { ok: false } {
+async function ensureVapidConfigured(): Promise<
+  { ok: true; publicKey: string; webpush: WebPushRuntime } | { ok: false }
+> {
   const cfg = getVapidConfig();
   if (!cfg) return { ok: false };
-  const cacheKey = `${cfg.subject}|${cfg.publicKey}`;
-  if (vapidConfiguredKey !== cacheKey) {
-    webpush.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
-    vapidConfiguredKey = cacheKey;
+  try {
+    const wp = await loadWebPush();
+    const cacheKey = `${cfg.subject}|${cfg.publicKey}`;
+    if (vapidConfiguredKey !== cacheKey) {
+      wp.setVapidDetails(cfg.subject, cfg.publicKey, cfg.privateKey);
+      vapidConfiguredKey = cacheKey;
+    }
+    return { ok: true, publicKey: cfg.publicKey, webpush: wp };
+  } catch {
+    return { ok: false };
   }
-  return { ok: true, publicKey: cfg.publicKey };
 }
 
 export function getWebPushPublicConfig(): { configured: boolean; publicKey: string | null } {
@@ -292,11 +358,12 @@ interface PushSubscriptionRow {
 
 async function deliverSinglePush(
   adminClient: SupabaseClient,
+  wp: WebPushRuntime,
   sub: PushSubscriptionRow,
   payloadObj: Record<string, unknown>
 ): Promise<'sent' | 'expired' | 'failed'> {
   try {
-    await webpush.sendNotification(
+    await wp.sendNotification(
       {
         endpoint: sub.endpoint,
         keys: {
@@ -370,8 +437,8 @@ export async function sendTestPushForUser(
   expiredCount: number;
   error?: string;
 }> {
-  const vapid = ensureVapidConfigured();
-  if (!vapid.ok) {
+  const vapid = await ensureVapidConfigured();
+  if (!('webpush' in vapid)) {
     return {
       ok: false,
       configured: false,
@@ -435,7 +502,7 @@ export async function sendTestPushForUser(
   };
 
   const results = await Promise.all(
-    rows.map((sub) => deliverSinglePush(adminClient, sub, payload))
+    rows.map((sub) => deliverSinglePush(adminClient, vapid.webpush, sub, payload))
   );
   const sentCount = results.filter((r) => r === 'sent').length;
   const expiredCount = results.filter((r) => r === 'expired').length;
@@ -477,7 +544,7 @@ function isRecipientAllowedForEvent(params: {
   const allowedPerms = rawPerms.filter((perm) => {
     const mainKey = perm.split('/')[0];
     if (mainKey === 'ownerFinance' && !isOwner) return false;
-    return isMenuAllowed(mainKey, { isDemoMode: false, plan, menuOverrides });
+    return isMenuAllowedForServer(mainKey, plan, menuOverrides);
   });
 
   const hasMenu = (menuKey: string): boolean =>
@@ -523,8 +590,8 @@ export async function dispatchOperationalWebPush(
   sentCount: number;
   expiredCount: number;
 }> {
-  const vapid = ensureVapidConfigured();
-  if (!vapid.ok) {
+  const vapid = await ensureVapidConfigured();
+  if (!('webpush' in vapid)) {
     return { ok: true, skipped: true, reason: 'vapid_not_configured', sentCount: 0, expiredCount: 0 };
   }
 
@@ -673,7 +740,7 @@ export async function dispatchOperationalWebPush(
   };
 
   const results = await Promise.all(
-    eligibleSubs.map((sub) => deliverSinglePush(adminClient, sub, pushPayload))
+    eligibleSubs.map((sub) => deliverSinglePush(adminClient, vapid.webpush, sub, pushPayload))
   );
 
   return {
