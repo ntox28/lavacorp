@@ -5026,59 +5026,67 @@ export function createApiApp(): express.Express {
           throw new Error(profileErr.message || 'Gagal membuat profil owner.');
         }
 
-        // 5. Inisialisasi sequence & pengaturan toko dasar
+        // 5. Inisialisasi sequence & pengaturan toko dasar (selaras Migrasi 08: per-cabang vs global)
         const shortTitle = storeName.slice(0, 15) || 'Toko Cetak';
+        const upsertInitialAppSetting = async (
+          key: string,
+          branchId: string | null,
+          value: unknown,
+          onlyIfMissing = false
+        ): Promise<void> => {
+          let findQ = adminClient
+            .from('app_settings')
+            .select('id')
+            .eq('tenant_id', createdTenantId)
+            .eq('key', key);
+          findQ = branchId ? findQ.eq('branch_id', branchId) : findQ.is('branch_id', null);
+          const { data: existingSetting } = await findQ.maybeSingle();
+          if (existingSetting?.id) {
+            if (!onlyIfMissing) {
+              await adminClient
+                .from('app_settings')
+                .update({ value })
+                .eq('id', existingSetting.id);
+            }
+          } else {
+            await adminClient.from('app_settings').insert({
+              tenant_id: createdTenantId,
+              branch_id: branchId,
+              key,
+              value,
+            });
+          }
+        };
+
         await Promise.all([
           adminClient.from('app_sequences').upsert(
-            { name: 'order_nota', tenant_id: createdTenantId, current_value: 1, prefix: 'INV-' },
-            { onConflict: 'tenant_id,name' }
+            {
+              name: 'order_nota',
+              tenant_id: createdTenantId,
+              branch_id: defaultBranch.id,
+              current_value: 1,
+              prefix: 'INV-',
+            },
+            { onConflict: 'tenant_id,branch_id,name' }
           ),
-          adminClient.from('app_settings').upsert(
-            [
-              {
-                key: 'storeInfo',
-                tenant_id: createdTenantId,
-                value: {
-                  name: storeName,
-                  shortTitle,
-                  slogan: 'Slogan Percetakan Anda',
-                  logoUrl: '',
-                  address: '',
-                  phone: '',
-                  email: ownerEmail,
-                  openHours: '',
-                },
-              },
-              {
-                key: 'themeSettings',
-                tenant_id: createdTenantId,
-                value: { primaryHex: '#db2777', presetId: 'magenta' },
-              },
-              {
-                key: 'paymentMethods',
-                tenant_id: createdTenantId,
-                value: [{ id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }],
-              },
-            ],
-            { onConflict: 'tenant_id,key' }
-          ),
-          (async () => {
-            const { data: existingMenuPerms } = await adminClient
-              .from('app_settings')
-              .select('key')
-              .eq('tenant_id', createdTenantId)
-              .is('branch_id', null)
-              .eq('key', 'menuPermissions')
-              .maybeSingle();
-            if (!existingMenuPerms) {
-              await adminClient.from('app_settings').insert({
-                tenant_id: createdTenantId,
-                branch_id: null,
-                key: 'menuPermissions',
-                value: createNewTenantMenuPermissions(),
-              });
-            }
-          })(),
+          upsertInitialAppSetting('storeInfo', null, {
+            name: storeName,
+            shortTitle,
+            slogan: 'Slogan Percetakan Anda',
+            logoUrl: '',
+            address: '',
+            phone: '',
+            email: ownerEmail,
+            openHours: '',
+          }),
+          upsertInitialAppSetting('themeSettings', null, {
+            primaryHex: '#db2777',
+            presetId: 'magenta',
+          }),
+          upsertInitialAppSetting('paymentMethods', defaultBranch.id, [
+            { id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' },
+          ]),
+          upsertInitialAppSetting('menuPermissions', null, createNewTenantMenuPermissions(), true),
           adminClient.from('subscription_history').insert({
             tenant_id: createdTenantId,
             event_type: targetStatus === 'trial' ? 'trial_started' : 'manual_override',
@@ -6602,6 +6610,12 @@ export function createApiApp(): express.Express {
             : [];
         }
 
+        if (rawTable === 'app_sequences' && String(sanitized.name || '').trim() === 'order_nota') {
+          if (!String(sanitized.prefix || '').trim()) {
+            sanitized.prefix = computeBranchNotaPrefix(targetBranch);
+          }
+        }
+
         // Pastikan kolom id tidak pernah dikirim untuk tabel auto_id agar bebas bentrok antar tenant/cabang
         if (spec.pkMode === 'auto_id') {
           delete sanitized.id;
@@ -6713,6 +6727,85 @@ export function createApiApp(): express.Express {
           ? `tenant_id,branch_id,${pkCol}`
           : `tenant_id,${pkCol}`;
 
+        // Proteksi lintas cabang: tolak/blokir baris yang PK-nya (tenant_id, id) sudah dipakai cabang lain
+        let rowsToUpsert: PreparedBatchRow[] = dedupedRows;
+        if (rawTable !== 'app_sequences' && dedupedRows.length > 0) {
+          const pkValues = dedupedRows
+            .map((item) => item.payload[pkCol])
+            .filter((v) => v !== null && v !== undefined && String(v) !== '');
+
+          if (pkValues.length > 0) {
+            const conflictBranchByPk = new Map<string, string>();
+            let branchColumnMissing = false;
+
+            for (let offset = 0; offset < pkValues.length; offset += 200) {
+              const slice = pkValues.slice(offset, offset + 200);
+              const { data: conflictRows, error: conflictErr } = await adminClient
+                .from(rawTable)
+                .select(`${pkCol}, branch_id`)
+                .eq('tenant_id', tenantId)
+                .in(pkCol, slice)
+                .neq('branch_id', targetBranch.id);
+
+              if (conflictErr) {
+                if (String(conflictErr.message || '').toLowerCase().includes('branch_id')) {
+                  branchColumnMissing = true;
+                  break;
+                }
+                return res.status(500).json({
+                  error: `Gagal memeriksa bentrok ID lintas cabang pada ${spec.displayName}: ${conflictErr.message}`,
+                });
+              }
+
+              for (const row of ((conflictRows || []) as unknown as Array<Record<string, unknown>>)) {
+                const existingPk = String(row[pkCol] ?? '');
+                const otherBranchId = String(row.branch_id || '');
+                if (existingPk) {
+                  conflictBranchByPk.set(existingPk, otherBranchId);
+                }
+              }
+            }
+
+            if (!branchColumnMissing && conflictBranchByPk.size > 0) {
+              const otherBranchIds = Array.from(
+                new Set(Array.from(conflictBranchByPk.values()).filter(Boolean))
+              );
+              const branchNameById = new Map<string, string>();
+              if (otherBranchIds.length > 0) {
+                const { data: branchRows } = await adminClient
+                  .from('branches')
+                  .select('id, name, code')
+                  .eq('tenant_id', tenantId)
+                  .in('id', otherBranchIds);
+                for (const br of (branchRows || []) as Array<{
+                  id: string;
+                  name?: string | null;
+                  code?: string | null;
+                }>) {
+                  const label = br.name ? (br.code ? `${br.name} (${br.code})` : br.name) : br.id;
+                  branchNameById.set(br.id, label);
+                }
+              }
+
+              const safeRows: PreparedBatchRow[] = [];
+              for (const item of dedupedRows) {
+                const pkStr = String(item.payload[pkCol] ?? '');
+                if (conflictBranchByPk.has(pkStr)) {
+                  const otherId = conflictBranchByPk.get(pkStr) || '';
+                  const otherLabel = branchNameById.get(otherId) || 'cabang lain';
+                  rowErrors.push({
+                    rowNumber: item.rowNumber,
+                    error: `Diblokir lintas cabang: ID "${pkStr}" sudah digunakan di ${otherLabel}. Data cabang lain tidak ditimpa.`,
+                  });
+                } else {
+                  safeRows.push(item);
+                }
+              }
+              rowsToUpsert = safeRows;
+            }
+          }
+        }
+
         const writeUpsertChunk = async (chunk: PreparedBatchRow[]): Promise<void> => {
           const { error } = await adminClient
             .from(rawTable)
@@ -6746,7 +6839,9 @@ export function createApiApp(): express.Express {
           });
         };
 
-        await writeUpsertChunk(dedupedRows);
+        if (rowsToUpsert.length > 0) {
+          await writeUpsertChunk(rowsToUpsert);
+        }
       }
 
       return res.json({

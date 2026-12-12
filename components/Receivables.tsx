@@ -1,8 +1,9 @@
 
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type StoreInfo, type UserLevel } from '../types';
-import { CurrencyDollarIcon, CreditCardIcon, ChartBarIcon, EllipsisVerticalIcon, FilterIcon, MagnifyingGlassIcon, ReceiptTaxIcon, PencilIcon, CheckIcon, BellIcon, ExclamationTriangleIcon, ClipboardIcon, CalendarDaysIcon, ArrowUpTrayIcon, ArrowDownTrayIcon, PrinterIcon, TrashIcon } from './Icons';
-import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME, formatInsufficientCashMessage, checkBackdateAgainstOpening } from './cashFlowUtils';
+import { type ReceivableItem, type BulkReceivableAllocation, type ProductionStatusDisplay, type PaymentStatus, type SavedOrder, type KanbanData, type ProductData, type FinishingData, type OrderItemData, type Payment, type CustomerData, type CategoryData, type ExpenseItem, type ExpenseMetadata, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type PaymentMethod, type NotificationSettings, type NotificationItem, type LegacyReceivable, type CashDrawerState, type CashDrawerLog, type CashTransferRecord, type AccountBalanceMeta, type StoreInfo, type PlatformBranding, type UserLevel, type OwnerMonthlyClosing } from '../types';
+import { CurrencyDollarIcon, CreditCardIcon, ChartBarIcon, EllipsisVerticalIcon, FilterIcon, MagnifyingGlassIcon, ReceiptTaxIcon, PencilIcon, CheckIcon, BellIcon, ExclamationTriangleIcon, ClipboardIcon, CalendarDaysIcon, ArrowUpTrayIcon, ArrowDownTrayIcon, PrinterIcon, TrashIcon, QrCodeIcon, PlusCircleIcon } from './Icons';
+import { OWNER_HOLD_ACCOUNT_ID, OWNER_HOLD_ACCOUNT_NAME, formatInsufficientCashMessage, checkBackdateAgainstOpening, type StoreCashSnapshot } from './cashFlowUtils';
+import { validateReceivablePaymentsBalanceImpact, validateSetorLogEditBalanceImpact } from './financialPeriodGuard';
 import Pagination from './Pagination';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 import {
@@ -12,7 +13,7 @@ import {
   resolveLockedOrderItemTotals,
   stampOrderItemsWithSnapshots,
 } from './reportUtils';
-import { escapeHtml, resolveStoreBranding } from './storeBrandingUtils';
+import { escapeHtml, resolveReceiptFooter, resolveStoreBranding } from './storeBrandingUtils';
 import {
   buildEscPosReceiptText,
   downloadHtmlAsPdf,
@@ -464,6 +465,634 @@ const PaymentModal: React.FC<{
                 </button>
             </div>
         </div>
+    </div>
+  );
+};
+
+// Edit Paid Payment Modal (Revisi Metode / Split Payment / Tanggal Bayar pada Transaksi Lunas)
+interface EditablePaidRow {
+  rowId: string;
+  methodId: string;
+  fallbackMethodName?: string;
+  date: string;
+  amount: string;
+}
+
+const EditPaidPaymentModal: React.FC<{
+  order: DisplayReceivable;
+  paymentMethods: PaymentMethod[];
+  cashDrawerState: CashDrawerState;
+  cashDrawerLogs: CashDrawerLog[];
+  accountBalancesMeta: Record<string, AccountBalanceMeta>;
+  ownerMonthlyClosings: OwnerMonthlyClosing[];
+  storeCashSnapshot?: StoreCashSnapshot;
+  onClose: () => void;
+  onSavePaidPayments: (
+    orderId: string,
+    updatedPayments: Payment[],
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ) => Promise<boolean>;
+}> = ({
+  order,
+  paymentMethods,
+  cashDrawerState,
+  cashDrawerLogs,
+  accountBalancesMeta,
+  ownerMonthlyClosings,
+  storeCashSnapshot,
+  onClose,
+  onSavePaidPayments,
+}) => {
+  const effectiveMethods = useMemo<PaymentMethod[]>(
+    () =>
+      paymentMethods.length > 0
+        ? paymentMethods
+        : [{ id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }],
+    [paymentMethods]
+  );
+
+  const existingPayments = useMemo(() => order.payments || [], [order.payments]);
+  const preservedRefunds = useMemo(
+    () => existingPayments.filter((p) => Number(p.amount || 0) < 0),
+    [existingPayments]
+  );
+  const originalPositivePayments = useMemo(
+    () => existingPayments.filter((p) => Number(p.amount || 0) > 0),
+    [existingPayments]
+  );
+
+  const targetPositiveTotal = useMemo(
+    () => Math.round(originalPositivePayments.reduce((sum, p) => sum + Number(p.amount || 0), 0)),
+    [originalPositivePayments]
+  );
+  const netBillAmount = Math.max(0, Math.round(Number(order.amount || 0) - Number(order.discount || 0)));
+
+  const resolveInitialMethodId = useCallback(
+    (p: Payment): { methodId: string; fallbackMethodName?: string } => {
+      if (p.methodId && effectiveMethods.some((m) => m.id === p.methodId)) {
+        return { methodId: p.methodId };
+      }
+      if (p.methodName) {
+        const byName = effectiveMethods.find(
+          (m) => m.name.toLowerCase() === p.methodName.toLowerCase()
+        );
+        if (byName) return { methodId: byName.id };
+      }
+      return {
+        methodId: p.methodId || effectiveMethods[0]?.id || 'cash-default',
+        fallbackMethodName: p.methodName || 'Metode Lama',
+      };
+    },
+    [effectiveMethods]
+  );
+
+  const [rows, setRows] = useState<EditablePaidRow[]>(() =>
+    originalPositivePayments.map((p, idx) => {
+      const resolved = resolveInitialMethodId(p);
+      return {
+        rowId: `pay-row-${idx}-${Date.now()}`,
+        methodId: resolved.methodId,
+        fallbackMethodName: resolved.fallbackMethodName,
+        date: (p.date || getLocalDateString()).slice(0, 10),
+        amount: String(Math.round(Number(p.amount || 0))),
+      };
+    })
+  );
+  const [reason, setReason] = useState('');
+  const [showWarningConfirm, setShowWarningConfirm] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const currentPositiveTotal = useMemo(
+    () => rows.reduce((sum, r) => sum + Math.round(Number(r.amount || 0)), 0),
+    [rows]
+  );
+  const diffAmount = targetPositiveTotal - currentPositiveTotal;
+
+  const isCashMethodId = useCallback(
+    (methodId: string, methodName?: string): boolean => {
+      const found = effectiveMethods.find((m) => m.id === methodId);
+      if (found) return found.type === 'Tunai';
+      const lower = (methodName || '').toLowerCase();
+      return lower.includes('tunai') || lower.includes('cash') || methodId === 'cash-default';
+    },
+    [effectiveMethods]
+  );
+
+  const getMethodLabel = useCallback(
+    (methodId: string, fallbackName?: string): string => {
+      return effectiveMethods.find((m) => m.id === methodId)?.name || fallbackName || 'Tunai';
+    },
+    [effectiveMethods]
+  );
+
+  const hasChanges = useMemo(() => {
+    if (rows.length !== originalPositivePayments.length) return true;
+    return rows.some((r, idx) => {
+      const orig = originalPositivePayments[idx];
+      if (!orig) return true;
+      const origResolved = resolveInitialMethodId(orig);
+      return (
+        r.methodId !== origResolved.methodId ||
+        r.date !== (orig.date || '').slice(0, 10) ||
+        Math.round(Number(r.amount || 0)) !== Math.round(Number(orig.amount || 0))
+      );
+    });
+  }, [rows, originalPositivePayments, resolveInitialMethodId]);
+
+  const parsedNewPayments = useMemo<Payment[]>(() => {
+    return rows.map((r) => ({
+      amount: Math.round(Number(r.amount || 0)),
+      date: r.date.slice(0, 10),
+      methodId: r.methodId,
+      methodName: getMethodLabel(r.methodId, r.fallbackMethodName),
+    }));
+  }, [rows, getMethodLabel]);
+
+  const detectedWarnings = useMemo<string[]>(() => {
+    if (!hasChanges || rows.length === 0) return [];
+    const warnings: string[] = [];
+    const seen = new Set<string>();
+    const addWarning = (msg: string) => {
+      if (msg && !seen.has(msg)) {
+        seen.add(msg);
+        warnings.push(msg);
+      }
+    };
+
+    const closedMonthsMap = new Map<string, OwnerMonthlyClosing>();
+    ownerMonthlyClosings.forEach((c) => {
+      if (c.month) closedMonthsMap.set(c.month.slice(0, 7), c);
+    });
+
+    const allInvolvedEntries: Array<{ label: string; p: Payment }> = [
+      ...originalPositivePayments.map((p) => ({ label: 'Pembayaran awal', p })),
+      ...parsedNewPayments.map((p) => ({ label: 'Pembayaran baru', p })),
+    ];
+
+    const setorLogs = cashDrawerLogs.filter((l) => l.type === 'Setor');
+
+    allInvolvedEntries.forEach(({ label, p }) => {
+      if (!p.date) return;
+      const ym = p.date.slice(0, 7);
+      if (closedMonthsMap.has(ym)) {
+        addWarning(
+          `Periode Tutup Buku Owner: ${label} pada bulan ${ym} sudah ditutup bukunya. Koreksi akan tercatat di log aktivitas dan memperbarui ringkasan Owner.`
+        );
+      }
+
+      const backdate = checkBackdateAgainstOpening({
+        txDate: p.date,
+        fundingAccountId: p.methodId,
+        fundingAccountName: p.methodName,
+        cashDrawerState,
+        accountBalancesMeta,
+        paymentMethods: effectiveMethods,
+      });
+      if (backdate.isBackdated) {
+        addWarning(
+          `Periode Saldo Awal / Setor Dana (${backdate.accountLabel}): tanggal ${formatDate(p.date)} berada pada/sebelum batas awal ${backdate.referenceDate ? formatDate(backdate.referenceDate) : '-'}.`
+        );
+      } else if (isCashMethodId(p.methodId, p.methodName)) {
+        const coveredSetor = setorLogs.find(
+          (log) => log.periodEndDate && p.date <= log.periodEndDate
+        );
+        if (coveredSetor) {
+          addWarning(
+            `Periode Setor Dana Laci: tanggal ${formatDate(p.date)} sudah tercakup riwayat setor laci s/d ${formatDate(coveredSetor.periodEndDate)}.`
+          );
+        }
+      }
+    });
+
+    return warnings;
+  }, [
+    hasChanges,
+    rows.length,
+    ownerMonthlyClosings,
+    originalPositivePayments,
+    parsedNewPayments,
+    cashDrawerState,
+    cashDrawerLogs,
+    accountBalancesMeta,
+    effectiveMethods,
+    isCashMethodId,
+  ]);
+
+  const balanceBlockCheck = useMemo(() => {
+    if (!hasChanges || !storeCashSnapshot || rows.length === 0) return null;
+    return validateReceivablePaymentsBalanceImpact({
+      snapshot: storeCashSnapshot,
+      existingPayments,
+      nextPayments: [...parsedNewPayments, ...preservedRefunds],
+      paymentMethods: effectiveMethods,
+      cashDrawerState,
+      accountBalancesMeta,
+    });
+  }, [
+    hasChanges,
+    storeCashSnapshot,
+    rows.length,
+    existingPayments,
+    parsedNewPayments,
+    preservedRefunds,
+    effectiveMethods,
+    cashDrawerState,
+    accountBalancesMeta,
+  ]);
+
+  const handleUpdateRow = (rowId: string, patch: Partial<EditablePaidRow>) => {
+    setFormError(null);
+    setShowWarningConfirm(false);
+    setRows((prev) => prev.map((r) => (r.rowId === rowId ? { ...r, ...patch } : r)));
+  };
+
+  const handleAddSplitRow = () => {
+    setFormError(null);
+    setShowWarningConfirm(false);
+    const lastRow = rows[rows.length - 1];
+    const altMethod =
+      effectiveMethods.find((m) => m.id !== lastRow?.methodId) || effectiveMethods[0];
+    setRows((prev) => [
+      ...prev,
+      {
+        rowId: `pay-row-${prev.length}-${Date.now()}`,
+        methodId: altMethod?.id || 'cash-default',
+        date: lastRow?.date || getLocalDateString(),
+        amount: diffAmount > 0 ? String(diffAmount) : '',
+      },
+    ]);
+  };
+
+  const handleRemoveRow = (rowId: string) => {
+    if (rows.length <= 1) return;
+    setFormError(null);
+    setShowWarningConfirm(false);
+    setRows((prev) => prev.filter((r) => r.rowId !== rowId));
+  };
+
+  const handleFillRemaining = (rowId: string) => {
+    setFormError(null);
+    setShowWarningConfirm(false);
+    setRows((prev) => {
+      const otherSum = prev
+        .filter((r) => r.rowId !== rowId)
+        .reduce((s, r) => s + Math.round(Number(r.amount || 0)), 0);
+      const fillVal = Math.max(0, targetPositiveTotal - otherSum);
+      return prev.map((r) => (r.rowId === rowId ? { ...r, amount: String(fillVal) } : r));
+    });
+  };
+
+  const handleSubmit = async (confirmedWarnings = false) => {
+    setFormError(null);
+    if (targetPositiveTotal <= 0 || rows.length === 0) {
+      setFormError('Transaksi ini tidak memiliki riwayat pembayaran yang dapat diedit.');
+      return;
+    }
+    if (!hasChanges) {
+      onClose();
+      return;
+    }
+    for (let i = 0; i < rows.length; i += 1) {
+      const r = rows[i];
+      const amt = Math.round(Number(r.amount || 0));
+      if (!r.methodId) {
+        setFormError(`Baris #${i + 1}: Pilih metode pembayaran yang valid.`);
+        return;
+      }
+      if (!r.date) {
+        setFormError(`Baris #${i + 1}: Tanggal pembayaran wajib diisi.`);
+        return;
+      }
+      if (!Number.isFinite(amt) || amt <= 0) {
+        setFormError(`Baris #${i + 1}: Nominal harus lebih dari Rp 0.`);
+        return;
+      }
+    }
+    if (diffAmount !== 0) {
+      setFormError(
+        `Total rincian pembayaran (${formatCurrency(currentPositiveTotal)}) harus tepat sama dengan ${formatCurrency(targetPositiveTotal)}.`
+      );
+      return;
+    }
+
+    if (balanceBlockCheck && !balanceBlockCheck.ok) {
+      setFormError(balanceBlockCheck.message || 'Saldo akun asal tidak mencukupi untuk koreksi pembayaran ini.');
+      return;
+    }
+
+    if (detectedWarnings.length > 0 && !confirmedWarnings) {
+      setShowWarningConfirm(true);
+      return;
+    }
+
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      const finalPayments: Payment[] = [...parsedNewPayments, ...preservedRefunds];
+      const ok = await onSavePaidPayments(order.id, finalPayments, {
+        reason: reason.trim() || undefined,
+        warningAcknowledged: detectedWarnings,
+      });
+      if (ok) {
+        onClose();
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 bg-black/60 z-50 flex justify-center items-center p-4"
+      onClick={isSubmitting ? undefined : onClose}
+    >
+      <div
+        className="bg-white rounded-xl shadow-2xl p-5 sm:p-6 w-full max-w-2xl max-h-[92vh] flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex justify-between items-start gap-3 border-b pb-3 mb-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h3 className="text-lg font-bold text-gray-900">Edit Pembayaran (Lunas)</h3>
+              <span className="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-cyan-100 text-cyan-800">
+                Lunas
+              </span>
+            </div>
+            <p className="text-xs text-gray-500 mt-0.5 truncate">
+              Ubah metode bayar, pecah metode (split), atau tanggal bayar dengan total tetap sesuai tagihan bersih.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={isSubmitting}
+            className="text-gray-500 hover:text-gray-800 text-2xl leading-none disabled:opacity-50"
+            aria-label="Tutup modal edit pembayaran"
+          >
+            &times;
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto pr-1 space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 bg-gray-50 border border-gray-200 rounded-lg p-3 text-xs">
+            <div className="min-w-0">
+              <p className="text-gray-500">No. Nota</p>
+              <p className="font-bold text-gray-900 truncate">{order.id}</p>
+            </div>
+            <div className="min-w-0">
+              <p className="text-gray-500">Pelanggan</p>
+              <p className="font-semibold text-gray-800 truncate">{order.customer}</p>
+            </div>
+            <div className="min-w-0">
+              <p className="text-gray-500">Tagihan Bersih</p>
+              <p className="font-semibold text-gray-800 tabular-nums">{formatCurrency(netBillAmount)}</p>
+            </div>
+            <div className="min-w-0">
+              <p className="text-gray-500">Total Terkunci</p>
+              <p className="font-bold text-emerald-700 tabular-nums">{formatCurrency(targetPositiveTotal)}</p>
+            </div>
+          </div>
+
+          {preservedRefunds.length > 0 && (
+            <div className="px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+              Terdapat {preservedRefunds.length} entri refund negatif (
+              {formatCurrency(preservedRefunds.reduce((s, p) => s + Number(p.amount || 0), 0))}) yang dipertahankan otomatis.
+            </div>
+          )}
+
+          {targetPositiveTotal <= 0 ? (
+            <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-sm text-amber-900">
+              Nota ini tidak memiliki catatan transaksi pembayaran positif yang dapat direvisi.
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-sm font-semibold text-gray-800">
+                  Rincian Metode &amp; Tanggal Pembayaran ({rows.length} baris)
+                </h4>
+                <button
+                  type="button"
+                  onClick={handleAddSplitRow}
+                  disabled={isSubmitting}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                >
+                  <PlusCircleIcon className="h-4 w-4" />
+                  <span>Pecah Metode</span>
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {rows.map((row, idx) => {
+                  const hasUnknownMethod = !effectiveMethods.some((m) => m.id === row.methodId);
+                  return (
+                    <div
+                      key={row.rowId}
+                      className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end p-3 rounded-lg border border-gray-200 bg-white"
+                    >
+                      <div className="sm:col-span-4">
+                        <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                          Metode Bayar #{idx + 1}
+                        </label>
+                        <select
+                          value={row.methodId}
+                          disabled={isSubmitting}
+                          onChange={(e) => handleUpdateRow(row.rowId, { methodId: e.target.value })}
+                          className="w-full p-2 border border-gray-300 rounded-md bg-white text-sm"
+                        >
+                          {hasUnknownMethod && (
+                            <option value={row.methodId}>
+                              {row.fallbackMethodName || row.methodId} (Arsip)
+                            </option>
+                          )}
+                          {effectiveMethods.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} ({m.type})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                          Tanggal Bayar
+                        </label>
+                        <input
+                          type="date"
+                          value={row.date}
+                          disabled={isSubmitting}
+                          onChange={(e) => handleUpdateRow(row.rowId, { date: e.target.value })}
+                          className="w-full p-2 border border-gray-300 rounded-md text-sm bg-white"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-4">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-[11px] font-medium text-gray-600">
+                            Nominal (Rp)
+                          </label>
+                          {rows.length > 1 && diffAmount !== 0 && (
+                            <button
+                              type="button"
+                              onClick={() => handleFillRemaining(row.rowId)}
+                              className="text-[11px] font-semibold text-pink-600 hover:underline"
+                            >
+                              Isi Sisa
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="number"
+                          min="1"
+                          value={row.amount}
+                          disabled={isSubmitting || rows.length === 1}
+                          onChange={(e) => handleUpdateRow(row.rowId, { amount: e.target.value })}
+                          className={`w-full p-2 border rounded-md text-sm font-semibold tabular-nums ${
+                            rows.length === 1 ? 'bg-gray-100 text-gray-700 border-gray-200' : 'bg-white border-gray-300'
+                          }`}
+                          placeholder="0"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-1 flex justify-end">
+                        {rows.length > 1 ? (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveRow(row.rowId)}
+                            disabled={isSubmitting}
+                            title="Hapus baris pecahan"
+                            className="p-2 rounded-md text-rose-600 hover:bg-rose-50 disabled:opacity-40"
+                            aria-label={`Hapus baris pembayaran ${idx + 1}`}
+                          >
+                            <TrashIcon className="h-4 w-4" />
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-gray-400 px-1 py-2 whitespace-nowrap">Tetap</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div
+                className={`p-3 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                  diffAmount === 0
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-900'
+                }`}
+              >
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span>
+                    Total Input: <strong className="tabular-nums">{formatCurrency(currentPositiveTotal)}</strong>
+                  </span>
+                  <span>
+                    Target: <strong className="tabular-nums">{formatCurrency(targetPositiveTotal)}</strong>
+                  </span>
+                </div>
+                <span className="font-bold tabular-nums">
+                  {diffAmount === 0
+                    ? 'Cocok · Status Tetap Lunas'
+                    : diffAmount > 0
+                      ? `Kurang ${formatCurrency(diffAmount)}`
+                      : `Kelebihan ${formatCurrency(Math.abs(diffAmount))}`}
+                </span>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-gray-700 mb-1">
+                  Catatan / Alasan Koreksi (Opsional — tercatat di Log Aktivitas)
+                </label>
+                <input
+                  type="text"
+                  value={reason}
+                  disabled={isSubmitting}
+                  onChange={(e) => setReason(e.target.value)}
+                  placeholder="Contoh: Salah input Tunai, seharusnya Transfer BCA / split QRIS"
+                  className="w-full p-2 border border-gray-300 rounded-md text-sm bg-white"
+                />
+              </div>
+            </div>
+          )}
+
+          {(formError || (balanceBlockCheck && !balanceBlockCheck.ok)) && (
+            <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+              {formError || balanceBlockCheck?.message}
+            </div>
+          )}
+
+          {detectedWarnings.length > 0 && (
+            <div
+              className={`p-3.5 rounded-lg border space-y-2 text-xs ${
+                showWarningConfirm
+                  ? 'bg-amber-50 border-amber-400 ring-1 ring-amber-300 text-amber-950'
+                  : 'bg-amber-50/70 border-amber-200 text-amber-900'
+              }`}
+            >
+              <div className="flex items-center gap-2 font-bold">
+                <ExclamationTriangleIcon className="h-4 w-4 text-amber-600 flex-shrink-0" />
+                <span>
+                  {showWarningConfirm
+                    ? 'Konfirmasi Koreksi Periode Tertutup / Cut-off'
+                    : 'Peringatan Periode Tertutup / Cut-off'}
+                </span>
+              </div>
+              <ul className="list-disc pl-5 space-y-1">
+                {detectedWarnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+              {showWarningConfirm && (
+                <p className="text-[11px] text-amber-800 pt-1">
+                  Perubahan ini tetap diperbolehkan dan akan dicatat lengkap ke Log Aktivitas beserta rekonsiliasi saldo.
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="border-t pt-4 mt-4 flex flex-wrap justify-end gap-2.5">
+          {showWarningConfirm ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowWarningConfirm(false)}
+                disabled={isSubmitting}
+                className="bg-gray-200 text-gray-700 px-4 py-2 rounded-lg text-sm font-semibold hover:bg-gray-300 disabled:opacity-50"
+              >
+                Kembali Edit
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSubmit(true)}
+                disabled={isSubmitting || Boolean(balanceBlockCheck && !balanceBlockCheck.ok)}
+                className="bg-amber-600 text-white px-5 py-2 rounded-lg text-sm font-bold hover:bg-amber-700 disabled:opacity-50"
+              >
+                {isSubmitting ? 'Menyimpan...' : 'Ya, Konfirmasi & Simpan Koreksi'}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={isSubmitting}
+                className="bg-gray-200 text-gray-700 px-5 py-2 rounded-lg text-sm font-semibold hover:bg-gray-300 disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSubmit(false)}
+                disabled={isSubmitting || targetPositiveTotal <= 0 || diffAmount !== 0 || !hasChanges || Boolean(balanceBlockCheck && !balanceBlockCheck.ok)}
+                className="bg-pink-600 text-white px-5 py-2 rounded-lg text-sm font-bold hover:bg-pink-700 disabled:bg-pink-300 disabled:cursor-not-allowed"
+              >
+                {isSubmitting ? 'Menyimpan...' : 'Simpan Koreksi'}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
     </div>
   );
 };
@@ -1697,14 +2326,348 @@ const DepositCashModal: React.FC<{
 };
 // --- END: SETOR KE OWNER MODAL ---
 
+// --- START: EDIT SETOR LOG MODAL ---
+const EditSetorLogModal: React.FC<{
+  log: CashDrawerLog;
+  nonCashAccounts: PaymentMethod[];
+  paymentMethods: PaymentMethod[];
+  accountBalancesMeta: Record<string, AccountBalanceMeta>;
+  ownerMonthlyClosings: OwnerMonthlyClosing[];
+  storeCashSnapshot?: StoreCashSnapshot;
+  onClose: () => void;
+  onSave: (
+    logId: string,
+    payload: {
+      depositMode: 'owner_hold' | 'bank_account' | 'owner_prive';
+      depositToAccountId?: string;
+      depositToAccountName?: string;
+      recipient: string;
+      notes?: string;
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ) => Promise<boolean>;
+}> = ({ log, nonCashAccounts, paymentMethods, accountBalancesMeta, ownerMonthlyClosings, storeCashSnapshot, onClose, onSave }) => {
+  const resolvedInitialMode: 'owner_hold' | 'bank_account' | 'owner_prive' =
+    log.depositMode === 'owner_hold' || log.depositToAccountId === OWNER_HOLD_ACCOUNT_ID
+      ? 'owner_hold'
+      : log.depositMode === 'bank_account' || (!log.depositMode && Boolean(log.depositToAccountId))
+      ? 'bank_account'
+      : 'owner_prive';
+
+  const [depositMode, setDepositMode] = useState<'owner_hold' | 'bank_account' | 'owner_prive'>(resolvedInitialMode);
+  const [depositToAccountId, setDepositToAccountId] = useState<string>(
+    resolvedInitialMode === 'bank_account'
+      ? log.depositToAccountId || nonCashAccounts[0]?.id || ''
+      : nonCashAccounts[0]?.id || ''
+  );
+  const [recipient, setRecipient] = useState(log.recipient || 'Owner');
+  const [notes, setNotes] = useState(log.notes || '');
+  const [reason, setReason] = useState('');
+  const [showWarningConfirm, setShowWarningConfirm] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+
+  const periodWarnings = useMemo<string[]>(() => {
+    const warnings: string[] = [];
+    const seen = new Set<string>();
+    const pushWarn = (msg: string) => {
+      if (msg && !seen.has(msg)) {
+        seen.add(msg);
+        warnings.push(msg);
+      }
+    };
+
+    const destChanged =
+      depositMode !== resolvedInitialMode ||
+      (depositMode === 'bank_account' && (depositToAccountId || '') !== (log.depositToAccountId || ''));
+
+    if (!destChanged) return [];
+
+    const closedMonths = new Set(
+      (ownerMonthlyClosings || []).map(c => (c.month || '').slice(0, 7)).filter(Boolean)
+    );
+    const monthsToCheck = Array.from(
+      new Set([log.periodEndDate?.slice(0, 7), log.timestamp?.slice(0, 7)].filter(Boolean) as string[])
+    );
+    monthsToCheck.forEach(ym => {
+      if (closedMonths.has(ym)) {
+        pushWarn(
+          `Periode Tutup Buku Owner: bulan ${ym} sudah ditutup bukunya. Koreksi tetap dapat disimpan dan akan dicatat di log aktivitas.`
+        );
+      }
+    });
+
+    return warnings;
+  }, [
+    depositMode,
+    depositToAccountId,
+    resolvedInitialMode,
+    log,
+    ownerMonthlyClosings,
+  ]);
+
+  const balanceBlockCheck = useMemo(() => {
+    if (!storeCashSnapshot) return null;
+    return validateSetorLogEditBalanceImpact({
+      snapshot: storeCashSnapshot,
+      log,
+      nextDepositMode: depositMode,
+      nextDepositToAccountId: depositMode === 'bank_account' ? depositToAccountId : undefined,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+  }, [storeCashSnapshot, log, depositMode, depositToAccountId, accountBalancesMeta, paymentMethods]);
+
+  const submitEdit = async (confirmedWarnings = false) => {
+    if (isSaving) return;
+    setFormError(null);
+    if (depositMode === 'bank_account' && !depositToAccountId) {
+      setFormError('Pilih rekening bank tujuan setoran terlebih dahulu.');
+      return;
+    }
+    if (balanceBlockCheck && !balanceBlockCheck.ok) {
+      setFormError(balanceBlockCheck.message || 'Saldo akun tujuan sebelumnya tidak mencukupi.');
+      return;
+    }
+    if (periodWarnings.length > 0 && !confirmedWarnings) {
+      setShowWarningConfirm(true);
+      return;
+    }
+    const targetAcc = nonCashAccounts.find(a => a.id === depositToAccountId);
+    setIsSaving(true);
+    try {
+      const ok = await onSave(
+        log.id,
+        {
+          depositMode,
+          depositToAccountId: depositMode === 'bank_account' ? depositToAccountId : undefined,
+          depositToAccountName: depositMode === 'bank_account' ? targetAcc?.name : undefined,
+          recipient: recipient.trim() || 'Owner',
+          notes: notes.trim() || undefined,
+        },
+        {
+          reason: reason.trim() || undefined,
+          warningAcknowledged: periodWarnings,
+        }
+      );
+      if (ok !== false) {
+        onClose();
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black bg-opacity-70 z-[60] flex justify-center items-center p-4" onClick={onClose}>
+      <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+        <div className="flex justify-between items-center border-b pb-3 mb-4">
+          <h3 className="text-lg font-bold text-gray-800">Edit Tujuan Setor Dana Laci</h3>
+          <button onClick={onClose} className="text-2xl text-gray-500 leading-none">&times;</button>
+        </div>
+
+        <div className="mb-3 p-2.5 bg-purple-50 border border-purple-200 rounded-lg text-xs text-purple-900">
+          Disetor <b>{formatCurrency(log.depositAmount)}</b> (Sisa laci <b>{formatCurrency(log.remainingCash)}</b> • {formatDate(log.periodStartDate)}–{formatDate(log.periodEndDate)}) dikunci agar saldo laci tetap sinkron.
+        </div>
+
+        <form
+          onSubmit={e => {
+            e.preventDefault();
+            void submitEdit(false);
+          }}
+          className="space-y-3"
+        >
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-gray-700">Tujuan / Status Dana Disetor</label>
+            <label className={`flex items-center gap-2 p-2.5 rounded-lg border cursor-pointer text-xs ${
+              depositMode === 'owner_hold' ? 'bg-purple-50 border-purple-400 font-semibold' : 'bg-white border-gray-200'
+            }`}>
+              <input
+                type="radio"
+                name="editSetorMode"
+                checked={depositMode === 'owner_hold'}
+                onChange={() => {
+                  setDepositMode('owner_hold');
+                  setShowWarningConfirm(false);
+                  setFormError(null);
+                }}
+              />
+              <span>Titip Owner (Kas Dipegang Owner — Uang Toko)</span>
+            </label>
+            <label className={`flex items-center gap-2 p-2.5 rounded-lg border cursor-pointer text-xs ${
+              depositMode === 'bank_account' ? 'bg-sky-50 border-sky-400 font-semibold' : 'bg-white border-gray-200'
+            }`}>
+              <input
+                type="radio"
+                name="editSetorMode"
+                checked={depositMode === 'bank_account'}
+                onChange={() => {
+                  setDepositMode('bank_account');
+                  if (!depositToAccountId && nonCashAccounts[0]) setDepositToAccountId(nonCashAccounts[0].id);
+                  setShowWarningConfirm(false);
+                  setFormError(null);
+                }}
+              />
+              <span>Langsung Setor ke Rekening Bank Toko</span>
+            </label>
+            <label className={`flex items-center gap-2 p-2.5 rounded-lg border cursor-pointer text-xs ${
+              depositMode === 'owner_prive' ? 'bg-rose-50 border-rose-400 font-semibold' : 'bg-white border-gray-200'
+            }`}>
+              <input
+                type="radio"
+                name="editSetorMode"
+                checked={depositMode === 'owner_prive'}
+                onChange={() => {
+                  setDepositMode('owner_prive');
+                  setShowWarningConfirm(false);
+                  setFormError(null);
+                }}
+              />
+              <span>Diambil Permanen Owner (Prive / Keluar Usaha)</span>
+            </label>
+          </div>
+
+          {depositMode === 'bank_account' && (
+            <div>
+              <label className="block text-xs font-semibold text-gray-700 mb-1">Rekening Bank Tujuan</label>
+              <select
+                value={depositToAccountId}
+                onChange={e => {
+                  setDepositToAccountId(e.target.value);
+                  setShowWarningConfirm(false);
+                  setFormError(null);
+                }}
+                className="w-full p-2 border border-sky-300 rounded-md bg-sky-50/40 text-sm"
+              >
+                {nonCashAccounts.length === 0 && <option value="">Belum ada rekening non-tunai</option>}
+                {nonCashAccounts.map(acc => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.name} ({acc.type})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-semibold text-gray-700 mb-1">Disetor Kepada</label>
+            <input
+              type="text"
+              value={recipient}
+              onChange={e => setRecipient(e.target.value)}
+              className="w-full p-2 border rounded-md text-sm"
+              placeholder="Owner / Admin Keuangan"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan Setoran</label>
+            <input
+              type="text"
+              value={notes}
+              onChange={e => setNotes(e.target.value)}
+              className="w-full p-2 border rounded-md text-sm"
+              placeholder="Catatan tambahan"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-gray-600 mb-1">Alasan Koreksi (Opsional — Dicatat ke Log)</label>
+            <input
+              type="text"
+              value={reason}
+              onChange={e => setReason(e.target.value)}
+              className="w-full p-2 border rounded-md text-xs"
+              placeholder="Contoh: Ternyata disetor langsung ke BCA, bukan titip owner"
+            />
+          </div>
+
+          {(formError || (balanceBlockCheck && !balanceBlockCheck.ok)) && (
+            <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 font-medium">
+              {formError || balanceBlockCheck?.message}
+            </div>
+          )}
+
+          {showWarningConfirm && periodWarnings.length > 0 && (
+            <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-900 space-y-2">
+              <p className="font-bold">Perhatian Periode Tertutup:</p>
+              <ul className="list-disc pl-4 space-y-1">
+                {periodWarnings.map((w, idx) => (
+                  <li key={idx}>{w}</li>
+                ))}
+              </ul>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowWarningConfirm(false)}
+                  className="px-3 py-1.5 rounded bg-white border border-amber-300 text-amber-900 font-semibold"
+                >
+                  Periksa Lagi
+                </button>
+                <button
+                  type="button"
+                  disabled={isSaving || Boolean(balanceBlockCheck && !balanceBlockCheck.ok)}
+                  onClick={() => void submitEdit(true)}
+                  className="px-3 py-1.5 rounded bg-amber-600 text-white font-bold hover:bg-amber-700 disabled:opacity-50"
+                >
+                  Lanjutkan Simpan Koreksi
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-3 border-t">
+            <button type="button" onClick={onClose} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">
+              Batal
+            </button>
+            <button type="submit" disabled={isSaving || Boolean(balanceBlockCheck && !balanceBlockCheck.ok)} className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700 disabled:opacity-50">
+              {isSaving ? 'Menyimpan...' : 'Simpan Koreksi'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+// --- END: EDIT SETOR LOG MODAL ---
+
 // --- START: CASH DRAWER HISTORY MODAL ---
 const CashDrawerHistoryModal: React.FC<{
   logs: CashDrawerLog[];
+  nonCashAccounts?: PaymentMethod[];
+  paymentMethods?: PaymentMethod[];
+  accountBalancesMeta?: Record<string, AccountBalanceMeta>;
+  ownerMonthlyClosings?: OwnerMonthlyClosing[];
+  storeCashSnapshot?: StoreCashSnapshot;
+  canEditSetor?: boolean;
   onClose: () => void;
+  onUpdateLog?: (
+    logId: string,
+    payload: {
+      depositMode: 'owner_hold' | 'bank_account' | 'owner_prive';
+      depositToAccountId?: string;
+      depositToAccountName?: string;
+      recipient: string;
+      notes?: string;
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ) => Promise<boolean>;
   onDeleteLog: (logId: string) => Promise<void>;
-}> = ({ logs, onClose, onDeleteLog }) => {
+}> = ({
+  logs,
+  nonCashAccounts = [],
+  paymentMethods = [],
+  accountBalancesMeta = {},
+  ownerMonthlyClosings = [],
+  storeCashSnapshot,
+  canEditSetor = false,
+  onClose,
+  onUpdateLog,
+  onDeleteLog,
+}) => {
   const [filterType, setFilterType] = useState<'Semua' | 'Setor' | 'Penyesuaian Kas Awal'>('Semua');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [editingLog, setEditingLog] = useState<CashDrawerLog | null>(null);
 
   const filteredLogs = useMemo(() => {
     return logs.filter(l => filterType === 'Semua' || l.type === filterType);
@@ -1857,14 +2820,29 @@ const CashDrawerHistoryModal: React.FC<{
                           )}
                         </td>
                         <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={(e) => handleDeleteClick(e, log)}
-                            className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded"
-                            title={isLatest ? 'Batalkan Log Terbaru & Pulihkan Laci' : 'Hapus Catatan Log'}
-                          >
-                            <TrashIcon className="h-4 w-4" />
-                          </button>
+                          <div className="inline-flex items-center space-x-1">
+                            {log.type === 'Setor' && canEditSetor && onUpdateLog && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setEditingLog(log);
+                                }}
+                                className="p-1.5 text-gray-400 hover:text-indigo-600 hover:bg-indigo-50 rounded"
+                                title="Edit Tujuan / Rekening Setor Dana"
+                              >
+                                <PencilIcon className="h-4 w-4" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => handleDeleteClick(e, log)}
+                              className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded"
+                              title={isLatest ? 'Batalkan Log Terbaru & Pulihkan Laci' : 'Hapus Catatan Log'}
+                            >
+                              <TrashIcon className="h-4 w-4" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                       {isExpanded && (
@@ -1899,6 +2877,19 @@ const CashDrawerHistoryModal: React.FC<{
           )}
         </div>
       </div>
+
+      {editingLog && onUpdateLog && (
+        <EditSetorLogModal
+          log={editingLog}
+          nonCashAccounts={nonCashAccounts}
+          paymentMethods={paymentMethods}
+          accountBalancesMeta={accountBalancesMeta}
+          ownerMonthlyClosings={ownerMonthlyClosings}
+          storeCashSnapshot={storeCashSnapshot}
+          onClose={() => setEditingLog(null)}
+          onSave={onUpdateLog}
+        />
+      )}
     </div>
   );
 };
@@ -2245,6 +3236,8 @@ interface ReceivablesProps {
   cashDrawerLogs: CashDrawerLog[];
   cashTransfers?: CashTransferRecord[];
   accountBalancesMeta?: Record<string, AccountBalanceMeta>;
+  ownerMonthlyClosings?: OwnerMonthlyClosing[];
+  storeCashSnapshot?: StoreCashSnapshot;
   currentUserName?: string;
   userLevel?: UserLevel;
   isTenantOwner?: boolean;
@@ -2286,15 +3279,32 @@ interface ReceivablesProps {
       breakdownByMethod: Record<string, number>;
     };
   }) => Promise<void>;
+  onUpdateCashDrawerLog?: (
+    logId: string,
+    payload: {
+      depositMode: 'owner_hold' | 'bank_account' | 'owner_prive';
+      depositToAccountId?: string;
+      depositToAccountName?: string;
+      recipient: string;
+      notes?: string;
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ) => Promise<boolean>;
   onDeleteCashDrawerLog: (logId: string) => Promise<void>;
   onProcessPayment: (orderId: string, paymentDetails: Payment, newDiscount?: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => Promise<void> | void;
   onPayUnprocessedOrder: (orderId: string, paymentDetails: Payment, newDiscount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => Promise<void> | void;
   onBulkProcessPayment: (allocations: BulkReceivableAllocation[], paymentDate: string, paymentMethodId: string) => Promise<void> | void;
+  onUpdatePaidPayments?: (
+    orderId: string,
+    updatedPayments: Payment[],
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ) => Promise<boolean>;
   onUpdateDueDate: (orderId: string, newDueDate: string) => void;
   onBulkUpdateDueDate: (orderIds: string[], newDueDate: string) => Promise<void> | void;
   notificationSettings: NotificationSettings;
   legacyReceivables: LegacyReceivable[];
   onPayLegacyReceivable: (legacyItem: LegacyReceivable, paymentDetails: Payment, newDiscount: number) => Promise<void> | void;
+  platformBranding?: PlatformBranding;
   isDemoMode?: boolean;
   tenantPublicSlug?: string | null;
   isFullHistoryLoaded?: boolean;
@@ -2307,7 +3317,26 @@ interface ReceivablesProps {
     endDate?: string;
     limit?: number;
   }) => Promise<HistorySearchSummary>;
+  onOpenQRScanner?: () => void;
 }
+
+const normalizeReceivablesSearchQuery = (raw: string): string => {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      const entries = Array.from(url.searchParams.entries());
+      for (const key of ['inv', 'nota', 'order', 'id']) {
+        const matched = entries.find(([k, v]) => k.toLowerCase() === key && v.trim());
+        if (matched) return matched[1].trim();
+      }
+    } catch {
+      // Fallback to raw trimmed string
+    }
+  }
+  return trimmed;
+};
 
 const priceLevelMap: Record<CustomerData['level'], keyof ProductData['price']> = {
     'End Customer': 'endCustomer',
@@ -2319,10 +3348,10 @@ const priceLevelMap: Record<CustomerData['level'], keyof ProductData['price']> =
 
 
 const Receivables: React.FC<ReceivablesProps> = ({ 
-    receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], accountBalancesMeta = {}, currentUserName, userLevel, isTenantOwner = false, paymentMethods, storeInfo,
-    onProcessPayment, onPayUnprocessedOrder, onBulkProcessPayment, onUpdateInitialCash, onUpdateCashDrawerInitial, onSetorCash, onDeleteCashDrawerLog, onUpdateDueDate, onBulkUpdateDueDate, notificationSettings,
+    receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], accountBalancesMeta = {}, ownerMonthlyClosings = [], storeCashSnapshot, currentUserName, userLevel, isTenantOwner = false, paymentMethods, storeInfo, platformBranding,
+    onProcessPayment, onPayUnprocessedOrder, onBulkProcessPayment, onUpdatePaidPayments, onUpdateInitialCash, onUpdateCashDrawerInitial, onSetorCash, onUpdateCashDrawerLog, onDeleteCashDrawerLog, onUpdateDueDate, onBulkUpdateDueDate, notificationSettings,
     legacyReceivables, onPayLegacyReceivable,
-    isDemoMode = false, tenantPublicSlug = null, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory
+    isDemoMode = false, tenantPublicSlug = null, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory, onOpenQRScanner
 }) => {
   const canViewBillingInfo = Boolean(isTenantOwner || userLevel === 'Admin' || userLevel === 'Kasir');
   const storeBrand = resolveStoreBranding(storeInfo);
@@ -2349,6 +3378,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
     [paymentMethods]
   );
   const [selectedOrder, setSelectedOrder] = useState<DisplayReceivable | null>(null);
+  const [editingPaidOrder, setEditingPaidOrder] = useState<DisplayReceivable | null>(null);
   const [actionsMenu, setActionsMenu] = useState<string | null>(null);
   const [mobileActionsCardId, setMobileActionsCardId] = useState<string | null>(null);
   const actionsMenuRef = useRef<HTMLDivElement>(null);
@@ -2375,20 +3405,20 @@ const Receivables: React.FC<ReceivablesProps> = ({
   const [isDownloadingDocPdf, setIsDownloadingDocPdf] = useState(false);
   const docPreviewIframeRef = useRef<HTMLIFrameElement>(null);
 
-  // Default filter: 30 hari terakhir & status Belum Lunas
+  // Default filter: 30 hari terakhir & Semua Status
   const defaultStartDate = useMemo(() => {
     const d = new Date();
     d.setUTCDate(d.getUTCDate() - 30);
     return getLocalDateString(d);
   }, []);
 
-  // Filter states: Default 30 hari terakhir dan status Belum Lunas
+  // Filter states: Default 30 hari terakhir dan Semua Status
   const [filterSearch, setFilterSearch] = useState('');
   const [filterCustomer, setFilterCustomer] = useState('');
   const [customerSearchText, setCustomerSearchText] = useState('');
   const [isCustomerDropdownOpen, setIsCustomerDropdownOpen] = useState(false);
   const [hasTypedCustomerFilter, setHasTypedCustomerFilter] = useState(false);
-  const [filterStatus, setFilterStatus] = useState<string>('Belum Lunas');
+  const [filterStatus, setFilterStatus] = useState<string>('');
   const [filterStartDate, setFilterStartDate] = useState(defaultStartDate);
   const [filterEndDate, setFilterEndDate] = useState('');
   const [quickFilter, setQuickFilter] = useState<ReceivableQuickFilter>('all');
@@ -2568,7 +3598,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
       }
       if (nextMode === 'all' || nextMode === quickFilter) {
         setQuickFilter('all');
-        setFilterStatus('Belum Lunas');
+        setFilterStatus('');
         setFilterStartDate(defaultStartDate);
         setFilterEndDate('');
         return;
@@ -2587,7 +3617,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
   );
 
   const filteredItems = useMemo(() => {
-    const lowerCaseSearch = filterSearch.trim().toLowerCase();
+    const lowerCaseSearch = normalizeReceivablesSearchQuery(filterSearch).toLowerCase();
     const isQuickActive = quickFilter !== 'all';
 
     return allDisplayItems.filter(item => {
@@ -2643,8 +3673,8 @@ const Receivables: React.FC<ReceivablesProps> = ({
     return filteredItems.filter(r => r.paymentStatus === 'Belum Lunas');
   }, [filteredItems]);
   
-  // Tombol "Tampilkan Semua": menampilkan SEMUA status (Lunas & Belum Lunas) dalam 30 hari terakhir secara default agar tetap cepat & anti-freeze
-  const handleShowAllLast30Days = () => {
+  // Reset ke filter default: SEMUA status (Lunas & Belum Lunas) dalam 30 hari terakhir agar tetap cepat & anti-freeze
+  const handleDefaultFilters = () => {
     setQuickFilter('all');
     setFilterSearch('');
     setFilterCustomer('');
@@ -2654,7 +3684,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
     setHistorySearchStatus(null);
   };
 
-  const handleDefaultFilters = () => {
+  const handleFilterUnpaidLast30Days = () => {
     setQuickFilter('all');
     setFilterSearch('');
     setFilterCustomer('');
@@ -2664,20 +3694,41 @@ const Receivables: React.FC<ReceivablesProps> = ({
     setHistorySearchStatus(null);
   };
 
-  const handleSearchAcrossHistory = useCallback(async (overrideQuery?: string) => {
-    const activeQuery = (overrideQuery !== undefined ? overrideQuery : filterSearch).trim();
+  const handleSearchAcrossHistory = useCallback(async (
+    overrideQuery?: string,
+    options?: { skipArchiveIfLocalMatch?: boolean }
+  ) => {
+    const rawQuery = (overrideQuery !== undefined ? overrideQuery : filterSearch).trim();
+    const activeQuery = normalizeReceivablesSearchQuery(rawQuery);
     const activeCustomer = overrideQuery !== undefined ? '' : filterCustomer;
     const isKeywordLookup = Boolean(activeQuery);
 
     if (isKeywordLookup) {
-      // Saat mencari nota lama (mis. INV-1234), buka filter tanggal & status agar nota Lunas/lama langsung tampil
+      // Saat mencari nota (termasuk hasil Scan QR / Ctrl+K), buka filter tanggal & status agar nota Lunas/lama langsung tampil
       setQuickFilter('all');
       setFilterStatus('');
       setFilterStartDate('');
       setFilterEndDate('');
-      if (overrideQuery !== undefined) {
+      if (overrideQuery !== undefined || activeQuery !== rawQuery) {
         setFilterSearch(activeQuery);
-        setFilterCustomer('');
+        if (overrideQuery !== undefined) {
+          setFilterCustomer('');
+        }
+      }
+    }
+
+    if (options?.skipArchiveIfLocalMatch && isKeywordLookup) {
+      const lower = activeQuery.toLowerCase();
+      const localMatches = allDisplayItems.filter(
+        (item) =>
+          item.id.toLowerCase().includes(lower) || item.customer.toLowerCase().includes(lower)
+      );
+      if (localMatches.length > 0) {
+        setHistorySearchStatus({
+          tone: 'success',
+          message: `Menampilkan ${localMatches.length} nota untuk "${activeQuery}".`,
+        });
+        return;
       }
     }
 
@@ -2726,12 +3777,12 @@ const Receivables: React.FC<ReceivablesProps> = ({
     } finally {
       setIsSearchingHistory(false);
     }
-  }, [filterSearch, filterCustomer, filterStatus, filterStartDate, filterEndDate, isDemoMode, onSearchHistory]);
+  }, [allDisplayItems, filterSearch, filterCustomer, filterStatus, filterStartDate, filterEndDate, isDemoMode, onSearchHistory]);
 
   useEffect(() => {
     if (!externalSearchPreset?.query) return;
     setIsFilterVisible(true);
-    void handleSearchAcrossHistory(externalSearchPreset.query);
+    void handleSearchAcrossHistory(externalSearchPreset.query, { skipArchiveIfLocalMatch: true });
   }, [externalSearchPreset?.nonce]);
 
   // Close dropdown when clicking outside
@@ -3072,7 +4123,15 @@ const Receivables: React.FC<ReceivablesProps> = ({
         alert("Detail order tidak ditemukan!");
         return;
     }
-    const qrDataUrl = await generateQrDataUrl(order.id, 104);
+    const isLegacyOrder = Boolean((order as DisplayReceivable).isLegacy);
+    const qrTrackingUrl = buildPublicTrackingUrl(order.id, isLegacyOrder);
+    const qrPayload = qrTrackingUrl || order.id;
+    const qrDataUrl = await generateQrDataUrl(qrPayload, 160);
+    const qrCaption = qrTrackingUrl ? 'Scan untuk lacak pesanan' : `Scan Nota: ${order.id}`;
+    const receiptFooter = resolveReceiptFooter({
+      storeFooter: storeInfo?.receiptFooter,
+      platformFooter: platformBranding?.receiptFooter,
+    });
 
     const totalPaid = order.payments?.reduce((sum, p) => sum + p.amount, 0) || 0;
     const subtotal = order.amount;
@@ -3217,7 +4276,13 @@ const Receivables: React.FC<ReceivablesProps> = ({
                     <div class="divider"></div>
                     <div class="center" style="margin-top:4px;">
                         <img src="${qrDataUrl}" alt="QR ${escapeHtml(order.id)}" style="width:24mm;height:24mm;display:block;margin:2px auto;" />
-                        <p style="font-size:10px;font-weight:bold;">Scan Nota: ${escapeHtml(order.id)}</p>
+                        <p style="font-size:10px;font-weight:bold;">${escapeHtml(qrCaption)}</p>
+                    </div>` : ''}
+                    ${receiptFooter.enabled && (receiptFooter.title || receiptFooter.subtitle) ? `
+                    <div class="divider"></div>
+                    <div class="center" style="margin-top:3px;font-size:10px;line-height:1.3;">
+                        ${receiptFooter.title ? `<p>${escapeHtml(receiptFooter.title)}</p>` : ''}
+                        ${receiptFooter.subtitle ? `<p class="bold">${escapeHtml(receiptFooter.subtitle)}</p>` : ''}
                     </div>` : ''}
                 </div>
             </body>
@@ -4433,7 +5498,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
         {isFilterVisible && (
             <div className="bg-gray-50 p-4 rounded-lg mb-4 border">
                 <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-3">
-                    <div className="flex flex-col sm:flex-row gap-1.5 md:col-span-2">
+                    <div className="flex items-center gap-1.5 md:col-span-2">
                         <input
                             type="text"
                             placeholder="Cari No. Nota (mis. INV-1234) / pelanggan..."
@@ -4445,8 +5510,20 @@ const Receivables: React.FC<ReceivablesProps> = ({
                                     void handleSearchAcrossHistory();
                                 }
                             }}
-                            className="w-full p-2 border rounded-md text-sm bg-white"
+                            className="w-full min-w-0 p-2 border rounded-md text-sm bg-white"
                         />
+                        {onOpenQRScanner && (
+                            <button
+                                type="button"
+                                onClick={onOpenQRScanner}
+                                title="Scan QR nota untuk mengisi pencarian otomatis (terintegrasi Ctrl+K & arsip >30 hari)"
+                                aria-label="Scan QR Nota"
+                                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-md border border-pink-200 bg-pink-50 text-pink-700 hover:bg-pink-100 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+                            >
+                                <QrCodeIcon className="h-4 w-4" />
+                                <span className="hidden sm:inline">Scan QR</span>
+                            </button>
+                        )}
                         {!isDemoMode && onSearchHistory && (
                             <button
                                 type="button"
@@ -4681,7 +5758,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
                         >
                             Bayar Langsung ({unpaidFilteredItems.length} Nota)
                         </button>
-                        {filterStatus === 'Belum Lunas' && (
+                        {filterStatus !== 'Lunas' && (
                              <button 
                                 onClick={() => setBulkDueDateModalOpen(true)}
                                 title="Perbarui tanggal jatuh tempo pada nota tagihan yang dipilih"
@@ -4703,18 +5780,18 @@ const Receivables: React.FC<ReceivablesProps> = ({
                     <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                         <button
                             onClick={handleDefaultFilters}
-                            title="Tampilkan daftar tagihan belum lunas dalam rentang 30 hari bawaan"
+                            title="Reset ke tampilan bawaan: Semua Status dalam 30 hari terakhir"
                             className="text-xs text-gray-700 hover:text-pink-600 font-medium bg-gray-100 hover:bg-gray-200 px-2.5 py-1 rounded border"
                         >
-                            Default (30 Hari Belum Lunas)
+                            Default (30 Hari Semua)
                         </button>
                         <span className="hidden sm:inline text-gray-300">|</span>
                         <button
-                            onClick={handleShowAllLast30Days}
-                            title="Tampilkan seluruh catatan pembayaran dan tagihan dalam 30 hari terakhir"
+                            onClick={handleFilterUnpaidLast30Days}
+                            title="Saring khusus nota Belum Lunas dalam 30 hari terakhir"
                             className="text-xs text-pink-600 font-semibold hover:underline"
                         >
-                            Tampilkan Semua (30 Hari)
+                            Belum Lunas (30 Hari)
                         </button>
                     </div>
                 </div>
@@ -4855,42 +5932,62 @@ const Receivables: React.FC<ReceivablesProps> = ({
                   )}
 
                   {/* Baris Tombol Aksi Mobile (Ringkas 1 Baris, Tidak Membungkus 3 Baris) */}
-                  {((canViewBillingInfo && item.paymentStatus === 'Belum Lunas') || !item.isLegacy) && (
-                    <div
-                      className={`grid gap-1.5 pt-0.5 ${
-                        canViewBillingInfo && item.paymentStatus === 'Belum Lunas' && !item.isLegacy
-                          ? 'grid-cols-2'
-                          : 'grid-cols-1'
-                      }`}
-                    >
-                      {canViewBillingInfo && item.paymentStatus === 'Belum Lunas' && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenPaymentModal(item)}
-                          className="h-8 px-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 active:bg-pink-800 text-white text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center transition-colors"
-                        >
-                          Bayar
-                        </button>
-                      )}
-                      {!item.isLegacy && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setMobileActionsCardId(prev => (prev === item.id ? null : item.id))
-                          }
-                          aria-expanded={isActionsExpanded}
-                          className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1 transition-colors ${
-                            isActionsExpanded
-                              ? 'bg-gray-800 text-white border-gray-800'
-                              : 'bg-gray-50 text-gray-700 border-gray-300 hover:bg-gray-100'
-                          }`}
-                        >
-                          <EllipsisVerticalIcon className="h-3.5 w-3.5 flex-shrink-0" />
-                          <span>{isActionsExpanded ? 'Tutup Opsi' : 'Opsi Nota'}</span>
-                        </button>
-                      )}
-                    </div>
-                  )}
+                  {(() => {
+                    const canPayUnpaid = canViewBillingInfo && item.paymentStatus === 'Belum Lunas';
+                    const canEditPaid = Boolean(
+                      canViewBillingInfo &&
+                        item.paymentStatus === 'Lunas' &&
+                        !item.isLegacy &&
+                        !item.isUnprocessed &&
+                        onUpdatePaidPayments
+                    );
+                    const hasPrimaryAction = canPayUnpaid || canEditPaid;
+                    if (!hasPrimaryAction && item.isLegacy) return null;
+                    return (
+                      <div
+                        className={`grid gap-1.5 pt-0.5 ${
+                          hasPrimaryAction && !item.isLegacy ? 'grid-cols-2' : 'grid-cols-1'
+                        }`}
+                      >
+                        {canPayUnpaid && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenPaymentModal(item)}
+                            className="h-8 px-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 active:bg-pink-800 text-white text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center transition-colors"
+                          >
+                            Bayar
+                          </button>
+                        )}
+                        {canEditPaid && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingPaidOrder(item)}
+                            className="h-8 px-2.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1 transition-colors"
+                          >
+                            <PencilIcon className="h-3 w-3 flex-shrink-0" />
+                            <span>Edit Bayar</span>
+                          </button>
+                        )}
+                        {!item.isLegacy && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setMobileActionsCardId(prev => (prev === item.id ? null : item.id))
+                            }
+                            aria-expanded={isActionsExpanded}
+                            className={`h-8 px-2.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1 transition-colors ${
+                              isActionsExpanded
+                                ? 'bg-gray-800 text-white border-gray-800'
+                                : 'bg-gray-50 text-gray-700 border-gray-300 hover:bg-gray-100'
+                            }`}
+                          >
+                            <EllipsisVerticalIcon className="h-3.5 w-3.5 flex-shrink-0" />
+                            <span>{isActionsExpanded ? 'Tutup Opsi' : 'Opsi Nota'}</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Panel Opsi Inline di Dalam Kartu (Ringkas 1 Baris per Tombol) */}
                   {!item.isLegacy && isActionsExpanded && (
@@ -5098,6 +6195,17 @@ const Receivables: React.FC<ReceivablesProps> = ({
                           {item.paymentStatus === 'Belum Lunas' && (
                               <button onClick={() => handleOpenPaymentModal(item)} className="text-pink-600 hover:text-pink-900 font-semibold text-xs px-2 py-1 rounded-md hover:bg-pink-50">Bayar</button>
                           )}
+                          {canViewBillingInfo && item.paymentStatus === 'Lunas' && !item.isLegacy && !item.isUnprocessed && onUpdatePaidPayments && (
+                              <button
+                                type="button"
+                                onClick={() => setEditingPaidOrder(item)}
+                                title="Edit metode, pecah metode (split), atau tanggal pembayaran"
+                                className="inline-flex items-center gap-1 text-indigo-600 hover:text-indigo-900 font-semibold text-xs px-2 py-1 rounded-md hover:bg-indigo-50"
+                              >
+                                <PencilIcon className="h-3.5 w-3.5" />
+                                <span>Edit</span>
+                              </button>
+                          )}
                       </div>
                     </td>
                     <td className="py-4 px-4 whitespace-nowrap text-right text-sm font-medium">
@@ -5188,6 +6296,19 @@ const Receivables: React.FC<ReceivablesProps> = ({
           onConfirmPayment={handleConfirmPayment}
         />
       )}
+      {editingPaidOrder && onUpdatePaidPayments && (
+        <EditPaidPaymentModal
+          order={editingPaidOrder}
+          paymentMethods={paymentMethods}
+          cashDrawerState={cashDrawerState}
+          cashDrawerLogs={cashDrawerLogs}
+          accountBalancesMeta={accountBalancesMeta}
+          ownerMonthlyClosings={ownerMonthlyClosings}
+          storeCashSnapshot={storeCashSnapshot}
+          onClose={() => setEditingPaidOrder(null)}
+          onSavePaidPayments={onUpdatePaidPayments}
+        />
+      )}
       {isBulkPayModalOpen && (
         <BulkPaymentModal
             orders={unpaidFilteredItems}
@@ -5263,7 +6384,14 @@ const Receivables: React.FC<ReceivablesProps> = ({
     {isHistoryModalOpen && (
         <CashDrawerHistoryModal
             logs={cashDrawerLogs}
+            nonCashAccounts={nonCashMethods}
+            paymentMethods={paymentMethods}
+            accountBalancesMeta={accountBalancesMeta}
+            ownerMonthlyClosings={ownerMonthlyClosings}
+            storeCashSnapshot={storeCashSnapshot}
+            canEditSetor={canViewBillingInfo}
             onClose={() => setHistoryModalOpen(false)}
+            onUpdateLog={onUpdateCashDrawerLog}
             onDeleteLog={onDeleteCashDrawerLog}
         />
     )}

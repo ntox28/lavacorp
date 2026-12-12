@@ -17,7 +17,10 @@ import {
   type StoreInfo,
   type TenantMenuOverrides,
   type CashDrawerState,
+  type CashDrawerLog,
   type AccountBalanceMeta,
+  type OwnerMonthlyClosing,
+  type UserLevel,
 } from '../types';
 import {
   MagnifyingGlassIcon,
@@ -67,6 +70,11 @@ import {
   type StoreCashSnapshot,
   type CashOutValidationInput,
 } from './cashFlowUtils';
+import {
+  detectFinancialPeriodWarnings,
+  resolveEffectivePreviousOutflow,
+  type FinancialAuditMeta,
+} from './financialPeriodGuard';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -116,11 +124,15 @@ interface ExpensesProps {
   paymentMethods?: PaymentMethod[];
   storeCashSnapshot?: StoreCashSnapshot;
   cashDrawerState?: CashDrawerState;
+  cashDrawerLogs?: CashDrawerLog[];
   accountBalancesMeta?: Record<string, AccountBalanceMeta>;
+  ownerMonthlyClosings?: OwnerMonthlyClosing[];
   storeInfo?: StoreInfo;
   menuPermissions: string[];
+  userLevel?: UserLevel;
+  isTenantOwner?: boolean;
   onAddExpense: (newExpense: Omit<ExpenseItem, 'id'>, metadata?: ExpenseMetadata) => Promise<boolean | void>;
-  onUpdateExpense: (updatedExpense: ExpenseItem, metadata?: ExpenseMetadata) => Promise<boolean | void>;
+  onUpdateExpense: (updatedExpense: ExpenseItem, metadata?: ExpenseMetadata, auditMeta?: FinancialAuditMeta) => Promise<boolean | void>;
   onDeleteExpense: (id: number) => Promise<void>;
   onAddSupplierBill: (bill: Omit<SupplierBill, 'id' | 'payments' | 'status'> & {
     priorPaidAmount?: number;
@@ -162,7 +174,8 @@ interface ExpensesProps {
       fundingAccountId?: string;
       fundingAccountName?: string;
       notes?: string;
-    }
+    },
+    auditMeta?: FinancialAuditMeta
   ) => Promise<boolean | void>;
   onDeleteSupplierBillPayment: (billId: string, paymentId: string) => Promise<void>;
   onDeleteSupplierBill: (billId: string) => Promise<void>;
@@ -212,12 +225,13 @@ interface ExpensesProps {
       installmentPeriod?: string;
       installmentNumber?: number;
       notes?: string;
-    }
+    },
+    auditMeta?: FinancialAuditMeta
   ) => Promise<boolean | void>;
   onDeleteBankInstallmentPayment: (installmentId: string, paymentId: string) => Promise<void>;
   onDeleteBankInstallment: (installmentId: string) => Promise<void>;
   onAddPrivateExpense: (item: Omit<PrivateExpenseItem, 'id'>) => Promise<boolean | void>;
-  onUpdatePrivateExpense: (item: PrivateExpenseItem) => Promise<boolean | void>;
+  onUpdatePrivateExpense: (item: PrivateExpenseItem, auditMeta?: FinancialAuditMeta) => Promise<boolean | void>;
   onToggleReimbursePrivateExpense: (id: string) => Promise<void>;
   onDeletePrivateExpense: (id: string) => Promise<void>;
   isDemoMode?: boolean;
@@ -243,9 +257,13 @@ const Expenses: React.FC<ExpensesProps> = ({
   paymentMethods = [],
   storeCashSnapshot,
   cashDrawerState,
+  cashDrawerLogs = [],
   accountBalancesMeta,
+  ownerMonthlyClosings = [],
   storeInfo,
   menuPermissions,
+  userLevel,
+  isTenantOwner = false,
   onAddExpense,
   onUpdateExpense,
   onDeleteExpense,
@@ -273,6 +291,9 @@ const Expenses: React.FC<ExpensesProps> = ({
   plan,
   menuOverrides,
 }) => {
+  const canEditFinance = Boolean(
+    isDemoMode || isTenantOwner || userLevel === 'Admin' || userLevel === 'Office' || userLevel === 'Kasir' || !userLevel
+  );
   const today = getLocalToday();
   const todayWib = getTodayWibYmd();
   const nonCashAccounts = useMemo(
@@ -281,15 +302,28 @@ const Expenses: React.FC<ExpensesProps> = ({
   );
   const resolveAccountName = (id?: string) => nonCashAccounts.find(a => a.id === id)?.name;
 
-  const validateExpenseOutflow = (input: CashOutValidationInput): boolean => {
+  const validateExpenseOutflow = (
+    input: CashOutValidationInput & { txDate?: string; previousDate?: string }
+  ): boolean => {
+    const effectivePreviousOutflow = resolveEffectivePreviousOutflow({
+      previousOutflow: input.previousOutflow
+        ? { ...input.previousOutflow, date: input.previousDate }
+        : undefined,
+      nextDate: input.txDate,
+      nextFundingSource: input.fundingSource,
+      nextFundingAccountId: input.fundingAccountId,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
     if (!storeCashSnapshot) {
       const isLegacyUnallocatedSameOrLower =
         input.fundingSource === 'Transfer Bank' &&
         !input.fundingAccountId &&
-        input.previousOutflow &&
-        input.previousOutflow.fundingSource === 'Transfer Bank' &&
-        !input.previousOutflow.fundingAccountId &&
-        input.amount <= input.previousOutflow.amount;
+        effectivePreviousOutflow &&
+        effectivePreviousOutflow.fundingSource === 'Transfer Bank' &&
+        !effectivePreviousOutflow.fundingAccountId &&
+        input.amount <= effectivePreviousOutflow.amount;
       if (input.fundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && !input.fundingAccountId && !isLegacyUnallocatedSameOrLower) {
         alert('Pilih rekening / dompet non-tunai tujuan terlebih dahulu.');
         return false;
@@ -298,6 +332,7 @@ const Expenses: React.FC<ExpensesProps> = ({
     }
     const res = validateCashOutAvailability(storeCashSnapshot, {
       ...input,
+      previousOutflow: effectivePreviousOutflow,
       hideBalanceAmounts: true,
     });
     if (!res.ok) {
@@ -311,16 +346,26 @@ const Expenses: React.FC<ExpensesProps> = ({
     fundingSource: string,
     fundingAccountId: string,
     amountNum: number,
-    previousOutflow?: { fundingSource: string; fundingAccountId?: string; amount: number }
+    previousOutflow?: { fundingSource: string; fundingAccountId?: string; amount: number; date?: string },
+    txDate?: string
   ) => {
     if (!storeCashSnapshot || NON_STORE_FUNDING_SOURCES.has(fundingSource)) return null;
+    const effectivePreviousOutflow = resolveEffectivePreviousOutflow({
+      previousOutflow,
+      nextDate: txDate,
+      nextFundingSource: fundingSource,
+      nextFundingAccountId: fundingSource === 'Transfer Bank' ? fundingAccountId : undefined,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
     const isBankUnselected = fundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && !fundingAccountId;
     if (isBankUnselected) {
       const isLegacySameOrLower =
-        previousOutflow &&
-        previousOutflow.fundingSource === 'Transfer Bank' &&
-        !previousOutflow.fundingAccountId &&
-        amountNum <= previousOutflow.amount;
+        effectivePreviousOutflow &&
+        effectivePreviousOutflow.fundingSource === 'Transfer Bank' &&
+        !effectivePreviousOutflow.fundingAccountId &&
+        amountNum <= effectivePreviousOutflow.amount;
       if (isLegacySameOrLower) return null;
       return (
         <div className="p-2 rounded-lg text-xs border bg-amber-50 border-amber-200 text-amber-800">
@@ -332,7 +377,7 @@ const Expenses: React.FC<ExpensesProps> = ({
       fundingSource,
       fundingAccountId,
       amount: Math.max(0, amountNum || 0),
-      previousOutflow,
+      previousOutflow: effectivePreviousOutflow,
       hideBalanceAmounts: true,
     });
     if (check.ok) return null;
@@ -465,6 +510,8 @@ const Expenses: React.FC<ExpensesProps> = ({
   const [editOpFunding, setEditOpFunding] = useState<ExpenseFundingSource>('Kas Laci');
   const [editOpAccountId, setEditOpAccountId] = useState('');
   const [editOpNotes, setEditOpNotes] = useState('');
+  const [editOpReason, setEditOpReason] = useState('');
+  const [showEditOpWarningConfirm, setShowEditOpWarningConfirm] = useState(false);
   const [isSavingAction, setIsSavingAction] = useState(false);
 
   useEffect(() => {
@@ -545,11 +592,53 @@ const Expenses: React.FC<ExpensesProps> = ({
     setEditOpFunding(meta?.fundingSource || 'Kas Laci');
     setEditOpAccountId(meta?.fundingAccountId || '');
     setEditOpNotes(meta?.notes || '');
+    setEditOpReason('');
+    setShowEditOpWarningConfirm(false);
   };
 
-  const handleSaveEditOpExpense = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingOpExpense) return;
+  const editOpPeriodWarnings = useMemo<string[]>(() => {
+    if (!editingOpExpense) return [];
+    const prevMeta = expenseMetadata[editingOpExpense.id];
+    const isPurchaseLinked = Boolean(prevMeta?.purchaseId);
+    const effectiveEditDate = isPurchaseLinked ? editingOpExpense.date : editOpDate;
+    const prevFunding = prevMeta?.fundingSource || 'Kas Laci';
+    const prevAccId = prevMeta?.fundingAccountId || '';
+    const nextAccId = editOpFunding === 'Transfer Bank' ? editOpAccountId : '';
+    const paymentOrDateChanged =
+      effectiveEditDate !== editingOpExpense.date ||
+      editOpFunding !== prevFunding ||
+      nextAccId !== prevAccId;
+    if (!paymentOrDateChanged) return [];
+    return detectFinancialPeriodWarnings({
+      dates: [editingOpExpense.date, effectiveEditDate],
+      fundingSource: editOpFunding,
+      fundingAccountId: nextAccId || undefined,
+      fundingAccountName: editOpFunding === 'Transfer Bank' ? resolveAccountName(editOpAccountId) : undefined,
+      previousFundingSource: prevFunding,
+      previousFundingAccountId: prevAccId || undefined,
+      previousFundingAccountName: prevMeta?.fundingAccountName,
+      cashDrawerState,
+      cashDrawerLogs,
+      accountBalancesMeta,
+      ownerMonthlyClosings,
+      paymentMethods,
+    });
+  }, [
+    editingOpExpense,
+    expenseMetadata,
+    editOpDate,
+    editOpFunding,
+    editOpAccountId,
+    cashDrawerState,
+    cashDrawerLogs,
+    accountBalancesMeta,
+    ownerMonthlyClosings,
+    paymentMethods,
+    nonCashAccounts,
+  ]);
+
+  const submitEditOpExpense = async (confirmedWarnings = false) => {
+    if (!editingOpExpense || isSavingAction) return;
     const prevMeta = expenseMetadata[editingOpExpense.id];
     const isPurchaseLinked = Boolean(prevMeta?.purchaseId);
     const numAmount = isPurchaseLinked ? editingOpExpense.amount : Number(editOpAmount);
@@ -562,6 +651,8 @@ const Expenses: React.FC<ExpensesProps> = ({
         fundingSource: editOpFunding,
         fundingAccountId: editOpFunding === 'Transfer Bank' ? editOpAccountId : undefined,
         amount: numAmount,
+        txDate: isPurchaseLinked ? editingOpExpense.date : editOpDate,
+        previousDate: editingOpExpense.date,
         previousOutflow: {
           fundingSource: prevMeta?.fundingSource || 'Kas Laci',
           fundingAccountId: prevMeta?.fundingAccountId,
@@ -571,40 +662,44 @@ const Expenses: React.FC<ExpensesProps> = ({
     ) {
       return;
     }
+    if (editOpPeriodWarnings.length > 0 && !confirmedWarnings) {
+      setShowEditOpWarningConfirm(true);
+      return;
+    }
     const accountName = editOpFunding === 'Transfer Bank' ? resolveAccountName(editOpAccountId) : undefined;
-    const effectiveEditDate = isPurchaseLinked ? editingOpExpense.date : editOpDate;
-    if (effectiveEditDate !== editingOpExpense.date) {
-      const backdateCheck = checkBackdateAgainstOpening({
-        txDate: effectiveEditDate,
-        fundingSource: editOpFunding,
-        fundingAccountId: editOpFunding === 'Transfer Bank' ? editOpAccountId : undefined,
-        fundingAccountName: accountName,
-        cashDrawerState,
-        accountBalancesMeta,
-        paymentMethods,
-      });
-      if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
-        return;
+    setIsSavingAction(true);
+    try {
+      const ok = await onUpdateExpense(
+        {
+          ...editingOpExpense,
+          name: editOpName.trim(),
+          category: editOpCategory,
+          amount: numAmount,
+          date: isPurchaseLinked ? editingOpExpense.date : editOpDate,
+        },
+        {
+          fundingSource: editOpFunding,
+          fundingAccountId: editOpFunding === 'Transfer Bank' && editOpAccountId ? editOpAccountId : undefined,
+          fundingAccountName: accountName,
+          notes: editOpNotes.trim() || undefined,
+        },
+        {
+          reason: editOpReason.trim() || undefined,
+          warningAcknowledged: editOpPeriodWarnings,
+        }
+      );
+      if (ok !== false) {
+        setEditingOpExpense(null);
+        setShowEditOpWarningConfirm(false);
       }
+    } finally {
+      setIsSavingAction(false);
     }
-    const ok = await onUpdateExpense(
-      {
-        ...editingOpExpense,
-        name: editOpName.trim(),
-        category: editOpCategory,
-        amount: numAmount,
-        date: isPurchaseLinked ? editingOpExpense.date : editOpDate,
-      },
-      {
-        fundingSource: editOpFunding,
-        fundingAccountId: editOpFunding === 'Transfer Bank' && editOpAccountId ? editOpAccountId : undefined,
-        fundingAccountName: accountName,
-        notes: editOpNotes.trim() || undefined,
-      }
-    );
-    if (ok !== false) {
-      setEditingOpExpense(null);
-    }
+  };
+
+  const handleSaveEditOpExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitEditOpExpense(false);
   };
 
   const filteredExpenses = useMemo(() => {
@@ -715,6 +810,8 @@ const Expenses: React.FC<ExpensesProps> = ({
   const [editBillPayFunding, setEditBillPayFunding] = useState<InstallmentFundingSource>('Transfer Bank');
   const [editBillPayAccountId, setEditBillPayAccountId] = useState('');
   const [editBillPayNotes, setEditBillPayNotes] = useState('');
+  const [editBillPayReason, setEditBillPayReason] = useState('');
+  const [showEditBillPayWarningConfirm, setShowEditBillPayWarningConfirm] = useState(false);
 
   // Modal: Add Bank Installment
   const [isAddBankOpen, setAddBankOpen] = useState(false);
@@ -770,6 +867,8 @@ const Expenses: React.FC<ExpensesProps> = ({
   const [editBankPayFunding, setEditBankPayFunding] = useState<InstallmentFundingSource>('Transfer Bank');
   const [editBankPayAccountId, setEditBankPayAccountId] = useState('');
   const [editBankPayNotes, setEditBankPayNotes] = useState('');
+  const [editBankPayReason, setEditBankPayReason] = useState('');
+  const [showEditBankPayWarningConfirm, setShowEditBankPayWarningConfirm] = useState(false);
 
   // Jadwal & Ringkasan Komitmen Cicilan Bank
   const bankScheduleMap = useMemo(() => {
@@ -1325,6 +1424,48 @@ const Expenses: React.FC<ExpensesProps> = ({
     setEditingBill(null);
   };
 
+  const editingBillParent = useMemo(
+    () => (editingBillPayment ? supplierBills.find(b => b.id === editingBillPayment.billId) || null : null),
+    [editingBillPayment, supplierBills]
+  );
+
+  const editBillPayPeriodWarnings = useMemo<string[]>(() => {
+    if (!editingBillPayment) return [];
+    const prev = editingBillPayment.payment;
+    const prevAccId = prev.fundingAccountId || '';
+    const nextAccId = editBillPayFunding === 'Transfer Bank' ? editBillPayAccountId : '';
+    const paymentOrDateChanged =
+      editBillPayDate !== prev.date ||
+      editBillPayFunding !== prev.fundingSource ||
+      nextAccId !== prevAccId;
+    if (!paymentOrDateChanged) return [];
+    return detectFinancialPeriodWarnings({
+      dates: [prev.date, editBillPayDate],
+      fundingSource: editBillPayFunding,
+      fundingAccountId: nextAccId || undefined,
+      fundingAccountName: editBillPayFunding === 'Transfer Bank' ? resolveAccountName(editBillPayAccountId) : undefined,
+      previousFundingSource: prev.fundingSource,
+      previousFundingAccountId: prevAccId || undefined,
+      previousFundingAccountName: prev.fundingAccountName,
+      cashDrawerState,
+      cashDrawerLogs,
+      accountBalancesMeta,
+      ownerMonthlyClosings,
+      paymentMethods,
+    });
+  }, [
+    editingBillPayment,
+    editBillPayDate,
+    editBillPayFunding,
+    editBillPayAccountId,
+    cashDrawerState,
+    cashDrawerLogs,
+    accountBalancesMeta,
+    ownerMonthlyClosings,
+    paymentMethods,
+    nonCashAccounts,
+  ]);
+
   const handleOpenEditBillPayment = (billId: string, payment: BillPayment) => {
     setEditingBillPayment({ billId, payment });
     setEditBillPayDate(payment.date);
@@ -1332,12 +1473,14 @@ const Expenses: React.FC<ExpensesProps> = ({
     setEditBillPayFunding(payment.fundingSource);
     setEditBillPayAccountId(payment.fundingAccountId || '');
     setEditBillPayNotes(payment.notes || '');
+    setEditBillPayReason('');
+    setShowEditBillPayWarningConfirm(false);
   };
 
-  const handleSaveEditBillPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingBillPayment) return;
-    const num = parseFloat(editBillPayAmount);
+  const submitEditBillPayment = async (confirmedWarnings = false) => {
+    if (!editingBillPayment || isSavingAction) return;
+    const isBillLunas = editingBillParent?.status === 'Lunas';
+    const num = isBillLunas ? editingBillPayment.payment.amount : parseFloat(editBillPayAmount);
     if (!num || num <= 0) {
       alert('Masukkan nominal pembayaran yang valid.');
       return;
@@ -1347,6 +1490,8 @@ const Expenses: React.FC<ExpensesProps> = ({
         fundingSource: editBillPayFunding,
         fundingAccountId: editBillPayFunding === 'Transfer Bank' ? editBillPayAccountId : undefined,
         amount: num,
+        txDate: editBillPayDate,
+        previousDate: editingBillPayment.payment.date,
         previousOutflow: {
           fundingSource: editingBillPayment.payment.fundingSource,
           fundingAccountId: editingBillPayment.payment.fundingAccountId,
@@ -1356,30 +1501,41 @@ const Expenses: React.FC<ExpensesProps> = ({
     ) {
       return;
     }
-    const accountName = editBillPayFunding === 'Transfer Bank' ? resolveAccountName(editBillPayAccountId) : undefined;
-    const backdateCheck = checkBackdateAgainstOpening({
-      txDate: editBillPayDate,
-      fundingSource: editBillPayFunding,
-      fundingAccountId: editBillPayFunding === 'Transfer Bank' ? editBillPayAccountId : undefined,
-      fundingAccountName: accountName,
-      cashDrawerState,
-      accountBalancesMeta,
-      paymentMethods,
-    });
-    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+    if (editBillPayPeriodWarnings.length > 0 && !confirmedWarnings) {
+      setShowEditBillPayWarningConfirm(true);
       return;
     }
-    const ok = await onUpdateSupplierBillPayment(editingBillPayment.billId, editingBillPayment.payment.id, {
-      date: editBillPayDate,
-      amount: num,
-      fundingSource: editBillPayFunding,
-      fundingAccountId: editBillPayFunding === 'Transfer Bank' && editBillPayAccountId ? editBillPayAccountId : undefined,
-      fundingAccountName: accountName,
-      notes: editBillPayNotes.trim() || undefined,
-    });
-    if (ok !== false) {
-      setEditingBillPayment(null);
+    const accountName = editBillPayFunding === 'Transfer Bank' ? resolveAccountName(editBillPayAccountId) : undefined;
+    setIsSavingAction(true);
+    try {
+      const ok = await onUpdateSupplierBillPayment(
+        editingBillPayment.billId,
+        editingBillPayment.payment.id,
+        {
+          date: editBillPayDate,
+          amount: num,
+          fundingSource: editBillPayFunding,
+          fundingAccountId: editBillPayFunding === 'Transfer Bank' && editBillPayAccountId ? editBillPayAccountId : undefined,
+          fundingAccountName: accountName,
+          notes: editBillPayNotes.trim() || undefined,
+        },
+        {
+          reason: editBillPayReason.trim() || undefined,
+          warningAcknowledged: editBillPayPeriodWarnings,
+        }
+      );
+      if (ok !== false) {
+        setEditingBillPayment(null);
+        setShowEditBillPayWarningConfirm(false);
+      }
+    } finally {
+      setIsSavingAction(false);
     }
+  };
+
+  const handleSaveEditBillPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitEditBillPayment(false);
   };
 
   const handleConfirmPayBill = async (e: React.FormEvent) => {
@@ -1688,6 +1844,48 @@ const Expenses: React.FC<ExpensesProps> = ({
     }
   };
 
+  const editingBankParent = useMemo(
+    () => (editingBankPayment ? bankInstallments.find(b => b.id === editingBankPayment.installmentId) || null : null),
+    [editingBankPayment, bankInstallments]
+  );
+
+  const editBankPayPeriodWarnings = useMemo<string[]>(() => {
+    if (!editingBankPayment) return [];
+    const prev = editingBankPayment.payment;
+    const prevAccId = prev.fundingAccountId || '';
+    const nextAccId = editBankPayFunding === 'Transfer Bank' ? editBankPayAccountId : '';
+    const paymentOrDateChanged =
+      editBankPayDate !== prev.date ||
+      editBankPayFunding !== prev.fundingSource ||
+      nextAccId !== prevAccId;
+    if (!paymentOrDateChanged) return [];
+    return detectFinancialPeriodWarnings({
+      dates: [prev.date, editBankPayDate],
+      fundingSource: editBankPayFunding,
+      fundingAccountId: nextAccId || undefined,
+      fundingAccountName: editBankPayFunding === 'Transfer Bank' ? resolveAccountName(editBankPayAccountId) : undefined,
+      previousFundingSource: prev.fundingSource,
+      previousFundingAccountId: prevAccId || undefined,
+      previousFundingAccountName: prev.fundingAccountName,
+      cashDrawerState,
+      cashDrawerLogs,
+      accountBalancesMeta,
+      ownerMonthlyClosings,
+      paymentMethods,
+    });
+  }, [
+    editingBankPayment,
+    editBankPayDate,
+    editBankPayFunding,
+    editBankPayAccountId,
+    cashDrawerState,
+    cashDrawerLogs,
+    accountBalancesMeta,
+    ownerMonthlyClosings,
+    paymentMethods,
+    nonCashAccounts,
+  ]);
+
   const handleOpenEditBankPayment = (installmentId: string, payment: BankInstallmentPayment) => {
     setEditingBankPayment({ installmentId, payment });
     setEditBankPayDate(payment.date);
@@ -1696,13 +1894,15 @@ const Expenses: React.FC<ExpensesProps> = ({
     setEditBankPayFunding(payment.fundingSource);
     setEditBankPayAccountId(payment.fundingAccountId || '');
     setEditBankPayNotes(payment.notes || '');
+    setEditBankPayReason('');
+    setShowEditBankPayWarningConfirm(false);
   };
 
-  const handleSaveEditBankPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingBankPayment) return;
-    const total = parseFloat(editBankPayTotal) || 0;
-    const principal = parseFloat(editBankPayPrincipal) || 0;
+  const submitEditBankPayment = async (confirmedWarnings = false) => {
+    if (!editingBankPayment || isSavingAction) return;
+    const isBankLunas = editingBankParent?.status === 'Lunas';
+    const total = isBankLunas ? editingBankPayment.payment.totalPaid : (parseFloat(editBankPayTotal) || 0);
+    const principal = isBankLunas ? editingBankPayment.payment.principalPaid : (parseFloat(editBankPayPrincipal) || 0);
     if (total <= 0) {
       alert('Nominal pembayaran harus lebih dari 0.');
       return;
@@ -1716,6 +1916,8 @@ const Expenses: React.FC<ExpensesProps> = ({
         fundingSource: editBankPayFunding,
         fundingAccountId: editBankPayFunding === 'Transfer Bank' ? editBankPayAccountId : undefined,
         amount: total,
+        txDate: editBankPayDate,
+        previousDate: editingBankPayment.payment.date,
         previousOutflow: {
           fundingSource: editingBankPayment.payment.fundingSource,
           fundingAccountId: editingBankPayment.payment.fundingAccountId,
@@ -1725,33 +1927,44 @@ const Expenses: React.FC<ExpensesProps> = ({
     ) {
       return;
     }
-    const interest = Math.max(0, total - principal);
-    const accountName = editBankPayFunding === 'Transfer Bank' ? resolveAccountName(editBankPayAccountId) : undefined;
-    const backdateCheck = checkBackdateAgainstOpening({
-      txDate: editBankPayDate,
-      fundingSource: editBankPayFunding,
-      fundingAccountId: editBankPayFunding === 'Transfer Bank' ? editBankPayAccountId : undefined,
-      fundingAccountName: accountName,
-      cashDrawerState,
-      accountBalancesMeta,
-      paymentMethods,
-    });
-    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+    if (editBankPayPeriodWarnings.length > 0 && !confirmedWarnings) {
+      setShowEditBankPayWarningConfirm(true);
       return;
     }
-    const ok = await onUpdateBankInstallmentPayment(editingBankPayment.installmentId, editingBankPayment.payment.id, {
-      date: editBankPayDate,
-      totalPaid: total,
-      principalPaid: principal,
-      interestPaid: interest,
-      fundingSource: editBankPayFunding,
-      fundingAccountId: editBankPayFunding === 'Transfer Bank' && editBankPayAccountId ? editBankPayAccountId : undefined,
-      fundingAccountName: accountName,
-      notes: editBankPayNotes.trim() || undefined,
-    });
-    if (ok !== false) {
-      setEditingBankPayment(null);
+    const interest = isBankLunas ? editingBankPayment.payment.interestPaid : Math.max(0, total - principal);
+    const accountName = editBankPayFunding === 'Transfer Bank' ? resolveAccountName(editBankPayAccountId) : undefined;
+    setIsSavingAction(true);
+    try {
+      const ok = await onUpdateBankInstallmentPayment(
+        editingBankPayment.installmentId,
+        editingBankPayment.payment.id,
+        {
+          date: editBankPayDate,
+          totalPaid: total,
+          principalPaid: principal,
+          interestPaid: interest,
+          fundingSource: editBankPayFunding,
+          fundingAccountId: editBankPayFunding === 'Transfer Bank' && editBankPayAccountId ? editBankPayAccountId : undefined,
+          fundingAccountName: accountName,
+          notes: editBankPayNotes.trim() || undefined,
+        },
+        {
+          reason: editBankPayReason.trim() || undefined,
+          warningAcknowledged: editBankPayPeriodWarnings,
+        }
+      );
+      if (ok !== false) {
+        setEditingBankPayment(null);
+        setShowEditBankPayWarningConfirm(false);
+      }
+    } finally {
+      setIsSavingAction(false);
     }
+  };
+
+  const handleSaveEditBankPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitEditBankPayment(false);
   };
 
   // ==========================================
@@ -1782,6 +1995,44 @@ const Expenses: React.FC<ExpensesProps> = ({
   const [editPrivNeedsReimburse, setEditPrivNeedsReimburse] = useState(false);
   const [editPrivReimbursed, setEditPrivReimbursed] = useState(false);
   const [editPrivNotes, setEditPrivNotes] = useState('');
+  const [editPrivReason, setEditPrivReason] = useState('');
+  const [showEditPrivWarningConfirm, setShowEditPrivWarningConfirm] = useState(false);
+
+  const editPrivPeriodWarnings = useMemo<string[]>(() => {
+    if (!editingPrivate) return [];
+    const prevAccId = editingPrivate.fundingAccountId || '';
+    const nextAccId = editPrivFunding === 'Transfer Bank' ? editPrivAccountId : '';
+    const paymentOrDateChanged =
+      editPrivDate !== editingPrivate.date ||
+      editPrivFunding !== editingPrivate.fundingSource ||
+      nextAccId !== prevAccId;
+    if (!paymentOrDateChanged) return [];
+    return detectFinancialPeriodWarnings({
+      dates: [editingPrivate.date, editPrivDate],
+      fundingSource: editPrivFunding,
+      fundingAccountId: nextAccId || undefined,
+      fundingAccountName: editPrivFunding === 'Transfer Bank' ? resolveAccountName(editPrivAccountId) : undefined,
+      previousFundingSource: editingPrivate.fundingSource,
+      previousFundingAccountId: prevAccId || undefined,
+      previousFundingAccountName: editingPrivate.fundingAccountName,
+      cashDrawerState,
+      cashDrawerLogs,
+      accountBalancesMeta,
+      ownerMonthlyClosings,
+      paymentMethods,
+    });
+  }, [
+    editingPrivate,
+    editPrivDate,
+    editPrivFunding,
+    editPrivAccountId,
+    cashDrawerState,
+    cashDrawerLogs,
+    accountBalancesMeta,
+    ownerMonthlyClosings,
+    paymentMethods,
+    nonCashAccounts,
+  ]);
 
   const handleOpenEditPrivate = (item: PrivateExpenseItem) => {
     setEditingPrivate(item);
@@ -1795,6 +2046,8 @@ const Expenses: React.FC<ExpensesProps> = ({
     setEditPrivNeedsReimburse(Boolean(item.needsReimburse));
     setEditPrivReimbursed(Boolean(item.reimbursed));
     setEditPrivNotes(item.notes || '');
+    setEditPrivReason('');
+    setShowEditPrivWarningConfirm(false);
   };
 
   useEffect(() => {
@@ -1803,9 +2056,8 @@ const Expenses: React.FC<ExpensesProps> = ({
     }
   }, [privFunding, privAccountId, nonCashAccounts]);
 
-  const handleSaveEditPrivate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingPrivate) return;
+  const submitEditPrivate = async (confirmedWarnings = false) => {
+    if (!editingPrivate || isSavingAction) return;
     const numAmount = Number(editPrivAmount);
     if (!editPrivName.trim() || !numAmount || numAmount <= 0) {
       alert('Nama keperluan dan nominal harus lebih dari 0.');
@@ -1816,6 +2068,8 @@ const Expenses: React.FC<ExpensesProps> = ({
         fundingSource: editPrivFunding,
         fundingAccountId: editPrivFunding === 'Transfer Bank' ? editPrivAccountId : undefined,
         amount: numAmount,
+        txDate: editPrivDate,
+        previousDate: editingPrivate.date,
         previousOutflow: {
           fundingSource: editingPrivate.fundingSource,
           fundingAccountId: editingPrivate.fundingAccountId,
@@ -1825,36 +2079,45 @@ const Expenses: React.FC<ExpensesProps> = ({
     ) {
       return;
     }
-    const accountName = editPrivFunding === 'Transfer Bank' ? resolveAccountName(editPrivAccountId) : undefined;
-    const backdateCheck = checkBackdateAgainstOpening({
-      txDate: editPrivDate,
-      fundingSource: editPrivFunding,
-      fundingAccountId: editPrivFunding === 'Transfer Bank' ? editPrivAccountId : undefined,
-      fundingAccountName: accountName,
-      cashDrawerState,
-      accountBalancesMeta,
-      paymentMethods,
-    });
-    if (backdateCheck.isBackdated && !window.confirm(backdateCheck.warningMessage)) {
+    if (editPrivPeriodWarnings.length > 0 && !confirmedWarnings) {
+      setShowEditPrivWarningConfirm(true);
       return;
     }
-    const ok = await onUpdatePrivateExpense({
-      ...editingPrivate,
-      name: editPrivName.trim(),
-      category: editPrivCat,
-      amount: numAmount,
-      date: editPrivDate,
-      fundingSource: editPrivFunding,
-      fundingAccountId: editPrivFunding === 'Transfer Bank' && editPrivAccountId ? editPrivAccountId : undefined,
-      fundingAccountName: accountName,
-      guestOrEvent: editPrivGuest.trim() || undefined,
-      needsReimburse: editPrivFunding === 'Uang Pribadi Owner' ? editPrivNeedsReimburse : false,
-      reimbursed: editPrivFunding === 'Uang Pribadi Owner' && editPrivNeedsReimburse ? editPrivReimbursed : false,
-      notes: editPrivNotes.trim() || undefined,
-    });
-    if (ok !== false) {
-      setEditingPrivate(null);
+    const accountName = editPrivFunding === 'Transfer Bank' ? resolveAccountName(editPrivAccountId) : undefined;
+    setIsSavingAction(true);
+    try {
+      const ok = await onUpdatePrivateExpense(
+        {
+          ...editingPrivate,
+          name: editPrivName.trim(),
+          category: editPrivCat,
+          amount: numAmount,
+          date: editPrivDate,
+          fundingSource: editPrivFunding,
+          fundingAccountId: editPrivFunding === 'Transfer Bank' && editPrivAccountId ? editPrivAccountId : undefined,
+          fundingAccountName: accountName,
+          guestOrEvent: editPrivGuest.trim() || undefined,
+          needsReimburse: editPrivFunding === 'Uang Pribadi Owner' ? editPrivNeedsReimburse : false,
+          reimbursed: editPrivFunding === 'Uang Pribadi Owner' && editPrivNeedsReimburse ? editPrivReimbursed : false,
+          notes: editPrivNotes.trim() || undefined,
+        },
+        {
+          reason: editPrivReason.trim() || undefined,
+          warningAcknowledged: editPrivPeriodWarnings,
+        }
+      );
+      if (ok !== false) {
+        setEditingPrivate(null);
+        setShowEditPrivWarningConfirm(false);
+      }
+    } finally {
+      setIsSavingAction(false);
     }
+  };
+
+  const handleSaveEditPrivate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitEditPrivate(false);
   };
 
   const handlePrivSubmit = async (e: React.FormEvent) => {
@@ -2268,14 +2531,16 @@ const Expenses: React.FC<ExpensesProps> = ({
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap text-center">
                           <div className="inline-flex items-center space-x-1">
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEditOpExpense(exp)}
-                              className="p-1 text-blue-600 hover:bg-blue-50 rounded"
-                              title="Edit Pengeluaran"
-                            >
-                              <PencilIcon className="h-4 w-4" />
-                            </button>
+                            {canEditFinance && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditOpExpense(exp)}
+                                className="p-1 text-blue-600 hover:bg-blue-50 rounded"
+                                title="Edit Pengeluaran & Koreksi Sumber Dana"
+                              >
+                                <PencilIcon className="h-4 w-4" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {
@@ -2722,6 +2987,22 @@ const Expenses: React.FC<ExpensesProps> = ({
                                             Bayar
                                           </button>
                                         )}
+                                        {bill.status === 'Lunas' && bill.payments.length > 0 && canEditFinance && (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              if (bill.payments.length === 1) {
+                                                handleOpenEditBillPayment(bill.id, bill.payments[0]);
+                                              } else {
+                                                setHistoryBillId(bill.id);
+                                              }
+                                            }}
+                                            className="px-2 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-[11px] font-bold hover:bg-indigo-100"
+                                            title="Koreksi Metode / Tanggal Bayar (Lunas)"
+                                          >
+                                            Edit Bayar
+                                          </button>
+                                        )}
                                         <button
                                           type="button"
                                           onClick={() =>
@@ -2743,13 +3024,15 @@ const Expenses: React.FC<ExpensesProps> = ({
                                         >
                                           <EyeIcon className="h-4 w-4" />
                                         </button>
-                                        <button
-                                          onClick={() => handleOpenEditBill(bill)}
-                                          className="p-1 text-indigo-600 hover:bg-indigo-50 rounded"
-                                          title="Edit Info Tagihan"
-                                        >
-                                          <PencilIcon className="h-4 w-4" />
-                                        </button>
+                                        {canEditFinance && (
+                                          <button
+                                            onClick={() => handleOpenEditBill(bill)}
+                                            className="p-1 text-indigo-600 hover:bg-indigo-50 rounded"
+                                            title="Edit Info Tagihan"
+                                          >
+                                            <PencilIcon className="h-4 w-4" />
+                                          </button>
+                                        )}
                                         <button
                                           onClick={() => {
                                             if (bill.purchaseId) {
@@ -3465,14 +3748,16 @@ const Expenses: React.FC<ExpensesProps> = ({
                       </td>
                       <td className="py-3 px-3 text-center whitespace-nowrap">
                         <div className="inline-flex items-center space-x-1">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditPrivate(item)}
-                            className="p-1 text-blue-600 hover:bg-blue-50 rounded"
-                            title="Edit Pengeluaran Pribadi"
-                          >
-                            <PencilIcon className="h-4 w-4" />
-                          </button>
+                          {canEditFinance && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditPrivate(item)}
+                              className="p-1 text-blue-600 hover:bg-blue-50 rounded"
+                              title="Edit Pengeluaran Pribadi"
+                            >
+                              <PencilIcon className="h-4 w-4" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -4370,14 +4655,16 @@ const Expenses: React.FC<ExpensesProps> = ({
                           </td>
                           <td className="py-2 px-3 text-center whitespace-nowrap">
                             <div className="inline-flex items-center space-x-1">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEditBillPayment(historyBill.id, p)}
-                                className="p-1 text-blue-600 hover:bg-blue-50 rounded"
-                                title="Edit Pembayaran Ini"
-                              >
-                                <PencilIcon className="h-4 w-4" />
-                              </button>
+                              {canEditFinance && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEditBillPayment(historyBill.id, p)}
+                                  className="p-1 text-blue-600 hover:bg-blue-50 rounded"
+                                  title="Edit Pembayaran Ini"
+                                >
+                                  <PencilIcon className="h-4 w-4" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -4996,6 +5283,15 @@ const Expenses: React.FC<ExpensesProps> = ({
                                 >
                                   Catat Bayar
                                 </button>
+                              ) : slot.status === 'paid' && slot.payment && canEditFinance ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEditBankPayment(historyBank.id, slot.payment!)}
+                                  className="px-2.5 py-1 rounded border border-indigo-200 bg-indigo-50 text-indigo-700 text-[11px] font-bold hover:bg-indigo-100 whitespace-nowrap"
+                                  title="Koreksi Sumber Dana / Tanggal Angsuran"
+                                >
+                                  Edit Bayar
+                                </button>
                               ) : (
                                 <span className="text-gray-400 text-[11px]">-</span>
                               )}
@@ -5052,14 +5348,16 @@ const Expenses: React.FC<ExpensesProps> = ({
                           <td className="py-2 px-3 text-gray-500">{p.notes || '-'}</td>
                           <td className="py-2 px-3 text-center whitespace-nowrap">
                             <div className="inline-flex items-center space-x-1">
-                              <button
-                                type="button"
-                                onClick={() => handleOpenEditBankPayment(historyBank.id, p)}
-                                className="p-1 text-blue-600 hover:bg-blue-50 rounded"
-                                title="Edit Angsuran Ini"
-                              >
-                                <PencilIcon className="h-4 w-4" />
-                              </button>
+                              {canEditFinance && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEditBankPayment(historyBank.id, p)}
+                                  className="p-1 text-blue-600 hover:bg-blue-50 rounded"
+                                  title="Edit Angsuran Ini"
+                                >
+                                  <PencilIcon className="h-4 w-4" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -5090,14 +5388,19 @@ const Expenses: React.FC<ExpensesProps> = ({
       {/* MODAL: EDIT OPERATIONAL EXPENSE */}
       {editingOpExpense && (
         <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4" onClick={() => setEditingOpExpense(null)}>
-          <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
+          <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md max-h-[92vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
             <div className="flex justify-between items-center border-b pb-3 mb-4">
               <h3 className="text-lg font-bold">Edit Pengeluaran Operasional</h3>
               <button onClick={() => setEditingOpExpense(null)} className="text-2xl text-gray-500 leading-none">&times;</button>
             </div>
             {expenseMetadata[editingOpExpense.id]?.purchaseId && (
               <div className="mb-3 p-2.5 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800">
-                Pengeluaran otomatis dari <b>Pembelian / Barang Masuk</b>. Nominal dan tanggal dikunci agar stok gudang tetap sinkron. Anda tetap dapat mengoreksi Sumber Dana, Rekening, Kategori, atau Catatan.
+                Terhubung ke <b>Pembelian / Barang Masuk</b>: nominal &amp; tanggal dikunci agar stok tetap sinkron.
+              </div>
+            )}
+            {!expenseMetadata[editingOpExpense.id]?.purchaseId && expenseMetadata[editingOpExpense.id]?.ownerTxId && (
+              <div className="mb-3 p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">
+                Terhubung ke <b>Keuangan Owner</b>: perubahan sumber dana &amp; nominal ikut disinkronkan.
               </div>
             )}
             <form onSubmit={handleSaveEditOpExpense} className="space-y-3">
@@ -5134,7 +5437,10 @@ const Expenses: React.FC<ExpensesProps> = ({
                   <input
                     type="date"
                     value={editOpDate}
-                    onChange={e => setEditOpDate(e.target.value)}
+                    onChange={e => {
+                      setEditOpDate(e.target.value);
+                      setShowEditOpWarningConfirm(false);
+                    }}
                     disabled={Boolean(expenseMetadata[editingOpExpense.id]?.purchaseId)}
                     className="mt-1 w-full p-2 border rounded-md text-sm disabled:bg-gray-100"
                     required
@@ -5143,7 +5449,14 @@ const Expenses: React.FC<ExpensesProps> = ({
               </div>
               <div>
                 <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
-                <select value={editOpFunding} onChange={e => setEditOpFunding(e.target.value as ExpenseFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
+                <select
+                  value={editOpFunding}
+                  onChange={e => {
+                    setEditOpFunding(e.target.value as ExpenseFundingSource);
+                    setShowEditOpWarningConfirm(false);
+                  }}
+                  className="mt-1 w-full p-2 border rounded-md bg-white text-sm"
+                >
                   <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Memotong Laci</option>
                   <option value="Transfer Bank">Transfer Bank / Non-Laci — Tidak Memotong Laci</option>
                   <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
@@ -5152,7 +5465,14 @@ const Expenses: React.FC<ExpensesProps> = ({
               {editOpFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                 <div>
                   <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
-                  <select value={editOpAccountId} onChange={e => setEditOpAccountId(e.target.value)} className="mt-1 w-full p-2 border border-indigo-300 bg-indigo-50/40 rounded-md text-sm">
+                  <select
+                    value={editOpAccountId}
+                    onChange={e => {
+                      setEditOpAccountId(e.target.value);
+                      setShowEditOpWarningConfirm(false);
+                    }}
+                    className="mt-1 w-full p-2 border border-indigo-300 bg-indigo-50/40 rounded-md text-sm"
+                  >
                     {!expenseMetadata[editingOpExpense.id]?.fundingAccountId && expenseMetadata[editingOpExpense.id]?.fundingSource === 'Transfer Bank' ? (
                       <option value="">-- Data Lama (Rekening Umum) --</option>
                     ) : (
@@ -5172,15 +5492,48 @@ const Expenses: React.FC<ExpensesProps> = ({
                   fundingSource: expenseMetadata[editingOpExpense.id]?.fundingSource || 'Kas Laci',
                   fundingAccountId: expenseMetadata[editingOpExpense.id]?.fundingAccountId,
                   amount: editingOpExpense.amount,
-                }
+                  date: editingOpExpense.date,
+                },
+                expenseMetadata[editingOpExpense.id]?.purchaseId ? editingOpExpense.date : editOpDate
               )}
               <div>
                 <label className="block text-sm font-medium text-gray-700">Catatan</label>
                 <input type="text" value={editOpNotes} onChange={e => setEditOpNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" />
               </div>
+              <div>
+                <label className="block text-xs font-medium text-gray-600">Alasan Koreksi (Opsional — Dicatat ke Log)</label>
+                <input type="text" value={editOpReason} onChange={e => setEditOpReason(e.target.value)} placeholder="Contoh: Salah pilih rekening / Kas Laci" className="mt-1 w-full p-2 border rounded-md text-xs" />
+              </div>
+              {showEditOpWarningConfirm && editOpPeriodWarnings.length > 0 && (
+                <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-900 space-y-2">
+                  <p className="font-bold">Perhatian Periode Tertutup / Cut-off:</p>
+                  <ul className="list-disc pl-4 space-y-1">
+                    {editOpPeriodWarnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowEditOpWarningConfirm(false)}
+                      className="px-3 py-1.5 rounded bg-white border border-amber-300 text-amber-900 font-semibold"
+                    >
+                      Periksa Lagi
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingAction}
+                      onClick={() => submitEditOpExpense(true)}
+                      className="px-3 py-1.5 rounded bg-amber-600 text-white font-bold hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      Lanjutkan Simpan Koreksi
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex justify-end space-x-2 pt-3 border-t">
                 <button type="button" onClick={() => setEditingOpExpense(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">Batal</button>
-                <button type="submit" className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700">Simpan Perubahan</button>
+                <button type="submit" disabled={isSavingAction} className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700 disabled:opacity-50">Simpan Perubahan</button>
               </div>
             </form>
           </div>
@@ -5251,76 +5604,148 @@ const Expenses: React.FC<ExpensesProps> = ({
       )}
 
       {/* MODAL: EDIT SUPPLIER BILL PAYMENT ROW */}
-      {editingBillPayment && (
-        <div className="fixed inset-0 bg-black bg-opacity-70 z-[60] flex justify-center items-center p-4" onClick={() => setEditingBillPayment(null)}>
-          <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
-            <div className="flex justify-between items-center border-b pb-3 mb-4">
-              <h3 className="text-lg font-bold">Edit Riwayat Pembayaran Tagihan</h3>
-              <button onClick={() => setEditingBillPayment(null)} className="text-2xl text-gray-500 leading-none">&times;</button>
-            </div>
-            <form onSubmit={handleSaveEditBillPayment} className="space-y-4">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-medium text-gray-700">Tanggal Bayar</label>
-                  <input type="date" value={editBillPayDate} onChange={e => setEditBillPayDate(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" required />
+      {editingBillPayment && (() => {
+        const isBillLunas = editingBillParent?.status === 'Lunas';
+        return (
+          <div className="fixed inset-0 bg-black bg-opacity-70 z-[60] flex justify-center items-center p-4" onClick={() => setEditingBillPayment(null)}>
+            <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md max-h-[92vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+              <div className="flex justify-between items-center border-b pb-3 mb-4">
+                <h3 className="text-lg font-bold">Edit Riwayat Pembayaran Tagihan</h3>
+                <button onClick={() => setEditingBillPayment(null)} className="text-2xl text-gray-500 leading-none">&times;</button>
+              </div>
+              {isBillLunas && (
+                <div className="mb-3 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">
+                  Tagihan berstatus <b>Lunas</b>: nominal dikunci agar status Lunas &amp; laporan tetap konsisten.
+                </div>
+              )}
+              <form onSubmit={handleSaveEditBillPayment} className="space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700">Tanggal Bayar</label>
+                    <input
+                      type="date"
+                      value={editBillPayDate}
+                      onChange={e => {
+                        setEditBillPayDate(e.target.value);
+                        setShowEditBillPayWarningConfirm(false);
+                      }}
+                      className="mt-1 w-full p-2 border rounded-md text-sm"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700">Nominal Bayar (Rp)</label>
+                    <input
+                      type="number"
+                      min="1"
+                      value={editBillPayAmount}
+                      onChange={e => setEditBillPayAmount(e.target.value)}
+                      disabled={isBillLunas}
+                      className="mt-1 w-full p-2 border rounded-md text-sm disabled:bg-gray-100"
+                      required
+                    />
+                  </div>
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700">Nominal Bayar (Rp)</label>
-                  <input type="number" min="1" value={editBillPayAmount} onChange={e => setEditBillPayAmount(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" required />
-                </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
-                <select value={editBillPayFunding} onChange={e => setEditBillPayFunding(e.target.value as InstallmentFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
-                  <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
-                  <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
-                  <option value="Dana Owner">Dana Pribadi Owner</option>
-                  <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
-                </select>
-                {editBillPayFunding === 'Sistem Lama (Sudah Tercatat)' && (
-                  <p className="mt-1.5 text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded p-2">
-                    Tidak memotong Kas Laci, Rekening Bank, Arus Kas, Laba Rugi, maupun Talangan Owner.
-                  </p>
-                )}
-              </div>
-              {editBillPayFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
-                <div>
-                  <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
-                  <select value={editBillPayAccountId} onChange={e => setEditBillPayAccountId(e.target.value)} className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm">
-                    {!editingBillPayment.payment.fundingAccountId && editingBillPayment.payment.fundingSource === 'Transfer Bank' ? (
-                      <option value="">-- Data Lama (Rekening Umum) --</option>
-                    ) : (
-                      <option value="">-- Pilih Rekening / Dompet --</option>
-                    )}
-                    {nonCashAccounts.map(acc => (
-                      <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
-                    ))}
+                  <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
+                  <select
+                    value={editBillPayFunding}
+                    onChange={e => {
+                      setEditBillPayFunding(e.target.value as InstallmentFundingSource);
+                      setShowEditBillPayWarningConfirm(false);
+                    }}
+                    className="mt-1 w-full p-2 border rounded-md bg-white text-sm"
+                  >
+                    <option value="Transfer Bank">Transfer Rekening Usaha</option>
+                    <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
+                    <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
+                    <option value="Dana Owner">Dana Pribadi Owner</option>
+                    <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
                   </select>
+                  {editBillPayFunding === 'Sistem Lama (Sudah Tercatat)' && (
+                    <p className="mt-1.5 text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded p-2">
+                      Tidak memotong Kas Laci, Rekening Bank, Arus Kas, Laba Rugi, maupun Talangan Owner.
+                    </p>
+                  )}
                 </div>
-              )}
-              {renderBalanceHint(
-                editBillPayFunding,
-                editBillPayAccountId,
-                parseFloat(editBillPayAmount) || 0,
-                {
-                  fundingSource: editingBillPayment.payment.fundingSource,
-                  fundingAccountId: editingBillPayment.payment.fundingAccountId,
-                  amount: editingBillPayment.payment.amount,
-                }
-              )}
-              <div>
-                <label className="block text-sm font-medium text-gray-700">Catatan Pembayaran</label>
-                <input type="text" value={editBillPayNotes} onChange={e => setEditBillPayNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" />
-              </div>
-              <div className="flex justify-end space-x-2 pt-3 border-t">
-                <button type="button" onClick={() => setEditingBillPayment(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">Batal</button>
-                <button type="submit" className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700">Simpan Perubahan</button>
-              </div>
-            </form>
+                {editBillPayFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
+                    <select
+                      value={editBillPayAccountId}
+                      onChange={e => {
+                        setEditBillPayAccountId(e.target.value);
+                        setShowEditBillPayWarningConfirm(false);
+                      }}
+                      className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm"
+                    >
+                      {!editingBillPayment.payment.fundingAccountId && editingBillPayment.payment.fundingSource === 'Transfer Bank' ? (
+                        <option value="">-- Data Lama (Rekening Umum) --</option>
+                      ) : (
+                        <option value="">-- Pilih Rekening / Dompet --</option>
+                      )}
+                      {nonCashAccounts.map(acc => (
+                        <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {renderBalanceHint(
+                  editBillPayFunding,
+                  editBillPayAccountId,
+                  isBillLunas ? editingBillPayment.payment.amount : (parseFloat(editBillPayAmount) || 0),
+                  {
+                    fundingSource: editingBillPayment.payment.fundingSource,
+                    fundingAccountId: editingBillPayment.payment.fundingAccountId,
+                    amount: editingBillPayment.payment.amount,
+                    date: editingBillPayment.payment.date,
+                  },
+                  editBillPayDate
+                )}
+                <div>
+                  <label className="block text-sm font-medium text-gray-700">Catatan Pembayaran</label>
+                  <input type="text" value={editBillPayNotes} onChange={e => setEditBillPayNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-gray-600">Alasan Koreksi (Opsional — Dicatat ke Log)</label>
+                  <input type="text" value={editBillPayReason} onChange={e => setEditBillPayReason(e.target.value)} placeholder="Contoh: Ganti rekening / tanggal bayar" className="mt-1 w-full p-2 border rounded-md text-xs" />
+                </div>
+                {showEditBillPayWarningConfirm && editBillPayPeriodWarnings.length > 0 && (
+                  <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-900 space-y-2">
+                    <p className="font-bold">Perhatian Periode Tertutup / Cut-off:</p>
+                    <ul className="list-disc pl-4 space-y-1">
+                      {editBillPayPeriodWarnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowEditBillPayWarningConfirm(false)}
+                        className="px-3 py-1.5 rounded bg-white border border-amber-300 text-amber-900 font-semibold"
+                      >
+                        Periksa Lagi
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingAction}
+                        onClick={() => submitEditBillPayment(true)}
+                        className="px-3 py-1.5 rounded bg-amber-600 text-white font-bold hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        Lanjutkan Simpan Koreksi
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="flex justify-end space-x-2 pt-3 border-t">
+                  <button type="button" onClick={() => setEditingBillPayment(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">Batal</button>
+                  <button type="submit" disabled={isSavingAction} className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700 disabled:opacity-50">Simpan Perubahan</button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODAL: EDIT BANK INSTALLMENT */}
       {editingBank && (
@@ -5449,86 +5874,168 @@ const Expenses: React.FC<ExpensesProps> = ({
       )}
 
       {/* MODAL: EDIT BANK INSTALLMENT PAYMENT ROW */}
-      {editingBankPayment && (
-        <div className="fixed inset-0 bg-black bg-opacity-70 z-[60] flex justify-center items-center p-4" onClick={() => setEditingBankPayment(null)}>
-          <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md" onClick={e => e.stopPropagation()}>
-            <div className="flex justify-between items-center border-b pb-3 mb-4">
-              <h3 className="text-lg font-bold">Edit Riwayat Angsuran Bank</h3>
-              <button onClick={() => setEditingBankPayment(null)} className="text-2xl text-gray-500 leading-none">&times;</button>
-            </div>
-            <form onSubmit={handleSaveEditBankPayment} className="space-y-3">
-              <div>
-                <label className="block text-sm font-medium text-gray-700">Tanggal Bayar</label>
-                <input type="date" value={editBankPayDate} onChange={e => setEditBankPayDate(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" required />
+      {editingBankPayment && (() => {
+        const isBankLunas = editingBankParent?.status === 'Lunas';
+        const effectiveTotal = isBankLunas ? editingBankPayment.payment.totalPaid : (parseFloat(editBankPayTotal) || 0);
+        const effectivePrincipal = isBankLunas ? editingBankPayment.payment.principalPaid : (parseFloat(editBankPayPrincipal) || 0);
+        return (
+          <div className="fixed inset-0 bg-black bg-opacity-70 z-[60] flex justify-center items-center p-4" onClick={() => setEditingBankPayment(null)}>
+            <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md max-h-[92vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+              <div className="flex justify-between items-center border-b pb-3 mb-4">
+                <h3 className="text-lg font-bold">Edit Riwayat Angsuran Bank</h3>
+                <button onClick={() => setEditingBankPayment(null)} className="text-2xl text-gray-500 leading-none">&times;</button>
               </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700">Total Nominal Dibayar (Rp)</label>
-                <input type="number" min="1" value={editBankPayTotal} onChange={e => setEditBankPayTotal(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm font-bold" required />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
+              {isBankLunas && (
+                <div className="mb-3 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">
+                  Pinjaman berstatus <b>Lunas</b>: total &amp; pokok dikunci agar saldo pinjaman tetap sinkron.
+                </div>
+              )}
+              <form onSubmit={handleSaveEditBankPayment} className="space-y-3">
                 <div>
-                  <label className="block text-xs font-medium text-gray-700">Porsi Pengurang Pokok (Rp)</label>
-                  <input type="number" min="0" value={editBankPayPrincipal} onChange={e => setEditBankPayPrincipal(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" required />
+                  <label className="block text-sm font-medium text-gray-700">Tanggal Bayar</label>
+                  <input
+                    type="date"
+                    value={editBankPayDate}
+                    onChange={e => {
+                      setEditBankPayDate(e.target.value);
+                      setShowEditBankPayWarningConfirm(false);
+                    }}
+                    className="mt-1 w-full p-2 border rounded-md text-sm"
+                    required
+                  />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-gray-700">Bunga / Admin (Otomatis)</label>
-                  <p className="mt-1 p-2 bg-gray-100 rounded-md text-sm font-semibold text-gray-700">
-                    {formatCurrency(Math.max(0, (parseFloat(editBankPayTotal) || 0) - (parseFloat(editBankPayPrincipal) || 0)))}
-                  </p>
+                  <label className="block text-sm font-medium text-gray-700">Total Nominal Dibayar (Rp)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={editBankPayTotal}
+                    onChange={e => setEditBankPayTotal(e.target.value)}
+                    disabled={isBankLunas}
+                    className="mt-1 w-full p-2 border rounded-md text-sm font-bold disabled:bg-gray-100"
+                    required
+                  />
                 </div>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
-                <select value={editBankPayFunding} onChange={e => setEditBankPayFunding(e.target.value as InstallmentFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
-                  <option value="Transfer Bank">Transfer Rekening Usaha</option>
-                  <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
-                  <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
-                  <option value="Dana Owner">Dana Pribadi Owner</option>
-                  <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
-                </select>
-                {editBankPayFunding === 'Sistem Lama (Sudah Tercatat)' && (
-                  <p className="mt-1.5 text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded p-2">
-                    Tidak memotong Kas Laci, Rekening Bank, Arus Kas, maupun Laba Rugi.
-                  </p>
-                )}
-              </div>
-              {editBankPayFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-gray-700">Porsi Pengurang Pokok (Rp)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={editBankPayPrincipal}
+                      onChange={e => setEditBankPayPrincipal(e.target.value)}
+                      disabled={isBankLunas}
+                      className="mt-1 w-full p-2 border rounded-md text-sm disabled:bg-gray-100"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-gray-700">Bunga / Admin (Otomatis)</label>
+                    <p className="mt-1 p-2 bg-gray-100 rounded-md text-sm font-semibold text-gray-700">
+                      {formatCurrency(Math.max(0, effectiveTotal - effectivePrincipal))}
+                    </p>
+                  </div>
+                </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
-                  <select value={editBankPayAccountId} onChange={e => setEditBankPayAccountId(e.target.value)} className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm">
-                    {!editingBankPayment.payment.fundingAccountId && editingBankPayment.payment.fundingSource === 'Transfer Bank' ? (
-                      <option value="">-- Data Lama (Rekening Umum) --</option>
-                    ) : (
-                      <option value="">-- Pilih Rekening / Dompet --</option>
-                    )}
-                    {nonCashAccounts.map(acc => (
-                      <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
-                    ))}
+                  <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
+                  <select
+                    value={editBankPayFunding}
+                    onChange={e => {
+                      setEditBankPayFunding(e.target.value as InstallmentFundingSource);
+                      setShowEditBankPayWarningConfirm(false);
+                    }}
+                    className="mt-1 w-full p-2 border rounded-md bg-white text-sm"
+                  >
+                    <option value="Transfer Bank">Transfer Rekening Usaha</option>
+                    <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
+                    <option value="Kas Dipegang Owner">Kas Dipegang Owner (Titipan Toko)</option>
+                    <option value="Dana Owner">Dana Pribadi Owner</option>
+                    <option value="Sistem Lama (Sudah Tercatat)">Sistem Lama / Sudah Tercatat (Tidak Potong Kas)</option>
                   </select>
+                  {editBankPayFunding === 'Sistem Lama (Sudah Tercatat)' && (
+                    <p className="mt-1.5 text-[11px] text-sky-800 bg-sky-50 border border-sky-200 rounded p-2">
+                      Tidak memotong Kas Laci, Rekening Bank, Arus Kas, maupun Laba Rugi.
+                    </p>
+                  )}
                 </div>
-              )}
-              {renderBalanceHint(
-                editBankPayFunding,
-                editBankPayAccountId,
-                parseFloat(editBankPayTotal) || 0,
-                {
-                  fundingSource: editingBankPayment.payment.fundingSource,
-                  fundingAccountId: editingBankPayment.payment.fundingAccountId,
-                  amount: editingBankPayment.payment.totalPaid,
-                }
-              )}
-              <div>
-                <label className="block text-sm font-medium text-gray-700">Catatan</label>
-                <input type="text" value={editBankPayNotes} onChange={e => setEditBankPayNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" />
-              </div>
-              <div className="flex justify-end space-x-2 pt-3 border-t">
-                <button type="button" onClick={() => setEditingBankPayment(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">Batal</button>
-                <button type="submit" className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700">Simpan Perubahan</button>
-              </div>
-            </form>
+                {editBankPayFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
+                    <select
+                      value={editBankPayAccountId}
+                      onChange={e => {
+                        setEditBankPayAccountId(e.target.value);
+                        setShowEditBankPayWarningConfirm(false);
+                      }}
+                      className="mt-1 w-full p-2 border border-indigo-300 rounded-md bg-indigo-50/40 text-sm"
+                    >
+                      {!editingBankPayment.payment.fundingAccountId && editingBankPayment.payment.fundingSource === 'Transfer Bank' ? (
+                        <option value="">-- Data Lama (Rekening Umum) --</option>
+                      ) : (
+                        <option value="">-- Pilih Rekening / Dompet --</option>
+                      )}
+                      {nonCashAccounts.map(acc => (
+                        <option key={acc.id} value={acc.id}>{acc.name} ({acc.type})</option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {renderBalanceHint(
+                  editBankPayFunding,
+                  editBankPayAccountId,
+                  effectiveTotal,
+                  {
+                    fundingSource: editingBankPayment.payment.fundingSource,
+                    fundingAccountId: editingBankPayment.payment.fundingAccountId,
+                    amount: editingBankPayment.payment.totalPaid,
+                    date: editingBankPayment.payment.date,
+                  },
+                  editBankPayDate
+                )}
+                <div>
+                  <label className="block text-sm font-medium text-gray-700">Catatan</label>
+                  <input type="text" value={editBankPayNotes} onChange={e => setEditBankPayNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-gray-600">Alasan Koreksi (Opsional — Dicatat ke Log)</label>
+                  <input type="text" value={editBankPayReason} onChange={e => setEditBankPayReason(e.target.value)} placeholder="Contoh: Ganti rekening pembayar / tanggal debet" className="mt-1 w-full p-2 border rounded-md text-xs" />
+                </div>
+                {showEditBankPayWarningConfirm && editBankPayPeriodWarnings.length > 0 && (
+                  <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-900 space-y-2">
+                    <p className="font-bold">Perhatian Periode Tertutup / Cut-off:</p>
+                    <ul className="list-disc pl-4 space-y-1">
+                      {editBankPayPeriodWarnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                    <div className="flex justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowEditBankPayWarningConfirm(false)}
+                        className="px-3 py-1.5 rounded bg-white border border-amber-300 text-amber-900 font-semibold"
+                      >
+                        Periksa Lagi
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingAction}
+                        onClick={() => submitEditBankPayment(true)}
+                        className="px-3 py-1.5 rounded bg-amber-600 text-white font-bold hover:bg-amber-700 disabled:opacity-50"
+                      >
+                        Lanjutkan Simpan Koreksi
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="flex justify-end space-x-2 pt-3 border-t">
+                  <button type="button" onClick={() => setEditingBankPayment(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">Batal</button>
+                  <button type="submit" disabled={isSavingAction} className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700 disabled:opacity-50">Simpan Perubahan</button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODAL: EDIT PRIVATE EXPENSE */}
       {editingPrivate && (
@@ -5538,6 +6045,9 @@ const Expenses: React.FC<ExpensesProps> = ({
               <h3 className="text-lg font-bold">Edit Pengeluaran Pribadi / Non-Operasional</h3>
               <button onClick={() => setEditingPrivate(null)} className="text-2xl text-gray-500 leading-none">&times;</button>
             </div>
+            <p className="mb-3 text-xs text-gray-600 bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-2">
+              Perubahan sumber dana antara Uang Pribadi Owner &amp; Kas Toko otomatis menyinkronkan arus kas.
+            </p>
             <form onSubmit={handleSaveEditPrivate} className="space-y-3">
               <div>
                 <label className="block text-sm font-medium text-gray-700">Keperluan / Nama Pengeluaran</label>
@@ -5561,12 +6071,28 @@ const Expenses: React.FC<ExpensesProps> = ({
                 </div>
                 <div>
                   <label className="block text-sm font-medium text-gray-700">Tanggal</label>
-                  <input type="date" value={editPrivDate} onChange={e => setEditPrivDate(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" required />
+                  <input
+                    type="date"
+                    value={editPrivDate}
+                    onChange={e => {
+                      setEditPrivDate(e.target.value);
+                      setShowEditPrivWarningConfirm(false);
+                    }}
+                    className="mt-1 w-full p-2 border rounded-md text-sm"
+                    required
+                  />
                 </div>
               </div>
               <div>
                 <label className="block text-sm font-medium text-gray-700">Sumber Dana</label>
-                <select value={editPrivFunding} onChange={e => setEditPrivFunding(e.target.value as PrivateFundingSource)} className="mt-1 w-full p-2 border rounded-md bg-white text-sm">
+                <select
+                  value={editPrivFunding}
+                  onChange={e => {
+                    setEditPrivFunding(e.target.value as PrivateFundingSource);
+                    setShowEditPrivWarningConfirm(false);
+                  }}
+                  className="mt-1 w-full p-2 border rounded-md bg-white text-sm"
+                >
                   <option value="Uang Pribadi Owner">Uang Pribadi Owner (Tidak Potong Kas Toko)</option>
                   <option value="Transfer Bank">Transfer Rekening Usaha</option>
                   <option value="Kas Laci">Tunai + Kas Awal (Kas Laci) — Potong Laci</option>
@@ -5576,7 +6102,14 @@ const Expenses: React.FC<ExpensesProps> = ({
               {editPrivFunding === 'Transfer Bank' && nonCashAccounts.length > 0 && (
                 <div>
                   <label className="block text-sm font-medium text-gray-700">Pilih Rekening / Dompet Non-Tunai</label>
-                  <select value={editPrivAccountId} onChange={e => setEditPrivAccountId(e.target.value)} className="mt-1 w-full p-2 border border-indigo-300 bg-indigo-50/40 rounded-md text-sm">
+                  <select
+                    value={editPrivAccountId}
+                    onChange={e => {
+                      setEditPrivAccountId(e.target.value);
+                      setShowEditPrivWarningConfirm(false);
+                    }}
+                    className="mt-1 w-full p-2 border border-indigo-300 bg-indigo-50/40 rounded-md text-sm"
+                  >
                     {!editingPrivate.fundingAccountId && editingPrivate.fundingSource === 'Transfer Bank' ? (
                       <option value="">-- Data Lama (Rekening Umum) --</option>
                     ) : (
@@ -5596,7 +6129,9 @@ const Expenses: React.FC<ExpensesProps> = ({
                   fundingSource: editingPrivate.fundingSource,
                   fundingAccountId: editingPrivate.fundingAccountId,
                   amount: editingPrivate.amount,
-                }
+                  date: editingPrivate.date,
+                },
+                editPrivDate
               )}
               {editPrivFunding === 'Uang Pribadi Owner' && (
                 <div className="space-y-2 bg-gray-50 p-2.5 rounded-lg border">
@@ -5620,9 +6155,40 @@ const Expenses: React.FC<ExpensesProps> = ({
                 <label className="block text-sm font-medium text-gray-700">Catatan Tambahan</label>
                 <input type="text" value={editPrivNotes} onChange={e => setEditPrivNotes(e.target.value)} className="mt-1 w-full p-2 border rounded-md text-sm" />
               </div>
+              <div>
+                <label className="block text-xs font-medium text-gray-600">Alasan Koreksi (Opsional — Dicatat ke Log)</label>
+                <input type="text" value={editPrivReason} onChange={e => setEditPrivReason(e.target.value)} placeholder="Contoh: Koreksi sumber dana ke rekening / uang pribadi" className="mt-1 w-full p-2 border rounded-md text-xs" />
+              </div>
+              {showEditPrivWarningConfirm && editPrivPeriodWarnings.length > 0 && (
+                <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-900 space-y-2">
+                  <p className="font-bold">Perhatian Periode Tertutup / Cut-off:</p>
+                  <ul className="list-disc pl-4 space-y-1">
+                    {editPrivPeriodWarnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                  <div className="flex justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowEditPrivWarningConfirm(false)}
+                      className="px-3 py-1.5 rounded bg-white border border-amber-300 text-amber-900 font-semibold"
+                    >
+                      Periksa Lagi
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingAction}
+                      onClick={() => submitEditPrivate(true)}
+                      className="px-3 py-1.5 rounded bg-amber-600 text-white font-bold hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      Lanjutkan Simpan Koreksi
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex justify-end space-x-2 pt-3 border-t">
                 <button type="button" onClick={() => setEditingPrivate(null)} className="px-4 py-2 rounded-lg bg-gray-200 text-sm font-semibold">Batal</button>
-                <button type="submit" className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700">Simpan Perubahan</button>
+                <button type="submit" disabled={isSavingAction} className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700 disabled:opacity-50">Simpan Perubahan</button>
               </div>
             </form>
           </div>

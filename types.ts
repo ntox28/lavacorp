@@ -571,6 +571,12 @@ export interface NotificationSettings {
   defaultDueDateDays: number;
 }
 
+export interface ReceiptFooterConfig {
+  title?: string;
+  subtitle?: string;
+  enabled?: boolean;
+}
+
 export interface StoreInfo {
   name: string;
   shortTitle?: string;
@@ -580,6 +586,7 @@ export interface StoreInfo {
   phone: string;
   email: string;
   openHours?: string;
+  receiptFooter?: ReceiptFooterConfig;
 }
 
 export interface ThemeSettings {
@@ -601,6 +608,7 @@ export interface PlatformBranding {
   supportContact?: string;
   visibility?: PlatformBrandingVisibility;
   loginBackground?: import('./shared/loginBackgroundConfig').LoginBackgroundConfig;
+  receiptFooter?: ReceiptFooterConfig;
 }
 
 export type TenantMenuOverrides = Partial<Record<MenuKey, boolean>>;
@@ -1093,7 +1101,15 @@ export interface CashFlowProps {
   legacyMonthlyExpenses: LegacyMonthlyExpense[];
   storeInfo?: StoreInfo;
   serverCashBalances?: ServerCashBalancesPayload | null;
+  ownerMonthlyClosings?: OwnerMonthlyClosing[];
+  userLevel?: UserLevel;
+  isTenantOwner?: boolean;
   onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
+  onUpdateCashTransfer?: (
+    id: string,
+    payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>,
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ) => Promise<boolean | void>;
   onDeleteCashTransfer: (id: string) => Promise<void>;
   onSaveAccountBalanceMeta: (methodId: string, meta: AccountBalanceMeta) => Promise<void>;
   isDemoMode?: boolean;
@@ -1275,7 +1291,20 @@ export interface OwnerFinanceProps {
     };
   }) => Promise<boolean>;
   onDeleteTransaction: (txId: string) => Promise<void>;
+  onUpdateTransaction?: (
+    txId: string,
+    payload: {
+      date: string;
+      fundingSource?: ExpenseFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      notes?: string;
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ) => Promise<boolean>;
   onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
+  userLevel?: UserLevel;
+  isTenantOwner?: boolean;
   serverCashBalances?: ServerCashBalancesPayload | null;
   serverMonthlySummary?: OwnerServerMonthlySummaryPayload | null;
   isLoadingServerMonthlySummary?: boolean;

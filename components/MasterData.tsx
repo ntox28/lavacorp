@@ -3,7 +3,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { type ProductData, type ProductCostMeta, type ProductCostGroup, type FinishingCostMeta, type CategoryData, type FinishingData, type CustomerData, type SupplierData, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord, type UserLevel, type StoreInfo } from '../types';
 import * as XLSX from 'xlsx';
-import { ArrowDownTrayIcon, ArrowUpTrayIcon, MagnifyingGlassIcon, PencilIcon, TrashIcon } from './Icons';
+import { ArrowDownTrayIcon, ArrowUpTrayIcon, MagnifyingGlassIcon, PencilIcon, TableCellsIcon, TrashIcon } from './Icons';
 import Pagination from './Pagination';
 import { resolveEffectiveProductCost } from './reportUtils';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
@@ -11,6 +11,7 @@ import {
   buildCustomerExportWorksheet,
   buildCustomerImportPreview,
   buildCustomerTemplateWorksheet,
+  buildMasterDataImportSummary,
   type CustomerBulkImportProgress,
   type CustomerBulkImportResult,
   type CustomerBulkInsertInput,
@@ -1006,6 +1007,179 @@ const CategoryForm: React.FC<{
   );
 };
 
+// --- Customer Form (Validasi 10–16 digit angka untuk pelanggan baru, tanpa memblokir edit data lama) ---
+const generateRandomCustomerContact = (): string => {
+  let digits = '9';
+  for (let i = 0; i < 9; i += 1) {
+    digits += Math.floor(Math.random() * 10).toString();
+  }
+  return digits;
+};
+
+const evaluateNewCustomerContact = (rawContact: string): {
+  digitCount: number;
+  isValid: boolean;
+  status: 'empty' | 'too_short' | 'too_long' | 'valid';
+  message: string;
+} => {
+  const trimmed = rawContact.trim();
+  const digitsOnly = rawContact.replace(/\D/g, '');
+  const digitCount = digitsOnly.length;
+
+  if (!trimmed || digitCount === 0) {
+    return {
+      digitCount: 0,
+      isValid: false,
+      status: 'empty',
+      message: 'Wajib 10–16 digit angka (nomor asli atau klik Acak 10 Digit).',
+    };
+  }
+
+  if (digitCount < 10) {
+    return {
+      digitCount,
+      isValid: false,
+      status: 'too_short',
+      message: `Kurang ${10 - digitCount} digit lagi (${digitCount}/10–16 digit angka).`,
+    };
+  }
+
+  let normalizedDigits = digitsOnly;
+  if (normalizedDigits.startsWith('0062')) {
+    normalizedDigits = '62' + normalizedDigits.slice(4);
+  } else if (normalizedDigits.startsWith('620')) {
+    normalizedDigits = '62' + normalizedDigits.slice(3);
+  } else if (normalizedDigits.startsWith('0')) {
+    normalizedDigits = '62' + normalizedDigits.slice(1);
+  } else if (normalizedDigits.startsWith('8')) {
+    normalizedDigits = '62' + normalizedDigits;
+  }
+
+  if (trimmed.length > 40 || digitCount > 16 || normalizedDigits.length > 16) {
+    return {
+      digitCount,
+      isValid: false,
+      status: 'too_long',
+      message: `Maksimal 16 digit angka (${digitCount} digit terdeteksi).`,
+    };
+  }
+
+  return {
+    digitCount,
+    isValid: true,
+    status: 'valid',
+    message: `Valid (${digitCount} digit angka · kompatibel Lacak Pesanan).`,
+  };
+};
+
+const CustomerForm: React.FC<{
+  initialData?: CustomerData | null;
+  onSubmit: (data: { name: string; contact: string; level: CustomerData['level'] }) => void;
+}> = ({ initialData, onSubmit }) => {
+  const isEditing = Boolean(initialData && initialData.id !== undefined);
+  const [name, setName] = useState(initialData?.name || '');
+  const [contact, setContact] = useState(initialData?.contact || '');
+  const [level, setLevel] = useState<CustomerData['level']>(initialData?.level || 'End Customer');
+
+  const trimmedName = name.trim();
+  const trimmedContact = contact.trim();
+  const contactEval = useMemo(() => evaluateNewCustomerContact(contact), [contact]);
+  const existingDigitCount = contactEval.digitCount;
+
+  const isSubmitDisabled = isEditing
+    ? !trimmedName || !trimmedContact
+    : !trimmedName || !contactEval.isValid;
+
+  const handleSubmit = (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (isSubmitDisabled) return;
+    onSubmit({ name: trimmedName, contact: trimmedContact, level });
+  };
+
+  const statusTextClass =
+    contactEval.status === 'valid'
+      ? 'text-emerald-600'
+      : contactEval.status === 'empty'
+        ? 'text-gray-500'
+        : 'text-red-600';
+
+  const contactInputBorderClass =
+    !isEditing && (contactEval.status === 'too_short' || contactEval.status === 'too_long')
+      ? 'border-red-400 focus:border-red-500 focus:ring-red-200'
+      : 'border-gray-300';
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-3">
+      <div>
+        <label className="block text-xs font-medium text-gray-600">Nama Pelanggan</label>
+        <input
+          name="name"
+          value={name}
+          onChange={e => setName(e.target.value)}
+          placeholder="Nama Pelanggan"
+          className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+          required
+        />
+      </div>
+      <div>
+        <div className="flex items-center justify-between gap-2">
+          <label className="block text-xs font-medium text-gray-600">Kontak</label>
+          {!isEditing && (
+            <button
+              type="button"
+              onClick={() => setContact(generateRandomCustomerContact())}
+              className="text-[11px] font-medium text-pink-600 hover:text-pink-700 hover:underline transition-colors"
+              title="Isi nomor acak 10 digit jika pelanggan belum memberikan nomor lengkap"
+            >
+              Acak 10 Digit
+            </button>
+          )}
+        </div>
+        <input
+          name="contact"
+          value={contact}
+          onChange={e => setContact(e.target.value)}
+          placeholder={isEditing ? 'Kontak' : 'Contoh: 081234567890 (10–16 digit)'}
+          className={`mt-1 w-full p-2 border rounded-md ${contactInputBorderClass}`}
+          required
+        />
+        {!isEditing ? (
+          <p className={`mt-1 text-[11px] leading-tight ${statusTextClass}`}>
+            {contactEval.message}
+          </p>
+        ) : existingDigitCount < 10 ? (
+          <p className="mt-1 text-[11px] leading-tight text-gray-500">
+            Data lama ({existingDigitCount} digit) tetap dapat disimpan apa adanya.
+          </p>
+        ) : null}
+      </div>
+      <div>
+        <label className="block text-xs font-medium text-gray-600">Level Harga</label>
+        <select
+          name="level"
+          value={level}
+          onChange={e => setLevel(e.target.value as CustomerData['level'])}
+          className="mt-1 w-full p-2 border border-gray-300 rounded-md"
+          required
+        >
+          <option value="End Customer">End Customer</option>
+          <option value="Retail">Retail</option>
+          <option value="Grosir">Grosir</option>
+          <option value="Reseller">Reseller</option>
+          <option value="Corporate">Corporate</option>
+        </select>
+      </div>
+      <button
+        type="submit"
+        disabled={isSubmitDisabled}
+        className="w-full bg-pink-600 text-white py-2 rounded-lg font-semibold hover:bg-pink-700 disabled:bg-pink-300 disabled:cursor-not-allowed mt-4"
+      >
+        {isEditing ? 'Simpan Perubahan' : 'Simpan'}
+      </button>
+    </form>
+  );
+};
+
 // --- Bulk Category Assignment Modal (Atur Kategori Massal Produk) ---
 const BulkCategoryAssignModal: React.FC<{
   show: boolean;
@@ -1529,6 +1703,8 @@ const ImportExportModal: React.FC<{
     const [parseError, setParseError] = useState<string | null>(null);
     const [customerMode, setCustomerMode] = useState<CustomerImportMode>('add_only');
     const [previewFilter, setPreviewFilter] = useState<'all' | 'changes' | 'name_changed' | 'issues'>('all');
+    const [showCustomerDiff, setShowCustomerDiff] = useState(true);
+    const [showOtherIssues, setShowOtherIssues] = useState(true);
     const [isExecuting, setIsExecuting] = useState(false);
     const [progress, setProgress] = useState<CustomerBulkImportProgress | null>(null);
     const [runSummary, setRunSummary] = useState<{
@@ -1544,6 +1720,8 @@ const ImportExportModal: React.FC<{
         setParseError(null);
         setCustomerMode('add_only');
         setPreviewFilter('all');
+        setShowCustomerDiff(true);
+        setShowOtherIssues(true);
         setIsExecuting(false);
         setProgress(null);
         setRunSummary(null);
@@ -1564,6 +1742,8 @@ const ImportExportModal: React.FC<{
       setRunSummary(null);
       setProgress(null);
       setPreviewFilter('all');
+      setShowCustomerDiff(true);
+      setShowOtherIssues(true);
 
       if (!file) return;
 
@@ -1589,9 +1769,25 @@ const ImportExportModal: React.FC<{
       return buildCustomerImportPreview(parsedWorkbook, customers, customerMode);
     }, [parsedWorkbook, customers, customerMode]);
 
-    const otherSheetsSummary = useMemo(() => {
-      if (!parsedWorkbook) {
-        return {
+    const masterSummary = useMemo(() => {
+      if (!parsedWorkbook || !customerPreview) return null;
+      return buildMasterDataImportSummary({
+        workbook: parsedWorkbook,
+        customerPreview,
+        customerMode,
+        existing: {
+          categories,
+          products,
+          finishings,
+          suppliers,
+          employees,
+        },
+      });
+    }, [parsedWorkbook, customerPreview, customerMode, categories, products, finishings, suppliers, employees]);
+
+    const otherSheetsSummary = useMemo(
+      () =>
+        masterSummary?.newItems ?? {
           categories: [] as Omit<CategoryData, 'id'>[],
           finishings: [] as Omit<FinishingData, 'id'>[],
           suppliers: [] as Omit<SupplierData, 'id'>[],
@@ -1599,146 +1795,9 @@ const ImportExportModal: React.FC<{
           products: [] as { data: Omit<ProductData, 'id'>; costPrice?: number }[],
           failedProducts: [] as string[],
           totalNewCount: 0,
-        };
-      }
-
-      const newItems = {
-        categories: [] as Omit<CategoryData, 'id'>[],
-        finishings: [] as Omit<FinishingData, 'id'>[],
-        suppliers: [] as Omit<SupplierData, 'id'>[],
-        employees: [] as Omit<EmployeeData, 'id' | 'joinDate'>[],
-        products: [] as { data: Omit<ProductData, 'id'>; costPrice?: number }[],
-      };
-      const failedProducts: string[] = [];
-
-      const extractFromSheet = <T, U>(
-        sheetName: string,
-        existingData: T[],
-        targetArray: U[],
-        transform: (row: any) => U | null,
-        nameKey: keyof U,
-        importNameKey: string
-      ) => {
-        const ws = parsedWorkbook.Sheets[sheetName];
-        if (!ws) return;
-        const importedData: any[] = XLSX.utils.sheet_to_json(ws);
-        importedData.forEach((row) => {
-          const rowName = row[importNameKey];
-          if (!rowName) return;
-
-          const nameStr = String(rowName).trim().toLowerCase();
-          const existsInOriginal = existingData.some(
-            (item) => String((item as any)[nameKey] ?? '').trim().toLowerCase() === nameStr
-          );
-          const existsInNew = targetArray.some(
-            (item) => String((item as any)[nameKey] ?? '').trim().toLowerCase() === nameStr
-          );
-
-          if (!existsInOriginal && !existsInNew) {
-            const newItem = transform(row);
-            if (newItem) targetArray.push(newItem);
-          }
-        });
-      };
-
-      extractFromSheet(
-        'Kategori',
-        categories,
-        newItems.categories,
-        (row) => ({
-          name: String(row.nama).trim(),
-          unitType: row.tipe_satuan === 'Per Luas' || row.tipe_satuan === 'Per Buah' ? row.tipe_satuan : 'Per Buah',
-        }),
-        'name',
-        'nama'
-      );
-      extractFromSheet(
-        'Finishing',
-        finishings,
-        newItems.finishings,
-        (row) => ({ name: String(row.nama).trim(), price: Number(row.harga) || 0 }),
-        'name',
-        'nama'
-      );
-      extractFromSheet(
-        'Supplier',
-        suppliers,
-        newItems.suppliers,
-        (row) => ({
-          name: String(row.nama).trim(),
-          contactPerson: String(row.kontak_person ?? '').trim(),
-          phone: String(row.telepon ?? '').trim(),
-          specialty: String(row.spesialisasi ?? '').trim(),
-        }),
-        'name',
-        'nama'
-      );
-      extractFromSheet(
-        'Karyawan',
-        employees,
-        newItems.employees,
-        (row) => ({
-          name: String(row.nama).trim(),
-          contact: String(row.kontak ?? '').trim(),
-          division:
-            row.divisi === 'Kasir' || row.divisi === 'Office' || row.divisi === 'Produksi'
-              ? row.divisi
-              : 'Produksi',
-        }),
-        'name',
-        'nama'
-      );
-
-      const allAvailableCategories = [...categories, ...newItems.categories];
-      const wsProducts = parsedWorkbook.Sheets['Produk & Layanan'];
-      if (wsProducts) {
-        const importedProducts: any[] = XLSX.utils.sheet_to_json(wsProducts);
-        importedProducts.forEach((row) => {
-          const rowName = row.nama;
-          if (!rowName || !row.kategori) return;
-
-          const nameStr = String(rowName).trim().toLowerCase();
-          const productExists =
-            products.some((p) => p.name.trim().toLowerCase() === nameStr) ||
-            newItems.products.some((p) => p.data.name.trim().toLowerCase() === nameStr);
-
-          if (!productExists) {
-            const categoryStr = String(row.kategori).trim().toLowerCase();
-            const categoryExists = allAvailableCategories.some(
-              (c) => c.name.trim().toLowerCase() === categoryStr
-            );
-
-            if (categoryExists) {
-              newItems.products.push({
-                data: {
-                  name: String(row.nama).trim(),
-                  category: String(row.kategori).trim(),
-                  price: {
-                    endCustomer: Number(row.harga_end_customer) || 0,
-                    retail: Number(row.harga_retail) || 0,
-                    grosir: Number(row.harga_grosir) || 0,
-                    reseller: Number(row.harga_reseller) || 0,
-                    corporate: Number(row.harga_corporate) || 0,
-                  },
-                },
-                costPrice: Math.max(0, Number(row.hpp_modal) || 0),
-              });
-            } else {
-              failedProducts.push(String(row.nama));
-            }
-          }
-        });
-      }
-
-      const totalNewCount =
-        newItems.categories.length +
-        newItems.finishings.length +
-        newItems.suppliers.length +
-        newItems.employees.length +
-        newItems.products.length;
-
-      return { ...newItems, failedProducts, totalNewCount };
-    }, [parsedWorkbook, categories, finishings, suppliers, employees, products]);
+        },
+      [masterSummary]
+    );
 
     const actionableCustomerItems = useMemo(() => {
       if (!customerPreview) return [] as CustomerImportPlanItem[];
@@ -2035,7 +2094,7 @@ const ImportExportModal: React.FC<{
             <div>
               <h3 className="text-xl font-bold text-gray-800">Impor dan Ekspor Data Master</h3>
               <p className="text-xs text-gray-500 mt-0.5">
-                Ekspor menyertakan kolom <code className="bg-gray-100 px-1 rounded">id</code> &amp; format Teks pada kontak pelanggan agar aman saat diedit dan diimpor ulang.
+                Kelola 6 sheet Data Master cabang aktif (Kategori, Produk &amp; Layanan, Finishing, Pelanggan, Supplier, Karyawan) via Excel.
                 {isDemoMode && ' (Mode Demo: hanya memengaruhi data simulasi lokal)'}
               </p>
             </div>
@@ -2056,10 +2115,8 @@ const ImportExportModal: React.FC<{
               <div className="space-y-3 p-4 border rounded-lg bg-gray-50">
                 <h4 className="font-bold text-base text-gray-800">1. Ekspor / Unduh Template</h4>
                 <p className="text-xs text-gray-600 leading-relaxed">
-                  Unduh Master Data cabang aktif ke Excel. Sheet <strong>Pelanggan</strong> kini menyertakan kolom{' '}
-                  <code className="bg-white px-1 border rounded">id</code> (sebagai kunci pembaruan) dan kolom{' '}
-                  <code className="bg-white px-1 border rounded">kontak</code> berformat sel Teks agar angka{' '}
-                  <code className="bg-white px-1 border rounded">0</code> di depan tidak hilang.
+                  Unduh seluruh 6 sheet Data Master cabang aktif atau template kosong (sheet Pelanggan menyertakan kolom{' '}
+                  <code className="bg-white px-1 border rounded">id</code> &amp; format Teks pada kontak).
                 </p>
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
@@ -2089,7 +2146,7 @@ const ImportExportModal: React.FC<{
 
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1.5">
-                    Mode Impor Sheet Pelanggan
+                    Mode Sheet Pelanggan <span className="font-normal text-gray-500">(5 sheet lain: Tambah Baru Saja)</span>
                   </label>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button
@@ -2127,7 +2184,7 @@ const ImportExportModal: React.FC<{
                     >
                       <div>Update &amp; Tambah Massal</div>
                       <div className="text-[11px] font-normal text-gray-500 mt-0.5">
-                        {canEdit ? 'Cocokkan lewat ID (atau nama unik)' : 'Butuh izin edit Master Data'}
+                        {canEdit ? 'Cocokkan ID / nama unik (id & tgl gabung aman)' : 'Butuh izin edit Master Data'}
                       </div>
                     </button>
                   </div>
@@ -2143,7 +2200,7 @@ const ImportExportModal: React.FC<{
                   />
                   {uploadedFile && (
                     <p className="text-xs text-emerald-700 mt-1 font-medium">
-                      File siap dipratinjau: {uploadedFile.name}
+                      File terpilih: {uploadedFile.name}
                     </p>
                   )}
                   {parseError && (
@@ -2153,50 +2210,235 @@ const ImportExportModal: React.FC<{
               </div>
             </div>
 
-            {/* Ringkasan & Preview Diff Sheet Pelanggan */}
+            {/* 3. Hasil Pemeriksaan File Data Master (Merujuk pola Hasil Pemeriksaan File Cadangan) */}
+            {parsedWorkbook && masterSummary && (
+              <div className="border border-gray-200 rounded-xl p-4 space-y-4 bg-white">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
+                  <div>
+                    <h4 className="font-bold text-gray-900 text-sm flex items-center gap-2">
+                      <TableCellsIcon className="h-4 w-4 text-pink-600" />
+                      3. Hasil Pemeriksaan File Data Master
+                    </h4>
+                    <p className="text-[11px] text-gray-500 mt-0.5">
+                      Pemeriksaan selesai dilakukan · Data cabang aktif belum diubah sampai tombol impor dijalankan.
+                    </p>
+                  </div>
+                  <span className="text-[11px] px-2.5 py-1 rounded bg-slate-100 text-slate-700 font-medium">
+                    {masterSummary.totalSheetsDetected} / 6 sheet terdeteksi
+                  </span>
+                </div>
+
+                {/* 4 Kartu Ringkasan Angka */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                    <p className="text-xs text-slate-500">Total Data Terbaca</p>
+                    <p className="text-xl font-bold text-slate-900 mt-0.5">
+                      {masterSummary.totalRawRows.toLocaleString('id-ID')}
+                    </p>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Dari {masterSummary.totalSheetsDetected} sheet Data Master
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200">
+                    <p className="text-xs text-emerald-700">Siap Diproses</p>
+                    <p className="text-xl font-bold text-emerald-800 mt-0.5">
+                      {masterSummary.totalReadyRows.toLocaleString('id-ID')}
+                    </p>
+                    <p className="text-[11px] text-emerald-700 mt-0.5">
+                      {masterSummary.totalReadyRows > 0
+                        ? `${masterSummary.totalInsertRows.toLocaleString('id-ID')} baru${
+                            masterSummary.totalUpdateRows > 0
+                              ? ` · ${masterSummary.totalUpdateRows.toLocaleString('id-ID')} update`
+                              : ''
+                          }`
+                        : 'Belum ada perubahan baru'}
+                    </p>
+                  </div>
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-200">
+                    <p className="text-xs text-amber-700">Dilewati Otomatis</p>
+                    <p className="text-xl font-bold text-amber-900 mt-0.5">
+                      {masterSummary.totalSkippedRows.toLocaleString('id-ID')}
+                    </p>
+                    <p className="text-[11px] text-amber-800 mt-0.5">
+                      Sudah terdaftar / data sama
+                    </p>
+                  </div>
+                  <div
+                    className={`p-3 rounded-lg border ${
+                      masterSummary.totalIssueRows > 0
+                        ? 'bg-red-50 border-red-200'
+                        : 'bg-gray-50 border-gray-200'
+                    }`}
+                  >
+                    <p className={`text-xs ${masterSummary.totalIssueRows > 0 ? 'text-red-700' : 'text-gray-500'}`}>
+                      Perlu Diperiksa
+                    </p>
+                    <p
+                      className={`text-xl font-bold mt-0.5 ${
+                        masterSummary.totalIssueRows > 0 ? 'text-red-700' : 'text-gray-800'
+                      }`}
+                    >
+                      {masterSummary.totalIssueRows.toLocaleString('id-ID')}
+                    </p>
+                    <p className="text-[11px] text-gray-500 mt-0.5">
+                      {masterSummary.totalIssueRows > 0
+                        ? 'Baris ditolak — lihat rincian di bawah'
+                        : masterSummary.totalWarningRows > 0
+                          ? `${masterSummary.totalWarningRows} catatan peringatan pelanggan`
+                          : 'Tidak ditemukan kendala data'}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Tabel Rincian 6 Sheet Data Master */}
+                <div className="overflow-x-auto border border-gray-200 rounded-lg">
+                  <table className="min-w-full text-xs">
+                    <thead className="bg-gray-50 text-gray-600 uppercase text-[11px]">
+                      <tr>
+                        <th className="py-2 px-3 text-left">Jenis Data</th>
+                        <th className="py-2 px-3 text-right">Jumlah Data</th>
+                        <th className="py-2 px-3 text-right">Kendala</th>
+                        <th className="py-2 px-3 text-left">Status</th>
+                        <th className="py-2 px-3 text-left">Keterangan</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100 bg-white">
+                      {masterSummary.sheets.map((sheet) => (
+                        <tr key={sheet.key} className="hover:bg-gray-50/70">
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <p className="font-semibold text-gray-900">{sheet.displayName}</p>
+                            <p className="text-[10px] text-gray-500">{sheet.modeLabel}</p>
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono">
+                            <span className="font-semibold text-gray-900">
+                              {sheet.readyCount.toLocaleString('id-ID')}
+                            </span>
+                            {sheet.rawRows > 0 && (
+                              <div className="text-[10px] text-gray-500">
+                                dari {sheet.rawRows.toLocaleString('id-ID')} terbaca
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono">
+                            <span
+                              className={
+                                sheet.issueCount > 0 ? 'text-red-600 font-bold' : 'text-gray-400'
+                              }
+                            >
+                              {sheet.issueCount.toLocaleString('id-ID')}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            {sheet.status === 'ready' ? (
+                              <span className="text-emerald-700 font-semibold">Siap Diproses</span>
+                            ) : sheet.status === 'partial' ? (
+                              <span className="text-amber-700 font-semibold">Siap Sebagian</span>
+                            ) : sheet.status === 'up_to_date' ? (
+                              <span className="text-slate-600 font-medium">Sudah Sesuai</span>
+                            ) : sheet.status === 'has_issues' ? (
+                              <span className="text-red-700 font-semibold">Perlu Diperiksa</span>
+                            ) : sheet.status === 'empty' ? (
+                              <span className="text-gray-500">Kosong</span>
+                            ) : (
+                              <span className="text-gray-400">Tidak tersedia</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-[11px] text-gray-600">
+                            {sheet.note}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {masterSummary.totalSheetsDetected === 0 && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                    Tidak ada sheet Data Master yang dikenali. Pastikan nama sheet sesuai template (Kategori, Produk &amp; Layanan, Finishing, Pelanggan, Supplier, Karyawan).
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Daftar Kendala / Produk Gagal Kategori pada 5 Sheet Lain (Bisa dibuka/tutup) */}
+            {parsedWorkbook && masterSummary && masterSummary.otherIssues.length > 0 && (
+              <div className="border border-red-200 rounded-lg bg-red-50/40 overflow-hidden">
+                <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-red-50 border-b border-red-200">
+                  <div className="text-xs text-red-800">
+                    <span className="font-bold">
+                      Kendala Data Master Lain ({masterSummary.otherIssues.length} baris perlu diperiksa)
+                    </span>
+                    <span className="ml-2 text-red-700">
+                      — Baris bermasalah dilewati otomatis; baris valid tetap bisa diproses.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowOtherIssues((prev) => !prev)}
+                    className="text-xs font-semibold text-red-700 hover:text-red-900 underline shrink-0"
+                  >
+                    {showOtherIssues ? 'Sembunyikan' : 'Tampilkan'}
+                  </button>
+                </div>
+                {showOtherIssues && (
+                  <div className="max-h-44 overflow-y-auto bg-white">
+                    <table className="min-w-full text-xs">
+                      <thead className="bg-gray-50 text-gray-600 sticky top-0">
+                        <tr>
+                          <th className="py-1.5 px-3 text-left font-semibold">Sheet</th>
+                          <th className="py-1.5 px-3 text-left font-semibold">Baris</th>
+                          <th className="py-1.5 px-3 text-left font-semibold">Data</th>
+                          <th className="py-1.5 px-3 text-left font-semibold">Kendala</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {masterSummary.otherIssues.slice(0, 100).map((issue, idx) => (
+                          <tr key={`${issue.sheetName}-${issue.rowNumber}-${idx}`} className="bg-red-50/30">
+                            <td className="py-1.5 px-3 font-medium text-gray-800 whitespace-nowrap">{issue.sheetName}</td>
+                            <td className="py-1.5 px-3 font-mono text-gray-500">#{issue.rowNumber}</td>
+                            <td className="py-1.5 px-3 font-medium text-gray-800">{issue.label}</td>
+                            <td className="py-1.5 px-3 text-red-700">{issue.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {masterSummary.otherIssues.length > 100 && (
+                      <div className="px-3 py-1.5 bg-gray-50 border-t text-[11px] text-gray-500">
+                        Menampilkan 100 dari {masterSummary.otherIssues.length} kendala.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Rincian Preview Diff Sheet Pelanggan (Bisa dibuka/tutup & difilter) */}
             {customerPreview && customerPreview.hasSheet && (
               <div className="border rounded-lg p-4 space-y-3 bg-white">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h4 className="font-bold text-sm text-gray-800">
-                      3. Preview Diff Sheet &ldquo;Pelanggan&rdquo; ({customerPreview.totalRows} baris terbaca)
+                      Rincian Preview Diff Sheet &ldquo;Pelanggan&rdquo; ({customerPreview.totalRows.toLocaleString('id-ID')} baris)
                     </h4>
                     <p className="text-[11px] text-gray-500">
                       {customerMode === 'upsert'
                         ? customerPreview.hasIdColumn
-                          ? 'Kolom id terdeteksi: pencocokan memprioritaskan id (hanya memperbarui nama, kontak, level; id & tanggal bergabung tetap utuh).'
-                          : 'File belum memiliki kolom id: fallback mencocokkan berdasarkan nama persis yang unik di cabang aktif.'
-                        : 'Mode Tambah Baru Saja: pelanggan yang sudah terdaftar diabaikan.'}
+                          ? 'Kolom id terdeteksi: memperbarui nama, kontak, level secara aman (id & tanggal bergabung tetap utuh).'
+                          : 'Tanpa kolom id: fallback mencocokkan nama persis yang unik di cabang aktif.'
+                        : 'Mode Tambah Baru Saja: pelanggan yang sudah terdaftar dilewati otomatis.'}
                     </p>
                   </div>
-                  <span className="text-[11px] px-2 py-0.5 rounded bg-gray-100 text-gray-700 font-medium">
-                    Pelanggan aktif saat ini: {customers.length}
-                  </span>
-                </div>
-
-                {/* Kartu Ringkasan Angka */}
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
-                  <div className="p-2.5 rounded-lg bg-blue-50 border border-blue-200">
-                    <div className="text-lg font-bold text-blue-800">{customerPreview.counts.update}</div>
-                    <div className="text-[11px] font-medium text-blue-700">Diperbarui</div>
-                  </div>
-                  <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200">
-                    <div className="text-lg font-bold text-emerald-800">{customerPreview.counts.insert}</div>
-                    <div className="text-[11px] font-medium text-emerald-700">Ditambah Baru</div>
-                  </div>
-                  <div className="p-2.5 rounded-lg bg-gray-50 border border-gray-200">
-                    <div className="text-lg font-bold text-gray-700">
-                      {customerPreview.counts.unchanged + customerPreview.counts.skipped}
-                    </div>
-                    <div className="text-[11px] font-medium text-gray-600">Tidak Berubah / Skip</div>
-                  </div>
-                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200">
-                    <div className="text-lg font-bold text-amber-800">{customerPreview.counts.warnings}</div>
-                    <div className="text-[11px] font-medium text-amber-700">Peringatan</div>
-                  </div>
-                  <div className="p-2.5 rounded-lg bg-red-50 border border-red-200">
-                    <div className="text-lg font-bold text-red-700">{customerPreview.counts.error}</div>
-                    <div className="text-[11px] font-medium text-red-700">Error (Ditolak)</div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-gray-100 text-gray-700 font-medium">
+                      Pelanggan aktif: {customers.length.toLocaleString('id-ID')}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowCustomerDiff((prev) => !prev)}
+                      className="text-xs font-semibold text-pink-600 hover:text-pink-700 underline"
+                    >
+                      {showCustomerDiff ? 'Sembunyikan Rincian' : 'Tampilkan Rincian'}
+                    </button>
                   </div>
                 </div>
 
@@ -2214,222 +2456,199 @@ const ImportExportModal: React.FC<{
                   </div>
                 )}
 
-                {/* Peringatan Error Validasi */}
+                {/* Peringatan Error Validasi Pelanggan */}
                 {customerPreview.counts.error > 0 && (
                   <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
-                    <strong>{customerPreview.counts.error} baris ditolak</strong> (misal kontak notasi ilmiah{' '}
-                    <code>E+</code>, level tidak valid, nama ganda tanpa ID, atau ID di luar cabang aktif). Baris error
-                    tidak akan diproses; hanya baris valid yang dijalankan.
+                    <strong>{customerPreview.counts.error} baris pelanggan ditolak</strong> (misal kontak notasi ilmiah{' '}
+                    <code>E+</code>, level tidak valid, nama ganda tanpa ID, atau ID di luar cabang aktif). Hanya baris valid yang diproses.
                   </div>
                 )}
 
-                {/* Filter Baris Preview */}
-                <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setPreviewFilter('all')}
-                    className={`px-2.5 py-1 rounded-md border font-medium ${
-                      previewFilter === 'all'
-                        ? 'bg-gray-800 text-white border-gray-800'
-                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
-                    }`}
-                  >
-                    Semua ({customerPreview.totalRows})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewFilter('changes')}
-                    className={`px-2.5 py-1 rounded-md border font-medium ${
-                      previewFilter === 'changes'
-                        ? 'bg-pink-600 text-white border-pink-600'
-                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
-                    }`}
-                  >
-                    Akan Diproses ({actionableCustomerItems.length})
-                  </button>
-                  {customerPreview.counts.nameChanged > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setPreviewFilter('name_changed')}
-                      className={`px-2.5 py-1 rounded-md border font-medium ${
-                        previewFilter === 'name_changed'
-                          ? 'bg-amber-600 text-white border-amber-600'
-                          : 'bg-white text-amber-800 border-amber-300 hover:bg-amber-50'
-                      }`}
-                    >
-                      Ubah Nama ({customerPreview.counts.nameChanged})
-                    </button>
-                  )}
-                  {(customerPreview.counts.error > 0 || customerPreview.counts.warnings > 0) && (
-                    <button
-                      type="button"
-                      onClick={() => setPreviewFilter('issues')}
-                      className={`px-2.5 py-1 rounded-md border font-medium ${
-                        previewFilter === 'issues'
-                          ? 'bg-red-600 text-white border-red-600'
-                          : 'bg-white text-red-700 border-red-200 hover:bg-red-50'
-                      }`}
-                    >
-                      Error &amp; Peringatan ({customerPreview.counts.error + customerPreview.counts.warnings})
-                    </button>
-                  )}
-                </div>
-
-                {/* Tabel Preview Diff (maks 200 baris ditampilkan agar tetap ringan) */}
-                <div className="border rounded-lg overflow-hidden">
-                  <div className="max-h-60 overflow-y-auto">
-                    <table className="min-w-full text-xs">
-                      <thead className="bg-gray-100 sticky top-0 z-10">
-                        <tr>
-                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Baris</th>
-                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Status</th>
-                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Kunci</th>
-                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Perubahan / Data</th>
-                          <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Catatan</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-gray-200 bg-white">
-                        {filteredPreviewItems.slice(0, 200).map((item) => (
-                          <tr
-                            key={`${item.rowNumber}-${item.rawId}-${item.name}`}
-                            className={
-                              item.status === 'error'
-                                ? 'bg-red-50/60'
-                                : item.nameChanged
-                                  ? 'bg-amber-50/60'
-                                  : item.status === 'update'
-                                    ? 'bg-blue-50/30'
-                                    : item.status === 'insert'
-                                      ? 'bg-emerald-50/30'
-                                      : ''
-                            }
-                          >
-                            <td className="py-2 px-2.5 text-gray-500 font-mono">#{item.rowNumber}</td>
-                            <td className="py-2 px-2.5 whitespace-nowrap">
-                              {item.status === 'update' && (
-                                <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-semibold">
-                                  Update
-                                </span>
-                              )}
-                              {item.status === 'insert' && (
-                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
-                                  Baru
-                                </span>
-                              )}
-                              {item.status === 'unchanged' && (
-                                <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">Sama</span>
-                              )}
-                              {item.status === 'skipped' && (
-                                <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">Skip</span>
-                              )}
-                              {item.status === 'error' && (
-                                <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-semibold">
-                                  Error
-                                </span>
-                              )}
-                            </td>
-                            <td className="py-2 px-2.5 whitespace-nowrap text-gray-600">
-                              {item.matchedId !== undefined ? (
-                                <span>
-                                  ID {item.matchedId}
-                                  <span className="block text-[10px] text-gray-400">
-                                    via {item.matchedBy === 'id' ? 'ID' : 'Nama Unik'}
-                                  </span>
-                                </span>
-                              ) : item.rawId ? (
-                                <span className="text-red-600">ID {item.rawId}</span>
-                              ) : (
-                                <span className="text-gray-400">Baru</span>
-                              )}
-                            </td>
-                            <td className="py-2 px-2.5 text-gray-800 space-y-0.5">
-                              <div className="font-medium">
-                                {item.nameChanged && item.previous ? (
-                                  <>
-                                    <span className="line-through text-gray-400">{item.previous.name}</span>{' '}
-                                    <span className="text-amber-800 font-bold">&rarr; {item.name}</span>
-                                  </>
-                                ) : (
-                                  item.name || <span className="italic text-gray-400">(kosong)</span>
-                                )}
-                              </div>
-                              <div className="text-[11px] text-gray-600">
-                                Kontak:{' '}
-                                {item.contactChanged && item.previous ? (
-                                  <>
-                                    <span className="line-through text-gray-400">{item.previous.contact}</span>{' '}
-                                    <span className="text-blue-700 font-semibold">&rarr; {item.contact}</span>
-                                  </>
-                                ) : (
-                                  <span>{item.contact || '(kosong)'}</span>
-                                )}
-                                {' · '}
-                                Level:{' '}
-                                {item.levelChanged && item.previous ? (
-                                  <>
-                                    <span className="line-through text-gray-400">{item.previous.level}</span>{' '}
-                                    <span className="text-blue-700 font-semibold">&rarr; {item.level}</span>
-                                  </>
-                                ) : (
-                                  <span>{item.rawLevel || item.level}</span>
-                                )}
-                              </div>
-                            </td>
-                            <td className="py-2 px-2.5 text-[11px] max-w-xs">
-                              {item.error && <p className="text-red-700 font-medium">{item.error}</p>}
-                              {item.warnings.map((w, idx) => (
-                                <p key={idx} className="text-amber-800">
-                                  {w}
-                                </p>
-                              ))}
-                              {!item.error && item.warnings.length === 0 && item.status === 'skipped' && (
-                                <p className="text-gray-500">Sudah terdaftar (mode Tambah Baru Saja).</p>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                        {filteredPreviewItems.length === 0 && (
-                          <tr>
-                            <td colSpan={5} className="py-6 text-center text-gray-500">
-                              Tidak ada baris pada filter ini.
-                            </td>
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                  {filteredPreviewItems.length > 200 && (
-                    <div className="px-3 py-1.5 bg-gray-50 border-t text-[11px] text-gray-500">
-                      Menampilkan 200 dari {filteredPreviewItems.length} baris. Seluruh baris valid tetap akan diproses saat eksekusi.
+                {showCustomerDiff && (
+                  <>
+                    {/* Filter Baris Preview */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewFilter('all')}
+                        className={`px-2.5 py-1 rounded-md border font-medium ${
+                          previewFilter === 'all'
+                            ? 'bg-gray-800 text-white border-gray-800'
+                            : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                        }`}
+                      >
+                        Semua ({customerPreview.totalRows})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewFilter('changes')}
+                        className={`px-2.5 py-1 rounded-md border font-medium ${
+                          previewFilter === 'changes'
+                            ? 'bg-pink-600 text-white border-pink-600'
+                            : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
+                        }`}
+                      >
+                        Akan Diproses ({actionableCustomerItems.length})
+                      </button>
+                      {customerPreview.counts.nameChanged > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewFilter('name_changed')}
+                          className={`px-2.5 py-1 rounded-md border font-medium ${
+                            previewFilter === 'name_changed'
+                              ? 'bg-amber-600 text-white border-amber-600'
+                              : 'bg-white text-amber-800 border-amber-300 hover:bg-amber-50'
+                          }`}
+                        >
+                          Ubah Nama ({customerPreview.counts.nameChanged})
+                        </button>
+                      )}
+                      {(customerPreview.counts.error > 0 || customerPreview.counts.warnings > 0) && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewFilter('issues')}
+                          className={`px-2.5 py-1 rounded-md border font-medium ${
+                            previewFilter === 'issues'
+                              ? 'bg-red-600 text-white border-red-600'
+                              : 'bg-white text-red-700 border-red-200 hover:bg-red-50'
+                          }`}
+                        >
+                          Error &amp; Peringatan ({customerPreview.counts.error + customerPreview.counts.warnings})
+                        </button>
+                      )}
                     </div>
-                  )}
-                </div>
-              </div>
-            )}
 
-            {/* Info Sheet Lain (Produk, Kategori, Finishing, Supplier, Karyawan) */}
-            {parsedWorkbook && otherSheetsSummary.totalNewCount > 0 && (
-              <div className="p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-900">
-                <p className="font-semibold">Sheet Master Data Lain Terdeteksi (Mode Tambah Baru Saja):</p>
-                <p className="mt-0.5">
-                  {[
-                    otherSheetsSummary.categories.length > 0 && `${otherSheetsSummary.categories.length} kategori baru`,
-                    otherSheetsSummary.finishings.length > 0 && `${otherSheetsSummary.finishings.length} finishing baru`,
-                    otherSheetsSummary.products.length > 0 && `${otherSheetsSummary.products.length} produk baru`,
-                    otherSheetsSummary.suppliers.length > 0 && `${otherSheetsSummary.suppliers.length} supplier baru`,
-                    otherSheetsSummary.employees.length > 0 && `${otherSheetsSummary.employees.length} karyawan baru`,
-                  ]
-                    .filter(Boolean)
-                    .join(', ')}
-                  . (Tidak dijalankan saat Uji Coba 5 Baris Pelanggan; ikut diproses saat klik Jalankan Impor Massal.)
-                </p>
-              </div>
-            )}
-
-            {parsedWorkbook && (!customerPreview || !customerPreview.hasSheet) && otherSheetsSummary.totalNewCount === 0 && (
-              <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
-                Sheet <strong>Pelanggan</strong> tidak ditemukan dan tidak ada data baru pada sheet Master Data lainnya.
-                Pastikan nama sheet sesuai template.
+                    {/* Tabel Preview Diff (maks 200 baris ditampilkan agar tetap ringan) */}
+                    <div className="border rounded-lg overflow-hidden">
+                      <div className="max-h-60 overflow-y-auto">
+                        <table className="min-w-full text-xs">
+                          <thead className="bg-gray-100 sticky top-0 z-10">
+                            <tr>
+                              <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Baris</th>
+                              <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Status</th>
+                              <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Kunci</th>
+                              <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Perubahan / Data</th>
+                              <th className="py-2 px-2.5 text-left font-semibold text-gray-600">Catatan</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-gray-200 bg-white">
+                            {filteredPreviewItems.slice(0, 200).map((item) => (
+                              <tr
+                                key={`${item.rowNumber}-${item.rawId}-${item.name}`}
+                                className={
+                                  item.status === 'error'
+                                    ? 'bg-red-50/60'
+                                    : item.nameChanged
+                                      ? 'bg-amber-50/60'
+                                      : item.status === 'update'
+                                        ? 'bg-blue-50/30'
+                                        : item.status === 'insert'
+                                          ? 'bg-emerald-50/30'
+                                          : ''
+                                }
+                              >
+                                <td className="py-2 px-2.5 text-gray-500 font-mono">#{item.rowNumber}</td>
+                                <td className="py-2 px-2.5 whitespace-nowrap">
+                                  {item.status === 'update' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 font-semibold">
+                                      Update
+                                    </span>
+                                  )}
+                                  {item.status === 'insert' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                                      Baru
+                                    </span>
+                                  )}
+                                  {item.status === 'unchanged' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">Sama</span>
+                                  )}
+                                  {item.status === 'skipped' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">Skip</span>
+                                  )}
+                                  {item.status === 'error' && (
+                                    <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 font-semibold">
+                                      Error
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-2.5 whitespace-nowrap text-gray-600">
+                                  {item.matchedId !== undefined ? (
+                                    <span>
+                                      ID {item.matchedId}
+                                      <span className="block text-[10px] text-gray-400">
+                                        via {item.matchedBy === 'id' ? 'ID' : 'Nama Unik'}
+                                      </span>
+                                    </span>
+                                  ) : item.rawId ? (
+                                    <span className="text-red-600">ID {item.rawId}</span>
+                                  ) : (
+                                    <span className="text-gray-400">Baru</span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-2.5 text-gray-800 space-y-0.5">
+                                  <div className="font-medium">
+                                    {item.nameChanged && item.previous ? (
+                                      <>
+                                        <span className="line-through text-gray-400">{item.previous.name}</span>{' '}
+                                        <span className="text-amber-800 font-bold">&rarr; {item.name}</span>
+                                      </>
+                                    ) : (
+                                      item.name || <span className="italic text-gray-400">(kosong)</span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] text-gray-600">
+                                    Kontak:{' '}
+                                    {item.contactChanged && item.previous ? (
+                                      <>
+                                        <span className="line-through text-gray-400">{item.previous.contact}</span>{' '}
+                                        <span className="text-blue-700 font-semibold">&rarr; {item.contact}</span>
+                                      </>
+                                    ) : (
+                                      <span>{item.contact || '(kosong)'}</span>
+                                    )}
+                                    {' · '}
+                                    Level:{' '}
+                                    {item.levelChanged && item.previous ? (
+                                      <>
+                                        <span className="line-through text-gray-400">{item.previous.level}</span>{' '}
+                                        <span className="text-blue-700 font-semibold">&rarr; {item.level}</span>
+                                      </>
+                                    ) : (
+                                      <span>{item.rawLevel || item.level}</span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-2 px-2.5 text-[11px] max-w-xs">
+                                  {item.error && <p className="text-red-700 font-medium">{item.error}</p>}
+                                  {item.warnings.map((w, idx) => (
+                                    <p key={idx} className="text-amber-800">
+                                      {w}
+                                    </p>
+                                  ))}
+                                  {!item.error && item.warnings.length === 0 && item.status === 'skipped' && (
+                                    <p className="text-gray-500">Sudah terdaftar (mode Tambah Baru Saja).</p>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                            {filteredPreviewItems.length === 0 && (
+                              <tr>
+                                <td colSpan={5} className="py-6 text-center text-gray-500">
+                                  Tidak ada baris pada filter ini.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                      {filteredPreviewItems.length > 200 && (
+                        <div className="px-3 py-1.5 bg-gray-50 border-t text-[11px] text-gray-500">
+                          Menampilkan 200 dari {filteredPreviewItems.length} baris. Seluruh baris valid tetap akan diproses saat eksekusi.
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             )}
 
@@ -2499,7 +2718,7 @@ const ImportExportModal: React.FC<{
                   onClick={() => void executeCustomerPlan(sample5Items, true)}
                   className="px-4 py-2 rounded-lg text-xs font-semibold border border-amber-400 bg-amber-50 text-amber-900 hover:bg-amber-100 disabled:opacity-50"
                 >
-                  Uji Coba 5 Baris Pertama ({sample5Items.filter((i) => i.status === 'update').length} update,{' '}
+                  Uji Coba 5 Baris Pelanggan ({sample5Items.filter((i) => i.status === 'update').length} update,{' '}
                   {sample5Items.filter((i) => i.status === 'insert').length} baru)
                 </button>
               )}
@@ -2517,13 +2736,9 @@ const ImportExportModal: React.FC<{
                 <ArrowUpTrayIcon className="h-4 w-4 mr-2" />
                 {isExecuting
                   ? 'Memproses Batch...'
-                  : actionableCustomerItems.length > 0
-                    ? `Jalankan Impor (${actionableCustomerItems.length} Pelanggan${
-                        otherSheetsSummary.totalNewCount > 0 ? ` + ${otherSheetsSummary.totalNewCount} Lainnya` : ''
-                      })`
-                    : otherSheetsSummary.totalNewCount > 0
-                      ? `Impor ${otherSheetsSummary.totalNewCount} Data Master`
-                      : 'Jalankan Impor'}
+                  : masterSummary && masterSummary.totalReadyRows > 0
+                    ? `Jalankan Impor (${masterSummary.totalReadyRows.toLocaleString('id-ID')} Data Master)`
+                    : 'Jalankan Impor'}
               </button>
             </div>
           </div>
@@ -2866,30 +3081,8 @@ const MasterData: React.FC<MasterDataProps> = ({
                     {commonSubmitButton}
                 </form>
             );
-        case 'customers': 
-            return (
-                <form key={modalFormKey} onSubmit={handleSubmit} className="space-y-3">
-                    <div>
-                        <label className="block text-xs font-medium text-gray-600">Nama Pelanggan</label>
-                        <input name="name" defaultValue={editingItem?.name || ''} placeholder="Nama Pelanggan" className={commonInputClass} required />
-                    </div>
-                    <div>
-                        <label className="block text-xs font-medium text-gray-600">Kontak</label>
-                        <input name="contact" defaultValue={editingItem?.contact || ''} placeholder="Kontak" className={commonInputClass} required />
-                    </div>
-                    <div>
-                        <label className="block text-xs font-medium text-gray-600">Level Harga</label>
-                        <select name="level" defaultValue={editingItem?.level || 'End Customer'} className={commonInputClass} required>
-                            <option value="End Customer">End Customer</option>
-                            <option value="Retail">Retail</option>
-                            <option value="Grosir">Grosir</option>
-                            <option value="Reseller">Reseller</option>
-                            <option value="Corporate">Corporate</option>
-                        </select>
-                    </div>
-                    {commonSubmitButton}
-                </form> 
-            );
+        case 'customers':
+            return <CustomerForm key={modalFormKey} initialData={editingItem} onSubmit={handleSaveData} />;
         case 'suppliers':
             return (
                 <form key={modalFormKey} onSubmit={handleSubmit} className="space-y-3">

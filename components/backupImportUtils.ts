@@ -111,14 +111,27 @@ export interface ImportExecutionProgress {
 type IdMaps = {
   categories: Map<number, number>;
   products: Map<number, number>;
+  finishings: Map<number, number>;
   suppliers: Map<number, number>;
   inventory: Map<number, number>;
   employees: Map<number, number>;
   salaries: Map<number, number>;
   attendance: Map<number, number>;
+  payroll_records: Map<number, number>;
   expenses: Map<number, number>;
   debts: Map<number, number>;
 };
+
+export function computeBranchNotaPrefix(
+  branch?: { isDefault?: boolean | null; code?: string | null } | null
+): string {
+  if (!branch || branch.isDefault !== false) return 'INV-';
+  const cleanCode = String(branch.code || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '')
+    .slice(0, 12);
+  return `INV-${cleanCode || 'CBG'}-`;
+}
 
 const MAX_ROWS_PER_BATCH = 500;
 const MAX_BATCH_BYTES = 1_200_000; // ~1.2 MB aman di bawah limit Vercel 4.5 MB
@@ -240,7 +253,8 @@ function extractInvoiceNumber(orderId: string): number {
 
 export async function parseAndValidateBackupFile(
   file: File,
-  onProgress?: (label: string, percent: number) => void
+  onProgress?: (label: string, percent: number) => void,
+  options?: { fallbackNotaPrefix?: string }
 ): Promise<ParsedBackupWorkbook> {
   onProgress?.('Membaca file cadangan Excel...', 5);
   const buffer = await file.arrayBuffer();
@@ -275,10 +289,12 @@ export async function parseAndValidateBackupFile(
   const knownOldIds: Record<string, Set<number>> = {
     categories: new Set<number>(),
     products: new Set<number>(),
+    finishings: new Set<number>(),
     suppliers: new Set<number>(),
     inventory: new Set<number>(),
     employees: new Set<number>(),
     salaries: new Set<number>(),
+    payroll_records: new Set<number>(),
     expenses: new Set<number>(),
     debts: new Set<number>(),
   };
@@ -542,6 +558,7 @@ export async function parseAndValidateBackupFile(
 
   // Jika sheet Nomor Urut Nota kosong/tidak ada tetapi ada orders, siapkan otomatis agar tidak bentrok
   if ((tableRows.app_sequences || []).length === 0 && maxDetectedInvoiceNumber > 0) {
+    const fallbackPrefix = String(options?.fallbackNotaPrefix || '').trim() || 'INV-';
     tableRows.app_sequences = [
       {
         rowNumber: 1,
@@ -549,7 +566,7 @@ export async function parseAndValidateBackupFile(
         data: {
           name: 'order_nota',
           current_value: maxDetectedInvoiceNumber + 1,
-          prefix: 'INV-',
+          prefix: fallbackPrefix,
         },
       },
     ];
@@ -559,7 +576,7 @@ export async function parseAndValidateBackupFile(
       seqSummary.validRowCount = 1;
       seqSummary.estimatedBatches = 1;
       seqSummary.warnings.push(
-        `Penomoran nota otomatis disiapkan mulai dari ${maxDetectedInvoiceNumber + 1}.`
+        `Penomoran nota otomatis disiapkan (${fallbackPrefix}) mulai dari ${maxDetectedInvoiceNumber + 1}.`
       );
     }
     totalValidRows += 1;
@@ -594,6 +611,7 @@ function remapRowBeforeSend(
   context: {
     maxInvoiceNumber: number;
     existingStoreInfo: Record<string, unknown> | null;
+    fallbackNotaPrefix?: string;
   }
 ): { skip?: boolean; warning?: string; data: Record<string, unknown> } {
   const data = { ...row.data };
@@ -809,6 +827,123 @@ function remapRowBeforeSend(
             warning: `Riwayat Stock Opname dipangkas otomatis menjadi ${MAX_STOCK_OPNAME_LOGS} entri terbaru (dari ${totalBeforeTrim} entri).`,
           };
         }
+      } else if (key === 'payrollExpenseLinks' && data.value && typeof data.value === 'object' && !Array.isArray(data.value)) {
+        const nextLinks: Record<string, unknown> = {};
+        let skippedDangling = 0;
+        for (const [rawKey, rawEntry] of Object.entries(data.value as Record<string, unknown>)) {
+          if (isUnsafeKey(rawKey)) continue;
+          if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+          const oldPayrollId = Number(rawKey);
+          let targetKey = rawKey;
+          if (Number.isFinite(oldPayrollId) && idMaps.payroll_records.size > 0) {
+            const mappedPayrollId = idMaps.payroll_records.get(oldPayrollId);
+            if (mappedPayrollId === undefined) {
+              skippedDangling += 1;
+              continue;
+            }
+            targetKey = String(mappedPayrollId);
+          }
+          const entryObj = { ...(rawEntry as Record<string, unknown>) };
+          if (entryObj.expenseId !== null && entryObj.expenseId !== undefined && entryObj.expenseId !== '') {
+            const oldExpId = Number(entryObj.expenseId);
+            if (Number.isFinite(oldExpId) && idMaps.expenses.size > 0) {
+              const mappedExpId = idMaps.expenses.get(oldExpId);
+              if (mappedExpId === undefined) {
+                skippedDangling += 1;
+                continue;
+              }
+              entryObj.expenseId = mappedExpId;
+            }
+          }
+          nextLinks[targetKey] = entryObj;
+        }
+        data.value = nextLinks;
+        if (skippedDangling > 0) {
+          return {
+            data,
+            warning: `${skippedDangling} tautan slip gaji-pengeluaran tanpa data induk yang cocok dilewati secara aman.`,
+          };
+        }
+      } else if (key === 'finishingCostMetadata' && data.value && typeof data.value === 'object' && !Array.isArray(data.value)) {
+        const nextMeta: Record<string, unknown> = {};
+        let skippedDangling = 0;
+        for (const [rawKey, rawMeta] of Object.entries(data.value as Record<string, unknown>)) {
+          if (isUnsafeKey(rawKey)) continue;
+          const oldFinId = Number(rawKey);
+          if (Number.isFinite(oldFinId) && idMaps.finishings.size > 0) {
+            const mappedFinId = idMaps.finishings.get(oldFinId);
+            if (mappedFinId === undefined) {
+              skippedDangling += 1;
+              continue;
+            }
+            nextMeta[String(mappedFinId)] = rawMeta;
+          } else {
+            nextMeta[rawKey] = rawMeta;
+          }
+        }
+        data.value = nextMeta;
+        if (skippedDangling > 0) {
+          return {
+            data,
+            warning: `${skippedDangling} data HPP finishing tanpa master finishing yang cocok dilewati secara aman.`,
+          };
+        }
+      } else if (key === 'wasteRecords' && Array.isArray(data.value)) {
+        data.value = data.value.map((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+          const obj = { ...(item as Record<string, unknown>) };
+          if (obj.inventoryId !== null && obj.inventoryId !== undefined && obj.inventoryId !== '') {
+            const oldInvId = Number(obj.inventoryId);
+            if (Number.isFinite(oldInvId) && idMaps.inventory.has(oldInvId)) {
+              obj.inventoryId = idMaps.inventory.get(oldInvId);
+            }
+          }
+          return obj;
+        });
+      } else if (key === 'wasteItemProfiles' && data.value && typeof data.value === 'object' && !Array.isArray(data.value)) {
+        const nextProfiles: Record<string, unknown> = {};
+        let skippedDangling = 0;
+        for (const [rawKey, rawProfile] of Object.entries(data.value as Record<string, unknown>)) {
+          if (isUnsafeKey(rawKey)) continue;
+          const oldInvId = Number(rawKey);
+          if (Number.isFinite(oldInvId) && idMaps.inventory.size > 0) {
+            const mappedInvId = idMaps.inventory.get(oldInvId);
+            if (mappedInvId === undefined) {
+              skippedDangling += 1;
+              continue;
+            }
+            nextProfiles[String(mappedInvId)] = rawProfile;
+          } else {
+            nextProfiles[rawKey] = rawProfile;
+          }
+        }
+        data.value = nextProfiles;
+        if (skippedDangling > 0) {
+          return {
+            data,
+            warning: `${skippedDangling} profil harga bahan waste tanpa master stok yang cocok dilewati secara aman.`,
+          };
+        }
+      } else if (key === 'ownerFinanceConfig' && data.value && typeof data.value === 'object' && !Array.isArray(data.value)) {
+        const cfgObj = { ...(data.value as Record<string, unknown>) };
+        const rawUnitCosts = cfgObj.inventoryManualUnitCosts;
+        if (rawUnitCosts && typeof rawUnitCosts === 'object' && !Array.isArray(rawUnitCosts)) {
+          const nextUnitCosts: Record<string, unknown> = {};
+          for (const [rawKey, rawCost] of Object.entries(rawUnitCosts as Record<string, unknown>)) {
+            if (isUnsafeKey(rawKey)) continue;
+            const oldInvId = Number(rawKey);
+            if (Number.isFinite(oldInvId) && idMaps.inventory.size > 0) {
+              const mappedInvId = idMaps.inventory.get(oldInvId);
+              if (mappedInvId !== undefined) {
+                nextUnitCosts[String(mappedInvId)] = rawCost;
+              }
+            } else {
+              nextUnitCosts[rawKey] = rawCost;
+            }
+          }
+          cfgObj.inventoryManualUnitCosts = nextUnitCosts;
+        }
+        data.value = cfgObj;
       } else if (key === 'storeInfo' && data.value && typeof data.value === 'object') {
         const legacyInfo = data.value as Record<string, unknown>;
         const existing = context.existingStoreInfo || {};
@@ -830,6 +965,9 @@ function remapRowBeforeSend(
       if (seqName === 'order_nota') {
         const backupVal = Number(data.current_value) || 1;
         data.current_value = Math.max(backupVal, context.maxInvoiceNumber + 1);
+        if (!String(data.prefix || '').trim()) {
+          data.prefix = String(context.fallbackNotaPrefix || '').trim() || 'INV-';
+        }
       }
       return { data };
     }
@@ -871,20 +1009,23 @@ export async function executeBatchedBackupImport(options: {
   cleanReplace: boolean;
   existingStoreInfo: Record<string, unknown> | null;
   branchId?: string | null;
+  fallbackNotaPrefix?: string;
   getAccessToken: () => Promise<string | null>;
   signal: AbortSignal;
   onProgress: (progress: ImportExecutionProgress) => void;
 }): Promise<ImportExecutionProgress> {
-  const { parsed, cleanReplace, existingStoreInfo, branchId, getAccessToken, signal, onProgress } = options;
+  const { parsed, cleanReplace, existingStoreInfo, branchId, fallbackNotaPrefix, getAccessToken, signal, onProgress } = options;
 
   const idMaps: IdMaps = {
     categories: new Map<number, number>(),
     products: new Map<number, number>(),
+    finishings: new Map<number, number>(),
     suppliers: new Map<number, number>(),
     inventory: new Map<number, number>(),
     employees: new Map<number, number>(),
     salaries: new Map<number, number>(),
     attendance: new Map<number, number>(),
+    payroll_records: new Map<number, number>(),
     expenses: new Map<number, number>(),
     debts: new Map<number, number>(),
   };
@@ -1025,6 +1166,7 @@ export async function executeBatchedBackupImport(options: {
       const remapped = remapRowBeforeSend(spec.table, row, idMaps, {
         maxInvoiceNumber: parsed.maxDetectedInvoiceNumber,
         existingStoreInfo,
+        fallbackNotaPrefix,
       });
       if (remapped.warning) {
         state.logs.push({

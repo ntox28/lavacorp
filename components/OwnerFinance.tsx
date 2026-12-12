@@ -11,12 +11,14 @@ import {
   mergeServerCashSnapshot,
   validateCashOutAvailability,
   validateAccountTransferOut,
+  formatInsufficientCashMessage,
   checkBackdateAgainstOpening,
   computeMonthlyAccrualPerformance,
   CAPEX_EXPENSE_CATEGORY,
   OWNER_HOLD_ACCOUNT_ID,
   OWNER_HOLD_ACCOUNT_NAME,
 } from './cashFlowUtils';
+import { detectFinancialPeriodWarnings, resolveEffectivePreviousOutflow } from './financialPeriodGuard';
 import OwnerAssetsDebtsPanel from './OwnerAssetsDebtsPanel';
 import OwnerDashboardOverviewTab from './OwnerDashboardOverviewTab';
 import OwnerDashboardAnalysisTab from './OwnerDashboardAnalysisTab';
@@ -35,6 +37,7 @@ import {
 import {
   Cog6ToothIcon,
   PlusCircleIcon,
+  PencilIcon,
   TrashIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
@@ -147,8 +150,11 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   onPayoutBonus,
   onWithdrawPrive,
   onUseAllocationBucket,
+  onUpdateTransaction,
   onDeleteTransaction,
   onAddCashTransfer,
+  userLevel,
+  isTenantOwner = false,
   onAddAsset,
   onUpdateAsset,
   onDeleteAsset,
@@ -156,6 +162,10 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   onUpdateDebt,
   onDeleteDebt,
 }) => {
+  const canEditOwnerTransaction = Boolean(
+    onUpdateTransaction &&
+      (isDemoMode || isTenantOwner || userLevel === 'Admin' || userLevel === 'Office' || userLevel === 'Kasir')
+  );
   const accessibleTabs = useMemo(() => {
     const hasExplicitSubPerm = menuPermissions.some(p => p.startsWith('ownerFinance/'));
     if (!hasExplicitSubPerm && (menuPermissions.length === 0 || menuPermissions.includes('ownerFinance'))) {
@@ -260,6 +270,17 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   const [priveAccountId, setPriveAccountId] = useState('');
   const [priveNotes, setPriveNotes] = useState('');
   const [priveGuardrailOverride, setPriveGuardrailOverride] = useState(false);
+
+  // Modal: Koreksi Transaksi Owner (Prioritas 2)
+  const [editingOwnerTx, setEditingOwnerTx] = useState<OwnerTransaction | null>(null);
+  const [editTxDate, setEditTxDate] = useState(getTodayStr());
+  const [editTxFunding, setEditTxFunding] = useState<ExpenseFundingSource>('Transfer Bank');
+  const [editTxAccountId, setEditTxAccountId] = useState('');
+  const [editTxNotes, setEditTxNotes] = useState('');
+  const [editTxReason, setEditTxReason] = useState('');
+  const [showEditTxWarningConfirm, setShowEditTxWarningConfirm] = useState(false);
+  const [editTxError, setEditTxError] = useState<string | null>(null);
+  const [isUpdatingOwnerTx, setIsUpdatingOwnerTx] = useState(false);
   const [isSubmittingPrive, setIsSubmittingPrive] = useState(false);
 
   // Modal: Pakai Pos Alokasi (Cadangan / Investasi Mesin / Buffer)
@@ -1713,6 +1734,204 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
       if (ok) setIsPriveModalOpen(false);
     } finally {
       setIsSubmittingPrive(false);
+    }
+  };
+
+  const isOwnerTxCashImpacting = (tx: OwnerTransaction) =>
+    tx.type === 'bonus_payout' ||
+    tx.type === 'prive' ||
+    tx.type === 'salary_paid' ||
+    Boolean(tx.linkedTransferId) ||
+    Boolean(tx.linkedExpenseId);
+
+  const openEditOwnerTxModal = (tx: OwnerTransaction) => {
+    const currentFunding: ExpenseFundingSource = tx.fundingSource || 'Transfer Bank';
+    const currentAccId =
+      currentFunding === 'Transfer Bank'
+        ? tx.fundingAccountId || cashSnapshot.nonCashAccounts[0]?.id || ''
+        : '';
+    setEditingOwnerTx(tx);
+    setEditTxDate(tx.date || getTodayStr());
+    setEditTxFunding(currentFunding);
+    setEditTxAccountId(currentAccId);
+    setEditTxNotes(tx.notes || '');
+    setEditTxReason('');
+    setEditTxError(null);
+    setShowEditTxWarningConfirm(false);
+  };
+
+  const editTxCashValidation = useMemo(() => {
+    if (!editingOwnerTx || !isOwnerTxCashImpacting(editingOwnerTx)) return null;
+    const prevFunding: ExpenseFundingSource = editingOwnerTx.fundingSource || 'Kas Laci';
+    const prevAccId =
+      prevFunding === 'Transfer Bank'
+        ? editingOwnerTx.fundingAccountId
+        : prevFunding === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : undefined;
+    const nextAccObj =
+      editTxFunding === 'Transfer Bank'
+        ? cashSnapshot.nonCashAccounts.find(a => a.id === editTxAccountId)
+        : undefined;
+    const nextAccId =
+      editTxFunding === 'Transfer Bank'
+        ? nextAccObj?.id
+        : editTxFunding === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : undefined;
+    const effectivePrevOutflow = resolveEffectivePreviousOutflow({
+      previousOutflow: {
+        fundingSource: prevFunding,
+        fundingAccountId: prevAccId,
+        amount: Number(editingOwnerTx.amount || 0),
+        date: editingOwnerTx.date,
+      },
+      nextDate: editTxDate,
+      nextFundingSource: editTxFunding,
+      nextFundingAccountId: nextAccId,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    return validateCashOutAvailability(cashSnapshot, {
+      fundingSource: editTxFunding,
+      fundingAccountId: nextAccId,
+      fundingAccountName:
+        editTxFunding === 'Transfer Bank'
+          ? nextAccObj?.name
+          : editTxFunding === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_NAME
+          : 'Kas Laci',
+      amount: Number(editingOwnerTx.amount || 0),
+      previousOutflow: effectivePrevOutflow,
+    });
+  }, [editingOwnerTx, cashSnapshot, editTxDate, editTxFunding, editTxAccountId, cashDrawerState, accountBalancesMeta, paymentMethods]);
+
+  const editTxPeriodWarnings = useMemo(() => {
+    if (!editingOwnerTx) return [];
+    const cashImpacting = isOwnerTxCashImpacting(editingOwnerTx);
+    const prevFunding: ExpenseFundingSource | undefined = cashImpacting
+      ? editingOwnerTx.fundingSource || 'Kas Laci'
+      : undefined;
+    const prevAccId =
+      prevFunding === 'Transfer Bank'
+        ? editingOwnerTx.fundingAccountId || ''
+        : prevFunding === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : '';
+    const nextAccId =
+      cashImpacting && editTxFunding === 'Transfer Bank'
+        ? editTxAccountId || ''
+        : cashImpacting && editTxFunding === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : '';
+    const changed =
+      editTxDate !== editingOwnerTx.date ||
+      (cashImpacting && (editTxFunding !== prevFunding || nextAccId !== prevAccId));
+    if (!changed) return [];
+    const nextAccObj =
+      editTxFunding === 'Transfer Bank'
+        ? cashSnapshot.nonCashAccounts.find(a => a.id === editTxAccountId)
+        : undefined;
+    return detectFinancialPeriodWarnings({
+      dates: [editingOwnerTx.date, editTxDate],
+      fundingSource: cashImpacting ? editTxFunding : undefined,
+      fundingAccountId: cashImpacting ? (nextAccId || undefined) : undefined,
+      fundingAccountName: cashImpacting
+        ? editTxFunding === 'Transfer Bank'
+          ? nextAccObj?.name
+          : editTxFunding === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_NAME
+          : 'Kas Laci'
+        : undefined,
+      previousFundingSource: prevFunding,
+      previousFundingAccountId: prevAccId || undefined,
+      previousFundingAccountName: editingOwnerTx.fundingAccountName,
+      cashDrawerState,
+      cashDrawerLogs,
+      accountBalancesMeta,
+      ownerMonthlyClosings: monthlyClosings,
+      paymentMethods,
+    });
+  }, [
+    editingOwnerTx,
+    editTxDate,
+    editTxFunding,
+    editTxAccountId,
+    cashSnapshot.nonCashAccounts,
+    cashDrawerState,
+    cashDrawerLogs,
+    accountBalancesMeta,
+    monthlyClosings,
+    paymentMethods,
+  ]);
+
+  const submitEditOwnerTx = async (confirmedWarnings = false) => {
+    if (!editingOwnerTx || !onUpdateTransaction || isUpdatingOwnerTx) return;
+    if (!editTxDate) {
+      setEditTxError('Tanggal transaksi wajib diisi.');
+      return;
+    }
+    const cashImpacting = isOwnerTxCashImpacting(editingOwnerTx);
+    const nextAccObj =
+      editTxFunding === 'Transfer Bank'
+        ? cashSnapshot.nonCashAccounts.find(a => a.id === editTxAccountId)
+        : undefined;
+    if (cashImpacting && editTxFunding === 'Transfer Bank' && !nextAccObj) {
+      setEditTxError('Pilih rekening bank tujuan terlebih dahulu.');
+      return;
+    }
+    if (cashImpacting && editTxCashValidation && !editTxCashValidation.ok) {
+      setEditTxError(
+        formatInsufficientCashMessage(
+          editTxCashValidation.accountLabel,
+          editTxCashValidation.availableBalance,
+          editTxCashValidation.requiredAmount
+        )
+      );
+      return;
+    }
+    if (editTxPeriodWarnings.length > 0 && !confirmedWarnings) {
+      setShowEditTxWarningConfirm(true);
+      return;
+    }
+    setIsUpdatingOwnerTx(true);
+    setEditTxError(null);
+    try {
+      const ok = await onUpdateTransaction(
+        editingOwnerTx.id,
+        {
+          date: editTxDate,
+          ...(cashImpacting
+            ? {
+                fundingSource: editTxFunding,
+                fundingAccountId:
+                  editTxFunding === 'Transfer Bank'
+                    ? nextAccObj?.id
+                    : editTxFunding === 'Kas Dipegang Owner'
+                    ? OWNER_HOLD_ACCOUNT_ID
+                    : undefined,
+                fundingAccountName:
+                  editTxFunding === 'Transfer Bank'
+                    ? nextAccObj?.name
+                    : editTxFunding === 'Kas Dipegang Owner'
+                    ? OWNER_HOLD_ACCOUNT_NAME
+                    : 'Kas Laci',
+              }
+            : {}),
+          notes: editTxNotes.trim() || undefined,
+        },
+        {
+          reason: editTxReason.trim() || undefined,
+          warningAcknowledged: editTxPeriodWarnings,
+        }
+      );
+      if (ok) {
+        setEditingOwnerTx(null);
+        setShowEditTxWarningConfirm(false);
+      }
+    } finally {
+      setIsUpdatingOwnerTx(false);
     }
   };
 
@@ -3209,23 +3428,39 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
                         {formatCurrency(tx.amount)}
                       </td>
                       <td className="py-2.5 px-3 text-center whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const msg = tx.linkedExpenseId
-                              ? 'Hapus transaksi ini? Pengeluaran Operasional terkait di menu Pengeluaran juga akan ikut dihapus otomatis.'
-                              : tx.linkedTransferId
-                              ? 'Hapus pencairan bonus ini? Catatan Tarik Owner di Arus Kas juga akan ikut dihapus agar saldo akun kembali.'
-                              : 'Hapus catatan transaksi Owner ini?';
-                            if (window.confirm(msg)) {
-                              onDeleteTransaction(tx.id);
-                            }
-                          }}
-                          className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-md"
-                          title="Hapus / Batalkan"
-                        >
-                          <TrashIcon className="h-4 w-4" />
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          {canEditOwnerTransaction && (
+                            <button
+                              type="button"
+                              onClick={() => openEditOwnerTxModal(tx)}
+                              className="p-1.5 text-amber-600 hover:bg-amber-50 rounded-md"
+                              title={
+                                isOwnerTxCashImpacting(tx)
+                                  ? 'Koreksi Sumber Dana / Tanggal / Catatan'
+                                  : 'Ubah Tanggal / Catatan'
+                              }
+                            >
+                              <PencilIcon className="h-4 w-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const msg = tx.linkedExpenseId
+                                ? 'Hapus transaksi ini? Pengeluaran Operasional terkait di menu Pengeluaran juga akan ikut dihapus otomatis.'
+                                : tx.linkedTransferId
+                                ? 'Hapus pencairan bonus ini? Catatan Tarik Owner di Arus Kas juga akan ikut dihapus agar saldo akun kembali.'
+                                : 'Hapus catatan transaksi Owner ini?';
+                              if (window.confirm(msg)) {
+                                onDeleteTransaction(tx.id);
+                              }
+                            }}
+                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-md"
+                            title="Hapus / Batalkan"
+                          >
+                            <TrashIcon className="h-4 w-4" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -4452,6 +4687,215 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
           </div>
         </div>
       )}
+
+      {/* MODAL: KOREKSI TRANSAKSI OWNER (PRIORITAS 2) */}
+      {editingOwnerTx && (() => {
+        const cashImpacting = isOwnerTxCashImpacting(editingOwnerTx);
+        const syncTargetLabel =
+          editingOwnerTx.linkedTransferId || editingOwnerTx.type === 'bonus_payout' || editingOwnerTx.type === 'prive'
+            ? 'sinkron ke Mutasi Arus Kas (Tarik Owner)'
+            : editingOwnerTx.linkedExpenseId
+            ? 'sinkron ke Pengeluaran Operasional'
+            : 'transaksi non-kas (hanya ubah tanggal & catatan)';
+        return (
+          <div
+            className="fixed inset-0 bg-black/60 z-[60] flex justify-center items-center p-4"
+            onClick={() => { if (!isUpdatingOwnerTx) setEditingOwnerTx(null); }}
+          >
+            <div
+              className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto"
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="flex justify-between items-center border-b border-slate-200 pb-3 mb-4">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Koreksi {getTxTypeLabel(editingOwnerTx)}</h3>
+                  <p className="text-xs text-slate-500">
+                    Periode {formatMonthLabel(editingOwnerTx.month)} · {formatCurrency(editingOwnerTx.amount)}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isUpdatingOwnerTx}
+                  onClick={() => setEditingOwnerTx(null)}
+                  className="text-2xl text-slate-400 hover:text-slate-600 leading-none"
+                >
+                  &times;
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitEditOwnerTx(false);
+                }}
+                className="space-y-3.5"
+              >
+                <p
+                  className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 truncate"
+                  title={`Nominal ${formatCurrency(editingOwnerTx.amount)} dikunci · ${syncTargetLabel}.`}
+                >
+                  Nominal {formatCurrency(editingOwnerTx.amount)} dikunci · {syncTargetLabel}.
+                </p>
+
+                <div className={`grid grid-cols-1 ${cashImpacting ? 'sm:grid-cols-2' : ''} gap-3`}>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Tanggal Transaksi</label>
+                    <input
+                      type="date"
+                      required
+                      value={editTxDate}
+                      onChange={e => {
+                        setEditTxDate(e.target.value);
+                        setShowEditTxWarningConfirm(false);
+                      }}
+                      className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                    />
+                  </div>
+                  {cashImpacting && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Sumber Dana</label>
+                      <select
+                        value={editTxFunding}
+                        onChange={e => {
+                          const next = e.target.value as ExpenseFundingSource;
+                          setEditTxFunding(next);
+                          setShowEditTxWarningConfirm(false);
+                          if (next === 'Transfer Bank' && !editTxAccountId && cashSnapshot.nonCashAccounts.length > 0) {
+                            setEditTxAccountId(cashSnapshot.nonCashAccounts[0].id);
+                          }
+                        }}
+                        className="w-full p-2 border border-slate-300 rounded-lg bg-white text-sm"
+                      >
+                        {cashSnapshot.nonCashAccounts.length > 0 && (
+                          <option value="Transfer Bank">Transfer Bank / Rekening</option>
+                        )}
+                        <option value="Kas Laci">Kas Laci (Tunai)</option>
+                        <option value="Kas Dipegang Owner">Kas Dipegang Owner</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+
+                {cashImpacting && editTxFunding === 'Transfer Bank' && cashSnapshot.nonCashAccounts.length > 0 && (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Rekening / Dompet</label>
+                    <select
+                      required
+                      value={editTxAccountId}
+                      onChange={e => {
+                        setEditTxAccountId(e.target.value);
+                        setShowEditTxWarningConfirm(false);
+                      }}
+                      className="w-full p-2 border border-slate-300 rounded-lg bg-white text-sm"
+                    >
+                      <option value="">-- Pilih Rekening --</option>
+                      {cashSnapshot.nonCashAccounts.map(acc => (
+                        <option key={acc.id} value={acc.id}>
+                          {acc.name} ({acc.type})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {cashImpacting && editTxCashValidation && (
+                  <div
+                    className={`px-3 py-2 rounded-lg border text-xs ${
+                      editTxCashValidation.ok
+                        ? 'bg-slate-50 border-slate-200 text-slate-700'
+                        : 'bg-rose-50 border-rose-200 text-rose-700 font-medium'
+                    }`}
+                  >
+                    {editTxCashValidation.ok
+                      ? `Saldo ${editTxCashValidation.accountLabel}: ${formatCurrency(editTxCashValidation.availableBalance)}`
+                      : formatInsufficientCashMessage(
+                          editTxCashValidation.accountLabel,
+                          editTxCashValidation.availableBalance,
+                          editTxCashValidation.requiredAmount
+                        )}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Catatan (Opsional)</label>
+                  <input
+                    type="text"
+                    value={editTxNotes}
+                    onChange={e => setEditTxNotes(e.target.value)}
+                    placeholder="Keterangan transaksi..."
+                    className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Alasan Koreksi (Opsional)</label>
+                  <input
+                    type="text"
+                    value={editTxReason}
+                    onChange={e => setEditTxReason(e.target.value)}
+                    placeholder="Misal: Salah pilih rekening transfer"
+                    className="w-full p-2 border border-slate-300 rounded-lg text-sm"
+                  />
+                </div>
+
+                {editTxPeriodWarnings.length > 0 && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-1.5">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <ExclamationTriangleIcon className="h-4 w-4 text-amber-600 shrink-0" />
+                      <span>Peringatan Periode Tertutup / Cut-off</span>
+                    </div>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {editTxPeriodWarnings.map((w, idx) => (
+                        <li key={idx}>{w}</li>
+                      ))}
+                    </ul>
+                    {showEditTxWarningConfirm && (
+                      <p className="font-semibold text-amber-950 pt-1">
+                        Klik &ldquo;Tetap Simpan Koreksi&rdquo; untuk melanjutkan dan mencatat ke log aktivitas.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {editTxError && (
+                  <div className="px-3 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+                    {editTxError}
+                  </div>
+                )}
+
+                <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+                  <button
+                    type="button"
+                    disabled={isUpdatingOwnerTx}
+                    onClick={() => setEditingOwnerTx(null)}
+                    className="px-4 py-2 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Batal
+                  </button>
+                  {showEditTxWarningConfirm ? (
+                    <button
+                      type="button"
+                      disabled={isUpdatingOwnerTx || (cashImpacting && editTxCashValidation !== null && !editTxCashValidation.ok)}
+                      onClick={() => void submitEditOwnerTx(true)}
+                      className="px-4 py-2 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 disabled:opacity-50"
+                    >
+                      {isUpdatingOwnerTx ? 'Menyimpan...' : 'Tetap Simpan Koreksi'}
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={isUpdatingOwnerTx || (cashImpacting && editTxCashValidation !== null && !editTxCashValidation.ok)}
+                      className="px-4 py-2 rounded-lg bg-pink-600 text-white text-xs font-bold hover:bg-pink-700 disabled:opacity-50"
+                    >
+                      {isUpdatingOwnerTx ? 'Menyimpan...' : 'Simpan Koreksi'}
+                    </button>
+                  )}
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* MODAL: PREVIEW CETAK PDF (IFRAME-SAFE, NO WINDOW.OPEN) */}
       {printPreviewDoc && (

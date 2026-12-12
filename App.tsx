@@ -61,6 +61,12 @@ import {
   type ServerCashBalancesPayload,
 } from './components/cashFlowUtils';
 import { computeBankInstallmentSchedule } from './components/bankInstallmentUtils';
+import {
+  resolveEffectivePreviousOutflow,
+  validateReceivablePaymentsBalanceImpact,
+  validateSetorLogEditBalanceImpact,
+  validateCashTransferEditBalanceImpact,
+} from './components/financialPeriodGuard';
 import { DEFAULT_FINISHING_SPACE_RULES } from './components/printLayoutUtils';
 import {
   type CustomerBulkImportProgress,
@@ -599,6 +605,7 @@ const App: React.FC = () => {
   const [branches, setBranches] = useState<BranchItem[]>([]);
   const [activeBranchId, setActiveBranchId] = useState<string | null>(null);
   const [isQRScannerOpen, setQRScannerOpen] = useState<boolean>(false);
+  const [qrScannerContext, setQrScannerContext] = useState<'global' | 'receivables'>('global');
   const [isOwnerFlag, setIsOwnerFlag] = useState<boolean>(false);
   const [isSwitchingBranch, setIsSwitchingBranch] = useState<boolean>(false);
   const activeBranchIdRef = React.useRef<string | null>(null);
@@ -1059,16 +1066,32 @@ const App: React.FC = () => {
     [paymentMethods]
   );
 
-  const ensureCashOutAllowed = useCallback(async (input: CashOutValidationInput): Promise<boolean> => {
+  const ensureCashOutAllowed = useCallback(async (
+    input: CashOutValidationInput & { txDate?: string; previousDate?: string }
+  ): Promise<boolean> => {
     const freshServer = isDemoMode ? null : await fetchServerCashBalances();
     const snapshot = mergeServerCashSnapshot(clientStoreCashSnapshotRef.current, freshServer ?? serverCashBalances);
-    const check = validateCashOutAvailability(snapshot, input);
+    const effectivePreviousOutflow = resolveEffectivePreviousOutflow({
+      previousOutflow: input.previousOutflow
+        ? { ...input.previousOutflow, date: input.previousDate }
+        : undefined,
+      nextDate: input.txDate,
+      nextFundingSource: input.fundingSource,
+      nextFundingAccountId: input.fundingAccountId,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    const check = validateCashOutAvailability(snapshot, {
+      ...input,
+      previousOutflow: effectivePreviousOutflow,
+    });
     if (!check.ok) {
       alert(check.message);
       return false;
     }
     return true;
-  }, [isDemoMode, fetchServerCashBalances, serverCashBalances]);
+  }, [isDemoMode, fetchServerCashBalances, serverCashBalances, cashDrawerState, accountBalancesMeta, paymentMethods]);
 
   const ensureTransferOutAllowed = useCallback(async (fromAccountId: string, amount: number, fromAccountName?: string): Promise<boolean> => {
     const freshServer = isDemoMode ? null : await fetchServerCashBalances();
@@ -2687,6 +2710,20 @@ const App: React.FC = () => {
     setShowSuspendedExport(false);
     setActiveMenu('receivables');
   }, []);
+
+  const handleOpenQRScannerGlobal = useCallback(() => {
+    setQrScannerContext('global');
+    setQRScannerOpen(true);
+  }, []);
+
+  const handleOpenQRScannerFromReceivables = useCallback(() => {
+    setQrScannerContext('receivables');
+    setQRScannerOpen(true);
+  }, []);
+
+  const handleSearchArchiveOrderForQR = useCallback(async (query: string): Promise<HistorySearchSummary> => {
+    return await handleSearchReceivablesHistory({ query, limit: 25 });
+  }, [handleSearchReceivablesHistory]);
 
   // --- Fase 3: Pemuatan On-Demand Per Periode untuk Menu Berat (Arus Kas, Pembelian, Absensi & Gaji, Laporan, Manajemen Data) ---
   const handleLoadHistoryPeriod = useCallback(async (params: {
@@ -5763,6 +5800,155 @@ const App: React.FC = () => {
     })();
   }, [isDemoMode, isOwnerFlag, tenantInfo?.ownerUserId, profile?.id, profile?.name, profile?.level, branches, storeInfo.name, triggerActivityLogAutoRetentionTick]);
 
+  const handleUpdateCashDrawerLog = useCallback(async (
+    logId: string,
+    payload: {
+      depositMode: 'owner_hold' | 'bank_account' | 'owner_prive';
+      depositToAccountId?: string;
+      depositToAccountName?: string;
+      recipient: string;
+      notes?: string;
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditBilling = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Kasir'
+    );
+    if (!canEditBilling) {
+      alert('Anda tidak memiliki izin untuk mengubah log setor kas.');
+      return false;
+    }
+
+    const targetLog = cashDrawerLogs.find(l => l.id === logId);
+    if (!targetLog || targetLog.type !== 'Setor') {
+      alert('Catatan setor kas tidak ditemukan atau bukan tipe Setor.');
+      return false;
+    }
+
+    const cleanRecipient = (payload.recipient || '').trim() || targetLog.recipient || 'Owner';
+    const cleanNotes = (payload.notes || '').trim();
+    const resolvedMode = payload.depositMode;
+
+    let nextToAccountId: string | undefined;
+    let nextToAccountName: string | undefined;
+    if (resolvedMode === 'owner_hold') {
+      nextToAccountId = OWNER_HOLD_ACCOUNT_ID;
+      nextToAccountName = OWNER_HOLD_ACCOUNT_NAME;
+    } else if (resolvedMode === 'bank_account') {
+      if (!payload.depositToAccountId) {
+        alert('Pilih rekening bank / dompet tujuan setoran.');
+        return false;
+      }
+      const matchedMethod = paymentMethods.find(m => m.id === payload.depositToAccountId);
+      nextToAccountId = payload.depositToAccountId;
+      nextToAccountName = matchedMethod?.name || payload.depositToAccountName || 'Rekening Usaha';
+    } else {
+      nextToAccountId = undefined;
+      nextToAccountName = undefined;
+    }
+
+    const freshServer = isDemoMode ? null : await fetchServerCashBalances();
+    const cashSnapshot = mergeServerCashSnapshot(clientStoreCashSnapshotRef.current, freshServer ?? serverCashBalances);
+    const setorBalanceCheck = validateSetorLogEditBalanceImpact({
+      snapshot: cashSnapshot,
+      log: targetLog,
+      nextDepositMode: resolvedMode,
+      nextDepositToAccountId: resolvedMode === 'bank_account' ? nextToAccountId : undefined,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    if (!setorBalanceCheck.ok) {
+      alert(setorBalanceCheck.message || 'Saldo akun tujuan sebelumnya tidak mencukupi.');
+      return false;
+    }
+
+    const { error } = await supabase
+      .from('cash_drawer_logs')
+      .update({
+        recipient: cleanRecipient,
+        depositMode: resolvedMode,
+        depositToAccountId: nextToAccountId || null,
+        depositToAccountName: nextToAccountName || null,
+        notes: cleanNotes || null,
+      })
+      .eq('id', logId);
+
+    if (error) {
+      alert(`Gagal memperbarui log setor kas: ${error.message}`);
+      return false;
+    }
+
+    setCashDrawerLogs(prev =>
+      prev.map(l =>
+        l.id === logId
+          ? {
+              ...l,
+              recipient: cleanRecipient,
+              depositMode: resolvedMode,
+              depositToAccountId: nextToAccountId,
+              depositToAccountName: nextToAccountName,
+              notes: cleanNotes || undefined,
+            }
+          : l
+      )
+    );
+
+    const describeMode = (mode?: string, accName?: string) => {
+      if (mode === 'owner_hold') return 'Kas Dipegang Owner';
+      if (mode === 'bank_account' || accName) return `Transfer Bank (${accName || '-'})`;
+      return 'Prive / Keluar Usaha';
+    };
+    const oldDesc = describeMode(targetLog.depositMode, targetLog.depositToAccountName);
+    const newDesc = describeMode(resolvedMode, nextToAccountName);
+    const cleanReason = (auditMeta?.reason || '').trim();
+    const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+
+    recordActivityLog({
+      category: 'payment',
+      action: 'cash_drawer_deposit_edited',
+      entityType: 'cash_drawer_log',
+      entityId: logId,
+      entityLabel: `Setor ${targetLog.periodStartDate} s/d ${targetLog.periodEndDate}`,
+      summary:
+        `Koreksi tujuan Setor Dana (${formatAuditRp(targetLog.depositAmount)}): ${oldDesc} → ${newDesc}` +
+        (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+        (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode/Saldo]' : ''),
+      beforeData: {
+        depositMode: targetLog.depositMode || 'owner_prive',
+        depositToAccountName: targetLog.depositToAccountName || null,
+        recipient: targetLog.recipient || null,
+      },
+      afterData: {
+        depositMode: resolvedMode,
+        depositToAccountName: nextToAccountName || null,
+        recipient: cleanRecipient,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+        ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+      },
+    });
+
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
+    return true;
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    cashDrawerLogs,
+    paymentMethods,
+    accountBalancesMeta,
+    serverCashBalances,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
+
   const fetchActivityLogs = useCallback(async (params: ActivityLogQueryParams): Promise<ActivityLogQueryResult> => {
     const ownerActive =
       isDemoMode ||
@@ -6089,6 +6275,156 @@ const App: React.FC = () => {
         });
     }
   }, [receivables, recordActivityLog, isDemoMode, activeBranchId]);
+
+  const handleUpdateReceivablePayments = useCallback(async (
+    orderId: string,
+    updatedPayments: Payment[],
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditBilling = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Kasir'
+    );
+    if (!canEditBilling) {
+      alert('Anda tidak memiliki izin untuk mengubah data pembayaran.');
+      return false;
+    }
+
+    const receivable = receivables.find(r => r.id === orderId);
+    if (!receivable) {
+      alert('Data nota pembayaran tidak ditemukan.');
+      return false;
+    }
+    if (receivable.paymentStatus !== 'Lunas') {
+      alert('Mode edit ini khusus untuk transaksi berstatus Lunas.');
+      return false;
+    }
+
+    const existingPayments = receivable.payments || [];
+    const oldTotalPaid = Math.round(existingPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0));
+
+    const cleanedPayments: Payment[] = updatedPayments.map((p) => {
+      const matchedMethod = paymentMethods.find((m) => m.id === p.methodId);
+      return {
+        amount: Math.round(Number(p.amount || 0)),
+        date: String(p.date || '').slice(0, 10),
+        methodId: matchedMethod?.id || p.methodId,
+        methodName: matchedMethod?.name || p.methodName || 'Tunai',
+      };
+    });
+
+    if (cleanedPayments.length === 0) {
+      alert('Minimal harus ada 1 rincian pembayaran.');
+      return false;
+    }
+    if (cleanedPayments.some((p) => !p.date || !p.methodId || !Number.isFinite(p.amount) || p.amount === 0)) {
+      alert('Pastikan tanggal, metode pembayaran, dan nominal pada setiap baris sudah valid.');
+      return false;
+    }
+
+    const newTotalPaid = Math.round(cleanedPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0));
+    if (newTotalPaid !== oldTotalPaid) {
+      alert(
+        `Total nominal koreksi (${formatAuditRp(newTotalPaid)}) harus tepat sama dengan total pembayaran sebelumnya (${formatAuditRp(oldTotalPaid)}) agar status tetap Lunas dan laporan tetap sinkron.`
+      );
+      return false;
+    }
+
+    const freshServer = isDemoMode ? null : await fetchServerCashBalances();
+    const cashSnapshot = mergeServerCashSnapshot(clientStoreCashSnapshotRef.current, freshServer ?? serverCashBalances);
+    const payBalanceCheck = validateReceivablePaymentsBalanceImpact({
+      snapshot: cashSnapshot,
+      existingPayments,
+      nextPayments: cleanedPayments,
+      paymentMethods,
+      cashDrawerState,
+      accountBalancesMeta,
+    });
+    if (!payBalanceCheck.ok) {
+      alert(payBalanceCheck.message || 'Saldo akun asal tidak mencukupi untuk koreksi pembayaran ini.');
+      return false;
+    }
+
+    const discount = Math.max(0, Number(receivable.discount || 0));
+    const newPaymentStatus: PaymentStatus =
+      newTotalPaid + discount >= receivable.amount ? 'Lunas' : receivable.paymentStatus;
+
+    const { error } = await supabase
+      .from('receivables')
+      .update({ payments: cleanedPayments, paymentStatus: newPaymentStatus })
+      .eq('id', orderId);
+
+    if (error) {
+      alert(`Gagal memperbarui data pembayaran: ${error.message}`);
+      return false;
+    }
+
+    setReceivables((prev) =>
+      prev.map((r) =>
+        r.id === orderId ? { ...r, payments: cleanedPayments, paymentStatus: newPaymentStatus } : r
+      )
+    );
+
+    const formatPaymentList = (list: Payment[]) =>
+      list
+        .map((p) => `${p.methodName || 'Tunai'} ${formatAuditRp(p.amount)} (${p.date})`)
+        .join(' + ');
+
+    const oldSummary = formatPaymentList(existingPayments);
+    const newSummary = formatPaymentList(cleanedPayments);
+    const oldDates = Array.from(new Set(existingPayments.map((p) => p.date))).join(', ');
+    const newDates = Array.from(new Set(cleanedPayments.map((p) => p.date))).join(', ');
+    const cleanReason = (auditMeta?.reason || '').trim();
+    const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+
+    recordActivityLog({
+      category: 'payment',
+      action: 'payment_settled_edited',
+      entityType: 'receivable',
+      entityId: orderId,
+      entityLabel: receivable.customer,
+      summary:
+        `Koreksi pembayaran Lunas ${orderId} (${receivable.customer}): ${oldSummary} → ${newSummary}` +
+        (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+        (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode/Saldo]' : ''),
+      beforeData: {
+        totalPaid: oldTotalPaid,
+        paymentStatus: receivable.paymentStatus,
+        method: oldSummary,
+        paymentDate: oldDates,
+      },
+      afterData: {
+        totalPaid: newTotalPaid,
+        paymentStatus: newPaymentStatus,
+        method: newSummary,
+        paymentDate: newDates,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+        ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+      },
+    });
+
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
+
+    return true;
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    receivables,
+    paymentMethods,
+    cashDrawerState,
+    accountBalancesMeta,
+    serverCashBalances,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
   
   const handlePayUnprocessedOrder = useCallback(async (orderId: string, paymentDetails: Payment, newDiscount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => {
     const order = allOrders.find(o => o.id === orderId);
@@ -6497,6 +6833,7 @@ const App: React.FC = () => {
         alert(`Stok bertambah, tapi gagal mencatat ke Pengeluaran Operasional: ${expErr.message}`);
       } else if (expData) {
         createdExpenseId = expData.id;
+        setExpenses(prev => (prev.some(e => e.id === expData.id) ? prev : [expData as ExpenseItem, ...prev]));
         await upsertExpenseMetadataRow(expData.id, {
           fundingSource: payload.fundingSource,
           fundingAccountId: payload.fundingAccountId,
@@ -6613,6 +6950,330 @@ const App: React.FC = () => {
     }
     setPurchases(prev => prev.filter(p => p.id !== purchase.id));
   }, [expenseMetadata, deleteExpenseMetadataRow]);
+
+  const handleUpdatePurchasePayment = useCallback(async (
+    purchaseId: string,
+    payload: {
+      date: string;
+      fundingSource: ExpenseFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      notes?: string;
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditFinance = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Office' || profile?.level === 'Kasir'
+    );
+    if (!canEditFinance) {
+      alert('Anda tidak memiliki izin untuk mengoreksi pembayaran pembelian.');
+      return false;
+    }
+
+    const targetPurchase = purchases.find(p => p.id === purchaseId);
+    if (!targetPurchase) {
+      alert('Data faktur pembelian tidak ditemukan.');
+      return false;
+    }
+
+    const resolvedDate = (payload.date || '').trim();
+    if (!resolvedDate) {
+      alert('Tanggal bayar harus diisi.');
+      return false;
+    }
+
+    const resolvedAccountId =
+      payload.fundingSource === 'Transfer Bank'
+        ? payload.fundingAccountId || undefined
+        : payload.fundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : undefined;
+    const resolvedAccountName =
+      payload.fundingSource === 'Transfer Bank'
+        ? payload.fundingAccountName || 'Rekening Usaha'
+        : payload.fundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_NAME
+        : 'Kas Laci';
+
+    const mappedPurchaseAccId = payload.fundingSource === 'Transfer Bank' ? (resolvedAccountId || null) : null;
+    const mappedPurchaseAccName =
+      payload.fundingSource === 'Transfer Bank'
+        ? (resolvedAccountName || null)
+        : payload.fundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_NAME
+        : null;
+
+    const cleanNotes = payload.notes !== undefined ? (payload.notes.trim() || undefined) : targetPurchase.notes;
+    const cleanReason = (auditMeta?.reason || '').trim();
+    const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+
+    if (targetPurchase.paymentType === 'Lunas') {
+      const linkedExpenseId =
+        targetPurchase.expenseId ||
+        Number(
+          Object.keys(expenseMetadata).find(
+            (key) => expenseMetadata[Number(key)]?.purchaseId === targetPurchase.id
+          ) || 0
+        ) ||
+        undefined;
+      const existingExp = linkedExpenseId ? expenses.find(e => e.id === linkedExpenseId) : undefined;
+      const existingMeta = linkedExpenseId ? expenseMetadata[linkedExpenseId] : undefined;
+      const lockedAmount = Number(targetPurchase.totalAmount || existingExp?.amount || 0);
+      const prevFundingSource: ExpenseFundingSource = existingMeta?.fundingSource || targetPurchase.fundingSource || 'Kas Laci';
+      const prevFundingAccId = existingMeta?.fundingAccountId ?? targetPurchase.fundingAccountId;
+      const prevFundingAccName = existingMeta?.fundingAccountName ?? targetPurchase.fundingAccountName;
+      const prevDate = existingExp?.date || targetPurchase.date;
+
+      const allowed = await ensureCashOutAllowed({
+        fundingSource: payload.fundingSource,
+        fundingAccountId: resolvedAccountId,
+        fundingAccountName: resolvedAccountName,
+        amount: lockedAmount,
+        txDate: resolvedDate,
+        previousDate: prevDate,
+        previousOutflow: {
+          fundingSource: prevFundingSource,
+          fundingAccountId: prevFundingAccId,
+          amount: lockedAmount,
+        },
+        hideBalanceAmounts: true,
+      });
+      if (!allowed) return false;
+
+      const { error: purErr } = await supabase
+        .from('purchases')
+        .update({
+          date: resolvedDate,
+          fundingSource: payload.fundingSource,
+          fundingAccountId: mappedPurchaseAccId,
+          fundingAccountName: mappedPurchaseAccName,
+          notes: cleanNotes || null,
+        })
+        .eq('id', purchaseId);
+
+      if (purErr) {
+        alert(`Gagal memperbarui pembayaran faktur pembelian: ${purErr.message}`);
+        return false;
+      }
+
+      if (linkedExpenseId) {
+        const { error: expErr } = await supabase
+          .from('expenses')
+          .update({ date: resolvedDate })
+          .eq('id', linkedExpenseId);
+        if (expErr) {
+          alert(`Pembelian terupdate, tapi gagal menyinkronkan tanggal di Pengeluaran Operasional: ${expErr.message}`);
+        } else {
+          setExpenses(prev =>
+            prev.map(item => (item.id === linkedExpenseId ? { ...item, date: resolvedDate } : item))
+          );
+        }
+
+        await upsertExpenseMetadataRow(linkedExpenseId, {
+          ...existingMeta,
+          fundingSource: payload.fundingSource,
+          fundingAccountId: resolvedAccountId,
+          fundingAccountName: resolvedAccountName,
+          purchaseId: targetPurchase.id,
+          createdBy: existingMeta?.createdBy || profile?.name,
+        });
+      }
+
+      setPurchases(prev =>
+        prev.map(p =>
+          p.id === purchaseId
+            ? {
+                ...p,
+                date: resolvedDate,
+                fundingSource: payload.fundingSource,
+                fundingAccountId: mappedPurchaseAccId || undefined,
+                fundingAccountName: mappedPurchaseAccName || undefined,
+                notes: cleanNotes,
+              }
+            : p
+        )
+      );
+
+      const oldDesc = `${prevFundingSource}${prevFundingAccName ? ` (${prevFundingAccName})` : ''}`;
+      const newDesc = `${payload.fundingSource}${resolvedAccountName ? ` (${resolvedAccountName})` : ''}`;
+      recordActivityLog({
+        category: 'payment',
+        action: 'purchase_payment_edited',
+        entityType: 'purchase',
+        entityId: purchaseId,
+        entityLabel: `${targetPurchase.supplierName} (${targetPurchase.invoiceNumber})`,
+        summary:
+          `Koreksi bayar pembelian ${targetPurchase.invoiceNumber} (${formatAuditRp(lockedAmount)}): ${oldDesc} [${prevDate}] → ${newDesc} [${resolvedDate}]` +
+          (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+          (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+        beforeData: {
+          paymentType: 'Lunas',
+          date: prevDate,
+          amount: lockedAmount,
+          fundingSource: prevFundingSource,
+          fundingAccountName: prevFundingAccName || null,
+        },
+        afterData: {
+          paymentType: 'Lunas',
+          date: resolvedDate,
+          amount: lockedAmount,
+          fundingSource: payload.fundingSource,
+          fundingAccountName: resolvedAccountName || null,
+          ...(cleanReason ? { reason: cleanReason } : {}),
+          ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+        },
+      });
+    } else {
+      // Kredit / Tempo: hanya izinkan koreksi sumber dana/tanggal DP awal bila belum lunas dan belum ada cicilan lanjutan
+      const dpAmount = Number(targetPurchase.dpAmount || 0);
+      if (dpAmount <= 0) {
+        alert('Pembelian kredit ini tidak memiliki DP awal untuk dikoreksi.');
+        return false;
+      }
+      const linkedBill = supplierBills.find(
+        b => b.id === targetPurchase.supplierBillId || b.purchaseId === targetPurchase.id
+      );
+      if (!linkedBill || !Array.isArray(linkedBill.payments) || linkedBill.payments.length === 0) {
+        alert('Tagihan pemasok terkait DP pembelian ini tidak ditemukan. Silakan koreksi melalui menu Pengeluaran → Cicilan Bank & Pemasok.');
+        return false;
+      }
+      if (linkedBill.status === 'Lunas' || linkedBill.payments.length > 1) {
+        alert('Tagihan ini sudah memiliki cicilan lanjutan atau sudah Lunas. Silakan koreksi pembayaran per baris di Pengeluaran → Cicilan Bank & Pemasok.');
+        return false;
+      }
+
+      const dpPayment = linkedBill.payments[0];
+      const lockedDpAmount = Number(dpPayment.amount || dpAmount);
+      const allowed = await ensureCashOutAllowed({
+        fundingSource: payload.fundingSource,
+        fundingAccountId: resolvedAccountId,
+        fundingAccountName: resolvedAccountName,
+        amount: lockedDpAmount,
+        txDate: resolvedDate,
+        previousDate: dpPayment.date,
+        previousOutflow: {
+          fundingSource: dpPayment.fundingSource,
+          fundingAccountId: dpPayment.fundingAccountId,
+          amount: lockedDpAmount,
+        },
+        hideBalanceAmounts: true,
+      });
+      if (!allowed) return false;
+
+      const updatedPayments: BillPayment[] = linkedBill.payments.map((p, idx) =>
+        idx === 0
+          ? {
+              ...p,
+              date: resolvedDate,
+              fundingSource: payload.fundingSource as InstallmentFundingSource,
+              fundingAccountId: resolvedAccountId,
+              fundingAccountName: resolvedAccountName,
+              notes: p.notes || `DP Barang Masuk (${targetPurchase.invoiceNumber})`,
+            }
+          : p
+      );
+
+      const { error: billErr } = await supabase
+        .from('supplier_bills')
+        .update({ payments: updatedPayments })
+        .eq('id', linkedBill.id);
+
+      if (billErr) {
+        alert(`Gagal memperbarui pembayaran DP pada Tagihan Pemasok: ${billErr.message}`);
+        return false;
+      }
+
+      const { error: purErr } = await supabase
+        .from('purchases')
+        .update({
+          fundingSource: payload.fundingSource,
+          fundingAccountId: mappedPurchaseAccId,
+          fundingAccountName: mappedPurchaseAccName,
+          notes: cleanNotes || null,
+        })
+        .eq('id', purchaseId);
+
+      if (purErr) {
+        await supabase
+          .from('supplier_bills')
+          .update({ payments: linkedBill.payments })
+          .eq('id', linkedBill.id);
+        alert(`Gagal menyinkronkan data pembelian: ${purErr.message}`);
+        return false;
+      }
+
+      setSupplierBills(prev =>
+        prev.map(b => (b.id === linkedBill.id ? { ...b, payments: updatedPayments } : b))
+      );
+      setPurchases(prev =>
+        prev.map(p =>
+          p.id === purchaseId
+            ? {
+                ...p,
+                fundingSource: payload.fundingSource,
+                fundingAccountId: mappedPurchaseAccId || undefined,
+                fundingAccountName: mappedPurchaseAccName || undefined,
+                notes: cleanNotes,
+              }
+            : p
+        )
+      );
+
+      const oldDesc = `${dpPayment.fundingSource}${dpPayment.fundingAccountName ? ` (${dpPayment.fundingAccountName})` : ''}`;
+      const newDesc = `${payload.fundingSource}${resolvedAccountName ? ` (${resolvedAccountName})` : ''}`;
+      recordActivityLog({
+        category: 'payment',
+        action: 'purchase_dp_payment_edited',
+        entityType: 'purchase',
+        entityId: purchaseId,
+        entityLabel: `${targetPurchase.supplierName} (${targetPurchase.invoiceNumber})`,
+        summary:
+          `Koreksi DP pembelian ${targetPurchase.invoiceNumber} (${formatAuditRp(lockedDpAmount)}): ${oldDesc} [${dpPayment.date}] → ${newDesc} [${resolvedDate}]` +
+          (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+          (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+        beforeData: {
+          paymentType: 'Kredit (DP)',
+          date: dpPayment.date,
+          amount: lockedDpAmount,
+          fundingSource: dpPayment.fundingSource,
+          fundingAccountName: dpPayment.fundingAccountName || null,
+        },
+        afterData: {
+          paymentType: 'Kredit (DP)',
+          date: resolvedDate,
+          amount: lockedDpAmount,
+          fundingSource: payload.fundingSource,
+          fundingAccountName: resolvedAccountName || null,
+          ...(cleanReason ? { reason: cleanReason } : {}),
+          ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+        },
+      });
+    }
+
+    serverOwnerSummaryCacheRef.current.clear();
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
+    return true;
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    purchases,
+    expenses,
+    expenseMetadata,
+    supplierBills,
+    ensureCashOutAllowed,
+    upsertExpenseMetadataRow,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
 
   // --- Supplier Bills Handlers ---
   const handleAddSupplierBill = useCallback(async (
@@ -6896,30 +7557,52 @@ const App: React.FC = () => {
       fundingAccountId?: string;
       fundingAccountName?: string;
       notes?: string;
-    }
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
   ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditFinance = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Office' || profile?.level === 'Kasir'
+    );
+    if (!canEditFinance) {
+      alert('Anda tidak memiliki izin untuk mengoreksi pembayaran tagihan pemasok.');
+      return false;
+    }
+
     const targetBill = supplierBills.find(bill => bill.id === billId);
     if (!targetBill) return false;
 
     const oldPayment = targetBill.payments.find(p => p.id === paymentId);
+    if (!oldPayment) return false;
+
+    const effectiveAmount = targetBill.status === 'Lunas'
+      ? Number(oldPayment.amount || 0)
+      : Number(payment.amount || 0);
+    const normalizedPayment = {
+      ...payment,
+      amount: effectiveAmount,
+    };
+
     const allowed = await ensureCashOutAllowed({
-      fundingSource: payment.fundingSource,
-      fundingAccountId: payment.fundingAccountId,
-      fundingAccountName: payment.fundingAccountName,
-      amount: Number(payment.amount || 0),
-      previousOutflow: oldPayment
-        ? {
-            fundingSource: oldPayment.fundingSource,
-            fundingAccountId: oldPayment.fundingAccountId,
-            amount: oldPayment.amount,
-          }
-        : undefined,
+      fundingSource: normalizedPayment.fundingSource,
+      fundingAccountId: normalizedPayment.fundingAccountId,
+      fundingAccountName: normalizedPayment.fundingAccountName,
+      amount: effectiveAmount,
+      txDate: normalizedPayment.date,
+      previousDate: oldPayment.date,
+      previousOutflow: {
+        fundingSource: oldPayment.fundingSource,
+        fundingAccountId: oldPayment.fundingAccountId,
+        amount: oldPayment.amount,
+      },
       hideBalanceAmounts: true,
     });
     if (!allowed) return false;
 
     const newPayments = targetBill.payments.map(p =>
-      p.id === paymentId ? { ...p, ...payment } : p
+      p.id === paymentId ? { ...p, ...normalizedPayment } : p
     );
     const totalPaid = newPayments.reduce((s, p) => s + Number(p.amount || 0), 0);
     const nextStatus: 'Lunas' | 'Belum Lunas' = totalPaid >= targetBill.totalAmount ? 'Lunas' : 'Belum Lunas';
@@ -6937,9 +7620,98 @@ const App: React.FC = () => {
     setSupplierBills(prev =>
       prev.map(bill => (bill.id === billId ? { ...bill, payments: newPayments, status: nextStatus } : bill))
     );
-    void fetchServerCashBalances();
+
+    if (targetBill.purchaseId && targetBill.payments[0]?.id === paymentId) {
+      const mappedPurchaseFunding: ExpenseFundingSource =
+        normalizedPayment.fundingSource === 'Kas Laci'
+          ? 'Kas Laci'
+          : normalizedPayment.fundingSource === 'Kas Dipegang Owner'
+          ? 'Kas Dipegang Owner'
+          : 'Transfer Bank';
+      const mappedAccId =
+        mappedPurchaseFunding === 'Transfer Bank' ? (normalizedPayment.fundingAccountId || null) : null;
+      const mappedAccName =
+        mappedPurchaseFunding === 'Transfer Bank'
+          ? (normalizedPayment.fundingAccountName || null)
+          : mappedPurchaseFunding === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_NAME
+          : null;
+
+      const { error: purchaseSyncErr } = await supabase
+        .from('purchases')
+        .update({
+          fundingSource: mappedPurchaseFunding,
+          fundingAccountId: mappedAccId,
+          fundingAccountName: mappedAccName,
+          dpAmount: effectiveAmount,
+        })
+        .eq('id', targetBill.purchaseId);
+      if (!purchaseSyncErr) {
+        setPurchases(prev =>
+          prev.map(p =>
+            p.id === targetBill.purchaseId
+              ? {
+                  ...p,
+                  fundingSource: mappedPurchaseFunding,
+                  fundingAccountId: mappedAccId || undefined,
+                  fundingAccountName: mappedAccName || undefined,
+                  dpAmount: effectiveAmount,
+                }
+              : p
+          )
+        );
+      }
+    }
+
+    const oldSourceDesc = `${oldPayment.fundingSource}${oldPayment.fundingAccountName ? ` (${oldPayment.fundingAccountName})` : ''}`;
+    const newSourceDesc = `${normalizedPayment.fundingSource}${normalizedPayment.fundingAccountName ? ` (${normalizedPayment.fundingAccountName})` : ''}`;
+    const cleanReason = (auditMeta?.reason || '').trim();
+    const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+
+    recordActivityLog({
+      category: 'payment',
+      action: 'supplier_bill_payment_edited',
+      entityType: 'supplier_bill',
+      entityId: billId,
+      entityLabel: `${targetBill.supplierName} (${targetBill.invoiceNumber})`,
+      summary:
+        `Koreksi bayar tagihan ${targetBill.invoiceNumber} (${formatAuditRp(effectiveAmount)}): ${oldSourceDesc} [${oldPayment.date}] → ${newSourceDesc} [${normalizedPayment.date}]` +
+        (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+        (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+      beforeData: {
+        amount: oldPayment.amount,
+        date: oldPayment.date,
+        fundingSource: oldPayment.fundingSource,
+        fundingAccountName: oldPayment.fundingAccountName || null,
+        billStatus: targetBill.status,
+      },
+      afterData: {
+        amount: effectiveAmount,
+        date: normalizedPayment.date,
+        fundingSource: normalizedPayment.fundingSource,
+        fundingAccountName: normalizedPayment.fundingAccountName || null,
+        billStatus: nextStatus,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+        ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+      },
+    });
+
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
     return true;
-  }, [supplierBills, ensureCashOutAllowed, fetchServerCashBalances]);
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    supplierBills,
+    ensureCashOutAllowed,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
 
   const handleDeleteSupplierBillPayment = useCallback(async (billId: string, paymentId: string) => {
     const targetBill = supplierBills.find(bill => bill.id === billId);
@@ -7156,22 +7928,46 @@ const App: React.FC = () => {
       installmentPeriod?: string;
       installmentNumber?: number;
       notes?: string;
-    }
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
   ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditFinance = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Office' || profile?.level === 'Kasir'
+    );
+    if (!canEditFinance) {
+      alert('Anda tidak memiliki izin untuk mengoreksi pembayaran cicilan bank.');
+      return false;
+    }
+
     const targetInst = bankInstallments.find(inst => inst.id === installmentId);
     const oldPay = targetInst?.payments.find(p => p.id === paymentId);
+    if (!targetInst || !oldPay) return false;
+
+    const isSettledLoan = targetInst.status === 'Lunas';
+    const normalizedPayment = isSettledLoan
+      ? {
+          ...payment,
+          totalPaid: Number(oldPay.totalPaid || 0),
+          principalPaid: Number(oldPay.principalPaid || 0),
+          interestPaid: Number(oldPay.interestPaid || 0),
+        }
+      : payment;
+
     const allowed = await ensureCashOutAllowed({
-      fundingSource: payment.fundingSource,
-      fundingAccountId: payment.fundingAccountId,
-      fundingAccountName: payment.fundingAccountName,
-      amount: Number(payment.totalPaid || 0),
-      previousOutflow: oldPay
-        ? {
-            fundingSource: oldPay.fundingSource,
-            fundingAccountId: oldPay.fundingAccountId,
-            amount: oldPay.totalPaid,
-          }
-        : undefined,
+      fundingSource: normalizedPayment.fundingSource,
+      fundingAccountId: normalizedPayment.fundingAccountId,
+      fundingAccountName: normalizedPayment.fundingAccountName,
+      amount: Number(normalizedPayment.totalPaid || 0),
+      txDate: normalizedPayment.date,
+      previousDate: oldPay.date,
+      previousOutflow: {
+        fundingSource: oldPay.fundingSource,
+        fundingAccountId: oldPay.fundingAccountId,
+        amount: oldPay.totalPaid,
+      },
       hideBalanceAmounts: true,
     });
     if (!allowed) return false;
@@ -7184,16 +7980,16 @@ const App: React.FC = () => {
       const prevPay = inst.payments.find(p => p.id === paymentId);
       if (!prevPay) return inst;
       targetDebtId = inst.debtId;
-      const principalDiff = Number(payment.principalPaid || 0) - Number(prevPay.principalPaid || 0);
+      const principalDiff = Number(normalizedPayment.principalPaid || 0) - Number(prevPay.principalPaid || 0);
       newRemaining = Math.max(0, Number(inst.remainingPrincipal || 0) - principalDiff);
       const newPayments = inst.payments.map(p =>
-        p.id === paymentId ? { ...p, ...payment } : p
+        p.id === paymentId ? { ...p, ...normalizedPayment } : p
       );
       const nextInst: BankInstallment = {
         ...inst,
         remainingPrincipal: newRemaining,
         payments: newPayments,
-        status: newRemaining <= 0 ? ('Lunas' as const) : ('Aktif' as const),
+        status: isSettledLoan ? 'Lunas' : newRemaining <= 0 ? ('Lunas' as const) : ('Aktif' as const),
       };
       if (nextInst.startDate && nextInst.tenorMonths) {
         const sched = computeBankInstallmentSchedule(nextInst);
@@ -7208,9 +8004,57 @@ const App: React.FC = () => {
     if (targetDebtId) {
       await supabase.from('debts').update({ value: newRemaining }).eq('id', targetDebtId);
     }
-    void fetchServerCashBalances();
+
+    const oldSourceDesc = `${oldPay.fundingSource}${oldPay.fundingAccountName ? ` (${oldPay.fundingAccountName})` : ''}`;
+    const newSourceDesc = `${normalizedPayment.fundingSource}${normalizedPayment.fundingAccountName ? ` (${normalizedPayment.fundingAccountName})` : ''}`;
+    const cleanReason = (auditMeta?.reason || '').trim();
+    const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+
+    recordActivityLog({
+      category: 'payment',
+      action: 'bank_installment_payment_edited',
+      entityType: 'bank_installment',
+      entityId: installmentId,
+      entityLabel: targetInst.name,
+      summary:
+        `Koreksi angsuran ${targetInst.name} (${formatAuditRp(normalizedPayment.totalPaid)}): ${oldSourceDesc} [${oldPay.date}] → ${newSourceDesc} [${normalizedPayment.date}]` +
+        (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+        (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+      beforeData: {
+        totalPaid: oldPay.totalPaid,
+        principalPaid: oldPay.principalPaid,
+        date: oldPay.date,
+        fundingSource: oldPay.fundingSource,
+        fundingAccountName: oldPay.fundingAccountName || null,
+      },
+      afterData: {
+        totalPaid: normalizedPayment.totalPaid,
+        principalPaid: normalizedPayment.principalPaid,
+        date: normalizedPayment.date,
+        fundingSource: normalizedPayment.fundingSource,
+        fundingAccountName: normalizedPayment.fundingAccountName || null,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+        ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+      },
+    });
+
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
     return true;
-  }, [bankInstallments, saveAppSetting, ensureCashOutAllowed, fetchServerCashBalances]);
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    bankInstallments,
+    saveAppSetting,
+    ensureCashOutAllowed,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
 
   const handleDeleteBankInstallmentPayment = useCallback(async (installmentId: string, paymentId: string) => {
     let targetDebtId: number | undefined;
@@ -7280,13 +8124,29 @@ const App: React.FC = () => {
     return true;
   }, [profile, ensureCashOutAllowed, fetchServerCashBalances]);
 
-  const handleUpdatePrivateExpense = useCallback(async (updatedItem: PrivateExpenseItem): Promise<boolean> => {
+  const handleUpdatePrivateExpense = useCallback(async (
+    updatedItem: PrivateExpenseItem,
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditFinance = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Office' || profile?.level === 'Kasir'
+    );
+    if (!canEditFinance) {
+      alert('Anda tidak memiliki izin untuk mengoreksi pengeluaran pribadi/non-operasional.');
+      return false;
+    }
+
     const oldItem = privateExpenses.find(p => p.id === updatedItem.id);
     const allowed = await ensureCashOutAllowed({
       fundingSource: updatedItem.fundingSource,
       fundingAccountId: updatedItem.fundingAccountId,
       fundingAccountName: updatedItem.fundingAccountName,
       amount: Number(updatedItem.amount || 0),
+      txDate: updatedItem.date,
+      previousDate: oldItem?.date,
       previousOutflow: oldItem
         ? {
             fundingSource: oldItem.fundingSource,
@@ -7319,9 +8179,56 @@ const App: React.FC = () => {
       return false;
     }
     setPrivateExpenses(prev => prev.map(p => (p.id === updatedItem.id ? { ...p, ...updatedItem } : p)));
-    void fetchServerCashBalances();
+
+    if (oldItem) {
+      const oldSourceDesc = `${oldItem.fundingSource}${oldItem.fundingAccountName ? ` (${oldItem.fundingAccountName})` : ''}`;
+      const newSourceDesc = `${updatedItem.fundingSource}${updatedItem.fundingAccountName ? ` (${updatedItem.fundingAccountName})` : ''}`;
+      const cleanReason = (auditMeta?.reason || '').trim();
+      const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+
+      recordActivityLog({
+        category: 'payment',
+        action: 'private_expense_edited',
+        entityType: 'private_expense',
+        entityId: updatedItem.id,
+        entityLabel: updatedItem.name,
+        summary:
+          `Koreksi pengeluaran pribadi "${updatedItem.name}" (${formatAuditRp(updatedItem.amount)}): ${oldSourceDesc} [${oldItem.date}] → ${newSourceDesc} [${updatedItem.date}]` +
+          (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+          (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+        beforeData: {
+          amount: oldItem.amount,
+          date: oldItem.date,
+          fundingSource: oldItem.fundingSource,
+          fundingAccountName: oldItem.fundingAccountName || null,
+        },
+        afterData: {
+          amount: updatedItem.amount,
+          date: updatedItem.date,
+          fundingSource: updatedItem.fundingSource,
+          fundingAccountName: updatedItem.fundingAccountName || null,
+          ...(cleanReason ? { reason: cleanReason } : {}),
+          ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+        },
+      });
+    }
+
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
     return true;
-  }, [privateExpenses, ensureCashOutAllowed, fetchServerCashBalances]);
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    privateExpenses,
+    ensureCashOutAllowed,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
 
   const handleToggleReimbursePrivateExpense = useCallback(async (id: string) => {
     const target = privateExpenses.find(p => p.id === id);
@@ -7371,6 +8278,231 @@ const App: React.FC = () => {
     alert('Mutasi dana berhasil dicatat.');
     return true;
   }, [profile, ensureTransferOutAllowed, fetchServerCashBalances]);
+
+  const handleUpdateCashTransfer = useCallback(async (
+    transferId: string,
+    payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>,
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditFinance = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Office' || profile?.level === 'Kasir'
+    );
+    if (!canEditFinance) {
+      alert('Anda tidak memiliki izin untuk mengubah catatan mutasi dana.');
+      return false;
+    }
+
+    const oldTransfer = cashTransfers.find(t => t.id === transferId);
+    if (!oldTransfer) {
+      alert('Data mutasi dana tidak ditemukan.');
+      return false;
+    }
+
+    const linkedOwnerTx = ownerTransactions.find(tx => tx.linkedTransferId === transferId);
+    const effectiveType = linkedOwnerTx ? 'Tarik Owner' : payload.transferType;
+    const effectiveAmount = linkedOwnerTx ? Number(oldTransfer.amount || 0) : Number(payload.amount || 0);
+    const effectiveFee = effectiveType === 'Pindah Akun' ? Math.max(0, Number(payload.adminFee || 0)) : 0;
+    const effectiveNetAmount = effectiveType === 'Pindah Akun' ? Math.max(0, effectiveAmount - effectiveFee) : effectiveAmount;
+
+    if (effectiveAmount <= 0) {
+      alert('Nominal mutasi harus lebih dari Rp 0.');
+      return false;
+    }
+    if (effectiveType === 'Pindah Akun') {
+      if (!payload.fromAccountId || !payload.toAccountId) {
+        alert('Pilih akun asal dan akun tujuan.');
+        return false;
+      }
+      if (payload.fromAccountId === payload.toAccountId) {
+        alert('Akun asal dan akun tujuan tidak boleh sama.');
+        return false;
+      }
+      if (effectiveFee >= effectiveAmount) {
+        alert('Biaya admin/potongan harus lebih kecil dari nominal.');
+        return false;
+      }
+    } else if (effectiveType === 'Suntik Modal' && !payload.toAccountId) {
+      alert('Pilih akun tujuan yang menerima modal.');
+      return false;
+    } else if (effectiveType === 'Tarik Owner' && !payload.fromAccountId) {
+      alert('Pilih akun sumber dana yang ditarik.');
+      return false;
+    }
+
+    const resolveAccountAsOutflow = (accId?: string, accName?: string): { fundingSource: ExpenseFundingSource; fundingAccountId?: string; fundingAccountName?: string } => {
+      if (!accId || cashMethodIds.has(accId) || accId === 'cash-drawer') {
+        return { fundingSource: 'Kas Laci', fundingAccountName: 'Kas Laci' };
+      }
+      if (accId === OWNER_HOLD_ACCOUNT_ID) {
+        return { fundingSource: 'Kas Dipegang Owner', fundingAccountId: OWNER_HOLD_ACCOUNT_ID, fundingAccountName: OWNER_HOLD_ACCOUNT_NAME };
+      }
+      return { fundingSource: 'Transfer Bank', fundingAccountId: accId, fundingAccountName: accName };
+    };
+
+    const nextFromId = effectiveType !== 'Suntik Modal' ? payload.fromAccountId : undefined;
+    const nextFromName = effectiveType !== 'Suntik Modal' ? payload.fromAccountName : undefined;
+    const nextToId = effectiveType !== 'Tarik Owner' ? payload.toAccountId : undefined;
+    const nextToName = effectiveType !== 'Tarik Owner' ? payload.toAccountName : (oldTransfer.toAccountName || ownerFinanceConfig.ownerName || 'Owner');
+    const cleanNotes = (payload.notes || '').trim() || undefined;
+
+    const freshServer = isDemoMode ? null : await fetchServerCashBalances();
+    const cashSnapshot = mergeServerCashSnapshot(clientStoreCashSnapshotRef.current, freshServer ?? serverCashBalances);
+    const transferBalanceCheck = validateCashTransferEditBalanceImpact({
+      snapshot: cashSnapshot,
+      oldTransfer,
+      nextTransfer: {
+        date: payload.date,
+        transferType: effectiveType,
+        fromAccountId: nextFromId,
+        fromAccountName: nextFromName,
+        toAccountId: nextToId,
+        toAccountName: nextToName,
+        amount: effectiveAmount,
+        adminFee: effectiveFee > 0 ? effectiveFee : undefined,
+        netAmount: effectiveNetAmount,
+      },
+      paymentMethods,
+      cashMethodIds,
+      cashDrawerState,
+      accountBalancesMeta,
+    });
+    if (!transferBalanceCheck.ok) {
+      alert(transferBalanceCheck.message || 'Saldo akun tidak mencukupi untuk koreksi mutasi ini.');
+      return false;
+    }
+
+    const { error } = await supabase
+      .from('cash_transfers')
+      .update({
+        date: payload.date,
+        transferType: effectiveType,
+        fromAccountId: nextFromId || null,
+        fromAccountName: nextFromName || null,
+        toAccountId: nextToId || null,
+        toAccountName: nextToName || null,
+        amount: effectiveAmount,
+        adminFee: effectiveFee > 0 ? effectiveFee : null,
+        netAmount: effectiveNetAmount,
+        notes: cleanNotes || null,
+      })
+      .eq('id', transferId);
+
+    if (error) {
+      alert(`Gagal memperbarui catatan mutasi dana: ${error.message}`);
+      return false;
+    }
+
+    setCashTransfers(prev =>
+      prev.map(t =>
+        t.id === transferId
+          ? {
+              ...t,
+              date: payload.date,
+              transferType: effectiveType,
+              fromAccountId: nextFromId,
+              fromAccountName: nextFromName,
+              toAccountId: nextToId,
+              toAccountName: nextToName,
+              amount: effectiveAmount,
+              adminFee: effectiveFee > 0 ? effectiveFee : undefined,
+              netAmount: effectiveNetAmount,
+              notes: cleanNotes,
+            }
+          : t
+      )
+    );
+
+    if (linkedOwnerTx) {
+      const mappedOwnerSource = resolveAccountAsOutflow(nextFromId, nextFromName);
+      const { error: txErr } = await supabase
+        .from('owner_transactions')
+        .update({
+          date: payload.date,
+          fundingSource: mappedOwnerSource.fundingSource,
+          fundingAccountId: nextFromId || null,
+          fundingAccountName: nextFromName || null,
+          notes: cleanNotes || null,
+        })
+        .eq('id', linkedOwnerTx.id);
+      if (!txErr) {
+        setOwnerTransactions(prev =>
+          prev.map(tx =>
+            tx.id === linkedOwnerTx.id
+              ? {
+                  ...tx,
+                  date: payload.date,
+                  fundingSource: mappedOwnerSource.fundingSource,
+                  fundingAccountId: nextFromId,
+                  fundingAccountName: nextFromName,
+                  notes: cleanNotes,
+                }
+              : tx
+          )
+        );
+      }
+    }
+
+    const oldRoute = `${oldTransfer.transferType}: ${oldTransfer.fromAccountName || '-'} → ${oldTransfer.toAccountName || '-'}`;
+    const newRoute = `${effectiveType}: ${nextFromName || '-'} → ${nextToName || '-'}`;
+    const cleanReason = (auditMeta?.reason || '').trim();
+    const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+
+    recordActivityLog({
+      category: 'payment',
+      action: 'cash_transfer_edited',
+      entityType: 'cash_transfer',
+      entityId: transferId,
+      entityLabel: effectiveType,
+      summary:
+        `Koreksi mutasi kas (${formatAuditRp(effectiveAmount)}): ${oldRoute} [${oldTransfer.date}] → ${newRoute} [${payload.date}]` +
+        (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+        (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode/Saldo]' : ''),
+      beforeData: {
+        transferType: oldTransfer.transferType,
+        date: oldTransfer.date,
+        fromAccountName: oldTransfer.fromAccountName || null,
+        toAccountName: oldTransfer.toAccountName || null,
+        amount: oldTransfer.amount,
+        adminFee: oldTransfer.adminFee || 0,
+      },
+      afterData: {
+        transferType: effectiveType,
+        date: payload.date,
+        fromAccountName: nextFromName || null,
+        toAccountName: nextToName || null,
+        amount: effectiveAmount,
+        adminFee: effectiveFee,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+        ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+      },
+    });
+
+    serverOwnerSummaryCacheRef.current.clear();
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
+    return true;
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    cashTransfers,
+    ownerTransactions,
+    paymentMethods,
+    cashMethodIds,
+    cashDrawerState,
+    accountBalancesMeta,
+    serverCashBalances,
+    ownerFinanceConfig.ownerName,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
 
   const handleDeleteCashTransfer = useCallback(async (id: string) => {
     const { error } = await supabase.from('cash_transfers').delete().eq('id', id);
@@ -7558,6 +8690,390 @@ const App: React.FC = () => {
     void fetchServerCashBalances();
     void fetchServerOwnerMonthlySummary(true);
   }, [ownerTransactions, expenseMetadata, deleteExpenseMetadataRow, fetchServerCashBalances, fetchServerOwnerMonthlySummary]);
+
+  const handleUpdateOwnerTransaction = useCallback(async (
+    txId: string,
+    payload: {
+      date: string;
+      fundingSource?: ExpenseFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      notes?: string;
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditFinance = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Office' || profile?.level === 'Kasir'
+    );
+    if (!canEditFinance) {
+      alert('Anda tidak memiliki izin untuk mengoreksi transaksi Owner.');
+      return false;
+    }
+
+    const targetTx = ownerTransactions.find(t => t.id === txId);
+    if (!targetTx) {
+      alert('Data transaksi Owner tidak ditemukan.');
+      return false;
+    }
+
+    const resolvedDate = (payload.date || '').trim();
+    if (!resolvedDate) {
+      alert('Tanggal transaksi harus diisi.');
+      return false;
+    }
+
+    const cleanNotes = (payload.notes || '').trim() || undefined;
+    const cleanReason = (auditMeta?.reason || '').trim();
+    const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+    const lockedAmount = Number(targetTx.amount || 0);
+
+    const isTransferLinked = Boolean(targetTx.linkedTransferId) || targetTx.type === 'bonus_payout' || targetTx.type === 'prive';
+    const isExpenseLinked = Boolean(targetTx.linkedExpenseId);
+
+    if (isTransferLinked) {
+      const nextFunding: ExpenseFundingSource = payload.fundingSource || targetTx.fundingSource || 'Transfer Bank';
+      const primaryCashMethod = paymentMethods.find(m => m.type === 'Tunai');
+      let fromAccountId: string | undefined;
+      let fromAccountName: string;
+
+      if (nextFunding === 'Kas Laci') {
+        fromAccountId = primaryCashMethod?.id || 'cash-default';
+        fromAccountName = primaryCashMethod?.name || 'Kas Laci';
+      } else if (nextFunding === 'Kas Dipegang Owner') {
+        fromAccountId = OWNER_HOLD_ACCOUNT_ID;
+        fromAccountName = OWNER_HOLD_ACCOUNT_NAME;
+      } else {
+        fromAccountId = payload.fundingAccountId || undefined;
+        fromAccountName = payload.fundingAccountName || 'Rekening Usaha';
+        if (!fromAccountId) {
+          alert('Pilih rekening tujuan/sumber Transfer Bank terlebih dahulu.');
+          return false;
+        }
+      }
+
+      const prevFunding: ExpenseFundingSource = targetTx.fundingSource || 'Kas Laci';
+      const prevAccId =
+        prevFunding === 'Transfer Bank'
+          ? targetTx.fundingAccountId
+          : prevFunding === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_ID
+          : undefined;
+
+      const allowed = await ensureCashOutAllowed({
+        fundingSource: nextFunding,
+        fundingAccountId: nextFunding === 'Transfer Bank' ? fromAccountId : nextFunding === 'Kas Dipegang Owner' ? OWNER_HOLD_ACCOUNT_ID : undefined,
+        fundingAccountName: fromAccountName,
+        amount: lockedAmount,
+        txDate: resolvedDate,
+        previousDate: targetTx.date,
+        previousOutflow: {
+          fundingSource: prevFunding,
+          fundingAccountId: prevAccId,
+          amount: lockedAmount,
+        },
+      });
+      if (!allowed) return false;
+
+      const oldTransfer = targetTx.linkedTransferId
+        ? cashTransfers.find(t => t.id === targetTx.linkedTransferId)
+        : undefined;
+      const transferNotes =
+        targetTx.type === 'prive'
+          ? (cleanNotes ? (cleanNotes.startsWith('Prive Darurat:') ? cleanNotes : `Prive Darurat: ${cleanNotes}`) : `Penarikan Prive Darurat Owner (${targetTx.month})`)
+          : (cleanNotes || `Pencairan Bonus Owner (${targetTx.month})`);
+
+      if (targetTx.linkedTransferId) {
+        const { error: trfErr } = await supabase
+          .from('cash_transfers')
+          .update({
+            date: resolvedDate,
+            fromAccountId: fromAccountId || null,
+            fromAccountName: fromAccountName || null,
+            notes: transferNotes,
+          })
+          .eq('id', targetTx.linkedTransferId);
+        if (trfErr) {
+          alert(`Gagal menyinkronkan mutasi Tarik Owner di Arus Kas: ${trfErr.message}`);
+          return false;
+        }
+      }
+
+      const { error: txErr } = await supabase
+        .from('owner_transactions')
+        .update({
+          date: resolvedDate,
+          fundingSource: nextFunding,
+          fundingAccountId: fromAccountId || null,
+          fundingAccountName: fromAccountName || null,
+          notes: cleanNotes || null,
+        })
+        .eq('id', txId);
+
+      if (txErr) {
+        if (targetTx.linkedTransferId && oldTransfer) {
+          await supabase
+            .from('cash_transfers')
+            .update({
+              date: oldTransfer.date,
+              fromAccountId: oldTransfer.fromAccountId || null,
+              fromAccountName: oldTransfer.fromAccountName || null,
+              notes: oldTransfer.notes || null,
+            })
+            .eq('id', targetTx.linkedTransferId);
+        }
+        alert(`Gagal memperbarui transaksi Owner: ${txErr.message}`);
+        return false;
+      }
+
+      if (targetTx.linkedTransferId) {
+        setCashTransfers(prev =>
+          prev.map(t =>
+            t.id === targetTx.linkedTransferId
+              ? {
+                  ...t,
+                  date: resolvedDate,
+                  fromAccountId,
+                  fromAccountName,
+                  notes: transferNotes,
+                }
+              : t
+          )
+        );
+      }
+      setOwnerTransactions(prev =>
+        prev.map(tx =>
+          tx.id === txId
+            ? {
+                ...tx,
+                date: resolvedDate,
+                fundingSource: nextFunding,
+                fundingAccountId: fromAccountId,
+                fundingAccountName: fromAccountName,
+                notes: cleanNotes,
+              }
+            : tx
+        )
+      );
+
+      const oldDesc = `${prevFunding}${targetTx.fundingAccountName ? ` (${targetTx.fundingAccountName})` : ''}`;
+      const newDesc = `${nextFunding}${fromAccountName ? ` (${fromAccountName})` : ''}`;
+      recordActivityLog({
+        category: 'payment',
+        action: 'owner_transaction_edited',
+        entityType: 'owner_transaction',
+        entityId: txId,
+        entityLabel: targetTx.type === 'prive' ? 'Prive Darurat' : 'Pencairan Bonus Owner',
+        summary:
+          `Koreksi ${targetTx.type === 'prive' ? 'Prive Darurat' : 'Bonus Owner'} (${formatAuditRp(lockedAmount)}): ${oldDesc} [${targetTx.date}] → ${newDesc} [${resolvedDate}]` +
+          (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+          (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+        beforeData: {
+          type: targetTx.type,
+          date: targetTx.date,
+          amount: lockedAmount,
+          fundingSource: prevFunding,
+          fundingAccountName: targetTx.fundingAccountName || null,
+        },
+        afterData: {
+          type: targetTx.type,
+          date: resolvedDate,
+          amount: lockedAmount,
+          fundingSource: nextFunding,
+          fundingAccountName: fromAccountName || null,
+          ...(cleanReason ? { reason: cleanReason } : {}),
+          ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+        },
+      });
+    } else if (isExpenseLinked && targetTx.linkedExpenseId) {
+      const nextFunding: ExpenseFundingSource = payload.fundingSource || targetTx.fundingSource || 'Transfer Bank';
+      const usedAccountId =
+        nextFunding === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_ID
+          : nextFunding === 'Kas Laci'
+          ? undefined
+          : payload.fundingAccountId || undefined;
+      const usedAccountName =
+        nextFunding === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_NAME
+          : nextFunding === 'Kas Laci'
+          ? 'Kas Laci'
+          : payload.fundingAccountName || 'Rekening Usaha';
+
+      if (nextFunding === 'Transfer Bank' && !usedAccountId) {
+        alert('Pilih rekening Transfer Bank terlebih dahulu.');
+        return false;
+      }
+
+      const existingMeta = expenseMetadata[targetTx.linkedExpenseId];
+      const prevFunding: ExpenseFundingSource = existingMeta?.fundingSource || targetTx.fundingSource || 'Kas Laci';
+      const prevAccId =
+        prevFunding === 'Transfer Bank'
+          ? (existingMeta?.fundingAccountId ?? targetTx.fundingAccountId)
+          : prevFunding === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_ID
+          : undefined;
+
+      const allowed = await ensureCashOutAllowed({
+        fundingSource: nextFunding,
+        fundingAccountId: usedAccountId,
+        fundingAccountName: usedAccountName,
+        amount: lockedAmount,
+        txDate: resolvedDate,
+        previousDate: targetTx.date,
+        previousOutflow: {
+          fundingSource: prevFunding,
+          fundingAccountId: prevAccId,
+          amount: lockedAmount,
+        },
+      });
+      if (!allowed) return false;
+
+      const { error: expErr } = await supabase
+        .from('expenses')
+        .update({ date: resolvedDate })
+        .eq('id', targetTx.linkedExpenseId);
+      if (expErr) {
+        alert(`Gagal menyinkronkan tanggal ke Pengeluaran Operasional: ${expErr.message}`);
+        return false;
+      }
+
+      await upsertExpenseMetadataRow(targetTx.linkedExpenseId, {
+        ...existingMeta,
+        fundingSource: nextFunding,
+        fundingAccountId: usedAccountId,
+        fundingAccountName: usedAccountName,
+        ownerTxId: txId,
+        notes: cleanNotes ?? existingMeta?.notes,
+        createdBy: existingMeta?.createdBy || profile?.name,
+      });
+
+      const { error: txErr } = await supabase
+        .from('owner_transactions')
+        .update({
+          date: resolvedDate,
+          fundingSource: nextFunding,
+          fundingAccountId: usedAccountId || null,
+          fundingAccountName: usedAccountName || null,
+          notes: cleanNotes || null,
+        })
+        .eq('id', txId);
+
+      if (txErr) {
+        alert(`Pengeluaran terupdate, tapi gagal memperbarui transaksi Owner: ${txErr.message}`);
+        return false;
+      }
+
+      setExpenses(prev =>
+        prev.map(item => (item.id === targetTx.linkedExpenseId ? { ...item, date: resolvedDate } : item))
+      );
+      setOwnerTransactions(prev =>
+        prev.map(tx =>
+          tx.id === txId
+            ? {
+                ...tx,
+                date: resolvedDate,
+                fundingSource: nextFunding,
+                fundingAccountId: usedAccountId,
+                fundingAccountName: usedAccountName,
+                notes: cleanNotes,
+              }
+            : tx
+        )
+      );
+
+      const oldDesc = `${prevFunding}${targetTx.fundingAccountName ? ` (${targetTx.fundingAccountName})` : ''}`;
+      const newDesc = `${nextFunding}${usedAccountName ? ` (${usedAccountName})` : ''}`;
+      recordActivityLog({
+        category: 'payment',
+        action: 'owner_transaction_edited',
+        entityType: 'owner_transaction',
+        entityId: txId,
+        entityLabel: targetTx.type === 'salary_paid' ? 'Gaji Owner' : 'Pemakaian Pos Alokasi',
+        summary:
+          `Koreksi ${targetTx.type === 'salary_paid' ? 'Gaji Owner' : 'Pemakaian Pos'} (${formatAuditRp(lockedAmount)}): ${oldDesc} [${targetTx.date}] → ${newDesc} [${resolvedDate}]` +
+          (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+          (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+        beforeData: {
+          type: targetTx.type,
+          date: targetTx.date,
+          amount: lockedAmount,
+          fundingSource: prevFunding,
+          fundingAccountName: targetTx.fundingAccountName || null,
+        },
+        afterData: {
+          type: targetTx.type,
+          date: resolvedDate,
+          amount: lockedAmount,
+          fundingSource: nextFunding,
+          fundingAccountName: usedAccountName || null,
+          ...(cleanReason ? { reason: cleanReason } : {}),
+          ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+        },
+      });
+    } else {
+      // Transaksi non-kas (salary_accrual / reserve_usage tanpa linkedExpenseId): hanya tanggal & catatan
+      const { error: txErr } = await supabase
+        .from('owner_transactions')
+        .update({
+          date: resolvedDate,
+          notes: cleanNotes || null,
+        })
+        .eq('id', txId);
+
+      if (txErr) {
+        alert(`Gagal memperbarui catatan transaksi Owner: ${txErr.message}`);
+        return false;
+      }
+
+      setOwnerTransactions(prev =>
+        prev.map(tx => (tx.id === txId ? { ...tx, date: resolvedDate, notes: cleanNotes } : tx))
+      );
+
+      recordActivityLog({
+        category: 'payment',
+        action: 'owner_transaction_edited',
+        entityType: 'owner_transaction',
+        entityId: txId,
+        entityLabel: targetTx.type === 'salary_accrual' ? 'Gaji Terhutang Owner' : 'Pemakaian Pos (Non-Kas)',
+        summary:
+          `Koreksi catatan ${targetTx.type === 'salary_accrual' ? 'Gaji Terhutang' : 'Pemakaian Pos Non-Kas'} (${formatAuditRp(lockedAmount)}): [${targetTx.date}] → [${resolvedDate}]` +
+          (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+          (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+        beforeData: { type: targetTx.type, date: targetTx.date, notes: targetTx.notes || null },
+        afterData: {
+          type: targetTx.type,
+          date: resolvedDate,
+          notes: cleanNotes || null,
+          ...(cleanReason ? { reason: cleanReason } : {}),
+          ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+        },
+      });
+    }
+
+    serverOwnerSummaryCacheRef.current.clear();
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
+    return true;
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    ownerTransactions,
+    cashTransfers,
+    expenseMetadata,
+    paymentMethods,
+    ensureCashOutAllowed,
+    upsertExpenseMetadataRow,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
 
   // --- Keuangan Owner (Paket 2: Tutup Buku, Bonus, Pemakaian Pos) ---
   const handleCloseOwnerMonth = useCallback(async (
@@ -8087,6 +9603,200 @@ const App: React.FC = () => {
     upsertExpenseMetadataRow,
     profile?.name,
     saveAppSetting,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
+
+  const handleUpdatePayrollPayment = useCallback(async (
+    payrollRecordId: number,
+    payload: {
+      date: string;
+      fundingSource: ExpenseFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      notes?: string;
+    },
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditFinance = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Office' || profile?.level === 'Kasir'
+    );
+    if (!canEditFinance) {
+      alert('Anda tidak memiliki izin untuk mengoreksi sumber dana pembayaran gaji.');
+      return false;
+    }
+
+    const link = payrollExpenseLinks[String(payrollRecordId)];
+    if (!link) {
+      alert('Slip gaji ini belum terhubung ke catatan Pengeluaran.');
+      return false;
+    }
+
+    const resolvedDate = (payload.date || '').trim();
+    if (!resolvedDate) {
+      alert('Tanggal bayar gaji harus diisi.');
+      return false;
+    }
+
+    const usedAccountId =
+      payload.fundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : payload.fundingSource === 'Kas Laci'
+        ? undefined
+        : payload.fundingAccountId || undefined;
+    const usedAccountName =
+      payload.fundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_NAME
+        : payload.fundingSource === 'Kas Laci'
+        ? 'Kas Laci'
+        : payload.fundingAccountName || 'Rekening Usaha';
+
+    if (payload.fundingSource === 'Transfer Bank' && !usedAccountId) {
+      alert('Pilih rekening Transfer Bank terlebih dahulu.');
+      return false;
+    }
+
+    let linkedExp = expenses.find(e => e.id === link.expenseId);
+    if (!linkedExp) {
+      const { data: fetchedExp } = await supabase
+        .from('expenses')
+        .select('*')
+        .eq('id', link.expenseId)
+        .maybeSingle();
+      if (fetchedExp) {
+        linkedExp = fetchedExp as ExpenseItem;
+      }
+    }
+
+    const existingMeta = expenseMetadata[link.expenseId];
+    const linkedPayrollKeys = Object.keys(payrollExpenseLinks).filter(
+      (key) => payrollExpenseLinks[key]?.expenseId === link.expenseId
+    );
+    const batchTotalFromLinks = linkedPayrollKeys.reduce(
+      (sum, key) => sum + Number(payrollExpenseLinks[key]?.amount || 0),
+      0
+    );
+    const lockedAmount = Number(linkedExp?.amount || batchTotalFromLinks || link.amount || 0);
+    const prevFundingSource: ExpenseFundingSource = existingMeta?.fundingSource || link.fundingSource || 'Kas Laci';
+    const prevFundingAccountId =
+      prevFundingSource === 'Transfer Bank'
+        ? (existingMeta?.fundingAccountId ?? link.fundingAccountId)
+        : prevFundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : undefined;
+    const prevFundingAccountName = existingMeta?.fundingAccountName ?? link.fundingAccountName;
+    const prevDate = linkedExp?.date || link.paidDate;
+
+    const allowed = await ensureCashOutAllowed({
+      fundingSource: payload.fundingSource,
+      fundingAccountId: usedAccountId,
+      fundingAccountName: usedAccountName,
+      amount: lockedAmount,
+      txDate: resolvedDate,
+      previousDate: prevDate,
+      previousOutflow: {
+        fundingSource: prevFundingSource,
+        fundingAccountId: prevFundingAccountId,
+        amount: lockedAmount,
+      },
+      hideBalanceAmounts: true,
+    });
+    if (!allowed) return false;
+
+    const { error: expErr } = await supabase
+      .from('expenses')
+      .update({ date: resolvedDate })
+      .eq('id', link.expenseId);
+
+    if (expErr) {
+      alert(`Gagal memperbarui tanggal pembayaran gaji di Pengeluaran: ${expErr.message}`);
+      return false;
+    }
+
+    setExpenses(prev =>
+      prev.map(item => (item.id === link.expenseId ? { ...item, date: resolvedDate } : item))
+    );
+
+    const cleanNotes = payload.notes !== undefined ? (payload.notes.trim() || undefined) : existingMeta?.notes;
+    await upsertExpenseMetadataRow(link.expenseId, {
+      ...existingMeta,
+      fundingSource: payload.fundingSource,
+      fundingAccountId: usedAccountId,
+      fundingAccountName: usedAccountName,
+      notes: cleanNotes,
+      createdBy: existingMeta?.createdBy || profile?.name,
+    });
+
+    const nextLinks: Record<string, PayrollExpenseLink> = { ...payrollExpenseLinks };
+    linkedPayrollKeys.forEach((key) => {
+      nextLinks[key] = {
+        ...nextLinks[key],
+        paidDate: resolvedDate,
+        fundingSource: payload.fundingSource,
+        fundingAccountId: usedAccountId,
+        fundingAccountName: usedAccountName,
+      };
+    });
+    setPayrollExpenseLinks(nextLinks);
+    await saveAppSetting('payrollExpenseLinks', nextLinks);
+
+    const oldDesc = `${prevFundingSource}${prevFundingAccountName ? ` (${prevFundingAccountName})` : ''}`;
+    const newDesc = `${payload.fundingSource}${usedAccountName ? ` (${usedAccountName})` : ''}`;
+    const cleanReason = (auditMeta?.reason || '').trim();
+    const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+    const batchSuffix = linkedPayrollKeys.length > 1 ? ` [${linkedPayrollKeys.length} slip gabungan]` : '';
+
+    recordActivityLog({
+      category: 'payment',
+      action: 'payroll_payment_edited',
+      entityType: 'payroll',
+      entityId: String(link.expenseId),
+      entityLabel: linkedExp?.name || `Gaji Karyawan #${link.expenseId}`,
+      summary:
+        `Koreksi sumber dana gaji${batchSuffix} (${formatAuditRp(lockedAmount)}): ${oldDesc} [${prevDate}] → ${newDesc} [${resolvedDate}]` +
+        (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+        (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+      beforeData: {
+        expenseId: link.expenseId,
+        date: prevDate,
+        amount: lockedAmount,
+        fundingSource: prevFundingSource,
+        fundingAccountName: prevFundingAccountName || null,
+        linkedSlips: linkedPayrollKeys.length,
+      },
+      afterData: {
+        expenseId: link.expenseId,
+        date: resolvedDate,
+        amount: lockedAmount,
+        fundingSource: payload.fundingSource,
+        fundingAccountName: usedAccountName || null,
+        linkedSlips: linkedPayrollKeys.length,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+        ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+      },
+    });
+
+    serverOwnerSummaryCacheRef.current.clear();
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
+    return true;
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    payrollExpenseLinks,
+    expenses,
+    expenseMetadata,
+    ensureCashOutAllowed,
+    upsertExpenseMetadataRow,
+    saveAppSetting,
+    recordActivityLog,
     fetchServerCashBalances,
     fetchServerOwnerMonthlySummary,
   ]);
@@ -9444,14 +11154,64 @@ const App: React.FC = () => {
   }, [isDemoMode]);
   const handleUpdateSupplier = (s: SupplierData) => genericUpdateHandler('suppliers', s);
   const handleDeleteSupplier = (id: number) => genericDeleteHandler('suppliers', id);
-  const handleUpdateExpense = useCallback(async (e: ExpenseItem, metadata?: ExpenseMetadata): Promise<boolean> => {
+  const handleUpdateExpense = useCallback(async (
+    e: ExpenseItem,
+    metadata?: ExpenseMetadata,
+    auditMeta?: { reason?: string; warningAcknowledged?: string[] }
+  ): Promise<boolean> => {
+    const isOwnerAccount = Boolean(
+      profile && (tenantInfo?.ownerUserId ? tenantInfo.ownerUserId === profile.id : (isOwnerFlag || profile.level === 'Admin'))
+    );
+    const canEditFinance = Boolean(
+      isDemoMode || isOwnerAccount || profile?.level === 'Admin' || profile?.level === 'Office' || profile?.level === 'Kasir'
+    );
+    if (!canEditFinance) {
+      alert('Anda tidak memiliki izin untuk mengoreksi pengeluaran.');
+      return false;
+    }
+
     const existingExp = expenses.find(item => item.id === e.id);
     const existingMeta = expenseMetadata[e.id];
+    const isPurchaseLinked = Boolean(existingMeta?.purchaseId);
+    const isPayrollLinked = Object.keys(payrollExpenseLinks).some(
+      (key) => payrollExpenseLinks[key]?.expenseId === e.id
+    );
+    const isOwnerLinked = Boolean(existingMeta?.ownerTxId);
+    const isCapexExpense = Boolean(existingExp && existingExp.category === CAPEX_EXPENSE_CATEGORY);
+    const isModuleLocked = isPurchaseLinked || isPayrollLinked || isOwnerLinked || isCapexExpense;
+    const safeExpense: ExpenseItem = existingExp
+      ? {
+          ...e,
+          amount: isModuleLocked ? existingExp.amount : e.amount,
+          category: isModuleLocked ? existingExp.category : e.category,
+          date: isPurchaseLinked ? existingExp.date : e.date,
+        }
+      : e;
+
+    const effectiveFundingSource: ExpenseFundingSource =
+      metadata?.fundingSource || existingMeta?.fundingSource || 'Kas Laci';
+    const effectiveFundingAccountId = metadata
+      ? effectiveFundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : effectiveFundingSource === 'Kas Laci'
+        ? undefined
+        : metadata.fundingAccountId
+      : existingMeta?.fundingAccountId;
+    const effectiveFundingAccountName = metadata
+      ? effectiveFundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_NAME
+        : effectiveFundingSource === 'Kas Laci'
+        ? 'Kas Laci'
+        : metadata.fundingAccountName || 'Rekening Usaha'
+      : existingMeta?.fundingAccountName;
+
     const allowed = await ensureCashOutAllowed({
-      fundingSource: metadata?.fundingSource || existingMeta?.fundingSource || 'Kas Laci',
-      fundingAccountId: metadata ? metadata.fundingAccountId : existingMeta?.fundingAccountId,
-      fundingAccountName: metadata ? metadata.fundingAccountName : existingMeta?.fundingAccountName,
-      amount: Number(e.amount || 0),
+      fundingSource: effectiveFundingSource,
+      fundingAccountId: effectiveFundingAccountId,
+      fundingAccountName: effectiveFundingAccountName,
+      amount: Number(safeExpense.amount || 0),
+      txDate: safeExpense.date,
+      previousDate: existingExp?.date,
       previousOutflow: existingExp
         ? {
             fundingSource: existingMeta?.fundingSource || 'Kas Laci',
@@ -9463,30 +11223,68 @@ const App: React.FC = () => {
     });
     if (!allowed) return false;
 
-    const { error } = await supabase.from('expenses').update(e).eq('id', e.id);
+    const { error } = await supabase.from('expenses').update(safeExpense).eq('id', safeExpense.id);
     if (error) {
       alert(`Gagal update pengeluaran: ${error.message}`);
       return false;
     }
+    setExpenses(prev => prev.map(item => (item.id === safeExpense.id ? safeExpense : item)));
+
     if (metadata) {
       const mergedMeta: ExpenseMetadata = {
         ...existingMeta,
         ...metadata,
+        fundingSource: effectiveFundingSource,
+        fundingAccountId: effectiveFundingAccountId,
+        fundingAccountName: effectiveFundingAccountName,
         purchaseId: existingMeta?.purchaseId,
         ownerTxId: existingMeta?.ownerTxId,
         createdBy: existingMeta?.createdBy || profile?.name,
       };
-      await upsertExpenseMetadataRow(e.id, mergedMeta);
+      await upsertExpenseMetadataRow(safeExpense.id, mergedMeta);
+
+      if (existingMeta?.purchaseId) {
+        const mappedAccId =
+          effectiveFundingSource === 'Transfer Bank' ? (effectiveFundingAccountId || null) : null;
+        const mappedAccName =
+          effectiveFundingSource === 'Transfer Bank'
+            ? (effectiveFundingAccountName || null)
+            : effectiveFundingSource === 'Kas Dipegang Owner'
+            ? OWNER_HOLD_ACCOUNT_NAME
+            : null;
+        const { error: purchaseSyncErr } = await supabase
+          .from('purchases')
+          .update({
+            fundingSource: effectiveFundingSource,
+            fundingAccountId: mappedAccId,
+            fundingAccountName: mappedAccName,
+          })
+          .eq('id', existingMeta.purchaseId);
+        if (!purchaseSyncErr) {
+          setPurchases(prev =>
+            prev.map(p =>
+              p.id === existingMeta.purchaseId
+                ? {
+                    ...p,
+                    fundingSource: effectiveFundingSource,
+                    fundingAccountId: mappedAccId || undefined,
+                    fundingAccountName: mappedAccName || undefined,
+                  }
+                : p
+            )
+          );
+        }
+      }
 
       if (existingMeta?.ownerTxId) {
         const { error: txErr } = await supabase
           .from('owner_transactions')
           .update({
-            amount: e.amount,
-            date: e.date,
-            fundingSource: metadata.fundingSource,
-            fundingAccountId: metadata.fundingAccountId || null,
-            fundingAccountName: metadata.fundingAccountName || null,
+            amount: safeExpense.amount,
+            date: safeExpense.date,
+            fundingSource: effectiveFundingSource,
+            fundingAccountId: effectiveFundingAccountId || null,
+            fundingAccountName: effectiveFundingAccountName || null,
             notes: metadata.notes || null,
           })
           .eq('id', existingMeta.ownerTxId);
@@ -9498,11 +11296,11 @@ const App: React.FC = () => {
               tx.id === existingMeta.ownerTxId
                 ? {
                     ...tx,
-                    amount: e.amount,
-                    date: e.date,
-                    fundingSource: metadata.fundingSource,
-                    fundingAccountId: metadata.fundingAccountId,
-                    fundingAccountName: metadata.fundingAccountName,
+                    amount: safeExpense.amount,
+                    date: safeExpense.date,
+                    fundingSource: effectiveFundingSource,
+                    fundingAccountId: effectiveFundingAccountId,
+                    fundingAccountName: effectiveFundingAccountName,
                     notes: metadata.notes,
                   }
                 : tx
@@ -9514,19 +11312,101 @@ const App: React.FC = () => {
       const linkedTxId = existingMeta.ownerTxId;
       const { error: txErr } = await supabase
         .from('owner_transactions')
-        .update({ amount: e.amount, date: e.date })
+        .update({ amount: safeExpense.amount, date: safeExpense.date })
         .eq('id', linkedTxId);
       if (txErr) {
         alert(`Pengeluaran terupdate, tapi gagal menyinkronkan transaksi owner: ${txErr.message}`);
       } else {
         setOwnerTransactions(prev =>
-          prev.map(tx => (tx.id === linkedTxId ? { ...tx, amount: e.amount, date: e.date } : tx))
+          prev.map(tx => (tx.id === linkedTxId ? { ...tx, amount: safeExpense.amount, date: safeExpense.date } : tx))
         );
       }
     }
-    void fetchServerCashBalances();
+
+    const linkedPayrollKeys = Object.keys(payrollExpenseLinks).filter(
+      (key) => payrollExpenseLinks[key]?.expenseId === safeExpense.id
+    );
+    if (linkedPayrollKeys.length > 0) {
+      const usedAccountId =
+        effectiveFundingSource === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_ID
+          : effectiveFundingSource === 'Kas Laci'
+          ? undefined
+          : effectiveFundingAccountId || undefined;
+      const usedAccountName =
+        effectiveFundingSource === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_NAME
+          : effectiveFundingSource === 'Kas Laci'
+          ? 'Kas Laci'
+          : effectiveFundingAccountName || 'Rekening Usaha';
+      const nextLinks = { ...payrollExpenseLinks };
+      linkedPayrollKeys.forEach((key) => {
+        nextLinks[key] = {
+          ...nextLinks[key],
+          paidDate: safeExpense.date,
+          fundingSource: effectiveFundingSource,
+          fundingAccountId: usedAccountId,
+          fundingAccountName: usedAccountName,
+        };
+      });
+      setPayrollExpenseLinks(nextLinks);
+      await saveAppSetting('payrollExpenseLinks', nextLinks);
+    }
+
+    if (existingExp) {
+      const oldFundingSource = existingMeta?.fundingSource || 'Kas Laci';
+      const oldFundingLabel = `${oldFundingSource}${existingMeta?.fundingAccountName ? ` (${existingMeta.fundingAccountName})` : ''}`;
+      const newFundingLabel = `${effectiveFundingSource}${effectiveFundingAccountName ? ` (${effectiveFundingAccountName})` : ''}`;
+      const cleanReason = (auditMeta?.reason || '').trim();
+      const acknowledgedWarnings = (auditMeta?.warningAcknowledged || []).filter(Boolean);
+
+      recordActivityLog({
+        category: 'payment',
+        action: 'expense_edited',
+        entityType: 'expense',
+        entityId: String(safeExpense.id),
+        entityLabel: safeExpense.name,
+        summary:
+          `Koreksi pengeluaran "${safeExpense.name}" (${formatAuditRp(safeExpense.amount)}): ${oldFundingLabel} [${existingExp.date}] → ${newFundingLabel} [${safeExpense.date}]` +
+          (cleanReason ? ` · Alasan: ${cleanReason}` : '') +
+          (acknowledgedWarnings.length > 0 ? ' · [Konfirmasi Periode]' : ''),
+        beforeData: {
+          amount: existingExp.amount,
+          date: existingExp.date,
+          fundingSource: oldFundingSource,
+          fundingAccountName: existingMeta?.fundingAccountName || null,
+        },
+        afterData: {
+          amount: safeExpense.amount,
+          date: safeExpense.date,
+          fundingSource: effectiveFundingSource,
+          fundingAccountName: effectiveFundingAccountName || null,
+          ...(cleanReason ? { reason: cleanReason } : {}),
+          ...(acknowledgedWarnings.length > 0 ? { periodWarning: acknowledgedWarnings.join(' | ') } : {}),
+        },
+      });
+    }
+
+    if (!isDemoMode) {
+      void fetchServerCashBalances();
+      void fetchServerOwnerMonthlySummary(true);
+    }
     return true;
-  }, [expenses, expenseMetadata, profile, upsertExpenseMetadataRow, ensureCashOutAllowed, fetchServerCashBalances]);
+  }, [
+    isDemoMode,
+    isOwnerFlag,
+    profile,
+    tenantInfo?.ownerUserId,
+    expenses,
+    expenseMetadata,
+    payrollExpenseLinks,
+    upsertExpenseMetadataRow,
+    saveAppSetting,
+    ensureCashOutAllowed,
+    recordActivityLog,
+    fetchServerCashBalances,
+    fetchServerOwnerMonthlySummary,
+  ]);
 
   const handleDeleteExpense = useCallback(async (id: number) => {
     const { error } = await supabase.from('expenses').delete().eq('id', id);
@@ -10029,18 +11909,18 @@ const App: React.FC = () => {
 
     switch (activeMenu) {
       case 'dashboard': return dashboardElement;
-      case 'cashFlow': return <CashFlow allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} onAddCashTransfer={handleAddCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
-      case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} serverMonthlySummary={serverOwnerMonthlySummary} isLoadingServerMonthlySummary={isLoadingServerOwnerMonthlySummary} onRefreshServerMonthlySummary={() => void fetchServerOwnerMonthlySummary(true)} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onNavigateMenu={handleMenuClick} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} wasteRecords={wasteRecords} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
+      case 'cashFlow': return <CashFlow allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} ownerMonthlyClosings={ownerMonthlyClosings} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddCashTransfer={handleAddCashTransfer} onUpdateCashTransfer={handleUpdateCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
+      case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} userLevel={profile?.level} isTenantOwner={isTenantOwner} serverCashBalances={serverCashBalances} serverMonthlySummary={serverOwnerMonthlySummary} isLoadingServerMonthlySummary={isLoadingServerOwnerMonthlySummary} onRefreshServerMonthlySummary={() => void fetchServerOwnerMonthlySummary(true)} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onNavigateMenu={handleMenuClick} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} wasteRecords={wasteRecords} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onUpdateTransaction={handleUpdateOwnerTransaction} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} />;
-      case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} tenantPublicSlug={isDemoMode ? null : tenantInfo?.publicSlug} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} />;
-      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} storeInfo={displayStoreInfo} menuPermissions={userPermissions} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
-      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} currentUserName={profile?.name} onAddPurchase={handleAddPurchase} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
+      case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} onUpdatePaidPayments={handleUpdateReceivablePayments} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeCashSnapshot={liveStoreCashSnapshot} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onUpdateCashDrawerLog={handleUpdateCashDrawerLog} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} platformBranding={platformBranding} tenantPublicSlug={isDemoMode ? null : tenantInfo?.publicSlug} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} onOpenQRScanner={handleOpenQRScannerFromReceivables} />;
+      case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeInfo={displayStoreInfo} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
+      case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} supplierBills={supplierBills} expenseMetadata={expenseMetadata} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddPurchase={handleAddPurchase} onUpdatePurchasePayment={handleUpdatePurchasePayment} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
       case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} stockOpnameLogs={stockOpnameLogs} wasteRecords={wasteRecords} wasteItemProfiles={wasteItemProfiles} productCostGroups={productCostGroups} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onRecordStockOpname={handleRecordStockOpname} onDeleteStockOpnameRecord={isTenantOwner || profile?.level === 'Admin' ? handleDeleteStockOpnameRecord : undefined} onAddWasteRecord={handleAddWasteRecord} onDeleteWasteRecord={handleDeleteWasteRecord} onSaveWasteItemProfile={handleSaveWasteItemProfile} onDeleteWasteItemProfile={handleDeleteWasteItemProfile} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
       case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} notificationSettings={notificationSettings} userLevel={profile?.level} isTenantOwner={isTenantOwner} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
-      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} accountBalancesMeta={accountBalancesMeta} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} onPayPayrollToExpense={handlePayPayrollToExpense} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
+      case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} payrollExpenseLinks={payrollExpenseLinks} expenses={expenses} expenseMetadata={expenseMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} onPayPayrollToExpense={handlePayPayrollToExpense} onUpdatePayrollPayment={handleUpdatePayrollPayment} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onBulkUpdateProductCategory={handleBulkUpdateProductCategory} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
-      case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
+      case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} expenseMetadata={expenseMetadata} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
       case 'reports': return <Reports allOrders={allOrders} unprocessedOrders={unprocessedOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
       case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} onFetchActivityLogs={fetchActivityLogs} onRecordActivityLog={recordActivityLog} />;
       default: return dashboardElement;
@@ -10551,7 +12431,7 @@ const App: React.FC = () => {
           onSwitchBranch={handleSwitchBranch}
           onSyncWorkspace={() => void handleManualSyncWorkspace()}
           isDemoMode={isDemoMode}
-          onOpenQRScanner={() => setQRScannerOpen(true)}
+          onOpenQRScanner={handleOpenQRScannerGlobal}
           activeMenu={activeMenu}
           plan={tenantInfo?.plan}
           menuOverrides={tenantInfo?.menuOverrides}
@@ -10709,7 +12589,7 @@ const App: React.FC = () => {
         isSyncingWorkspace={isSyncingWorkspace}
         onSwitchBranch={handleSwitchBranch}
         onSyncWorkspace={() => void handleManualSyncWorkspace()}
-        onOpenQRScanner={() => setQRScannerOpen(true)}
+        onOpenQRScanner={handleOpenQRScannerGlobal}
         isWakeLockSupported={screenWakeLock.isSupported}
         isWakeLockActive={screenWakeLock.isActive || screenWakeLock.isDesired}
         onToggleWakeLock={() => void screenWakeLock.toggle()}
@@ -10718,6 +12598,8 @@ const App: React.FC = () => {
         <QRScannerModal
           isOpen={isQRScannerOpen}
           onClose={() => setQRScannerOpen(false)}
+          mode={qrScannerContext}
+          isDemoMode={isDemoMode}
           activeBranchName={isDemoMode ? 'Mode Demo' : activeBranch?.name || displayStoreInfo.name}
           allOrders={allOrders}
           unprocessedOrders={unprocessedOrders}
@@ -10737,6 +12619,7 @@ const App: React.FC = () => {
               });
             })}
           onSelectOrderInReceivables={handleSelectOrderFromGlobalSearch}
+          onSearchArchiveOrder={isDemoMode ? undefined : handleSearchArchiveOrderForQR}
           onNavigateMenu={handleMenuClick}
         />
       )}

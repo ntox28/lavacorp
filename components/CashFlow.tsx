@@ -7,11 +7,14 @@ import {
     type CashTransferType,
     type AccountBalanceMeta,
     type CashDrawerState,
+    type CashDrawerLog,
+    type OwnerMonthlyClosing,
 } from '../types';
 import {
     ReceiptTaxIcon,
     ChartBarIcon,
     TrashIcon,
+    PencilIcon,
     ArrowDownTrayIcon,
     PrinterIcon,
     ArrowUpTrayIcon,
@@ -19,6 +22,12 @@ import {
 } from './Icons';
 import { exportToExcel } from './reportUtils';
 import { escapeHtml, resolveStoreBranding } from './storeBrandingUtils';
+import {
+    detectFinancialPeriodWarnings,
+    isTxInActiveBalancePeriod,
+    validateCashTransferEditBalanceImpact,
+    type FinancialAuditMeta,
+} from './financialPeriodGuard';
 import {
     calculateGlobalFinancialRecap,
     computeStoreCashSnapshot,
@@ -70,14 +79,35 @@ const ProminentStatCard: React.FC<{
 
 const CashTransferModal: React.FC<{
     show: boolean;
+    editingTransfer?: CashTransferRecord | null;
     onClose: () => void;
     paymentMethods: PaymentMethod[];
     storeCashSnapshot: StoreCashSnapshot;
     cashMethodIds: Set<string>;
     cashDrawerState?: CashDrawerState;
+    cashDrawerLogs?: CashDrawerLog[];
     accountBalancesMeta?: Record<string, AccountBalanceMeta>;
+    ownerMonthlyClosings?: OwnerMonthlyClosing[];
     onSave: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
-}> = ({ show, onClose, paymentMethods, storeCashSnapshot, cashMethodIds, cashDrawerState, accountBalancesMeta, onSave }) => {
+    onUpdate?: (
+        id: string,
+        payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>,
+        auditMeta?: FinancialAuditMeta
+    ) => Promise<boolean | void>;
+}> = ({
+    show,
+    editingTransfer = null,
+    onClose,
+    paymentMethods,
+    storeCashSnapshot,
+    cashMethodIds,
+    cashDrawerState,
+    cashDrawerLogs = [],
+    accountBalancesMeta,
+    ownerMonthlyClosings = [],
+    onSave,
+    onUpdate,
+}) => {
     const [transferType, setTransferType] = useState<CashTransferType>('Pindah Akun');
     const [date, setDate] = useState(getUtcDateStr());
     const [fromAccountId, setFromAccountId] = useState('');
@@ -85,92 +115,328 @@ const CashTransferModal: React.FC<{
     const [amount, setAmount] = useState('');
     const [adminFee, setAdminFee] = useState('0');
     const [notes, setNotes] = useState('');
+    const [reason, setReason] = useState('');
+    const [showWarningConfirm, setShowWarningConfirm] = useState(false);
+    const [formError, setFormError] = useState<string | null>(null);
     const [isSaving, setIsSaving] = useState(false);
+
+    const isEditMode = Boolean(editingTransfer);
+    const isLinkedToOwner = Boolean(
+        editingTransfer && (editingTransfer.id.startsWith('TRF-BNS-') || editingTransfer.id.startsWith('TRF-PRV-'))
+    );
 
     useEffect(() => {
         if (show) {
-            const qrisAcc = paymentMethods.find(m => m.type === 'QRIS');
-            const bankAccs = paymentMethods.filter(m => m.type === 'Transfer Bank');
-            const cashAcc = paymentMethods.find(m => m.type === 'Tunai');
-            setTransferType('Pindah Akun');
-            setDate(getUtcDateStr());
-            setFromAccountId(qrisAcc?.id || cashAcc?.id || paymentMethods[0]?.id || '');
-            setToAccountId(bankAccs[0]?.id || paymentMethods[1]?.id || paymentMethods[0]?.id || '');
-            setAmount('');
-            setAdminFee('0');
-            setNotes('');
+            setFormError(null);
+            setShowWarningConfirm(false);
+            setReason('');
+            if (editingTransfer) {
+                setTransferType(editingTransfer.transferType);
+                setDate(editingTransfer.date || getUtcDateStr());
+                setFromAccountId(editingTransfer.fromAccountId || '');
+                setToAccountId(editingTransfer.toAccountId || '');
+                setAmount(String(editingTransfer.amount || ''));
+                setAdminFee(String(editingTransfer.adminFee || 0));
+                setNotes(editingTransfer.notes || '');
+            } else {
+                const qrisAcc = paymentMethods.find(m => m.type === 'QRIS');
+                const bankAccs = paymentMethods.filter(m => m.type === 'Transfer Bank');
+                const cashAcc = paymentMethods.find(m => m.type === 'Tunai');
+                setTransferType('Pindah Akun');
+                setDate(getUtcDateStr());
+                setFromAccountId(qrisAcc?.id || cashAcc?.id || paymentMethods[0]?.id || '');
+                setToAccountId(bankAccs[0]?.id || paymentMethods[1]?.id || paymentMethods[0]?.id || '');
+                setAmount('');
+                setAdminFee('0');
+                setNotes('');
+            }
         }
-    }, [show, paymentMethods]);
+    }, [show, editingTransfer, paymentMethods]);
+
+    const getAccountDescriptor = (accId?: string) => {
+        if (!accId) return { fundingSource: undefined, fundingAccountId: undefined, fundingAccountName: undefined };
+        if (cashMethodIds.has(accId) || accId === 'cash-drawer') {
+            return { fundingSource: 'Kas Laci', fundingAccountId: accId, fundingAccountName: 'Kas Laci' };
+        }
+        if (accId === OWNER_HOLD_ACCOUNT_ID) {
+            return { fundingSource: 'Kas Dipegang Owner', fundingAccountId: OWNER_HOLD_ACCOUNT_ID, fundingAccountName: OWNER_HOLD_ACCOUNT_NAME };
+        }
+        const matched = paymentMethods.find(m => m.id === accId);
+        return { fundingSource: 'Transfer Bank', fundingAccountId: accId, fundingAccountName: matched?.name };
+    };
+
+    const getSnapshotBalanceForAccount = (accId?: string): number | null => {
+        if (!accId) return null;
+        if (cashMethodIds.has(accId) || accId === 'cash-drawer') {
+            return storeCashSnapshot.cashDrawerBalance;
+        }
+        if (accId === OWNER_HOLD_ACCOUNT_ID) {
+            return storeCashSnapshot.ownerHoldBalance;
+        }
+        return storeCashSnapshot.nonCashAccounts.find(a => a.id === accId)?.balance ?? 0;
+    };
+
+    const isSameCashBucket = (accA?: string, accB?: string): boolean => {
+        if (!accA || !accB) return false;
+        const aIsCash = cashMethodIds.has(accA) || accA === 'cash-drawer';
+        const bIsCash = cashMethodIds.has(accB) || accB === 'cash-drawer';
+        if (aIsCash && bIsCash) return true;
+        return accA === accB;
+    };
+
+    const effectiveTransferType: CashTransferType = isLinkedToOwner ? 'Tarik Owner' : transferType;
+    const numAmount = isLinkedToOwner && editingTransfer ? Number(editingTransfer.amount || 0) : (Number(amount) || 0);
+    const numFee = effectiveTransferType === 'Pindah Akun' ? Math.max(0, Number(adminFee) || 0) : 0;
+    const netAmount = Math.max(0, numAmount - numFee);
+
+    const periodWarnings = useMemo<string[]>(() => {
+        if (!show) return [];
+        const dates = editingTransfer ? [editingTransfer.date, date] : [date];
+        const emptyDesc: { fundingSource?: string; fundingAccountId?: string; fundingAccountName?: string } = {};
+        const nextFrom = effectiveTransferType !== 'Suntik Modal' ? getAccountDescriptor(fromAccountId) : emptyDesc;
+        const prevFrom = editingTransfer && editingTransfer.transferType !== 'Suntik Modal' ? getAccountDescriptor(editingTransfer.fromAccountId) : emptyDesc;
+        const nextTo = effectiveTransferType !== 'Tarik Owner' ? getAccountDescriptor(toAccountId) : emptyDesc;
+        const prevTo = editingTransfer && editingTransfer.transferType !== 'Tarik Owner' ? getAccountDescriptor(editingTransfer.toAccountId) : emptyDesc;
+
+        const shouldCheck = !editingTransfer ||
+            date !== editingTransfer.date ||
+            effectiveTransferType !== editingTransfer.transferType ||
+            (fromAccountId || '') !== (editingTransfer.fromAccountId || '') ||
+            (toAccountId || '') !== (editingTransfer.toAccountId || '') ||
+            numAmount !== editingTransfer.amount ||
+            numFee !== (editingTransfer.adminFee || 0);
+
+        if (!shouldCheck) return [];
+
+        const list: string[] = [];
+        const seen = new Set<string>();
+        const pushWarn = (w: string) => {
+            if (w && !seen.has(w)) {
+                seen.add(w);
+                list.push(w);
+            }
+        };
+
+        if (nextFrom.fundingAccountId || prevFrom.fundingAccountId) {
+            detectFinancialPeriodWarnings({
+                dates,
+                fundingSource: nextFrom.fundingSource || prevFrom.fundingSource,
+                fundingAccountId: nextFrom.fundingAccountId || prevFrom.fundingAccountId,
+                fundingAccountName: nextFrom.fundingAccountName || prevFrom.fundingAccountName,
+                previousFundingSource: prevFrom.fundingSource,
+                previousFundingAccountId: prevFrom.fundingAccountId,
+                previousFundingAccountName: prevFrom.fundingAccountName,
+                cashDrawerState,
+                cashDrawerLogs,
+                accountBalancesMeta,
+                ownerMonthlyClosings,
+                paymentMethods,
+            }).forEach(pushWarn);
+        }
+
+        if (nextTo.fundingAccountId || prevTo.fundingAccountId) {
+            detectFinancialPeriodWarnings({
+                dates,
+                fundingSource: nextTo.fundingSource || prevTo.fundingSource,
+                fundingAccountId: nextTo.fundingAccountId || prevTo.fundingAccountId,
+                fundingAccountName: nextTo.fundingAccountName || prevTo.fundingAccountName,
+                previousFundingSource: prevTo.fundingSource,
+                previousFundingAccountId: prevTo.fundingAccountId,
+                previousFundingAccountName: prevTo.fundingAccountName,
+                cashDrawerState,
+                cashDrawerLogs,
+                accountBalancesMeta,
+                ownerMonthlyClosings,
+                paymentMethods,
+            }).forEach(pushWarn);
+        }
+
+        return list;
+    }, [
+        show,
+        editingTransfer,
+        date,
+        effectiveTransferType,
+        fromAccountId,
+        toAccountId,
+        numAmount,
+        numFee,
+        netAmount,
+        cashDrawerState,
+        cashDrawerLogs,
+        accountBalancesMeta,
+        ownerMonthlyClosings,
+        paymentMethods,
+        cashMethodIds,
+    ]);
+
+    const editBalanceCheck = useMemo(() => {
+        if (!show || !editingTransfer || numAmount <= 0) return null;
+        const fromAcc = paymentMethods.find(m => m.id === fromAccountId);
+        const toAcc = paymentMethods.find(m => m.id === toAccountId);
+        return validateCashTransferEditBalanceImpact({
+            snapshot: storeCashSnapshot,
+            oldTransfer: editingTransfer,
+            nextTransfer: {
+                date,
+                transferType: effectiveTransferType,
+                fromAccountId: effectiveTransferType !== 'Suntik Modal' ? fromAccountId : undefined,
+                fromAccountName: effectiveTransferType !== 'Suntik Modal' ? fromAcc?.name : undefined,
+                toAccountId: effectiveTransferType !== 'Tarik Owner' ? toAccountId : undefined,
+                toAccountName: effectiveTransferType !== 'Tarik Owner' ? toAcc?.name : undefined,
+                amount: numAmount,
+                adminFee: numFee > 0 ? numFee : undefined,
+                netAmount: effectiveTransferType === 'Pindah Akun' ? netAmount : numAmount,
+            },
+            paymentMethods,
+            cashMethodIds,
+            cashDrawerState,
+            accountBalancesMeta,
+        });
+    }, [
+        show,
+        editingTransfer,
+        date,
+        effectiveTransferType,
+        fromAccountId,
+        toAccountId,
+        numAmount,
+        numFee,
+        netAmount,
+        paymentMethods,
+        storeCashSnapshot,
+        cashMethodIds,
+        cashDrawerState,
+        accountBalancesMeta,
+    ]);
 
     if (!show) return null;
 
     const applyPreset = (preset: 'qrisToBank' | 'bankToBank' | 'bankToCash' | 'cashToBank' | 'ownerHoldToBank' | 'ownerHoldToCash') => {
+        if (isLinkedToOwner) return;
         setTransferType('Pindah Akun');
+        setFormError(null);
+        setShowWarningConfirm(false);
         const qrisAcc = paymentMethods.find(m => m.type === 'QRIS');
         const bankAccs = paymentMethods.filter(m => m.type === 'Transfer Bank');
         const cashAcc = paymentMethods.find(m => m.type === 'Tunai' && m.id !== OWNER_HOLD_ACCOUNT_ID);
         if (preset === 'qrisToBank') {
             if (qrisAcc) setFromAccountId(qrisAcc.id);
             if (bankAccs[0]) setToAccountId(bankAccs[0].id);
-            setNotes('Pencairan QRIS ke Rekening Bank');
+            if (!isEditMode) setNotes('Pencairan QRIS ke Rekening Bank');
         } else if (preset === 'bankToBank') {
             if (bankAccs[0]) setFromAccountId(bankAccs[0].id);
             if (bankAccs[1]) setToAccountId(bankAccs[1].id);
-            setNotes('Mutasi antar rekening bank');
+            if (!isEditMode) setNotes('Mutasi antar rekening bank');
         } else if (preset === 'bankToCash') {
             if (bankAccs[0]) setFromAccountId(bankAccs[0].id);
             if (cashAcc) setToAccountId(cashAcc.id);
-            setNotes('Tarik tunai dari bank untuk kas laci');
+            if (!isEditMode) setNotes('Tarik tunai dari bank untuk kas laci');
         } else if (preset === 'cashToBank') {
             if (cashAcc) setFromAccountId(cashAcc.id);
             if (bankAccs[0]) setToAccountId(bankAccs[0].id);
-            setNotes('Setor uang tunai laci ke bank');
+            if (!isEditMode) setNotes('Setor uang tunai laci ke bank');
         } else if (preset === 'ownerHoldToBank') {
             setFromAccountId(OWNER_HOLD_ACCOUNT_ID);
             if (bankAccs[0]) setToAccountId(bankAccs[0].id);
-            setNotes('Setor kas titipan di owner ke rekening bank toko');
+            if (!isEditMode) setNotes('Setor kas titipan di owner ke rekening bank toko');
         } else if (preset === 'ownerHoldToCash') {
             setFromAccountId(OWNER_HOLD_ACCOUNT_ID);
             if (cashAcc) setToAccountId(cashAcc.id);
-            setNotes('Kembalikan kas titipan owner ke laci kasir');
+            if (!isEditMode) setNotes('Kembalikan kas titipan owner ke laci kasir');
         }
     };
 
-    const numAmount = Number(amount) || 0;
-    const numFee = transferType === 'Pindah Akun' ? Math.max(0, Number(adminFee) || 0) : 0;
-    const netAmount = Math.max(0, numAmount - numFee);
+    const selectedFromAvailable = (() => {
+        if (effectiveTransferType === 'Suntik Modal' || !fromAccountId) return null;
+        let adjusted = getSnapshotBalanceForAccount(fromAccountId) ?? 0;
+        if (editingTransfer) {
+            const desc = getAccountDescriptor(fromAccountId);
+            const oldInActive = isTxInActiveBalancePeriod({
+                txDate: editingTransfer.date,
+                fundingSource: desc.fundingSource,
+                fundingAccountId: desc.fundingAccountId,
+                cashDrawerState,
+                accountBalancesMeta,
+                paymentMethods,
+            });
+            if (oldInActive) {
+                if (
+                    editingTransfer.transferType !== 'Suntik Modal' &&
+                    isSameCashBucket(editingTransfer.fromAccountId, fromAccountId)
+                ) {
+                    adjusted += Number(editingTransfer.amount || 0);
+                }
+                if (
+                    editingTransfer.transferType !== 'Tarik Owner' &&
+                    isSameCashBucket(editingTransfer.toAccountId, fromAccountId)
+                ) {
+                    const oldNetIn = editingTransfer.transferType === 'Pindah Akun'
+                        ? Number(editingTransfer.netAmount ?? Math.max(0, editingTransfer.amount - (editingTransfer.adminFee || 0)))
+                        : Number(editingTransfer.amount || 0);
+                    adjusted -= oldNetIn;
+                }
+            }
+        }
+        return adjusted;
+    })();
 
-    const handleSubmit = async (e: React.FormEvent) => {
-        e.preventDefault();
+    const submitTransfer = async (confirmedWarnings = false) => {
+        if (isSaving) return;
+        setFormError(null);
         if (numAmount <= 0) {
-            alert('Nominal mutasi harus lebih dari 0.');
+            setFormError('Nominal mutasi harus lebih dari 0.');
             return;
         }
-        if (transferType === 'Pindah Akun') {
+        if (effectiveTransferType === 'Pindah Akun') {
             if (!fromAccountId || !toAccountId) {
-                alert('Pilih akun asal dan akun tujuan.');
+                setFormError('Pilih akun asal dan akun tujuan.');
                 return;
             }
             if (fromAccountId === toAccountId) {
-                alert('Akun asal dan akun tujuan tidak boleh sama.');
+                setFormError('Akun asal dan akun tujuan tidak boleh sama.');
                 return;
             }
             if (numFee >= numAmount) {
-                alert('Biaya admin/potongan harus lebih kecil dari nominal.');
+                setFormError('Biaya admin/potongan harus lebih kecil dari nominal.');
                 return;
             }
-        } else if (transferType === 'Suntik Modal' && !toAccountId) {
-            alert('Pilih akun tujuan yang menerima modal.');
+        } else if (effectiveTransferType === 'Suntik Modal' && !toAccountId) {
+            setFormError('Pilih akun tujuan yang menerima modal.');
             return;
-        } else if (transferType === 'Tarik Owner' && !fromAccountId) {
-            alert('Pilih akun sumber dana yang ditarik.');
+        } else if (effectiveTransferType === 'Tarik Owner' && !fromAccountId) {
+            setFormError('Pilih akun sumber dana yang ditarik.');
             return;
         }
 
         const fromAcc = paymentMethods.find(m => m.id === fromAccountId);
         const toAcc = paymentMethods.find(m => m.id === toAccountId);
 
-        if (transferType !== 'Suntik Modal') {
+        if (editingTransfer) {
+            const check = validateCashTransferEditBalanceImpact({
+                snapshot: storeCashSnapshot,
+                oldTransfer: editingTransfer,
+                nextTransfer: {
+                    date,
+                    transferType: effectiveTransferType,
+                    fromAccountId: effectiveTransferType !== 'Suntik Modal' ? fromAccountId : undefined,
+                    fromAccountName: effectiveTransferType !== 'Suntik Modal' ? fromAcc?.name : undefined,
+                    toAccountId: effectiveTransferType !== 'Tarik Owner' ? toAccountId : undefined,
+                    toAccountName: effectiveTransferType !== 'Tarik Owner' ? toAcc?.name : undefined,
+                    amount: numAmount,
+                    adminFee: numFee > 0 ? numFee : undefined,
+                    netAmount: effectiveTransferType === 'Pindah Akun' ? netAmount : numAmount,
+                },
+                paymentMethods,
+                cashMethodIds,
+                cashDrawerState,
+                accountBalancesMeta,
+            });
+            if (!check.ok) {
+                setFormError(check.message || 'Saldo akun tidak mencukupi untuk koreksi mutasi ini.');
+                return;
+            }
+        } else if (effectiveTransferType !== 'Suntik Modal') {
             const check = validateAccountTransferOut(storeCashSnapshot, {
                 fromAccountId,
                 fromAccountName: fromAcc?.type === 'Tunai' ? `${fromAcc.name} + Kas Awal` : fromAcc?.name,
@@ -178,50 +444,39 @@ const CashTransferModal: React.FC<{
                 cashMethodIds,
             });
             if (!check.ok) {
-                alert(check.message || 'Saldo akun asal tidak mencukupi.');
-                return;
-            }
-            const backdateFrom = checkBackdateAgainstOpening({
-                txDate: date,
-                fundingAccountId: fromAccountId,
-                fundingAccountName: fromAcc?.name,
-                cashDrawerState,
-                accountBalancesMeta,
-                paymentMethods,
-            });
-            if (backdateFrom.isBackdated && !window.confirm(backdateFrom.warningMessage)) {
-                return;
-            }
-        }
-        if (transferType !== 'Tarik Owner' && toAccountId) {
-            const backdateTo = checkBackdateAgainstOpening({
-                txDate: date,
-                fundingAccountId: toAccountId,
-                fundingAccountName: toAcc?.name,
-                cashDrawerState,
-                accountBalancesMeta,
-                paymentMethods,
-            });
-            if (backdateTo.isBackdated && !window.confirm(backdateTo.warningMessage)) {
+                setFormError(check.message || 'Saldo akun asal tidak mencukupi.');
                 return;
             }
         }
 
+        if (periodWarnings.length > 0 && !confirmedWarnings) {
+            setShowWarningConfirm(true);
+            return;
+        }
+
+        const payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'> = {
+            date,
+            transferType: effectiveTransferType,
+            fromAccountId: effectiveTransferType !== 'Suntik Modal' ? fromAccountId : undefined,
+            fromAccountName: effectiveTransferType !== 'Suntik Modal' ? fromAcc?.name : undefined,
+            toAccountId: effectiveTransferType !== 'Tarik Owner' ? toAccountId : undefined,
+            toAccountName: effectiveTransferType !== 'Tarik Owner' ? toAcc?.name : undefined,
+            amount: numAmount,
+            adminFee: numFee > 0 ? numFee : undefined,
+            netAmount: effectiveTransferType === 'Pindah Akun' ? netAmount : numAmount,
+            notes: notes.trim() || undefined,
+        };
+
         setIsSaving(true);
         try {
-            const res = await onSave({
-                date,
-                transferType,
-                fromAccountId: transferType !== 'Suntik Modal' ? fromAccountId : undefined,
-                fromAccountName: transferType !== 'Suntik Modal' ? fromAcc?.name : undefined,
-                toAccountId: transferType !== 'Tarik Owner' ? toAccountId : undefined,
-                toAccountName: transferType !== 'Tarik Owner' ? toAcc?.name : undefined,
-                amount: numAmount,
-                adminFee: numFee > 0 ? numFee : undefined,
-                netAmount: transferType === 'Pindah Akun' ? netAmount : numAmount,
-                notes: notes.trim() || undefined,
-            });
+            const res = editingTransfer && onUpdate
+                ? await onUpdate(editingTransfer.id, payload, {
+                      reason: reason.trim() || undefined,
+                      warningAcknowledged: periodWarnings,
+                  })
+                : await onSave(payload);
             if (res !== false) {
+                setShowWarningConfirm(false);
                 onClose();
             }
         } finally {
@@ -229,42 +484,55 @@ const CashTransferModal: React.FC<{
         }
     };
 
-    const selectedFromAvailable = (() => {
-        if (transferType === 'Suntik Modal' || !fromAccountId) return null;
-        if (cashMethodIds.has(fromAccountId) || fromAccountId === 'cash-drawer') {
-            return storeCashSnapshot.cashDrawerBalance;
-        }
-        if (fromAccountId === OWNER_HOLD_ACCOUNT_ID) {
-            return storeCashSnapshot.ownerHoldBalance;
-        }
-        return storeCashSnapshot.nonCashAccounts.find(a => a.id === fromAccountId)?.balance ?? 0;
-    })();
+    const handleSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        await submitTransfer(false);
+    };
 
     return (
         <div className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4" onClick={onClose}>
             <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-lg max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
                 <div className="flex justify-between items-center border-b pb-3 mb-4">
-                    <h3 className="text-lg font-bold text-gray-800">Catat Mutasi / Pindah Dana Antar Akun</h3>
+                    <h3 className="text-lg font-bold text-gray-800">
+                        {isEditMode ? 'Edit / Koreksi Mutasi Dana' : 'Catat Mutasi / Pindah Dana Antar Akun'}
+                    </h3>
                     <button onClick={onClose} className="text-gray-400 hover:text-gray-700 text-2xl leading-none">&times;</button>
                 </div>
 
-                <div className="mb-4">
-                    <p className="text-xs font-semibold text-gray-500 uppercase mb-1.5">Template Cepat:</p>
-                    <div className="flex flex-wrap gap-1.5">
-                        <button type="button" onClick={() => applyPreset('ownerHoldToBank')} className="px-2.5 py-1 text-xs rounded-md bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 font-medium">Titipan Owner → Bank</button>
-                        <button type="button" onClick={() => applyPreset('ownerHoldToCash')} className="px-2.5 py-1 text-xs rounded-md bg-fuchsia-50 text-fuchsia-700 border border-fuchsia-200 hover:bg-fuchsia-100 font-medium">Titipan Owner → Laci</button>
-                        <button type="button" onClick={() => applyPreset('qrisToBank')} className="px-2.5 py-1 text-xs rounded-md bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100 font-medium">Cairkan QRIS → Bank</button>
-                        <button type="button" onClick={() => applyPreset('bankToBank')} className="px-2.5 py-1 text-xs rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 font-medium">Bank → Bank Lain</button>
-                        <button type="button" onClick={() => applyPreset('cashToBank')} className="px-2.5 py-1 text-xs rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 font-medium">Setor Tunai → Bank</button>
-                        <button type="button" onClick={() => applyPreset('bankToCash')} className="px-2.5 py-1 text-xs rounded-md bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 font-medium">Tarik Bank → Laci Tunai</button>
+                {isLinkedToOwner && (
+                    <div className="mb-3 p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">
+                        Terhubung ke <b>Keuangan Owner</b>: jenis mutasi &amp; nominal dikunci; tanggal, akun sumber, dan catatan ikut disinkronkan.
                     </div>
-                </div>
+                )}
+
+                {!isLinkedToOwner && (
+                    <div className="mb-4">
+                        <p className="text-xs font-semibold text-gray-500 uppercase mb-1.5">Template Cepat:</p>
+                        <div className="flex flex-wrap gap-1.5">
+                            <button type="button" onClick={() => applyPreset('ownerHoldToBank')} className="px-2.5 py-1 text-xs rounded-md bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 font-medium">Titipan Owner → Bank</button>
+                            <button type="button" onClick={() => applyPreset('ownerHoldToCash')} className="px-2.5 py-1 text-xs rounded-md bg-fuchsia-50 text-fuchsia-700 border border-fuchsia-200 hover:bg-fuchsia-100 font-medium">Titipan Owner → Laci</button>
+                            <button type="button" onClick={() => applyPreset('qrisToBank')} className="px-2.5 py-1 text-xs rounded-md bg-sky-50 text-sky-700 border border-sky-200 hover:bg-sky-100 font-medium">Cairkan QRIS → Bank</button>
+                            <button type="button" onClick={() => applyPreset('bankToBank')} className="px-2.5 py-1 text-xs rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 font-medium">Bank → Bank Lain</button>
+                            <button type="button" onClick={() => applyPreset('cashToBank')} className="px-2.5 py-1 text-xs rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 font-medium">Setor Tunai → Bank</button>
+                            <button type="button" onClick={() => applyPreset('bankToCash')} className="px-2.5 py-1 text-xs rounded-md bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 font-medium">Tarik Bank → Laci Tunai</button>
+                        </div>
+                    </div>
+                )}
 
                 <form onSubmit={handleSubmit} className="space-y-4">
                     <div className="grid grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs font-semibold text-gray-700 mb-1">Jenis Mutasi</label>
-                            <select value={transferType} onChange={e => setTransferType(e.target.value as CashTransferType)} className="w-full p-2 border rounded-lg text-sm bg-white">
+                            <select
+                                value={effectiveTransferType}
+                                disabled={isLinkedToOwner}
+                                onChange={e => {
+                                    setTransferType(e.target.value as CashTransferType);
+                                    setShowWarningConfirm(false);
+                                    setFormError(null);
+                                }}
+                                className="w-full p-2 border rounded-lg text-sm bg-white disabled:bg-gray-100"
+                            >
                                 <option value="Pindah Akun">Pindah Antar Akun Toko</option>
                                 <option value="Suntik Modal">Suntik Modal / Tambah Saldo</option>
                                 <option value="Tarik Owner">Prive / Tarik Dana Owner</option>
@@ -272,15 +540,34 @@ const CashTransferModal: React.FC<{
                         </div>
                         <div>
                             <label className="block text-xs font-semibold text-gray-700 mb-1">Tanggal</label>
-                            <input type="date" value={date} onChange={e => setDate(e.target.value)} className="w-full p-2 border rounded-lg text-sm" required />
+                            <input
+                                type="date"
+                                value={date}
+                                onChange={e => {
+                                    setDate(e.target.value);
+                                    setShowWarningConfirm(false);
+                                    setFormError(null);
+                                }}
+                                className="w-full p-2 border rounded-lg text-sm"
+                                required
+                            />
                         </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        {transferType !== 'Suntik Modal' && (
+                        {effectiveTransferType !== 'Suntik Modal' && (
                             <div>
                                 <label className="block text-xs font-semibold text-gray-700 mb-1">Dari Akun / Metode</label>
-                                <select value={fromAccountId} onChange={e => setFromAccountId(e.target.value)} className="w-full p-2 border rounded-lg text-sm bg-white" required>
+                                <select
+                                    value={fromAccountId}
+                                    onChange={e => {
+                                        setFromAccountId(e.target.value);
+                                        setShowWarningConfirm(false);
+                                        setFormError(null);
+                                    }}
+                                    className="w-full p-2 border rounded-lg text-sm bg-white"
+                                    required
+                                >
                                     <option value="">-- Pilih Akun Asal --</option>
                                     {paymentMethods.map(m => (
                                         <option key={m.id} value={m.id}>
@@ -290,15 +577,24 @@ const CashTransferModal: React.FC<{
                                 </select>
                                 {selectedFromAvailable !== null && (
                                     <p className={`text-[11px] mt-1 font-semibold ${selectedFromAvailable >= numAmount ? 'text-emerald-700' : 'text-rose-600'}`}>
-                                        Saldo tersedia: {formatCurrency(selectedFromAvailable)}
+                                        Saldo tersedia{isEditMode ? ' (termasuk mutasi ini)' : ''}: {formatCurrency(selectedFromAvailable)}
                                     </p>
                                 )}
                             </div>
                         )}
-                        {transferType !== 'Tarik Owner' && (
+                        {effectiveTransferType !== 'Tarik Owner' && (
                             <div>
                                 <label className="block text-xs font-semibold text-gray-700 mb-1">Ke Akun / Metode</label>
-                                <select value={toAccountId} onChange={e => setToAccountId(e.target.value)} className="w-full p-2 border rounded-lg text-sm bg-white" required>
+                                <select
+                                    value={toAccountId}
+                                    onChange={e => {
+                                        setToAccountId(e.target.value);
+                                        setShowWarningConfirm(false);
+                                        setFormError(null);
+                                    }}
+                                    className="w-full p-2 border rounded-lg text-sm bg-white"
+                                    required
+                                >
                                     <option value="">-- Pilih Akun Tujuan --</option>
                                     {paymentMethods.map(m => (
                                         <option key={m.id} value={m.id}>
@@ -313,19 +609,43 @@ const CashTransferModal: React.FC<{
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs font-semibold text-gray-700 mb-1">
-                                {transferType === 'Pindah Akun' ? 'Nominal Keluar / Bruto (Rp)' : 'Nominal (Rp)'}
+                                {effectiveTransferType === 'Pindah Akun' ? 'Nominal Keluar / Bruto (Rp)' : 'Nominal (Rp)'}
                             </label>
-                            <input type="number" min="1" value={amount} onChange={e => setAmount(e.target.value)} placeholder="Contoh: 1500000" className="w-full p-2 border rounded-lg text-sm font-semibold" required />
+                            <input
+                                type="number"
+                                min="1"
+                                value={isLinkedToOwner && editingTransfer ? String(editingTransfer.amount) : amount}
+                                disabled={isLinkedToOwner}
+                                onChange={e => {
+                                    setAmount(e.target.value);
+                                    setShowWarningConfirm(false);
+                                    setFormError(null);
+                                }}
+                                placeholder="Contoh: 1500000"
+                                className="w-full p-2 border rounded-lg text-sm font-semibold disabled:bg-gray-100"
+                                required
+                            />
                         </div>
-                        {transferType === 'Pindah Akun' && (
+                        {effectiveTransferType === 'Pindah Akun' && (
                             <div>
                                 <label className="block text-xs font-semibold text-gray-700 mb-1">Potongan Admin / MDR QRIS (Rp)</label>
-                                <input type="number" min="0" value={adminFee} onChange={e => setAdminFee(e.target.value)} placeholder="0" className="w-full p-2 border rounded-lg text-sm" />
+                                <input
+                                    type="number"
+                                    min="0"
+                                    value={adminFee}
+                                    onChange={e => {
+                                        setAdminFee(e.target.value);
+                                        setShowWarningConfirm(false);
+                                        setFormError(null);
+                                    }}
+                                    placeholder="0"
+                                    className="w-full p-2 border rounded-lg text-sm"
+                                />
                             </div>
                         )}
                     </div>
 
-                    {transferType === 'Pindah Akun' && numAmount > 0 && (
+                    {effectiveTransferType === 'Pindah Akun' && numAmount > 0 && (
                         <div className="bg-sky-50 border border-sky-200 rounded-lg p-3 text-xs text-sky-900 flex justify-between items-center">
                             <span>Dana bersih yang masuk ke akun tujuan:</span>
                             <span className="font-bold text-sm">{formatCurrency(netAmount)}</span>
@@ -337,10 +657,51 @@ const CashTransferModal: React.FC<{
                         <input type="text" value={notes} onChange={e => setNotes(e.target.value)} placeholder="Contoh: Settlement QRIS ke BCA / Pindah saldo BRI ke BCA" className="w-full p-2 border rounded-lg text-sm" />
                     </div>
 
+                    {isEditMode && (
+                        <div>
+                            <label className="block text-xs font-medium text-gray-600 mb-1">Alasan Koreksi (Opsional — Dicatat ke Log)</label>
+                            <input type="text" value={reason} onChange={e => setReason(e.target.value)} placeholder="Contoh: Salah pilih rekening asal/tujuan mutasi" className="w-full p-2 border rounded-lg text-xs" />
+                        </div>
+                    )}
+
+                    {(formError || (editBalanceCheck && !editBalanceCheck.ok)) && (
+                        <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 font-medium">
+                            {formError || editBalanceCheck?.message}
+                        </div>
+                    )}
+
+                    {showWarningConfirm && periodWarnings.length > 0 && (
+                        <div className="p-3 bg-amber-50 border border-amber-300 rounded-lg text-xs text-amber-900 space-y-2">
+                            <p className="font-bold">Perhatian Periode Tertutup / Cut-off:</p>
+                            <ul className="list-disc pl-4 space-y-1">
+                                {periodWarnings.map((w, idx) => (
+                                    <li key={idx}>{w}</li>
+                                ))}
+                            </ul>
+                            <div className="flex justify-end gap-2 pt-1">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowWarningConfirm(false)}
+                                    className="px-3 py-1.5 rounded bg-white border border-amber-300 text-amber-900 font-semibold"
+                                >
+                                    Periksa Lagi
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={isSaving || Boolean(editBalanceCheck && !editBalanceCheck.ok)}
+                                    onClick={() => submitTransfer(true)}
+                                    className="px-3 py-1.5 rounded bg-amber-600 text-white font-bold hover:bg-amber-700 disabled:opacity-50"
+                                >
+                                    {isEditMode ? 'Lanjutkan Simpan Koreksi' : 'Lanjutkan Simpan Mutasi'}
+                                </button>
+                            </div>
+                        </div>
+                    )}
+
                     <div className="flex justify-end gap-2 pt-2 border-t">
                         <button type="button" onClick={onClose} className="px-4 py-2 text-sm font-medium bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200">Batal</button>
-                        <button type="submit" disabled={isSaving} className="px-5 py-2 text-sm font-semibold bg-pink-600 text-white rounded-lg hover:bg-pink-700 disabled:bg-pink-300">
-                            {isSaving ? 'Menyimpan...' : 'Simpan Mutasi'}
+                        <button type="submit" disabled={isSaving || Boolean(editBalanceCheck && !editBalanceCheck.ok)} className="px-5 py-2 text-sm font-semibold bg-pink-600 text-white rounded-lg hover:bg-pink-700 disabled:bg-pink-300">
+                            {isSaving ? 'Menyimpan...' : isEditMode ? 'Simpan Koreksi' : 'Simpan Mutasi'}
                         </button>
                     </div>
                 </form>
@@ -600,7 +961,11 @@ const CashFlow: React.FC<CashFlowProps> = ({
     legacyMonthlyExpenses,
     storeInfo,
     serverCashBalances = null,
+    ownerMonthlyClosings = [],
+    userLevel,
+    isTenantOwner = false,
     onAddCashTransfer,
+    onUpdateCashTransfer,
     onDeleteCashTransfer,
     onSaveAccountBalanceMeta,
     isDemoMode = false,
@@ -610,6 +975,9 @@ const CashFlow: React.FC<CashFlowProps> = ({
     onLoadHistoryPeriod,
     onLoadFullHistory,
 }) => {
+    const canEditFinance = Boolean(
+        isDemoMode || isTenantOwner || userLevel === 'Admin' || userLevel === 'Office' || userLevel === 'Kasir'
+    );
     const { firstDay, lastDay } = getUtcMonthDateRange();
 
     const [cashFlowStartDate, setCashFlowStartDate] = useState(firstDay);
@@ -619,6 +987,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
     const [cashFlowSearch, setCashFlowSearch] = useState('');
     const [currentPage, setCurrentPage] = useState(1);
     const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
+    const [editingTransfer, setEditingTransfer] = useState<CashTransferRecord | null>(null);
     const [reconcileAccount, setReconcileAccount] = useState<PaymentMethod | null>(null);
     const [isLoadingPeriod, setIsLoadingPeriod] = useState(false);
     const [isLoadingFullHistory, setIsLoadingFullHistory] = useState(false);
@@ -2523,18 +2892,36 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                                     {row.note && <div className="text-[11px] text-gray-500 mt-0.5">{row.note}</div>}
                                                 </div>
                                                 {row.transferId && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => {
-                                                            if (window.confirm('Hapus catatan mutasi ini?')) {
-                                                                onDeleteCashTransfer(row.transferId!);
-                                                            }
-                                                        }}
-                                                        className="p-1 text-gray-400 hover:text-rose-600 flex-shrink-0"
-                                                        title="Hapus Mutasi"
-                                                    >
-                                                        <TrashIcon className="h-3.5 w-3.5" />
-                                                    </button>
+                                                    <div className="inline-flex items-center gap-1 flex-shrink-0">
+                                                        {canEditFinance && onUpdateCashTransfer && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    const found = cashTransfers.find(t => t.id === row.transferId);
+                                                                    if (found) {
+                                                                        setEditingTransfer(found);
+                                                                        setIsTransferModalOpen(true);
+                                                                    }
+                                                                }}
+                                                                className="p-1 text-gray-400 hover:text-indigo-600"
+                                                                title="Edit / Koreksi Mutasi"
+                                                            >
+                                                                <PencilIcon className="h-3.5 w-3.5" />
+                                                            </button>
+                                                        )}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => {
+                                                                if (window.confirm('Hapus catatan mutasi ini?')) {
+                                                                    onDeleteCashTransfer(row.transferId!);
+                                                                }
+                                                            }}
+                                                            className="p-1 text-gray-400 hover:text-rose-600"
+                                                            title="Hapus Mutasi"
+                                                        >
+                                                            <TrashIcon className="h-3.5 w-3.5" />
+                                                        </button>
+                                                    </div>
                                                 )}
                                             </div>
                                         </td>
@@ -2599,13 +2986,20 @@ const CashFlow: React.FC<CashFlowProps> = ({
 
             <CashTransferModal
                 show={isTransferModalOpen}
-                onClose={() => setIsTransferModalOpen(false)}
+                editingTransfer={editingTransfer}
+                onClose={() => {
+                    setIsTransferModalOpen(false);
+                    setEditingTransfer(null);
+                }}
                 paymentMethods={allTrackedAccounts}
                 storeCashSnapshot={liveStoreCashSnapshot}
                 cashMethodIds={cashMethodIds}
                 cashDrawerState={cashDrawerState}
+                cashDrawerLogs={cashDrawerLogs}
                 accountBalancesMeta={accountBalancesMeta}
+                ownerMonthlyClosings={ownerMonthlyClosings}
                 onSave={onAddCashTransfer}
+                onUpdate={onUpdateCashTransfer}
             />
 
             <AccountReconcileModal

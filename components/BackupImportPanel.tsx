@@ -11,6 +11,7 @@ import {
   TrashIcon,
 } from './Icons';
 import {
+  computeBranchNotaPrefix,
   parseAndValidateBackupFile,
   executeBatchedBackupImport,
   exportTenantBackupToExcel,
@@ -136,6 +137,21 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
   const resetConfirmTarget = activeBranch ? activeBranchTitle : activeStoreTitle;
   const isResetConfirmMatch =
     resetConfirmInput.trim() === resetConfirmTarget && resetConfirmTarget.length > 0;
+  const targetBranchFallbackPrefix = useMemo(() => {
+    if (activeBranch) {
+      return computeBranchNotaPrefix({
+        isDefault: activeBranch.isDefault,
+        code: activeBranch.code,
+      });
+    }
+    if (statusData) {
+      return computeBranchNotaPrefix({
+        isDefault: statusData.isDefaultBranch ?? true,
+        code: statusData.targetBranchCode ?? null,
+      });
+    }
+    return 'INV-';
+  }, [activeBranch, statusData]);
 
   const loadTenantStatus = async () => {
     if (isDemoMode) return;
@@ -319,9 +335,13 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
     setIsParsing(true);
     setParseProgress({ label: 'Membaca file cadangan Excel...', percent: 2 });
     try {
-      const result = await parseAndValidateBackupFile(file, (label, percent) => {
-        setParseProgress({ label, percent });
-      });
+      const result = await parseAndValidateBackupFile(
+        file,
+        (label, percent) => {
+          setParseProgress({ label, percent });
+        },
+        { fallbackNotaPrefix: targetBranchFallbackPrefix }
+      );
       setParsed(result);
     } catch {
       setParseError(
@@ -345,6 +365,7 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
         cleanReplace,
         existingStoreInfo: statusData?.existingStoreInfo || null,
         branchId: targetBranchId,
+        fallbackNotaPrefix: targetBranchFallbackPrefix,
         getAccessToken,
         signal: controller.signal,
         onProgress: (prog) => {
@@ -977,6 +998,10 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
               </span>
             </label>
           </div>
+
+          <p className="text-[11px] text-slate-600">
+            Proteksi lintas cabang aktif: nomor nota/ID transaksi yang sudah digunakan cabang lain diblokir otomatis tanpa menimpa data cabang tersebut, dan seluruh relasi data lama tetap utuh.
+          </p>
 
           <div className="flex flex-wrap items-center gap-3">
             <button

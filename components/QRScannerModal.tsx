@@ -8,6 +8,7 @@ import {
     type SavedOrder,
 } from '../types';
 import { useWakeLock } from '../src/hooks/useWakeLock';
+import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 import {
     CameraIcon,
     CheckCircleIcon,
@@ -35,6 +36,8 @@ interface BarcodeDetectorConstructorLike {
 export interface QRScannerModalProps {
     isOpen: boolean;
     onClose: () => void;
+    mode?: 'global' | 'receivables';
+    isDemoMode?: boolean;
     activeBranchName?: string | null;
     allOrders: SavedOrder[];
     unprocessedOrders: SavedOrder[];
@@ -45,6 +48,7 @@ export interface QRScannerModalProps {
     canViewBillingInfo: boolean;
     allowedMenus: string[];
     onSelectOrderInReceivables: (orderId: string) => void;
+    onSearchArchiveOrder?: (query: string) => Promise<HistorySearchSummary>;
     onNavigateMenu: (menu: MenuKey) => void;
 }
 
@@ -82,16 +86,15 @@ function normalizeScannedCode(raw: string): string {
     const trimmed = (raw || '').trim();
     if (!trimmed) return '';
 
-    // Support URL-encoded QR payloads such as https://.../?nota=NM-001 or #NM-001
+    // Support URL-encoded QR payloads such as https://app.nalamedia.com/cek-order?toko=...&inv=INV-33332 or #INV-33332
     try {
         if (/^https?:\/\//i.test(trimmed)) {
             const url = new URL(trimmed);
-            const param =
-                url.searchParams.get('nota') ||
-                url.searchParams.get('order') ||
-                url.searchParams.get('id') ||
-                url.searchParams.get('sku');
-            if (param) return param.trim();
+            const entries = Array.from(url.searchParams.entries());
+            for (const key of ['inv', 'nota', 'order', 'id', 'sku']) {
+                const matched = entries.find(([k, v]) => k.toLowerCase() === key && v.trim());
+                if (matched) return matched[1].trim();
+            }
             const lastSeg = url.pathname.split('/').filter(Boolean).pop();
             if (lastSeg) return decodeURIComponent(lastSeg).trim();
         }
@@ -105,6 +108,8 @@ function normalizeScannedCode(raw: string): string {
 const QRScannerModal: React.FC<QRScannerModalProps> = ({
     isOpen,
     onClose,
+    mode = 'global',
+    isDemoMode = false,
     activeBranchName,
     allOrders,
     unprocessedOrders,
@@ -115,6 +120,7 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
     canViewBillingInfo,
     allowedMenus,
     onSelectOrderInReceivables,
+    onSearchArchiveOrder,
     onNavigateMenu,
 }) => {
     // Auto-keep screen awake while scanner modal is open
@@ -133,6 +139,9 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
     const [manualInput, setManualInput] = useState<string>('');
     const [matchResult, setMatchResult] = useState<ScanMatch | null>(null);
     const [scanNonce, setScanNonce] = useState<number>(0);
+    const [isSearchingArchive, setIsSearchingArchive] = useState<boolean>(false);
+    const [pendingArchiveCode, setPendingArchiveCode] = useState<string | null>(null);
+    const archiveSearchedCodeRef = useRef<string | null>(null);
 
     const hasReceivablesMenu = allowedMenus.includes('receivables');
     const hasProductionMenu = allowedMenus.includes('production');
@@ -194,7 +203,7 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
     }, []);
 
     const lookupCode = useCallback(
-        (rawInput: string) => {
+        (rawInput: string, allowArchiveFallback = true) => {
             const code = normalizeScannedCode(rawInput);
             if (!code) return;
             const upper = code.toUpperCase();
@@ -220,6 +229,7 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
                 const resolvedCustomer = orderObj?.customer || matchedReceivable?.customer || 'Pelanggan';
                 const resolvedDate = orderObj?.orderDate || matchedReceivable?.due || '-';
 
+                setPendingArchiveCode(null);
                 setMatchResult({
                     kind: 'order',
                     order: orderObj,
@@ -242,6 +252,7 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
                     null;
 
                 if (matchedInventory) {
+                    setPendingArchiveCode(null);
                     setMatchResult({
                         kind: 'inventory',
                         item: matchedInventory,
@@ -251,13 +262,51 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
                 }
             }
 
+            // 3. Fallback: search older orders (>30 hari) in Supabase archive when not in demo mode
+            if (
+                allowArchiveFallback &&
+                !isDemoMode &&
+                onSearchArchiveOrder &&
+                archiveSearchedCodeRef.current !== upper
+            ) {
+                archiveSearchedCodeRef.current = upper;
+                setIsSearchingArchive(true);
+                setPendingArchiveCode(code);
+                setMatchResult({
+                    kind: 'not_found',
+                    rawCode: code,
+                });
+                void onSearchArchiveOrder(code)
+                    .catch(() => undefined)
+                    .finally(() => {
+                        setIsSearchingArchive(false);
+                    });
+                return;
+            }
+
+            setPendingArchiveCode(null);
             setMatchResult({
                 kind: 'not_found',
                 rawCode: code,
             });
         },
-        [allOrders, unprocessedOrders, receivables, inventory, hasInventoryMenu, resolveProductionLabel]
+        [
+            allOrders,
+            unprocessedOrders,
+            receivables,
+            inventory,
+            hasInventoryMenu,
+            resolveProductionLabel,
+            isDemoMode,
+            onSearchArchiveOrder,
+        ]
     );
+
+    // Re-evaluate lookup once archive search finishes merging data into allOrders/receivables
+    useEffect(() => {
+        if (!isOpen || !pendingArchiveCode || isSearchingArchive) return;
+        lookupCode(pendingArchiveCode, false);
+    }, [isOpen, pendingArchiveCode, isSearchingArchive, allOrders, receivables, lookupCode]);
 
     const handleCodeDetected = useCallback(
         (rawCode: string) => {
@@ -274,20 +323,29 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
             }
             void stopCamera();
             setCameraStatus('idle');
+            if (mode === 'receivables') {
+                onSelectOrderInReceivables(normalized);
+                onClose();
+                return;
+            }
+            archiveSearchedCodeRef.current = null;
             setManualInput(normalized);
-            lookupCode(normalized);
+            lookupCode(normalized, true);
         },
-        [lookupCode, stopCamera]
+        [lookupCode, stopCamera, mode, onSelectOrderInReceivables, onClose]
     );
 
     // Start camera scanner whenever modal is open and no matchResult is displayed
     useEffect(() => {
         if (!isOpen) {
             isProcessingRef.current = false;
+            archiveSearchedCodeRef.current = null;
             setMatchResult(null);
             setManualInput('');
             setCameraError(null);
             setCameraStatus('idle');
+            setIsSearchingArchive(false);
+            setPendingArchiveCode(null);
             void stopCamera();
             return;
         }
@@ -463,13 +521,23 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
 
     const handleManualSubmit = (e: React.FormEvent) => {
         e.preventDefault();
-        if (!manualInput.trim()) return;
+        const normalized = normalizeScannedCode(manualInput);
+        if (!normalized) return;
         void stopCamera();
         setCameraStatus('idle');
-        lookupCode(manualInput);
+        if (mode === 'receivables') {
+            onSelectOrderInReceivables(normalized);
+            onClose();
+            return;
+        }
+        archiveSearchedCodeRef.current = null;
+        lookupCode(normalized, true);
     };
 
     const handleRescan = () => {
+        archiveSearchedCodeRef.current = null;
+        setIsSearchingArchive(false);
+        setPendingArchiveCode(null);
         setMatchResult(null);
         setManualInput('');
         setScanNonce((n) => n + 1);
@@ -512,9 +580,15 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
                             <QrCodeIcon className="h-5 w-5" />
                         </div>
                         <div className="min-w-0">
-                            <h3 className="text-sm font-bold text-slate-900 truncate">Scan QR / Barcode</h3>
+                            <h3 className="text-sm font-bold text-slate-900 truncate">
+                                {mode === 'receivables' ? 'Scan QR Pencarian Pembayaran' : 'Scan QR / Barcode'}
+                            </h3>
                             <p className="text-[11px] text-slate-500 truncate">
-                                {activeBranchName ? `Cabang: ${activeBranchName}` : 'Nota, SPK, atau SKU Inventori'}
+                                {mode === 'receivables'
+                                    ? 'Hasil pindai langsung mengisi pencarian Pembayaran (termasuk arsip >30 hari)'
+                                    : activeBranchName
+                                        ? `Cabang: ${activeBranchName}`
+                                        : 'Nota, SPK, atau SKU Inventori'}
                                 {wakeLock.isActive ? ' · Layar terjaga' : ''}
                             </p>
                         </div>
@@ -810,24 +884,53 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
                             </div>
                         </div>
                     ) : (
-                        /* Not Found State */
+                        /* Not Found / Searching Archive State */
                         <div className="space-y-3.5 text-center py-3">
-                            <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mx-auto">
-                                <ExclamationTriangleIcon className="h-6 w-6" />
-                            </div>
-                            <div className="space-y-1">
-                                <h4 className="text-sm font-bold text-slate-900">Data Tidak Ditemukan di Cabang Aktif</h4>
-                                <p className="text-xs text-slate-600">
-                                    Kode <span className="font-mono font-bold text-slate-900">{matchResult.rawCode}</span> tidak cocok dengan nomor nota atau SKU yang termuat pada cabang ini.
-                                </p>
-                            </div>
-                            <button
-                                type="button"
-                                onClick={handleRescan}
-                                className="w-full py-2.5 px-4 rounded-xl bg-pink-600 text-white text-xs font-bold hover:bg-pink-700"
-                            >
-                                Scan Ulang / Cari Kode Lain
-                            </button>
+                            {isSearchingArchive ? (
+                                <>
+                                    <div className="w-10 h-10 rounded-full border-2 border-pink-200 border-t-pink-600 animate-spin mx-auto" />
+                                    <div className="space-y-1">
+                                        <h4 className="text-sm font-bold text-slate-900">Mencari di Riwayat Database...</h4>
+                                        <p className="text-xs text-slate-600">
+                                            Memeriksa arsip nota lama (&gt;30 hari) untuk kode{' '}
+                                            <span className="font-mono font-bold text-slate-900">{matchResult.rawCode}</span>.
+                                        </p>
+                                    </div>
+                                </>
+                            ) : (
+                                <>
+                                    <div className="w-12 h-12 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mx-auto">
+                                        <ExclamationTriangleIcon className="h-6 w-6" />
+                                    </div>
+                                    <div className="space-y-1">
+                                        <h4 className="text-sm font-bold text-slate-900">Data Tidak Ditemukan di Cabang Aktif</h4>
+                                        <p className="text-xs text-slate-600">
+                                            Kode <span className="font-mono font-bold text-slate-900">{matchResult.rawCode}</span> tidak cocok dengan nomor nota atau SKU pada cabang ini.
+                                        </p>
+                                    </div>
+                                    <div className="flex flex-col gap-2">
+                                        {canViewBillingInfo && hasReceivablesMenu && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    onSelectOrderInReceivables(matchResult.rawCode);
+                                                    onClose();
+                                                }}
+                                                className="w-full py-2.5 px-4 rounded-xl bg-slate-800 text-white text-xs font-bold hover:bg-slate-900"
+                                            >
+                                                Cari di Halaman Pembayaran
+                                            </button>
+                                        )}
+                                        <button
+                                            type="button"
+                                            onClick={handleRescan}
+                                            className="w-full py-2.5 px-4 rounded-xl bg-pink-600 text-white text-xs font-bold hover:bg-pink-700"
+                                        >
+                                            Scan Ulang / Cari Kode Lain
+                                        </button>
+                                    </div>
+                                </>
+                            )}
                         </div>
                     )}
                 </div>

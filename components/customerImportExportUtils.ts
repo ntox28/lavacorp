@@ -1,5 +1,12 @@
 import * as XLSX from 'xlsx';
-import { type CustomerData } from '../types';
+import {
+  type CategoryData,
+  type CustomerData,
+  type EmployeeData,
+  type FinishingData,
+  type ProductData,
+  type SupplierData,
+} from '../types';
 
 export const VALID_CUSTOMER_LEVELS: readonly CustomerData['level'][] = [
   'End Customer',
@@ -494,6 +501,12 @@ export const buildCustomerImportPreview = (
       }
 
       seenNewNames.add(lowerName);
+      const newContactDigitsAddOnly = contactResult.value.replace(/\D/g, '').length;
+      if (newContactDigitsAddOnly < 10) {
+        warnings.push(
+          `Kontak pelanggan baru hanya ${newContactDigitsAddOnly} digit (< 10 digit); tetap dapat diimpor, namun disarankan 10–16 digit untuk Lacak Pesanan.`
+        );
+      }
       items.push({
         rowNumber: row.rowNumber,
         rawId: row.rawId,
@@ -654,6 +667,12 @@ export const buildCustomerImportPreview = (
       continue;
     }
     seenNewNames.add(lowerName);
+    const newContactDigitsUpsert = contactResult.value.replace(/\D/g, '').length;
+    if (newContactDigitsUpsert < 10) {
+      warnings.push(
+        `Kontak pelanggan baru hanya ${newContactDigitsUpsert} digit (< 10 digit); tetap dapat diimpor, namun disarankan 10–16 digit untuk Lacak Pesanan.`
+      );
+    }
 
     items.push({
       rowNumber: row.rowNumber,
@@ -694,3 +713,504 @@ export const buildCustomerImportPreview = (
     counts,
   };
 };
+
+// ============================================================================
+// RINGKASAN PEMERIKSAAN 6 SHEET DATA MASTER (KATEGORI, PRODUK, FINISHING, PELANGGAN, SUPPLIER, KARYAWAN)
+// ============================================================================
+
+export type MasterSheetKey =
+  | 'categories'
+  | 'products'
+  | 'finishings'
+  | 'customers'
+  | 'suppliers'
+  | 'employees';
+
+export interface MasterSheetIssueItem {
+  sheetName: string;
+  rowNumber: number;
+  label: string;
+  reason: string;
+}
+
+export interface MasterSheetSummaryRow {
+  key: MasterSheetKey;
+  sheetName: string;
+  displayName: string;
+  modeLabel: string;
+  hasSheet: boolean;
+  rawRows: number;
+  readyCount: number;
+  insertCount: number;
+  updateCount: number;
+  skippedCount: number;
+  issueCount: number;
+  warningCount: number;
+  status: 'ready' | 'partial' | 'up_to_date' | 'has_issues' | 'empty' | 'missing';
+  note: string;
+}
+
+export interface MasterDataImportSummary {
+  totalSheetsDetected: number;
+  totalRawRows: number;
+  totalReadyRows: number;
+  totalInsertRows: number;
+  totalUpdateRows: number;
+  totalSkippedRows: number;
+  totalIssueRows: number;
+  totalWarningRows: number;
+  sheets: MasterSheetSummaryRow[];
+  newItems: {
+    categories: Omit<CategoryData, 'id'>[];
+    finishings: Omit<FinishingData, 'id'>[];
+    suppliers: Omit<SupplierData, 'id'>[];
+    employees: Omit<EmployeeData, 'id' | 'joinDate'>[];
+    products: Array<{ data: Omit<ProductData, 'id'>; costPrice?: number }>;
+    failedProducts: string[];
+    totalNewCount: number;
+  };
+  otherIssues: MasterSheetIssueItem[];
+}
+
+const isSheetRowCompletelyEmpty = (row: Record<string, unknown>): boolean =>
+  Object.values(row).every((val) => val === null || val === undefined || String(val).trim() === '');
+
+const resolveSheetStatus = (params: {
+  hasSheet: boolean;
+  rawRows: number;
+  readyCount: number;
+  issueCount: number;
+}): MasterSheetSummaryRow['status'] => {
+  if (!params.hasSheet) return 'missing';
+  if (params.rawRows === 0) return 'empty';
+  if (params.issueCount > 0 && params.readyCount > 0) return 'partial';
+  if (params.issueCount > 0) return 'has_issues';
+  if (params.readyCount > 0) return 'ready';
+  return 'up_to_date';
+};
+
+const formatAddOnlyNote = (params: {
+  hasSheet: boolean;
+  sheetName: string;
+  rawRows: number;
+  insertCount: number;
+  skippedCount: number;
+  issueCount: number;
+}): string => {
+  if (!params.hasSheet) return `Sheet "${params.sheetName}" tidak tersedia di file.`;
+  if (params.rawRows === 0) return 'Mode Tambah Baru Saja · Tidak ada baris data.';
+  const parts: string[] = [];
+  if (params.insertCount > 0) parts.push(`${params.insertCount} baru`);
+  if (params.skippedCount > 0) parts.push(`${params.skippedCount} sudah ada/duplikat dilewati`);
+  if (params.issueCount > 0) parts.push(`${params.issueCount} perlu diperiksa`);
+  return `Mode Tambah Baru Saja · ${parts.join(', ')}.`;
+};
+
+export const buildMasterDataImportSummary = (params: {
+  workbook: XLSX.WorkBook;
+  customerPreview: CustomerImportPreviewResult;
+  customerMode: CustomerImportMode;
+  existing: {
+    categories: CategoryData[];
+    products: ProductData[];
+    finishings: FinishingData[];
+    suppliers: SupplierData[];
+    employees: EmployeeData[];
+  };
+}): MasterDataImportSummary => {
+  const { workbook, customerPreview, customerMode, existing } = params;
+
+  const newItems = {
+    categories: [] as Omit<CategoryData, 'id'>[],
+    finishings: [] as Omit<FinishingData, 'id'>[],
+    suppliers: [] as Omit<SupplierData, 'id'>[],
+    employees: [] as Omit<EmployeeData, 'id' | 'joinDate'>[],
+    products: [] as Array<{ data: Omit<ProductData, 'id'>; costPrice?: number }>,
+    failedProducts: [] as string[],
+  };
+  const otherIssues: MasterSheetIssueItem[] = [];
+
+  const analyzeAddOnlySheet = <T, U>(opts: {
+    key: Exclude<MasterSheetKey, 'customers' | 'products'>;
+    sheetName: string;
+    displayName: string;
+    existingData: T[];
+    targetArray: U[];
+    nameKey: keyof U;
+    importNameKey: string;
+    transform: (row: Record<string, unknown>) => U | null;
+  }): MasterSheetSummaryRow => {
+    const ws = workbook.Sheets[opts.sheetName];
+    if (!ws) {
+      return {
+        key: opts.key,
+        sheetName: opts.sheetName,
+        displayName: opts.displayName,
+        modeLabel: 'Tambah Baru Saja',
+        hasSheet: false,
+        rawRows: 0,
+        readyCount: 0,
+        insertCount: 0,
+        updateCount: 0,
+        skippedCount: 0,
+        issueCount: 0,
+        warningCount: 0,
+        status: 'missing',
+        note: `Sheet "${opts.sheetName}" tidak tersedia di file.`,
+      };
+    }
+
+    const rawObjects = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+    let rawRows = 0;
+    let insertCount = 0;
+    let skippedCount = 0;
+    let issueCount = 0;
+
+    rawObjects.forEach((row, idx) => {
+      if (isSheetRowCompletelyEmpty(row)) return;
+      rawRows += 1;
+      const rowNumber = idx + 2;
+      const rowName = String(row[opts.importNameKey] ?? '').trim();
+      if (!rowName) {
+        issueCount += 1;
+        otherIssues.push({
+          sheetName: opts.sheetName,
+          rowNumber,
+          label: `Baris #${rowNumber}`,
+          reason: `Kolom "${opts.importNameKey}" wajib diisi.`,
+        });
+        return;
+      }
+
+      const nameLower = rowName.toLowerCase();
+      const existsInOriginal = opts.existingData.some(
+        (item) => String((item as Record<string, unknown>)[opts.nameKey as string] ?? '').trim().toLowerCase() === nameLower
+      );
+      const existsInNew = opts.targetArray.some(
+        (item) => String((item as Record<string, unknown>)[opts.nameKey as string] ?? '').trim().toLowerCase() === nameLower
+      );
+
+      if (existsInOriginal || existsInNew) {
+        skippedCount += 1;
+        return;
+      }
+
+      const transformed = opts.transform(row);
+      if (transformed) {
+        opts.targetArray.push(transformed);
+        insertCount += 1;
+      } else {
+        issueCount += 1;
+        otherIssues.push({
+          sheetName: opts.sheetName,
+          rowNumber,
+          label: rowName,
+          reason: 'Format data tidak valid.',
+        });
+      }
+    });
+
+    const status = resolveSheetStatus({
+      hasSheet: true,
+      rawRows,
+      readyCount: insertCount,
+      issueCount,
+    });
+
+    return {
+      key: opts.key,
+      sheetName: opts.sheetName,
+      displayName: opts.displayName,
+      modeLabel: 'Tambah Baru Saja',
+      hasSheet: true,
+      rawRows,
+      readyCount: insertCount,
+      insertCount,
+      updateCount: 0,
+      skippedCount,
+      issueCount,
+      warningCount: 0,
+      status,
+      note: formatAddOnlyNote({
+        hasSheet: true,
+        sheetName: opts.sheetName,
+        rawRows,
+        insertCount,
+        skippedCount,
+        issueCount,
+      }),
+    };
+  };
+
+  const categorySheet = analyzeAddOnlySheet({
+    key: 'categories',
+    sheetName: 'Kategori',
+    displayName: 'Kategori',
+    existingData: existing.categories,
+    targetArray: newItems.categories,
+    nameKey: 'name',
+    importNameKey: 'nama',
+    transform: (row) => ({
+      name: String(row.nama ?? '').trim(),
+      unitType: row.tipe_satuan === 'Per Luas' || row.tipe_satuan === 'Per Buah' ? row.tipe_satuan : 'Per Buah',
+    }),
+  });
+
+  const finishingSheet = analyzeAddOnlySheet({
+    key: 'finishings',
+    sheetName: 'Finishing',
+    displayName: 'Finishing',
+    existingData: existing.finishings,
+    targetArray: newItems.finishings,
+    nameKey: 'name',
+    importNameKey: 'nama',
+    transform: (row) => ({
+      name: String(row.nama ?? '').trim(),
+      price: Number(row.harga) || 0,
+    }),
+  });
+
+  const supplierSheet = analyzeAddOnlySheet({
+    key: 'suppliers',
+    sheetName: 'Supplier',
+    displayName: 'Supplier',
+    existingData: existing.suppliers,
+    targetArray: newItems.suppliers,
+    nameKey: 'name',
+    importNameKey: 'nama',
+    transform: (row) => ({
+      name: String(row.nama ?? '').trim(),
+      contactPerson: String(row.kontak_person ?? '').trim(),
+      phone: String(row.telepon ?? '').trim(),
+      specialty: String(row.spesialisasi ?? '').trim(),
+    }),
+  });
+
+  const employeeSheet = analyzeAddOnlySheet({
+    key: 'employees',
+    sheetName: 'Karyawan',
+    displayName: 'Karyawan',
+    existingData: existing.employees,
+    targetArray: newItems.employees,
+    nameKey: 'name',
+    importNameKey: 'nama',
+    transform: (row) => ({
+      name: String(row.nama ?? '').trim(),
+      contact: String(row.kontak ?? '').trim(),
+      division:
+        row.divisi === 'Kasir' || row.divisi === 'Office' || row.divisi === 'Produksi'
+          ? row.divisi
+          : 'Produksi',
+    }),
+  });
+
+  // Analisis sheet "Produk & Layanan" (memvalidasi relasi kategori terhadap kategori aktif + kategori baru di file)
+  const wsProducts = workbook.Sheets['Produk & Layanan'];
+  let productSheet: MasterSheetSummaryRow;
+  if (!wsProducts) {
+    productSheet = {
+      key: 'products',
+      sheetName: 'Produk & Layanan',
+      displayName: 'Produk & Layanan',
+      modeLabel: 'Tambah Baru Saja',
+      hasSheet: false,
+      rawRows: 0,
+      readyCount: 0,
+      insertCount: 0,
+      updateCount: 0,
+      skippedCount: 0,
+      issueCount: 0,
+      warningCount: 0,
+      status: 'missing',
+      note: 'Sheet "Produk & Layanan" tidak tersedia di file.',
+    };
+  } else {
+    const allAvailableCategories = [...existing.categories, ...newItems.categories];
+    const rawProducts = XLSX.utils.sheet_to_json<Record<string, unknown>>(wsProducts, { defval: '' });
+    let rawRows = 0;
+    let insertCount = 0;
+    let skippedCount = 0;
+    let issueCount = 0;
+
+    rawProducts.forEach((row, idx) => {
+      if (isSheetRowCompletelyEmpty(row)) return;
+      rawRows += 1;
+      const rowNumber = idx + 2;
+      const rowName = String(row.nama ?? '').trim();
+      const rowCategory = String(row.kategori ?? '').trim();
+
+      if (!rowName) {
+        issueCount += 1;
+        otherIssues.push({
+          sheetName: 'Produk & Layanan',
+          rowNumber,
+          label: `Baris #${rowNumber}`,
+          reason: 'Nama produk wajib diisi.',
+        });
+        return;
+      }
+
+      if (!rowCategory) {
+        issueCount += 1;
+        newItems.failedProducts.push(rowName);
+        otherIssues.push({
+          sheetName: 'Produk & Layanan',
+          rowNumber,
+          label: rowName,
+          reason: 'Kategori produk kosong.',
+        });
+        return;
+      }
+
+      const nameStr = rowName.toLowerCase();
+      const productExists =
+        existing.products.some((p) => p.name.trim().toLowerCase() === nameStr) ||
+        newItems.products.some((p) => p.data.name.trim().toLowerCase() === nameStr);
+
+      if (productExists) {
+        skippedCount += 1;
+        return;
+      }
+
+      const categoryStr = rowCategory.toLowerCase();
+      const categoryExists = allAvailableCategories.some(
+        (c) => c.name.trim().toLowerCase() === categoryStr
+      );
+
+      if (categoryExists) {
+        newItems.products.push({
+          data: {
+            name: rowName,
+            category: rowCategory,
+            price: {
+              endCustomer: Number(row.harga_end_customer) || 0,
+              retail: Number(row.harga_retail) || 0,
+              grosir: Number(row.harga_grosir) || 0,
+              reseller: Number(row.harga_reseller) || 0,
+              corporate: Number(row.harga_corporate) || 0,
+            },
+          },
+          costPrice: Math.max(0, Number(row.hpp_modal) || 0),
+        });
+        insertCount += 1;
+      } else {
+        issueCount += 1;
+        newItems.failedProducts.push(rowName);
+        otherIssues.push({
+          sheetName: 'Produk & Layanan',
+          rowNumber,
+          label: rowName,
+          reason: `Kategori "${rowCategory}" belum terdaftar di Master Kategori maupun sheet Kategori.`,
+        });
+      }
+    });
+
+    const status = resolveSheetStatus({
+      hasSheet: true,
+      rawRows,
+      readyCount: insertCount,
+      issueCount,
+    });
+
+    productSheet = {
+      key: 'products',
+      sheetName: 'Produk & Layanan',
+      displayName: 'Produk & Layanan',
+      modeLabel: 'Tambah Baru Saja',
+      hasSheet: true,
+      rawRows,
+      readyCount: insertCount,
+      insertCount,
+      updateCount: 0,
+      skippedCount,
+      issueCount,
+      warningCount: 0,
+      status,
+      note: formatAddOnlyNote({
+        hasSheet: true,
+        sheetName: 'Produk & Layanan',
+        rawRows,
+        insertCount,
+        skippedCount,
+        issueCount,
+      }),
+    };
+  }
+
+  // Ringkasan sheet "Pelanggan" dari hasil buildCustomerImportPreview
+  const customerModeLabel = customerMode === 'upsert' ? 'Update & Tambah Massal' : 'Tambah Baru Saja';
+  const customerReadyCount = customerPreview.counts.insert + customerPreview.counts.update;
+  const customerSkippedCount = customerPreview.counts.unchanged + customerPreview.counts.skipped;
+  const customerStatus = resolveSheetStatus({
+    hasSheet: customerPreview.hasSheet,
+    rawRows: customerPreview.totalRows,
+    readyCount: customerReadyCount,
+    issueCount: customerPreview.counts.error,
+  });
+
+  let customerNote: string;
+  if (!customerPreview.hasSheet) {
+    customerNote = 'Sheet "Pelanggan" tidak tersedia di file.';
+  } else if (customerPreview.totalRows === 0) {
+    customerNote = `Mode ${customerModeLabel} · Tidak ada baris data.`;
+  } else {
+    const parts: string[] = [];
+    if (customerPreview.counts.update > 0) parts.push(`${customerPreview.counts.update} update`);
+    if (customerPreview.counts.insert > 0) parts.push(`${customerPreview.counts.insert} baru`);
+    if (customerSkippedCount > 0) parts.push(`${customerSkippedCount} sama/dilewati`);
+    if (customerPreview.counts.error > 0) parts.push(`${customerPreview.counts.error} ditolak`);
+    if (customerPreview.counts.nameChanged > 0) parts.push(`${customerPreview.counts.nameChanged} ubah nama`);
+    customerNote = `Mode ${customerModeLabel} · ${parts.join(', ')}.`;
+  }
+
+  const customerSheet: MasterSheetSummaryRow = {
+    key: 'customers',
+    sheetName: 'Pelanggan',
+    displayName: 'Pelanggan',
+    modeLabel: customerModeLabel,
+    hasSheet: customerPreview.hasSheet,
+    rawRows: customerPreview.totalRows,
+    readyCount: customerReadyCount,
+    insertCount: customerPreview.counts.insert,
+    updateCount: customerPreview.counts.update,
+    skippedCount: customerSkippedCount,
+    issueCount: customerPreview.counts.error,
+    warningCount: customerPreview.counts.warnings,
+    status: customerStatus,
+    note: customerNote,
+  };
+
+  const sheets: MasterSheetSummaryRow[] = [
+    categorySheet,
+    productSheet,
+    finishingSheet,
+    customerSheet,
+    supplierSheet,
+    employeeSheet,
+  ];
+
+  const totalNewCount =
+    newItems.categories.length +
+    newItems.finishings.length +
+    newItems.suppliers.length +
+    newItems.employees.length +
+    newItems.products.length;
+
+  return {
+    totalSheetsDetected: sheets.filter((s) => s.hasSheet).length,
+    totalRawRows: sheets.reduce((acc, s) => acc + s.rawRows, 0),
+    totalReadyRows: sheets.reduce((acc, s) => acc + s.readyCount, 0),
+    totalInsertRows: sheets.reduce((acc, s) => acc + s.insertCount, 0),
+    totalUpdateRows: sheets.reduce((acc, s) => acc + s.updateCount, 0),
+    totalSkippedRows: sheets.reduce((acc, s) => acc + s.skippedCount, 0),
+    totalIssueRows: sheets.reduce((acc, s) => acc + s.issueCount, 0),
+    totalWarningRows: sheets.reduce((acc, s) => acc + s.warningCount, 0),
+    sheets,
+    newItems: {
+      ...newItems,
+      totalNewCount,
+    },
+    otherIssues,
+  };
+};
+

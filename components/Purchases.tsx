@@ -1,6 +1,8 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   type SupplierData,
+  type SupplierBill,
+  type ExpenseMetadata,
   type InventoryItem,
   type InventoryCategory,
   type InventoryItemMeta,
@@ -9,9 +11,12 @@ import {
   type ExpenseFundingSource,
   type PaymentMethod,
   type CashDrawerState,
+  type CashDrawerLog,
   type AccountBalanceMeta,
+  type OwnerMonthlyClosing,
+  type UserLevel,
 } from '../types';
-import { MagnifyingGlassIcon, PlusCircleIcon, TrashIcon, EyeIcon, TruckIcon } from './Icons';
+import { MagnifyingGlassIcon, PlusCircleIcon, TrashIcon, EyeIcon, TruckIcon, PencilIcon, ExclamationTriangleIcon } from './Icons';
 import Pagination from './Pagination';
 import {
   getMonthRangeYmd,
@@ -23,8 +28,16 @@ import {
   validateCashOutAvailability,
   getAvailableBalanceForSource,
   checkBackdateAgainstOpening,
+  formatInsufficientCashMessage,
+  OWNER_HOLD_ACCOUNT_ID,
+  OWNER_HOLD_ACCOUNT_NAME,
   type StoreCashSnapshot,
 } from './cashFlowUtils';
+import {
+  detectFinancialPeriodWarnings,
+  resolveEffectivePreviousOutflow,
+  type FinancialAuditMeta,
+} from './financialPeriodGuard';
 
 const ITEMS_PER_PAGE = 15;
 
@@ -38,13 +51,19 @@ const getLocalToday = () => {
 interface PurchasesProps {
   purchases: PurchaseRecord[];
   suppliers: SupplierData[];
+  supplierBills?: SupplierBill[];
+  expenseMetadata?: Record<number, ExpenseMetadata>;
   inventory: InventoryItem[];
   inventoryMetadata?: Record<number, InventoryItemMeta>;
   paymentMethods?: PaymentMethod[];
   storeCashSnapshot?: StoreCashSnapshot;
   cashDrawerState?: CashDrawerState;
+  cashDrawerLogs?: CashDrawerLog[];
   accountBalancesMeta?: Record<string, AccountBalanceMeta>;
+  ownerMonthlyClosings?: OwnerMonthlyClosing[];
   currentUserName?: string;
+  userLevel?: UserLevel;
+  isTenantOwner?: boolean;
   onAddPurchase: (payload: {
     invoiceNumber: string;
     date: string;
@@ -60,6 +79,17 @@ interface PurchasesProps {
     dueDate: string;
     notes: string;
   }) => Promise<boolean>;
+  onUpdatePurchasePayment?: (
+    purchaseId: string,
+    payload: {
+      date: string;
+      fundingSource: ExpenseFundingSource;
+      fundingAccountId?: string;
+      fundingAccountName?: string;
+      notes?: string;
+    },
+    auditMeta?: FinancialAuditMeta
+  ) => Promise<boolean>;
   onDeletePurchase: (purchase: PurchaseRecord) => Promise<void>;
   onAddInventoryItem: (newItem: Omit<InventoryItem, 'id'>, meta?: Partial<InventoryItemMeta>) => Promise<void>;
   isDemoMode?: boolean;
@@ -304,14 +334,21 @@ interface DraftItemRow {
 const Purchases: React.FC<PurchasesProps> = ({
   purchases,
   suppliers,
+  supplierBills = [],
+  expenseMetadata = {},
   inventory,
   inventoryMetadata = {},
   paymentMethods = [],
   storeCashSnapshot,
   cashDrawerState,
+  cashDrawerLogs = [],
   accountBalancesMeta,
+  ownerMonthlyClosings = [],
   currentUserName,
+  userLevel,
+  isTenantOwner = false,
   onAddPurchase,
+  onUpdatePurchasePayment,
   onDeletePurchase,
   onAddInventoryItem,
   isDemoMode = false,
@@ -324,6 +361,10 @@ const Purchases: React.FC<PurchasesProps> = ({
   const nonCashAccounts = useMemo(
     () => paymentMethods.filter(m => m.type !== 'Tunai'),
     [paymentMethods]
+  );
+  const canEditPurchasePayment = Boolean(
+    onUpdatePurchasePayment &&
+      (isDemoMode || isTenantOwner || userLevel === 'Admin' || userLevel === 'Office' || userLevel === 'Kasir')
   );
   const defaultDueDate = useMemo(() => {
     const d = new Date();
@@ -349,6 +390,15 @@ const Purchases: React.FC<PurchasesProps> = ({
   // Modals & Filters
   const [isQuickInvOpen, setQuickInvOpen] = useState(false);
   const [detailPurchase, setDetailPurchase] = useState<PurchaseRecord | null>(null);
+  const [editingPurchase, setEditingPurchase] = useState<PurchaseRecord | null>(null);
+  const [editPayDate, setEditPayDate] = useState('');
+  const [editFundingSource, setEditFundingSource] = useState<ExpenseFundingSource>('Transfer Bank');
+  const [editFundingAccountId, setEditFundingAccountId] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [editReason, setEditReason] = useState('');
+  const [showEditWarningConfirm, setShowEditWarningConfirm] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [isUpdatingPayment, setIsUpdatingPayment] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'Semua' | 'Lunas' | 'Kredit'>('Semua');
   const [monthFilter, setMonthFilter] = useState(today.slice(0, 7));
@@ -620,6 +670,234 @@ const Purchases: React.FC<PurchasesProps> = ({
         : `Hapus faktur pembelian "${purchase.invoiceNumber}"? Tagihan pemasok terkait akan ikut dihapus (stok inventori tidak berubah).`;
     if (window.confirm(msg)) {
       await onDeletePurchase(purchase);
+    }
+  };
+
+  const getPurchasePaymentEditInfo = (purchase: PurchaseRecord) => {
+    if (purchase.paymentType === 'Lunas') {
+      const linkedMeta = purchase.expenseId ? expenseMetadata[purchase.expenseId] : undefined;
+      return {
+        canEdit: true,
+        mode: 'lunas' as const,
+        lockedAmount: Number(purchase.totalAmount || 0),
+        currentDate: purchase.date,
+        currentFunding: (linkedMeta?.fundingSource || purchase.fundingSource || 'Kas Laci') as ExpenseFundingSource,
+        currentAccountId: linkedMeta?.fundingAccountId ?? purchase.fundingAccountId ?? '',
+        currentAccountName: linkedMeta?.fundingAccountName ?? purchase.fundingAccountName,
+      };
+    }
+    const dp = Number(purchase.dpAmount || 0);
+    if (dp <= 0) {
+      return { canEdit: false as const, reason: 'Kredit tanpa DP — pelunasan dikelola di Pengeluaran → Cicilan Bank & Pemasok.' };
+    }
+    const linkedBill = supplierBills.find(
+      b => b.id === purchase.supplierBillId || b.purchaseId === purchase.id
+    );
+    if (!linkedBill || !Array.isArray(linkedBill.payments) || linkedBill.payments.length === 0) {
+      return { canEdit: false as const, reason: 'Data tagihan pemasok DP belum termuat.' };
+    }
+    if (linkedBill.status === 'Lunas' || linkedBill.payments.length > 1) {
+      return {
+        canEdit: false as const,
+        reason: 'Sudah ada cicilan lanjutan / Lunas — koreksi pembayaran di Pengeluaran → Cicilan Bank & Pemasok.',
+      };
+    }
+    const dpPay = linkedBill.payments[0];
+    const mappedFunding: ExpenseFundingSource =
+      dpPay.fundingSource === 'Kas Laci'
+        ? 'Kas Laci'
+        : dpPay.fundingSource === 'Kas Dipegang Owner'
+        ? 'Kas Dipegang Owner'
+        : 'Transfer Bank';
+    return {
+      canEdit: true,
+      mode: 'kredit_dp' as const,
+      lockedAmount: Number(dpPay.amount || dp),
+      currentDate: dpPay.date || purchase.date,
+      currentFunding: mappedFunding,
+      currentAccountId: dpPay.fundingAccountId || purchase.fundingAccountId || '',
+      currentAccountName: dpPay.fundingAccountName || purchase.fundingAccountName,
+    };
+  };
+
+  const openEditPurchasePayment = (purchase: PurchaseRecord) => {
+    const info = getPurchasePaymentEditInfo(purchase);
+    if (!info.canEdit) return;
+    setEditingPurchase(purchase);
+    setEditPayDate(info.currentDate);
+    setEditFundingSource(info.currentFunding);
+    setEditFundingAccountId(
+      info.currentFunding === 'Transfer Bank'
+        ? info.currentAccountId || nonCashAccounts[0]?.id || ''
+        : ''
+    );
+    setEditNotes(purchase.notes || '');
+    setEditReason('');
+    setEditError(null);
+    setShowEditWarningConfirm(false);
+  };
+
+  const editingPurchaseInfo = useMemo(
+    () => (editingPurchase ? getPurchasePaymentEditInfo(editingPurchase) : null),
+    [editingPurchase, supplierBills, expenseMetadata]
+  );
+
+  const editSelectedAccount = useMemo(
+    () => nonCashAccounts.find(acc => acc.id === editFundingAccountId),
+    [nonCashAccounts, editFundingAccountId]
+  );
+
+  const editCashValidation = useMemo(() => {
+    if (!storeCashSnapshot || !editingPurchase || !editingPurchaseInfo || !editingPurchaseInfo.canEdit) return null;
+    const nextAccId =
+      editFundingSource === 'Transfer Bank'
+        ? editSelectedAccount?.id
+        : editFundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : undefined;
+    const nextAccName =
+      editFundingSource === 'Transfer Bank'
+        ? editSelectedAccount?.name
+        : editFundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_NAME
+        : 'Kas Laci';
+    const effectivePrevOutflow = resolveEffectivePreviousOutflow({
+      previousOutflow: {
+        fundingSource: editingPurchaseInfo.currentFunding,
+        fundingAccountId:
+          editingPurchaseInfo.currentFunding === 'Transfer Bank'
+            ? editingPurchaseInfo.currentAccountId || undefined
+            : editingPurchaseInfo.currentFunding === 'Kas Dipegang Owner'
+            ? OWNER_HOLD_ACCOUNT_ID
+            : undefined,
+        amount: editingPurchaseInfo.lockedAmount,
+        date: editingPurchaseInfo.currentDate,
+      },
+      nextDate: editPayDate,
+      nextFundingSource: editFundingSource,
+      nextFundingAccountId: nextAccId,
+      cashDrawerState,
+      accountBalancesMeta,
+      paymentMethods,
+    });
+    return validateCashOutAvailability(storeCashSnapshot, {
+      fundingSource: editFundingSource,
+      fundingAccountId: nextAccId,
+      fundingAccountName: nextAccName,
+      amount: editingPurchaseInfo.lockedAmount,
+      previousOutflow: effectivePrevOutflow,
+    });
+  }, [storeCashSnapshot, editingPurchase, editingPurchaseInfo, editPayDate, editFundingSource, editSelectedAccount, cashDrawerState, accountBalancesMeta, paymentMethods]);
+
+  const editPeriodWarnings = useMemo(() => {
+    if (!editingPurchase || !editingPurchaseInfo || !editingPurchaseInfo.canEdit) return [];
+    const prevAccId =
+      editingPurchaseInfo.currentFunding === 'Transfer Bank'
+        ? editingPurchaseInfo.currentAccountId || ''
+        : editingPurchaseInfo.currentFunding === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : '';
+    const nextAccId =
+      editFundingSource === 'Transfer Bank'
+        ? editFundingAccountId || ''
+        : editFundingSource === 'Kas Dipegang Owner'
+        ? OWNER_HOLD_ACCOUNT_ID
+        : '';
+    const changed =
+      editPayDate !== editingPurchaseInfo.currentDate ||
+      editFundingSource !== editingPurchaseInfo.currentFunding ||
+      nextAccId !== prevAccId;
+    if (!changed) return [];
+    return detectFinancialPeriodWarnings({
+      dates: [editingPurchaseInfo.currentDate, editPayDate],
+      fundingSource: editFundingSource,
+      fundingAccountId: nextAccId || undefined,
+      fundingAccountName:
+        editFundingSource === 'Transfer Bank'
+          ? editSelectedAccount?.name
+          : editFundingSource === 'Kas Dipegang Owner'
+          ? OWNER_HOLD_ACCOUNT_NAME
+          : 'Kas Laci',
+      previousFundingSource: editingPurchaseInfo.currentFunding,
+      previousFundingAccountId: prevAccId || undefined,
+      previousFundingAccountName: editingPurchaseInfo.currentAccountName,
+      cashDrawerState,
+      cashDrawerLogs,
+      accountBalancesMeta,
+      ownerMonthlyClosings,
+      paymentMethods,
+    });
+  }, [
+    editingPurchase,
+    editingPurchaseInfo,
+    editPayDate,
+    editFundingSource,
+    editFundingAccountId,
+    editSelectedAccount,
+    cashDrawerState,
+    cashDrawerLogs,
+    accountBalancesMeta,
+    ownerMonthlyClosings,
+    paymentMethods,
+  ]);
+
+  const submitEditPurchasePayment = async (confirmedWarnings = false) => {
+    if (!editingPurchase || !onUpdatePurchasePayment || isUpdatingPayment) return;
+    if (!editPayDate) {
+      setEditError('Tanggal bayar wajib diisi.');
+      return;
+    }
+    if (editFundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && !editFundingAccountId) {
+      setEditError('Pilih rekening / dompet non-tunai terlebih dahulu.');
+      return;
+    }
+    if (editCashValidation && !editCashValidation.ok) {
+      setEditError(
+        formatInsufficientCashMessage(
+          editCashValidation.accountLabel,
+          editCashValidation.availableBalance,
+          editCashValidation.requiredAmount
+        )
+      );
+      return;
+    }
+    if (editPeriodWarnings.length > 0 && !confirmedWarnings) {
+      setShowEditWarningConfirm(true);
+      return;
+    }
+    setIsUpdatingPayment(true);
+    setEditError(null);
+    try {
+      const ok = await onUpdatePurchasePayment(
+        editingPurchase.id,
+        {
+          date: editPayDate,
+          fundingSource: editFundingSource,
+          fundingAccountId:
+            editFundingSource === 'Transfer Bank'
+              ? editSelectedAccount?.id
+              : editFundingSource === 'Kas Dipegang Owner'
+              ? OWNER_HOLD_ACCOUNT_ID
+              : undefined,
+          fundingAccountName:
+            editFundingSource === 'Transfer Bank'
+              ? editSelectedAccount?.name
+              : editFundingSource === 'Kas Dipegang Owner'
+              ? OWNER_HOLD_ACCOUNT_NAME
+              : 'Kas Laci',
+          notes: editNotes.trim() || undefined,
+        },
+        {
+          reason: editReason.trim() || undefined,
+          warningAcknowledged: editPeriodWarnings,
+        }
+      );
+      if (ok) {
+        setEditingPurchase(null);
+        setShowEditWarningConfirm(false);
+      }
+    } finally {
+      setIsUpdatingPayment(false);
     }
   };
 
@@ -1116,9 +1394,14 @@ const Purchases: React.FC<PurchasesProps> = ({
                           {p.fundingSource || 'Kas Laci'}{p.fundingAccountName ? ` • ${p.fundingAccountName}` : ''}
                         </p>
                       )}
+                      {p.paymentType === 'Kredit' && Number(p.dpAmount || 0) > 0 && (
+                        <p className="text-[11px] text-gray-500 mt-0.5">
+                          DP {formatCurrency(Number(p.dpAmount || 0))} · {p.fundingAccountName || p.fundingSource || 'Kas Laci'}
+                        </p>
+                      )}
                     </td>
                     <td className="py-3 px-3 text-center whitespace-nowrap">
-                      <div className="inline-flex items-center space-x-2">
+                      <div className="inline-flex items-center space-x-1.5">
                         <button
                           onClick={() => setDetailPurchase(p)}
                           className="p-1 text-blue-600 hover:bg-blue-50 rounded"
@@ -1126,6 +1409,20 @@ const Purchases: React.FC<PurchasesProps> = ({
                         >
                           <EyeIcon className="h-4 w-4" />
                         </button>
+                        {canEditPurchasePayment && (() => {
+                          const editInfo = getPurchasePaymentEditInfo(p);
+                          if (!editInfo.canEdit) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => openEditPurchasePayment(p)}
+                              className="p-1 text-amber-600 hover:bg-amber-50 rounded"
+                              title={editInfo.mode === 'lunas' ? 'Koreksi Sumber Dana / Tanggal Bayar' : 'Koreksi Sumber Dana / Tanggal DP'}
+                            >
+                              <PencilIcon className="h-4 w-4" />
+                            </button>
+                          );
+                        })()}
                         <button
                           onClick={() => handleDeleteClick(p)}
                           className="p-1 text-red-600 hover:bg-red-50 rounded"
@@ -1167,6 +1464,198 @@ const Purchases: React.FC<PurchasesProps> = ({
         purchase={detailPurchase}
         onClose={() => setDetailPurchase(null)}
       />
+
+      {editingPurchase && editingPurchaseInfo && editingPurchaseInfo.canEdit && (
+        <div
+          className="fixed inset-0 bg-black bg-opacity-60 z-50 flex justify-center items-center p-4"
+          onClick={() => { if (!isUpdatingPayment) setEditingPurchase(null); }}
+        >
+          <div
+            className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-md max-h-[90vh] overflow-y-auto"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex justify-between items-center border-b pb-3 mb-4">
+              <div>
+                <h3 className="text-lg font-bold text-gray-800">
+                  {editingPurchaseInfo.mode === 'lunas' ? 'Koreksi Pembayaran Faktur' : 'Koreksi Pembayaran DP'}
+                </h3>
+                <p className="text-xs text-gray-500 truncate">
+                  {editingPurchase.invoiceNumber} · {editingPurchase.supplierName}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isUpdatingPayment}
+                onClick={() => setEditingPurchase(null)}
+                className="text-2xl text-gray-400 hover:text-gray-700 leading-none"
+              >
+                &times;
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitEditPurchasePayment(false);
+              }}
+              className="space-y-3.5"
+            >
+              <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 truncate" title={editingPurchaseInfo.mode === 'lunas' ? 'Status Lunas, total faktur, dan item dikunci; perubahan otomatis sinkron ke Pengeluaran Operasional.' : 'Nominal DP & status Kredit dikunci; perubahan otomatis sinkron ke Tagihan Pemasok.'}>
+                {editingPurchaseInfo.mode === 'lunas'
+                  ? `Nominal ${formatCurrency(editingPurchaseInfo.lockedAmount)} dikunci · sinkron ke Pengeluaran.`
+                  : `DP ${formatCurrency(editingPurchaseInfo.lockedAmount)} dikunci · sinkron ke Tagihan Pemasok.`}
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    {editingPurchaseInfo.mode === 'lunas' ? 'Tanggal Bayar' : 'Tanggal Bayar DP'}
+                  </label>
+                  <input
+                    type="date"
+                    value={editPayDate}
+                    onChange={e => {
+                      setEditPayDate(e.target.value);
+                      setShowEditWarningConfirm(false);
+                    }}
+                    className="w-full p-2 border border-gray-300 rounded-md text-sm"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Sumber Dana</label>
+                  <select
+                    value={editFundingSource}
+                    onChange={e => {
+                      const next = e.target.value as ExpenseFundingSource;
+                      setEditFundingSource(next);
+                      setShowEditWarningConfirm(false);
+                      if (next === 'Transfer Bank' && !editFundingAccountId && nonCashAccounts.length > 0) {
+                        setEditFundingAccountId(nonCashAccounts[0].id);
+                      }
+                    }}
+                    className="w-full p-2 border border-gray-300 rounded-md bg-white text-sm"
+                  >
+                    <option value="Transfer Bank">Transfer Bank / Rekening</option>
+                    <option value="Kas Laci">Kas Laci (Tunai)</option>
+                    <option value="Kas Dipegang Owner">Kas Dipegang Owner</option>
+                  </select>
+                </div>
+              </div>
+
+              {editFundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && (
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">Rekening / Dompet</label>
+                  <select
+                    value={editFundingAccountId}
+                    onChange={e => {
+                      setEditFundingAccountId(e.target.value);
+                      setShowEditWarningConfirm(false);
+                    }}
+                    className="w-full p-2 border border-gray-300 rounded-md bg-white text-sm"
+                    required
+                  >
+                    <option value="">-- Pilih Rekening / Dompet --</option>
+                    {nonCashAccounts.map(acc => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.type})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {editCashValidation && (
+                <div className={`px-3 py-2 rounded-lg border text-xs ${editCashValidation.ok ? 'bg-gray-50 border-gray-200 text-gray-700' : 'bg-red-50 border-red-200 text-red-700 font-medium'}`}>
+                  {editCashValidation.ok
+                    ? `Saldo ${editCashValidation.accountLabel}: ${formatCurrency(editCashValidation.availableBalance)}`
+                    : formatInsufficientCashMessage(
+                        editCashValidation.accountLabel,
+                        editCashValidation.availableBalance,
+                        editCashValidation.requiredAmount
+                      )}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan Faktur (Opsional)</label>
+                <input
+                  type="text"
+                  value={editNotes}
+                  onChange={e => setEditNotes(e.target.value)}
+                  className="w-full p-2 border border-gray-300 rounded-md text-sm"
+                  placeholder="Catatan tambahan..."
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">Alasan Koreksi (Opsional)</label>
+                <input
+                  type="text"
+                  value={editReason}
+                  onChange={e => setEditReason(e.target.value)}
+                  className="w-full p-2 border border-gray-300 rounded-md text-sm"
+                  placeholder="Misal: Salah pilih rekening transfer"
+                />
+              </div>
+
+              {editPeriodWarnings.length > 0 && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-1.5">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <ExclamationTriangleIcon className="h-4 w-4 text-amber-600 shrink-0" />
+                    <span>Peringatan Periode Tertutup / Cut-off</span>
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5">
+                    {editPeriodWarnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                  {showEditWarningConfirm && (
+                    <p className="font-semibold text-amber-950 pt-1">
+                      Klik &ldquo;Tetap Simpan Koreksi&rdquo; untuk melanjutkan dan mencatat ke log aktivitas.
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {editError && (
+                <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                  {editError}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-3 border-t">
+                <button
+                  type="button"
+                  disabled={isUpdatingPayment}
+                  onClick={() => setEditingPurchase(null)}
+                  className="px-4 py-2 rounded-lg border text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+                >
+                  Batal
+                </button>
+                {showEditWarningConfirm ? (
+                  <button
+                    type="button"
+                    disabled={isUpdatingPayment || (editCashValidation !== null && !editCashValidation.ok)}
+                    onClick={() => void submitEditPurchasePayment(true)}
+                    className="px-4 py-2 rounded-lg bg-amber-600 text-white text-sm font-bold hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    {isUpdatingPayment ? 'Menyimpan...' : 'Tetap Simpan Koreksi'}
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={isUpdatingPayment || (editCashValidation !== null && !editCashValidation.ok)}
+                    className="px-4 py-2 rounded-lg bg-pink-600 text-white text-sm font-bold hover:bg-pink-700 disabled:opacity-50"
+                  >
+                    {isUpdatingPayment ? 'Menyimpan...' : 'Simpan Koreksi'}
+                  </button>
+                )}
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

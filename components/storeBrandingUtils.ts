@@ -1,9 +1,48 @@
-import type { StoreInfo } from '../types';
+import type { ReceiptFooterConfig, StoreInfo } from '../types';
 
 export const DEFAULT_STORE_FULL_NAME = 'Percetakan Anda';
 export const DEFAULT_STORE_SHORT_TITLE = 'Toko Cetak';
 export const DEFAULT_STORE_SLOGAN = 'Slogan Percetakan Anda';
 export const MAX_STORE_SHORT_TITLE_LENGTH = 15;
+export const DEFAULT_RECEIPT_FOOTER_TITLE = 'Kritik dan saran';
+export const DEFAULT_RECEIPT_FOOTER_SUBTITLE = 'www.nalamedia.com';
+
+export interface ResolvedReceiptFooter {
+  enabled: boolean;
+  title: string;
+  subtitle: string;
+}
+
+export function resolveReceiptFooter(options?: {
+  storeFooter?: ReceiptFooterConfig | null;
+  platformFooter?: ReceiptFooterConfig | null;
+}): ResolvedReceiptFooter {
+  const storeCfg = options?.storeFooter;
+  const platformCfg = options?.platformFooter;
+
+  const enabled =
+    typeof storeCfg?.enabled === 'boolean'
+      ? storeCfg.enabled
+      : typeof platformCfg?.enabled === 'boolean'
+        ? platformCfg.enabled
+        : true;
+
+  const title =
+    (storeCfg?.title || '').trim() ||
+    (platformCfg?.title || '').trim() ||
+    DEFAULT_RECEIPT_FOOTER_TITLE;
+
+  const subtitle =
+    (storeCfg?.subtitle || '').trim() ||
+    (platformCfg?.subtitle || '').trim() ||
+    DEFAULT_RECEIPT_FOOTER_SUBTITLE;
+
+  return {
+    enabled,
+    title,
+    subtitle,
+  };
+}
 
 export function escapeHtml(raw?: string | number | null): string {
   const s = raw === undefined || raw === null ? '' : String(raw);

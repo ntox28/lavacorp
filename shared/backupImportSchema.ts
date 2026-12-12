@@ -49,6 +49,7 @@ export const ACTIVE_APP_SETTINGS_KEYS = new Set<string>([
   'finishingCostMetadata',
   'wasteRecords',
   'wasteItemProfiles',
+  'payrollExpenseLinks',
 ]);
 
 export const LEGACY_SKIPPED_APP_SETTINGS_KEYS = new Set<string>([
@@ -99,6 +100,7 @@ export const BACKUP_TABLE_SPECS: BackupTableSpec[] = [
     displayName: 'Finishing',
     sheetAliases: ['Finishing', 'finishings'],
     pkMode: 'auto_id',
+    needsIdMap: true,
     columns: [
       { name: 'name', type: 'text', required: true, defaultValue: '' },
       { name: 'price', type: 'number', defaultValue: 0 },
@@ -259,6 +261,7 @@ export const BACKUP_TABLE_SPECS: BackupTableSpec[] = [
     displayName: 'Riwayat Penggajian',
     sheetAliases: ['Riwayat Penggajian', 'Penggajian', 'payroll_records'],
     pkMode: 'auto_id',
+    needsIdMap: true,
     columns: [
       { name: 'employeeId', type: 'integer', required: true },
       { name: 'startDate', type: 'date', defaultValue: '' },

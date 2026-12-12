@@ -19,6 +19,24 @@ const useDebounce = <T,>(value: T, delay: number): T => {
 
 const escapeRegex = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+const normalizeCommandSearchQuery = (raw: string): string => {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) {
+        try {
+            const url = new URL(trimmed);
+            const entries = Array.from(url.searchParams.entries());
+            for (const key of ['inv', 'nota', 'order', 'id']) {
+                const matched = entries.find(([k, v]) => k.toLowerCase() === key && v.trim());
+                if (matched) return matched[1].trim();
+            }
+        } catch {
+            // Fallback to raw trimmed string
+        }
+    }
+    return trimmed;
+};
+
 interface SearchResultItem {
     id: string;
     icon: React.ReactNode;
@@ -91,7 +109,7 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     }, [isOpen, debouncedQuery, onEnsureSearchDataLoaded]);
 
     const performSearch = useCallback((currentQuery: string) => {
-        const trimmed = currentQuery.trim();
+        const trimmed = normalizeCommandSearchQuery(currentQuery);
         if (!trimmed) {
             setResults([]);
             return;
@@ -249,7 +267,7 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
     }, [allOrders, customers, products, expenses, employees, suppliers, inventory, menuPermissions, onNavigate, onSelectOrderFromSearch, onOpenQRScanner]);
 
     const handleTriggerArchiveSearch = async () => {
-        const trimmed = query.trim();
+        const trimmed = normalizeCommandSearchQuery(query);
         if (!trimmed || isDemoMode || !onSearchGlobalArchive || isSearchingArchive) return;
         setIsSearchingArchive(true);
         setArchiveStatusMessage(`Mencari "${trimmed}" di seluruh riwayat database...`);
@@ -325,6 +343,9 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
         return <>{parts.map((part, i) => part.toLowerCase() === trimmed.toLowerCase() ? <strong key={i} className="text-pink-600">{part}</strong> : part)}</>;
     };
 
+    const normalizedQuery = normalizeCommandSearchQuery(query);
+    const normalizedDebouncedQuery = normalizeCommandSearchQuery(debouncedQuery);
+
     if (!isOpen) return null;
 
     return (
@@ -359,16 +380,16 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                         </button>
                     )}
                 </div>
-                {isSearchDataLoading && debouncedQuery.trim() && (
+                {isSearchDataLoading && normalizedDebouncedQuery && (
                     <div className="px-4 py-2 bg-pink-50 border-b border-pink-100 flex items-center gap-2 text-xs text-pink-700">
                         <span className="h-3.5 w-3.5 rounded-full border-2 border-pink-200 border-t-pink-600 animate-spin flex-shrink-0" aria-hidden="true" />
                         <span>Memuat data modul tambahan (karyawan, pemasok, stok) untuk pencarian lengkap...</span>
                     </div>
                 )}
-                {!isDemoMode && onSearchGlobalArchive && query.trim().length >= 2 && (
+                {!isDemoMode && onSearchGlobalArchive && normalizedQuery.length >= 2 && (
                     <div className="px-4 py-2 bg-gray-50 border-b flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span className="text-gray-600">
-                            {archiveStatusMessage || `Butuh mencari nota/pengeluaran lama (>30 hari) untuk "${query.trim()}"?`}
+                            {archiveStatusMessage || `Butuh mencari nota/pengeluaran lama (>30 hari) untuk "${normalizedQuery}"?`}
                         </span>
                         <button
                             type="button"
@@ -404,8 +425,8 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                                             >
                                                 {item.icon}
                                                 <div className="ml-3">
-                                                    <p className="text-sm font-medium text-gray-800"><Highlight text={item.label} query={query} /></p>
-                                                    {item.description && <p className="text-xs text-gray-500"><Highlight text={item.description} query={query} /></p>}
+                                                    <p className="text-sm font-medium text-gray-800"><Highlight text={item.label} query={normalizedQuery} /></p>
+                                                    {item.description && <p className="text-xs text-gray-500"><Highlight text={item.description} query={normalizedQuery} /></p>}
                                                 </div>
                                             </li>
                                         );
@@ -413,14 +434,14 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                                 </ul>
                             </div>
                         ))
-                    ) : debouncedQuery.trim() ? (
+                    ) : normalizedDebouncedQuery ? (
                         <div className="text-center text-gray-500 py-10 px-4">
                             {isSearchDataLoading || isSearchingArchive ? (
-                                <p>Mencari "{debouncedQuery.trim()}" di seluruh modul & riwayat...</p>
+                                <p>Mencari "{normalizedDebouncedQuery}" di seluruh modul & riwayat...</p>
                             ) : (
                                 <div className="space-y-2">
-                                    <p>Tidak ada hasil cepat untuk "{debouncedQuery.trim()}" pada data 30 hari terakhir.</p>
-                                    {!isDemoMode && onSearchGlobalArchive && debouncedQuery.trim().length >= 2 && (
+                                    <p>Tidak ada hasil cepat untuk "{normalizedDebouncedQuery}" pada data 30 hari terakhir.</p>
+                                    {!isDemoMode && onSearchGlobalArchive && normalizedDebouncedQuery.length >= 2 && (
                                         <button
                                             type="button"
                                             onMouseDown={(e) => {
@@ -429,7 +450,7 @@ const CommandPalette: React.FC<CommandPaletteProps> = ({
                                             }}
                                             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700"
                                         >
-                                            Cari "{debouncedQuery.trim()}" di seluruh riwayat database
+                                            Cari "{normalizedDebouncedQuery}" di seluruh riwayat database
                                         </button>
                                     )}
                                 </div>

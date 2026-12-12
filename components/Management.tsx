@@ -1,7 +1,35 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
-import { type SavedOrder, type OrderItemData, type ProductData, type ProductCostMeta, type ProductCostGroup, type FinishingData, type CustomerData, type CategoryData, type InventoryItem, type InventoryCategory, type InventoryCondition, type InventoryItemMeta, type SupplierData, type ExpenseItem, type EmployeeData, type SalaryData, type AttendanceData, type PayrollRecord } from '../types';
-import { PencilIcon, TrashIcon, PlusCircleIcon, MagnifyingGlassIcon } from './Icons';
+import {
+    type SavedOrder,
+    type OrderItemData,
+    type ProductData,
+    type ProductCostMeta,
+    type ProductCostGroup,
+    type FinishingData,
+    type CustomerData,
+    type CategoryData,
+    type InventoryItem,
+    type InventoryCategory,
+    type InventoryCondition,
+    type InventoryItemMeta,
+    type SupplierData,
+    type ExpenseItem,
+    type ExpenseMetadata,
+    type ExpenseFundingSource,
+    type PayrollExpenseLink,
+    type PaymentMethod,
+    type CashDrawerState,
+    type CashDrawerLog,
+    type AccountBalanceMeta,
+    type OwnerMonthlyClosing,
+    type UserLevel,
+    type EmployeeData,
+    type SalaryData,
+    type AttendanceData,
+    type PayrollRecord,
+} from '../types';
+import { PencilIcon, TrashIcon, PlusCircleIcon, MagnifyingGlassIcon, ExclamationTriangleIcon } from './Icons';
 import Pagination from './Pagination';
 import {
     resolveEffectiveProductCost,
@@ -12,6 +40,19 @@ import {
     resolveLockedOrderItemTotals,
 } from './reportUtils';
 import {
+    validateCashOutAvailability,
+    formatInsufficientCashMessage,
+    CAPEX_EXPENSE_CATEGORY,
+    OWNER_HOLD_ACCOUNT_ID,
+    OWNER_HOLD_ACCOUNT_NAME,
+    type StoreCashSnapshot,
+} from './cashFlowUtils';
+import {
+    detectFinancialPeriodWarnings,
+    resolveEffectivePreviousOutflow,
+    type FinancialAuditMeta,
+} from './financialPeriodGuard';
+import {
     isDateRangeCovered,
     type DateRangeWindow,
     type HistorySearchSummary,
@@ -19,6 +60,19 @@ import {
 } from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 20;
+
+const MANAGEMENT_EXPENSE_CATEGORIES = [
+    'Biaya Konsumsi Karyawan',
+    'Biaya Operasional',
+    'ATK dan Perlengkapan Kantor',
+    'Biaya Sponsor atau Iklan',
+    'Administrasi dan Umum',
+    'Bahan Cetak, Kertas, Tinta, Dll',
+    'Listrik, Internet dan PDAM',
+    'Gaji Karyawan',
+    'Maintenence dan Perawatan Mesin',
+    'Lain-lain',
+];
 
 // --- START: MODAL COMPONENTS ---
 
@@ -228,31 +282,456 @@ const EditSupplierModal: React.FC<{ supplier: SupplierData; onSave: (data: Suppl
     );
 };
 
-const EditExpenseModal: React.FC<{ expense: ExpenseItem; onSave: (data: ExpenseItem) => void; onClose: () => void }> = ({ expense, onSave, onClose }) => {
-    const [formData, setFormData] = useState(expense);
+const EditExpenseModal: React.FC<{
+    expense: ExpenseItem;
+    existingMeta?: ExpenseMetadata;
+    payrollLinkedCount?: number;
+    paymentMethods?: PaymentMethod[];
+    storeCashSnapshot?: StoreCashSnapshot;
+    cashDrawerState?: CashDrawerState;
+    cashDrawerLogs?: CashDrawerLog[];
+    accountBalancesMeta?: Record<string, AccountBalanceMeta>;
+    ownerMonthlyClosings?: OwnerMonthlyClosing[];
+    canEditFunding?: boolean;
+    onSave: (data: ExpenseItem, metadata: ExpenseMetadata, auditMeta: FinancialAuditMeta) => Promise<boolean> | boolean | void;
+    onClose: () => void;
+}> = ({
+    expense,
+    existingMeta,
+    payrollLinkedCount = 0,
+    paymentMethods = [],
+    storeCashSnapshot,
+    cashDrawerState,
+    cashDrawerLogs = [],
+    accountBalancesMeta,
+    ownerMonthlyClosings = [],
+    canEditFunding = true,
+    onSave,
+    onClose,
+}) => {
+    const nonCashAccounts = useMemo(
+        () => paymentMethods.filter(m => m.type !== 'Tunai'),
+        [paymentMethods]
+    );
+    const isPurchaseLinked = Boolean(existingMeta?.purchaseId);
+    const isPayrollLinked = payrollLinkedCount > 0;
+    const isOwnerLinked = Boolean(existingMeta?.ownerTxId);
+    const isCapexExpense = expense.category === CAPEX_EXPENSE_CATEGORY;
+    const isModuleLocked = isPurchaseLinked || isPayrollLinked || isOwnerLinked || isCapexExpense;
+
+    const categoryOptions = useMemo(() => {
+        if (expense.category && !MANAGEMENT_EXPENSE_CATEGORIES.includes(expense.category)) {
+            return [expense.category, ...MANAGEMENT_EXPENSE_CATEGORIES];
+        }
+        return MANAGEMENT_EXPENSE_CATEGORIES;
+    }, [expense.category]);
+
+    const initialFunding: ExpenseFundingSource = existingMeta?.fundingSource || 'Kas Laci';
+    const [formData, setFormData] = useState<ExpenseItem>(expense);
+    const [fundingSource, setFundingSource] = useState<ExpenseFundingSource>(initialFunding);
+    const [fundingAccountId, setFundingAccountId] = useState<string>(
+        initialFunding === 'Transfer Bank'
+            ? (existingMeta?.fundingAccountId || nonCashAccounts[0]?.id || '')
+            : ''
+    );
+    const [notes, setNotes] = useState<string>(existingMeta?.notes || '');
+    const [reason, setReason] = useState<string>('');
+    const [showWarningConfirm, setShowWarningConfirm] = useState(false);
+    const [errorMsg, setErrorMsg] = useState<string | null>(null);
+    const [isSaving, setIsSaving] = useState(false);
+
+    const selectedAccount = useMemo(
+        () => nonCashAccounts.find(a => a.id === fundingAccountId),
+        [nonCashAccounts, fundingAccountId]
+    );
+
+    const effectiveAmount = isModuleLocked ? Number(expense.amount || 0) : Number(formData.amount || 0);
+    const effectiveDate = isPurchaseLinked ? expense.date : formData.date;
+
+    const cashValidation = useMemo(() => {
+        if (!storeCashSnapshot) return null;
+        const nextAccId =
+            fundingSource === 'Transfer Bank'
+                ? selectedAccount?.id
+                : fundingSource === 'Kas Dipegang Owner'
+                ? OWNER_HOLD_ACCOUNT_ID
+                : undefined;
+        const effectivePrevOutflow = resolveEffectivePreviousOutflow({
+            previousOutflow: {
+                fundingSource: existingMeta?.fundingSource || 'Kas Laci',
+                fundingAccountId: existingMeta?.fundingAccountId,
+                amount: Number(expense.amount || 0),
+                date: expense.date,
+            },
+            nextDate: effectiveDate,
+            nextFundingSource: fundingSource,
+            nextFundingAccountId: nextAccId,
+            cashDrawerState,
+            accountBalancesMeta,
+            paymentMethods,
+        });
+        return validateCashOutAvailability(storeCashSnapshot, {
+            fundingSource,
+            fundingAccountId: nextAccId,
+            fundingAccountName:
+                fundingSource === 'Transfer Bank'
+                    ? selectedAccount?.name
+                    : fundingSource === 'Kas Dipegang Owner'
+                    ? OWNER_HOLD_ACCOUNT_NAME
+                    : 'Kas Laci',
+            amount: effectiveAmount,
+            previousOutflow: effectivePrevOutflow,
+        });
+    }, [storeCashSnapshot, fundingSource, selectedAccount, effectiveAmount, effectiveDate, existingMeta, expense.amount, expense.date, cashDrawerState, accountBalancesMeta, paymentMethods]);
+
+    const periodWarnings = useMemo(() => {
+        const prevFunding = existingMeta?.fundingSource || 'Kas Laci';
+        const prevAccId =
+            prevFunding === 'Transfer Bank'
+                ? existingMeta?.fundingAccountId || ''
+                : prevFunding === 'Kas Dipegang Owner'
+                ? OWNER_HOLD_ACCOUNT_ID
+                : '';
+        const nextAccId =
+            fundingSource === 'Transfer Bank'
+                ? fundingAccountId || ''
+                : fundingSource === 'Kas Dipegang Owner'
+                ? OWNER_HOLD_ACCOUNT_ID
+                : '';
+        const changed =
+            effectiveDate !== expense.date ||
+            effectiveAmount !== Number(expense.amount || 0) ||
+            fundingSource !== prevFunding ||
+            nextAccId !== prevAccId;
+        if (!changed) return [];
+        return detectFinancialPeriodWarnings({
+            dates: [expense.date, effectiveDate],
+            fundingSource,
+            fundingAccountId: nextAccId || undefined,
+            fundingAccountName:
+                fundingSource === 'Transfer Bank'
+                    ? selectedAccount?.name
+                    : fundingSource === 'Kas Dipegang Owner'
+                    ? OWNER_HOLD_ACCOUNT_NAME
+                    : 'Kas Laci',
+            previousFundingSource: prevFunding,
+            previousFundingAccountId: prevAccId || undefined,
+            previousFundingAccountName: existingMeta?.fundingAccountName,
+            cashDrawerState,
+            cashDrawerLogs,
+            accountBalancesMeta,
+            ownerMonthlyClosings,
+            paymentMethods,
+        });
+    }, [
+        existingMeta,
+        expense.date,
+        expense.amount,
+        effectiveDate,
+        effectiveAmount,
+        fundingSource,
+        fundingAccountId,
+        selectedAccount,
+        cashDrawerState,
+        cashDrawerLogs,
+        accountBalancesMeta,
+        ownerMonthlyClosings,
+        paymentMethods,
+    ]);
+
+    const lockNoticeText = isPurchaseLinked
+        ? 'Terhubung ke Pembelian · nominal, kategori & tanggal dikunci; sumber dana sinkron otomatis.'
+        : isPayrollLinked
+        ? `Terhubung ke Gaji (${payrollLinkedCount} slip) · nominal & kategori dikunci; sumber dana sinkron.`
+        : isOwnerLinked || isCapexExpense
+        ? 'Terhubung ke Keuangan Owner / Aset · nominal & kategori dikunci; sumber dana sinkron.'
+        : 'Perubahan sumber dana & tanggal otomatis menyinkronkan saldo Arus Kas.';
+
     const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
         const { name, value } = e.target;
+        setShowWarningConfirm(false);
         setFormData(prev => ({ ...prev, [name]: name === 'amount' ? Number(value) : value }));
     };
-    const handleSubmit = (e: React.FormEvent) => { e.preventDefault(); onSave(formData); };
+
+    const submitEdit = async (confirmedWarnings = false) => {
+        if (isSaving) return;
+        if (!formData.name.trim() || effectiveAmount < 0 || !effectiveDate) {
+            setErrorMsg('Nama pengeluaran, nominal, dan tanggal wajib valid.');
+            return;
+        }
+        if (canEditFunding && fundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && !selectedAccount) {
+            setErrorMsg('Pilih rekening / dompet non-tunai terlebih dahulu.');
+            return;
+        }
+        if (cashValidation && !cashValidation.ok) {
+            setErrorMsg(
+                formatInsufficientCashMessage(
+                    cashValidation.accountLabel,
+                    cashValidation.availableBalance,
+                    cashValidation.requiredAmount
+                )
+            );
+            return;
+        }
+        if (periodWarnings.length > 0 && !confirmedWarnings) {
+            setShowWarningConfirm(true);
+            return;
+        }
+        const resolvedFunding: ExpenseFundingSource = canEditFunding ? fundingSource : initialFunding;
+        const resolvedAccId =
+            resolvedFunding === 'Transfer Bank'
+                ? (canEditFunding ? selectedAccount?.id : existingMeta?.fundingAccountId)
+                : resolvedFunding === 'Kas Dipegang Owner'
+                ? OWNER_HOLD_ACCOUNT_ID
+                : undefined;
+        const resolvedAccName =
+            resolvedFunding === 'Transfer Bank'
+                ? (canEditFunding ? selectedAccount?.name : existingMeta?.fundingAccountName)
+                : resolvedFunding === 'Kas Dipegang Owner'
+                ? OWNER_HOLD_ACCOUNT_NAME
+                : 'Kas Laci';
+
+        setIsSaving(true);
+        setErrorMsg(null);
+        try {
+            await onSave(
+                {
+                    ...formData,
+                    name: formData.name.trim(),
+                    category: isModuleLocked ? expense.category : formData.category,
+                    amount: effectiveAmount,
+                    date: effectiveDate,
+                },
+                {
+                    ...existingMeta,
+                    fundingSource: resolvedFunding,
+                    fundingAccountId: resolvedAccId,
+                    fundingAccountName: resolvedAccName,
+                    notes: notes.trim() || undefined,
+                },
+                {
+                    reason: reason.trim() || undefined,
+                    warningAcknowledged: periodWarnings,
+                }
+            );
+        } finally {
+            setIsSaving(false);
+        }
+    };
+
     return (
-        <ReusableModal title="Edit Pengeluaran" onClose={onClose}>
-            <form onSubmit={handleSubmit} className="space-y-4">
-                <div><label className="block text-sm font-medium">Nama</label><input name="name" value={formData.name} onChange={handleChange} className="mt-1 w-full p-2 border rounded-md" required /></div>
+        <ReusableModal title="Edit Pengeluaran" onClose={() => { if (!isSaving) onClose(); }}>
+            <form
+                onSubmit={(e) => {
+                    e.preventDefault();
+                    void submitEdit(false);
+                }}
+                className="space-y-3.5"
+            >
+                <p
+                    className={`text-[11px] rounded-lg px-3 py-2 border truncate ${
+                        isModuleLocked
+                            ? 'bg-amber-50 border-amber-200 text-amber-800'
+                            : 'bg-gray-50 border-gray-200 text-gray-600'
+                    }`}
+                    title={lockNoticeText}
+                >
+                    {lockNoticeText}
+                </p>
+
                 <div>
-                    <label className="block text-sm font-medium">Kategori</label>
-                    <select name="category" value={formData.category} onChange={handleChange} className="mt-1 w-full p-2 border bg-white rounded-md">
-                        <option>Tinta & Bahan Cetak</option>
-                        <option>Kertas & Media</option>
-                        <option>Listrik & Air</option>
-                        <option>Gaji Karyawan</option>
-                        <option>Perawatan Mesin</option>
-                        <option>Lain-lain</option>
-                    </select>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">Nama Pengeluaran</label>
+                    <input
+                        name="name"
+                        value={formData.name}
+                        onChange={handleChange}
+                        className="w-full p-2 border rounded-md text-sm"
+                        required
+                    />
                 </div>
-                <div><label className="block text-sm font-medium">Jumlah</label><input name="amount" type="number" value={formData.amount} onChange={handleChange} className="mt-1 w-full p-2 border rounded-md" required /></div>
-                <div><label className="block text-sm font-medium">Tanggal</label><input name="date" type="date" value={formData.date} onChange={handleChange} className="mt-1 w-full p-2 border rounded-md" required /></div>
-                <div className="border-t pt-4 flex justify-end"><button type="submit" className="bg-pink-600 text-white py-2 px-6 rounded-lg font-bold hover:bg-pink-700">Simpan</button></div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                            Kategori {isModuleLocked && <span className="text-amber-700">(Dikunci)</span>}
+                        </label>
+                        <select
+                            name="category"
+                            value={isModuleLocked ? expense.category : formData.category}
+                            onChange={handleChange}
+                            disabled={isModuleLocked}
+                            className="w-full p-2 border bg-white rounded-md text-sm disabled:bg-gray-100 disabled:text-gray-600"
+                        >
+                            {categoryOptions.map(cat => (
+                                <option key={cat} value={cat}>{cat}</option>
+                            ))}
+                        </select>
+                    </div>
+                    <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                            Jumlah (Rp) {isModuleLocked && <span className="text-amber-700">(Dikunci)</span>}
+                        </label>
+                        <input
+                            name="amount"
+                            type="number"
+                            min="0"
+                            value={effectiveAmount}
+                            onChange={handleChange}
+                            disabled={isModuleLocked}
+                            className="w-full p-2 border rounded-md text-sm disabled:bg-gray-100 disabled:text-gray-600"
+                            required
+                        />
+                    </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                            Tanggal {isPurchaseLinked && <span className="text-amber-700">(Ikut Faktur)</span>}
+                        </label>
+                        <input
+                            name="date"
+                            type="date"
+                            value={effectiveDate}
+                            onChange={handleChange}
+                            disabled={isPurchaseLinked}
+                            className="w-full p-2 border rounded-md text-sm disabled:bg-gray-100 disabled:text-gray-600"
+                            required
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Sumber Dana</label>
+                        <select
+                            value={fundingSource}
+                            disabled={!canEditFunding}
+                            onChange={e => {
+                                const next = e.target.value as ExpenseFundingSource;
+                                setFundingSource(next);
+                                setShowWarningConfirm(false);
+                                if (next === 'Transfer Bank' && !fundingAccountId && nonCashAccounts.length > 0) {
+                                    setFundingAccountId(nonCashAccounts[0].id);
+                                }
+                            }}
+                            className="w-full p-2 border bg-white rounded-md text-sm disabled:bg-gray-100 disabled:text-gray-600"
+                        >
+                            <option value="Kas Laci">Kas Laci (Tunai)</option>
+                            <option value="Transfer Bank">Transfer Bank / Rekening</option>
+                            <option value="Kas Dipegang Owner">Kas Dipegang Owner</option>
+                        </select>
+                    </div>
+                </div>
+
+                {fundingSource === 'Transfer Bank' && nonCashAccounts.length > 0 && (
+                    <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Rekening / Dompet</label>
+                        <select
+                            value={fundingAccountId}
+                            disabled={!canEditFunding}
+                            onChange={e => {
+                                setFundingAccountId(e.target.value);
+                                setShowWarningConfirm(false);
+                            }}
+                            className="w-full p-2 border bg-white rounded-md text-sm disabled:bg-gray-100 disabled:text-gray-600"
+                            required
+                        >
+                            <option value="">-- Pilih Rekening / Dompet --</option>
+                            {nonCashAccounts.map(acc => (
+                                <option key={acc.id} value={acc.id}>
+                                    {acc.name} ({acc.type})
+                                </option>
+                            ))}
+                        </select>
+                    </div>
+                )}
+
+                {cashValidation && (
+                    <div className={`px-3 py-2 rounded-lg border text-xs ${cashValidation.ok ? 'bg-gray-50 border-gray-200 text-gray-700' : 'bg-red-50 border-red-200 text-red-700 font-medium'}`}>
+                        {cashValidation.ok
+                            ? `Saldo ${cashValidation.accountLabel}: ${new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(cashValidation.availableBalance)}`
+                            : formatInsufficientCashMessage(
+                                  cashValidation.accountLabel,
+                                  cashValidation.availableBalance,
+                                  cashValidation.requiredAmount
+                              )}
+                    </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Catatan (Opsional)</label>
+                        <input
+                            type="text"
+                            value={notes}
+                            onChange={e => setNotes(e.target.value)}
+                            placeholder="Catatan pengeluaran..."
+                            className="w-full p-2 border rounded-md text-sm"
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">Alasan Koreksi (Opsional)</label>
+                        <input
+                            type="text"
+                            value={reason}
+                            onChange={e => setReason(e.target.value)}
+                            placeholder="Misal: Koreksi akun bayar"
+                            className="w-full p-2 border rounded-md text-sm"
+                        />
+                    </div>
+                </div>
+
+                {periodWarnings.length > 0 && (
+                    <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-1.5">
+                        <div className="flex items-center gap-1.5 font-semibold">
+                            <ExclamationTriangleIcon className="h-4 w-4 text-amber-600 shrink-0" />
+                            <span>Peringatan Periode Tertutup / Cut-off</span>
+                        </div>
+                        <ul className="list-disc pl-4 space-y-0.5">
+                            {periodWarnings.map((w, idx) => (
+                                <li key={idx}>{w}</li>
+                            ))}
+                        </ul>
+                        {showWarningConfirm && (
+                            <p className="font-semibold text-amber-950 pt-1">
+                                Klik &ldquo;Tetap Simpan&rdquo; untuk melanjutkan dan mencatat ke log aktivitas.
+                            </p>
+                        )}
+                    </div>
+                )}
+
+                {errorMsg && (
+                    <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
+                        {errorMsg}
+                    </div>
+                )}
+
+                <div className="border-t pt-3 flex justify-end gap-2">
+                    <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={onClose}
+                        className="px-4 py-2 rounded-lg border text-sm font-medium text-gray-600 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                        Batal
+                    </button>
+                    {showWarningConfirm ? (
+                        <button
+                            type="button"
+                            disabled={isSaving || (cashValidation !== null && !cashValidation.ok)}
+                            onClick={() => void submitEdit(true)}
+                            className="bg-amber-600 text-white py-2 px-5 rounded-lg font-bold text-sm hover:bg-amber-700 disabled:opacity-50"
+                        >
+                            {isSaving ? 'Menyimpan...' : 'Tetap Simpan'}
+                        </button>
+                    ) : (
+                        <button
+                            type="submit"
+                            disabled={isSaving || (cashValidation !== null && !cashValidation.ok)}
+                            className="bg-pink-600 text-white py-2 px-6 rounded-lg font-bold text-sm hover:bg-pink-700 disabled:opacity-50"
+                        >
+                            {isSaving ? 'Menyimpan...' : 'Simpan'}
+                        </button>
+                    )}
+                </div>
             </form>
         </ReusableModal>
     );
@@ -812,11 +1291,21 @@ interface ManagementProps {
   inventoryMetadata?: Record<number, InventoryItemMeta>;
   suppliers: SupplierData[];
   expenses: ExpenseItem[];
+  expenseMetadata?: Record<number, ExpenseMetadata>;
+  payrollExpenseLinks?: Record<string, PayrollExpenseLink>;
+  paymentMethods?: PaymentMethod[];
+  storeCashSnapshot?: StoreCashSnapshot;
+  cashDrawerState?: CashDrawerState;
+  cashDrawerLogs?: CashDrawerLog[];
+  accountBalancesMeta?: Record<string, AccountBalanceMeta>;
+  ownerMonthlyClosings?: OwnerMonthlyClosing[];
   employees: EmployeeData[];
   salaries: SalaryData[];
   attendance?: AttendanceData[];
   payrollRecords?: PayrollRecord[];
   menuPermissions: string[];
+  userLevel?: UserLevel;
+  isTenantOwner?: boolean;
   onUpdateOrder: (updatedOrder: SavedOrder) => void;
   onDeleteOrder: (orderId: string) => void;
   onUpdateProduct: (updatedProduct: ProductData, costPrice?: number, costGroupId?: string) => void;
@@ -829,7 +1318,7 @@ interface ManagementProps {
   onDeleteCustomer: (id: number) => void;
   onUpdateSupplier: (data: SupplierData) => void;
   onDeleteSupplier: (id: number) => void;
-  onUpdateExpense: (data: ExpenseItem) => void;
+  onUpdateExpense: (data: ExpenseItem, metadata?: ExpenseMetadata, auditMeta?: FinancialAuditMeta) => Promise<boolean> | boolean | void;
   onDeleteExpense: (id: number) => void;
   onUpdateEmployee: (data: EmployeeData) => void;
   onDeleteEmployee: (id: number) => void;
@@ -886,8 +1375,10 @@ const TABS = [
 
 const Management: React.FC<ManagementProps> = ({ 
     allOrders, products, productCostMetadata = {}, productCostGroups = [], finishings, customers, categories, 
-    inventory, inventoryMetadata = {}, suppliers, expenses, employees, salaries, attendance = [], payrollRecords = [],
-    menuPermissions, onUpdateOrder, onDeleteOrder, onUpdateProduct, onDeleteProduct,
+    inventory, inventoryMetadata = {}, suppliers, expenses, expenseMetadata = {}, payrollExpenseLinks = {},
+    paymentMethods = [], storeCashSnapshot, cashDrawerState, cashDrawerLogs = [], accountBalancesMeta, ownerMonthlyClosings = [],
+    employees, salaries, attendance = [], payrollRecords = [],
+    menuPermissions, userLevel, isTenantOwner = false, onUpdateOrder, onDeleteOrder, onUpdateProduct, onDeleteProduct,
     onUpdateCategory, onDeleteCategory,
     onUpdateFinishing, onDeleteFinishing, onUpdateCustomer,
     onDeleteCustomer, onUpdateSupplier, onDeleteSupplier,
@@ -904,6 +1395,9 @@ const Management: React.FC<ManagementProps> = ({
     onSearchMasterData,
 }) => {
     const accessibleTabs = useMemo(() => TABS.filter(tab => menuPermissions.includes(`managementData/${tab.key}`)), [menuPermissions]);
+    const canEditExpenseFunding = Boolean(
+        isDemoMode || isTenantOwner || userLevel === 'Admin' || userLevel === 'Office' || userLevel === 'Kasir'
+    );
     const [activeTab, setActiveTab] = useState(accessibleTabs.length > 0 ? accessibleTabs[0].key : '');
     const [searchQuery, setSearchQuery] = useState('');
     const [filterStartDate, setFilterStartDate] = useState('');
@@ -1115,7 +1609,13 @@ const Management: React.FC<ManagementProps> = ({
     const handleSaveFinishing = (data: FinishingData) => { onUpdateFinishing(data); setEditingFinishing(null); };
     const handleSaveCustomer = (data: CustomerData) => { onUpdateCustomer(data); setEditingCustomer(null); };
     const handleSaveSupplier = (data: SupplierData) => { onUpdateSupplier(data); setEditingSupplier(null); };
-    const handleSaveExpense = (data: ExpenseItem) => { onUpdateExpense(data); setEditingExpense(null); };
+    const handleSaveExpense = async (data: ExpenseItem, metadata: ExpenseMetadata, auditMeta: FinancialAuditMeta) => {
+        const res = await onUpdateExpense(data, metadata, auditMeta);
+        if (res !== false) {
+            setEditingExpense(null);
+        }
+        return res !== false;
+    };
     const handleSaveEmployee = (data: EmployeeData) => { onUpdateEmployee(data); setEditingEmployee(null); };
     
     const handleSaveSalary = (data: SalaryData | Omit<SalaryData, 'id'>) => {
@@ -1291,7 +1791,37 @@ const Management: React.FC<ManagementProps> = ({
             case 'supplier':
                 return <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><SortableHeader label="Nama" sortKey="name" /><SortableHeader label="Narahubung" sortKey="contactPerson" /><SortableHeader label="Telepon" sortKey="phone" /><NonSortableHeader label="Aksi" /></tr></thead><tbody className="divide-y divide-gray-200">{(paginatedData as SupplierData[]).map(s => (<tr key={s.id}><td className="py-4 px-4 text-sm font-medium">{s.name}</td><td className="py-4 px-4 text-sm">{s.contactPerson}</td><td className="py-4 px-4 text-sm">{s.phone}</td><ActionButtons onEdit={() => setEditingSupplier(s)} onDelete={() => handleDeleteItem('supplier', s.id, s.name)} /></tr>))}</tbody></table>;
             case 'pengeluaran':
-                return <table className="min-w-full bg-white"><thead className="bg-gray-50"><tr><SortableHeader label="Nama" sortKey="name" /><SortableHeader label="Kategori" sortKey="category" /><SortableHeader label="Jumlah" sortKey="amount" /><NonSortableHeader label="Aksi" /></tr></thead><tbody className="divide-y divide-gray-200">{(paginatedData as ExpenseItem[]).map(e => (<tr key={e.id}><td className="py-4 px-4 text-sm font-medium">{e.name}</td><td className="py-4 px-4 text-sm">{e.category}</td><td className="py-4 px-4 text-sm">{new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(e.amount)}</td><ActionButtons onEdit={() => setEditingExpense(e)} onDelete={() => handleDeleteItem('pengeluaran', e.id, e.name)} /></tr>))}</tbody></table>;
+                return (
+                    <table className="min-w-full bg-white">
+                        <thead className="bg-gray-50">
+                            <tr>
+                                <SortableHeader label="Nama" sortKey="name" />
+                                <SortableHeader label="Kategori" sortKey="category" />
+                                <SortableHeader label="Jumlah" sortKey="amount" />
+                                <NonSortableHeader label="Aksi" />
+                            </tr>
+                        </thead>
+                        <tbody className="divide-y divide-gray-200">
+                            {(paginatedData as ExpenseItem[]).map(e => {
+                                const meta = expenseMetadata[e.id];
+                                const fundingLabel = meta
+                                    ? `${meta.fundingSource}${meta.fundingAccountName && meta.fundingAccountName !== meta.fundingSource ? ` · ${meta.fundingAccountName}` : ''}`
+                                    : 'Kas Laci';
+                                return (
+                                    <tr key={e.id}>
+                                        <td className="py-4 px-4 text-sm">
+                                            <p className="font-medium text-gray-900">{e.name}</p>
+                                            <p className="text-[11px] text-gray-500 mt-0.5">{e.date} · {fundingLabel}</p>
+                                        </td>
+                                        <td className="py-4 px-4 text-sm">{e.category}</td>
+                                        <td className="py-4 px-4 text-sm whitespace-nowrap">{new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR' }).format(e.amount)}</td>
+                                        <ActionButtons onEdit={() => setEditingExpense(e)} onDelete={() => handleDeleteItem('pengeluaran', e.id, e.name)} />
+                                    </tr>
+                                );
+                            })}
+                        </tbody>
+                    </table>
+                );
             case 'karyawan': {
                 const pageEmployees = paginatedData as EmployeeData[];
                 const pageEmpIds = pageEmployees.map(e => e.id);
@@ -1567,7 +2097,22 @@ const Management: React.FC<ManagementProps> = ({
             {editingFinishing && <EditFinishingModal finishing={editingFinishing} categories={categories} onSave={handleSaveFinishing} onClose={() => setEditingFinishing(null)} />}
             {editingCustomer && <EditCustomerModal customer={editingCustomer} onSave={handleSaveCustomer} onClose={() => setEditingCustomer(null)} />}
             {editingSupplier && <EditSupplierModal supplier={editingSupplier} onSave={handleSaveSupplier} onClose={() => setEditingSupplier(null)} />}
-            {editingExpense && <EditExpenseModal expense={editingExpense} onSave={handleSaveExpense} onClose={() => setEditingExpense(null)} />}
+            {editingExpense && (
+                <EditExpenseModal
+                    expense={editingExpense}
+                    existingMeta={expenseMetadata[editingExpense.id]}
+                    payrollLinkedCount={Object.keys(payrollExpenseLinks).filter(k => payrollExpenseLinks[k]?.expenseId === editingExpense.id).length}
+                    paymentMethods={paymentMethods}
+                    storeCashSnapshot={storeCashSnapshot}
+                    cashDrawerState={cashDrawerState}
+                    cashDrawerLogs={cashDrawerLogs}
+                    accountBalancesMeta={accountBalancesMeta}
+                    ownerMonthlyClosings={ownerMonthlyClosings}
+                    canEditFunding={canEditExpenseFunding}
+                    onSave={handleSaveExpense}
+                    onClose={() => setEditingExpense(null)}
+                />
+            )}
             {editingEmployee && <EditEmployeeModal employee={editingEmployee} onSave={handleSaveEmployee} onClose={() => setEditingEmployee(null)} />}
             {salaryModalState.isOpen && <SalaryModal salary={salaryModalState.data} employees={employees} onSave={handleSaveSalary} onClose={() => setSalaryModalState({ isOpen: false })} />}
             {employeeDeleteConfirm && employeeDeleteConfirm.length > 0 && (() => {
