@@ -3,7 +3,7 @@
     "relation": ["delegate_permission/common.handle_all_urls"],
     "target": {
       "namespace": "android_app",
-      "package_name": "com.nalamedia.pos",
+      "package_name": "com.nalamedia.app.twa",
       "sha256_cert_fingerprints": [
         "90:4A:9E:1F:3C:9B:DD:13:F1:C4:73:A9:66:0A:E0:4F:AA:A1:8B:1F:0B:5C:2C:CC:89:E8:DA:EA:BD:A3:3F:EE"
       ]
