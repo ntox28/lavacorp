@@ -1389,6 +1389,89 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // Endpoint publik untuk melacak status pesanan via RPC `public.public_track_order`
+  app.post('/api/public/track-order', async (req: Request, res: Response) => {
+    try {
+      const storeIdentifier = typeof req.body?.storeIdentifier === 'string' ? req.body.storeIdentifier.trim() : '';
+      const invoiceNumber = typeof req.body?.invoiceNumber === 'string' ? req.body.invoiceNumber.trim() : '';
+      const phoneLast4 = typeof req.body?.phoneLast4 === 'string' ? req.body.phoneLast4.trim() : '';
+
+      if (!storeIdentifier || !invoiceNumber || !/^\d{4}$/.test(phoneLast4)) {
+        return res.status(400).json({
+          found: false,
+          code: 'INVALID_INPUT',
+          message: 'Mohon isi identitas toko, nomor nota, dan tepat 4 digit terakhir nomor HP pelanggan.',
+          order: null,
+          store: null,
+        });
+      }
+
+      const { client: adminClient, reason } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({
+          found: false,
+          code: 'SERVICE_UNAVAILABLE',
+          message: reason || 'Layanan pelacakan pesanan belum terkonfigurasi di server.',
+          order: null,
+          store: null,
+        });
+      }
+
+      const { data: rpcResult, error: rpcErr } = await adminClient.rpc('public_track_order', {
+        p_store_identifier: storeIdentifier,
+        p_invoice_number: invoiceNumber,
+        p_phone_last4: phoneLast4,
+      });
+
+      if (rpcErr || !rpcResult) {
+        return res.json({
+          found: false,
+          code: 'ORDER_NOT_FOUND',
+          message: 'Data pesanan tidak ditemukan. Periksa kembali kode/nama toko, nomor nota, dan 4 digit terakhir nomor HP pelanggan.',
+          order: null,
+          store: null,
+        });
+      }
+
+      const resultObj = typeof rpcResult === 'object' ? (rpcResult as Record<string, any>) : {};
+      const storeData = resultObj.store && typeof resultObj.store === 'object' ? (resultObj.store as Record<string, any>) : null;
+
+      if (storeData && typeof storeData.logo_url === 'string' && storeData.logo_url.startsWith('storage:')) {
+        const rawLogo = storeData.logo_url;
+        const storagePath = rawLogo.slice('storage:'.length).trim();
+        try {
+          const { data: resolvedTenantId } = await adminClient.rpc('resolve_public_active_tenant_id', {
+            p_store_identifier: storeIdentifier,
+          });
+          if (resolvedTenantId && storagePath.startsWith(`${resolvedTenantId}/`) && !storagePath.includes('..')) {
+            const { data: signedData } = await adminClient.storage
+              .from('store-logos')
+              .createSignedUrl(storagePath, 60 * 60 * 24);
+            if (signedData?.signedUrl) {
+              storeData.logo_url = signedData.signedUrl;
+            } else {
+              storeData.logo_url = null;
+            }
+          } else {
+            storeData.logo_url = null;
+          }
+        } catch {
+          storeData.logo_url = null;
+        }
+      }
+
+      return res.json(resultObj);
+    } catch {
+      return res.status(500).json({
+        found: false,
+        code: 'SERVER_ERROR',
+        message: 'Terjadi gangguan pada server saat melacak pesanan.',
+        order: null,
+        store: null,
+      });
+    }
+  });
+
   // Owner/Admin membuat akun tim (email + password langsung) untuk tenant-nya
   app.post('/api/team/create-member', async (req: Request, res: Response) => {
     try {

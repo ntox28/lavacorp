@@ -2296,6 +2296,7 @@ interface ReceivablesProps {
   legacyReceivables: LegacyReceivable[];
   onPayLegacyReceivable: (legacyItem: LegacyReceivable, paymentDetails: Payment, newDiscount: number) => Promise<void> | void;
   isDemoMode?: boolean;
+  tenantPublicSlug?: string | null;
   isFullHistoryLoaded?: boolean;
   externalSearchPreset?: { query: string; nonce: number } | null;
   onSearchHistory?: (params: {
@@ -2321,11 +2322,21 @@ const Receivables: React.FC<ReceivablesProps> = ({
     receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], accountBalancesMeta = {}, currentUserName, userLevel, isTenantOwner = false, paymentMethods, storeInfo,
     onProcessPayment, onPayUnprocessedOrder, onBulkProcessPayment, onUpdateInitialCash, onUpdateCashDrawerInitial, onSetorCash, onDeleteCashDrawerLog, onUpdateDueDate, onBulkUpdateDueDate, notificationSettings,
     legacyReceivables, onPayLegacyReceivable,
-    isDemoMode = false, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory
+    isDemoMode = false, tenantPublicSlug = null, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory
 }) => {
   const canViewBillingInfo = Boolean(isTenantOwner || userLevel === 'Admin' || userLevel === 'Kasir');
   const storeBrand = resolveStoreBranding(storeInfo);
   const storeName = storeBrand.displayName;
+
+  const buildPublicTrackingUrl = (invoiceId: string, itemIsLegacy?: boolean): string | null => {
+    if (isDemoMode || itemIsLegacy) return null;
+    const slugSource = (tenantPublicSlug || storeName || '').trim();
+    if (!slugSource) return null;
+    const baseLanding = typeof import.meta.env?.VITE_LANDING_PAGE_URL === 'string' && import.meta.env.VITE_LANDING_PAGE_URL.trim()
+      ? import.meta.env.VITE_LANDING_PAGE_URL.trim()
+      : 'https://app.nalamedia.com';
+    return `${baseLanding.replace(/\/+$/, '')}/cek-order?toko=${encodeURIComponent(slugSource)}&inv=${encodeURIComponent(invoiceId)}`;
+  };
   const storeShortTitle = storeBrand.receiptHeaderTitle;
   const storeAddress = storeBrand.address;
   const storePhone = storeBrand.phone;
@@ -3653,7 +3664,10 @@ const Receivables: React.FC<ReceivablesProps> = ({
     const tglOrder = new Date(fullOrder.orderDate).toLocaleDateString('id-ID', { day: '2-digit', month: '2-digit', year: 'numeric' });
     const divider = '--------------------------------';
 
-    const message = [
+    const isLegacyOrder = Boolean((order as DisplayReceivable).isLegacy);
+    const trackingUrl = (isDemoMode || isLegacyOrder || order.productionStatus === 'Telah Dikirim') ? null : buildPublicTrackingUrl(order.id, isLegacyOrder);
+
+    const messageParts: (string | null | undefined)[] = [
       `Halo Kak *${order.customer}*,`,
       ``,
       `Update pesanan Anda di *${storeName}*:`,
@@ -3666,8 +3680,17 @@ const Receivables: React.FC<ReceivablesProps> = ({
       divider,
       statusKeterangan,
       ``,
-      `Terima kasih! 🙏`
-    ].join('\n');
+    ];
+
+    if (trackingUrl) {
+      messageParts.push(`Cek status pesanan online:`);
+      messageParts.push(trackingUrl);
+      messageParts.push(``);
+    }
+
+    messageParts.push(`Terima kasih! 🙏`);
+
+    const message = messageParts.filter(item => item !== null && item !== undefined).join('\n');
 
     navigator.clipboard.writeText(message)
       .then(() => {

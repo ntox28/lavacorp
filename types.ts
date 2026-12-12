@@ -536,6 +536,7 @@ export type TenantMenuOverrides = Partial<Record<MenuKey, boolean>>;
 export interface TenantInfo {
   id: string;
   name: string;
+  publicSlug?: string | null;
   ownerUserId?: string | null;
   plan: string;
   status: string;
