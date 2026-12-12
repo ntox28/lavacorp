@@ -23,6 +23,7 @@ export type DeveloperPortalTab =
   | 'ai_controls'
   | 'shadow'
   | 'audit'
+  | 'activity_retention'
   | 'branding';
 
 interface DevPortalNavItem {
@@ -74,6 +75,7 @@ export const DEV_TAB_TITLES: Record<DeveloperPortalTab, string> = {
   ai_controls: 'Kontrol AI',
   shadow: 'Shadow Mode',
   audit: 'Audit Log',
+  activity_retention: 'Retensi Log Aktivitas',
   branding: 'Brand Platform',
 };
 
@@ -186,6 +188,14 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
       icon: <ClipboardIcon className="h-5 w-5" />,
       badgeCount: auditLogsCount > 0 ? auditLogsCount : undefined,
       visible: true,
+    },
+    {
+      key: 'activity_retention',
+      label: 'Retensi Log Aktivitas',
+      shortLabel: 'Retensi Log',
+      group: 'settings',
+      icon: <CircleStackIcon className="h-5 w-5" />,
+      visible: permissions.isOwnerSuperAdmin && callerRole === 'super_admin',
     },
     {
       key: 'branding',

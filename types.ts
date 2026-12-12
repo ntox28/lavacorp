@@ -289,12 +289,15 @@ export interface RecordActivityLogInput {
   afterData?: Record<string, unknown> | null;
 }
 
+export type ActivityLogTimeRange = '60m' | '24h' | '7d';
+
 export interface ActivityLogQueryParams {
   page: number;
   pageSize: number;
   category?: ActivityLogCategory | 'all';
-  startDate?: string; // YYYY-MM-DD
-  endDate?: string;   // YYYY-MM-DD
+  timeRange?: ActivityLogTimeRange;
+  startDate?: string; // YYYY-MM-DD (opsional kompatibilitas)
+  endDate?: string;   // YYYY-MM-DD (opsional kompatibilitas)
   actorQuery?: string;
   searchQuery?: string;
   branchScope?: 'active' | 'all';
@@ -307,6 +310,75 @@ export interface ActivityLogQueryResult {
   migrationMissing?: boolean;
   permissionDenied?: boolean;
   error?: string;
+}
+
+export interface ActivityLogBranchRetentionOverride {
+  retentionDays: number;
+  updatedAt?: string | null;
+  updatedBy?: string | null;
+}
+
+export interface ActivityLogRetentionPolicy {
+  autoDeleteEnabled: boolean;
+  defaultRetentionDays: number;
+  branchOverrides: Record<string, ActivityLogBranchRetentionOverride>;
+  updatedAt?: string | null;
+  updatedBy?: string | null;
+  lastPruneAt?: string | null;
+  lastPruneBy?: string | null;
+  lastPruneDeletedCount?: number;
+  lastAutoPruneAt?: string | null;
+  lastAutoPruneDeletedCount?: number;
+}
+
+export interface ActivityLogBranchRetentionItem {
+  branchId: string;
+  branchName: string;
+  branchCode: string;
+  isDefaultBranch: boolean;
+  isBranchActive: boolean;
+  tenantId: string;
+  tenantName: string;
+  tenantPlan: string;
+  tenantStatus: string;
+  retentionDays: number;
+  isCustomOverride: boolean;
+  overrideUpdatedAt?: string | null;
+  overrideUpdatedBy?: string | null;
+  totalLogs: number;
+  expiredLogs: number;
+  oldestLogAt?: string | null;
+}
+
+export interface ActivityLogRetentionOverviewResponse {
+  policy: ActivityLogRetentionPolicy;
+  tableMissing: boolean;
+  summary: {
+    totalBranches: number;
+    customBranchCount: number;
+    globalTotalLogs: number;
+    globalExpiredEstimate: number;
+  };
+  branches: ActivityLogBranchRetentionItem[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+export interface ActivityLogPruneResponse {
+  ok: boolean;
+  scope: 'all' | 'branch';
+  branchId?: string | null;
+  deletedCount: number;
+  batchesExecuted: number;
+  remainingExpiredCount: number;
+  hasMore: boolean;
+  processedBranches: number;
+  tableMissing?: boolean;
+  policy: ActivityLogRetentionPolicy;
 }
 
 export interface ProductCostGroup {

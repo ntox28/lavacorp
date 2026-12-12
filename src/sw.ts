@@ -67,10 +67,10 @@ registerRoute(
   })
 );
 
-// App-shell SPA navigation fallback (kecuali /api/*, /manifest.json, dan /cek-order*)
+// App-shell SPA navigation fallback (kecuali /api/*, /manifest.json, /.well-known/*, dan /cek-order*)
 registerRoute(
   new NavigationRoute(createHandlerBoundToURL('/index.html'), {
-    denylist: [/^\/api\//, /^\/manifest\.json$/, /^\/cek-order(\/|$)/],
+    denylist: [/^\/api\//, /^\/manifest\.json$/, /^\/\.well-known(\/|$)/, /^\/cek-order(\/|$)/],
   })
 );
 

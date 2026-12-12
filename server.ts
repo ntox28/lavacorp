@@ -66,6 +66,14 @@ import {
   updateSuperAdminPlatformAiConfig,
   upsertSuperAdminTenantAiEntitlement,
 } from './server/services/branchChatAiService.js';
+import {
+  ACTIVITY_LOG_RETENTION_SETTINGS_KEY,
+  getActivityLogRetentionOverview,
+  pruneExpiredActivityLogsInBatches,
+  runAutoRetentionSweepAllBranches,
+  runAutoRetentionSweepForBranch,
+  updateActivityLogRetentionPolicy,
+} from './server/services/activityLogRetentionService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1150,6 +1158,27 @@ export function createApiApp(): express.Express {
 
   app.get('/robots.txt', (_req: Request, res: Response) => {
     res.type('text/plain').send('User-agent: *\nDisallow: /\n');
+  });
+
+  app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
+    const candidates =
+      process.env.NODE_ENV === 'production'
+        ? [
+            path.resolve(__dirname, 'dist', '.well-known', 'assetlinks.json'),
+            path.resolve(__dirname, 'public', '.well-known', 'assetlinks.json'),
+          ]
+        : [
+            path.resolve(__dirname, 'public', '.well-known', 'assetlinks.json'),
+            path.resolve(__dirname, 'dist', '.well-known', 'assetlinks.json'),
+          ];
+    for (const filePath of candidates) {
+      if (fs.existsSync(filePath)) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        return res.sendFile(filePath, { dotfiles: 'allow' });
+      }
+    }
+    return res.status(404).json({ error: 'assetlinks.json tidak ditemukan.' });
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -3281,6 +3310,151 @@ export function createApiApp(): express.Express {
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Gagal membersihkan audit log lama.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Ringkasan & Pengaturan Retensi Log Aktivitas Operasional (activity_logs) per Cabang (khusus Super Admin)
+  app.get('/api/super-admin/activity-logs/retention', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+
+      const { page, limit } = parseSuperAdminPagination(req.query, 10, 30);
+      const search = typeof req.query.search === 'string' ? req.query.search : '';
+      const onlyCustom = String(req.query.onlyCustom || '').toLowerCase() === 'true';
+
+      const overviewRes = await getActivityLogRetentionOverview(ctx.adminClient, {
+        page,
+        limit,
+        search,
+        onlyCustom,
+      });
+
+      if (overviewRes.ok === false) {
+        return res.status(overviewRes.status).json({ error: overviewRes.error });
+      }
+
+      return res.json(overviewRes.data);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal memuat pengaturan retensi log aktivitas.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Ubah Aturan Retensi Default (default 7 hari) atau Khusus Cabang (wajib konfirmasi eksplisit Developer)
+  app.patch('/api/super-admin/activity-logs/retention', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const updateRes = await updateActivityLogRetentionPolicy(ctx.adminClient, {
+        confirmed: body.confirmed,
+        autoDeleteEnabled: body.autoDeleteEnabled,
+        defaultRetentionDays: body.defaultRetentionDays,
+        branchId: body.branchId,
+        retentionDays: body.retentionDays,
+        actorEmail: ctx.callerEmail,
+      });
+
+      if (updateRes.ok === false) {
+        return res.status(updateRes.status).json({ error: updateRes.error });
+      }
+
+      const targetBranchId = typeof body.branchId === 'string' && body.branchId.trim() ? body.branchId.trim() : null;
+      const autoDeleteChanged = updateRes.before.autoDeleteEnabled !== updateRes.after.autoDeleteEnabled;
+      const auditAction = targetBranchId
+        ? 'activity_log_branch_retention_updated'
+        : autoDeleteChanged && body.defaultRetentionDays === undefined
+          ? 'activity_log_auto_delete_toggled'
+          : 'activity_log_default_retention_updated';
+      const auditReasonParts: string[] = [];
+      if (autoDeleteChanged) {
+        auditReasonParts.push(
+          updateRes.after.autoDeleteEnabled ? 'Auto-delete diaktifkan' : 'Auto-delete dinonaktifkan'
+        );
+      }
+      if (body.defaultRetentionDays !== undefined) {
+        auditReasonParts.push(`retensi default ${updateRes.after.defaultRetentionDays} hari per cabang`);
+      }
+      if (targetBranchId) {
+        auditReasonParts.push(`retensi khusus cabang ${targetBranchId}`);
+      }
+
+      await writeAdminAuditLog(ctx.adminClient, {
+        actorUserId: ctx.callerUser.id,
+        actorEmail: ctx.callerEmail,
+        actorRole: ctx.callerRole,
+        action: auditAction,
+        targetType: 'platform_settings',
+        targetId: targetBranchId ? `${ACTIVITY_LOG_RETENTION_SETTINGS_KEY}:${targetBranchId}` : ACTIVITY_LOG_RETENTION_SETTINGS_KEY,
+        beforeData: {
+          autoDeleteEnabled: updateRes.before.autoDeleteEnabled,
+          defaultRetentionDays: updateRes.before.defaultRetentionDays,
+          branchOverride: targetBranchId ? updateRes.before.branchOverrides[targetBranchId] || null : undefined,
+        },
+        afterData: {
+          autoDeleteEnabled: updateRes.after.autoDeleteEnabled,
+          defaultRetentionDays: updateRes.after.defaultRetentionDays,
+          branchOverride: targetBranchId ? updateRes.after.branchOverrides[targetBranchId] || null : undefined,
+        },
+        reason: auditReasonParts.join(' · ') || 'Perubahan pengaturan retensi activity_logs',
+        ipAddress: req.ip || null,
+      });
+
+      return res.json({
+        ok: true,
+        policy: updateRes.after,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal memperbarui aturan retensi log aktivitas.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Pembersihan Log Aktivitas Lama Bertahap per Batch (wajib konfirmasi eksplisit Developer)
+  app.post('/api/super-admin/activity-logs/prune', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const pruneRes = await pruneExpiredActivityLogsInBatches(ctx.adminClient, {
+        confirmed: body.confirmed,
+        branchId: body.branchId,
+        actorEmail: ctx.callerEmail,
+      });
+
+      if (pruneRes.ok === false) {
+        return res.status(pruneRes.status).json({ error: pruneRes.error });
+      }
+
+      if (pruneRes.result.deletedCount > 0) {
+        await writeAdminAuditLog(ctx.adminClient, {
+          actorUserId: ctx.callerUser.id,
+          actorEmail: ctx.callerEmail,
+          actorRole: ctx.callerRole,
+          action: 'activity_logs_pruned',
+          targetType: pruneRes.result.scope === 'branch' ? 'branch' : 'activity_logs',
+          targetId: pruneRes.result.branchId || 'all_branches',
+          afterData: {
+            deletedCount: pruneRes.result.deletedCount,
+            batchesExecuted: pruneRes.result.batchesExecuted,
+            processedBranches: pruneRes.result.processedBranches,
+            remainingExpiredCount: pruneRes.result.remainingExpiredCount,
+          },
+          reason:
+            pruneRes.result.scope === 'branch'
+              ? `Pembersihan batch log cabang (${pruneRes.result.deletedCount} baris dihapus)`
+              : `Pembersihan batch log semua cabang (${pruneRes.result.deletedCount} baris dihapus)`,
+          ipAddress: req.ip || null,
+        });
+      }
+
+      return res.json(pruneRes.result);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal membersihkan log aktivitas lama.';
       return res.status(500).json({ error: msg });
     }
   });
@@ -7910,6 +8084,41 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // Pemicu ringan auto-retention activity_logs per cabang aktif (berjalan di background/serverless)
+  app.post('/api/activity-logs/retention-tick', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const requestedBranchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const sweepRes = await runAutoRetentionSweepForBranch(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        branchId: branchRes.branch.id,
+      });
+
+      return res.json(sweepRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        deletedCount: 0,
+        hasMore: false,
+        error: err instanceof Error ? err.message : 'Gagal memproses retensi otomatis log aktivitas.',
+      });
+    }
+  });
+
   return app;
 }
 
@@ -7952,6 +8161,16 @@ async function startServer() {
       );
     } else {
       console.log(`[Env:${envSource}] Supabase Admin server siap.`);
+      // Penjadwal ringan pembersihan otomatis log aktivitas (default 7 hari per cabang) pada runtime Node.js
+      const runScheduledActivityRetentionSweep = () => {
+        const { client: adminClient } = getSupabaseAdmin();
+        if (!adminClient) return;
+        void runAutoRetentionSweepAllBranches(adminClient).catch(() => {});
+      };
+      const initialTimer = setTimeout(runScheduledActivityRetentionSweep, 45_000);
+      initialTimer.unref?.();
+      const intervalTimer = setInterval(runScheduledActivityRetentionSweep, 30 * 60 * 1000);
+      intervalTimer.unref?.();
     }
   });
 }

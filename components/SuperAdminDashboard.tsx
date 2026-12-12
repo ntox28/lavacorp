@@ -37,6 +37,7 @@ import { isSafeImageUrl } from './storeBrandingUtils';
 import DevMemberAuditTab from './DevMemberAuditTab';
 import DevTeamTab from './DevTeamTab';
 import DevAiControlTab from './DevAiControlTab';
+import DevActivityRetentionTab from './DevActivityRetentionTab';
 import DevConfirmDialog, {
   type DevConfirmDetailItem,
   type DevConfirmTone,
@@ -2974,6 +2975,18 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         </div>
       )}
 
+      {/* Tab Retensi Log Aktivitas Cabang (Super Admin Only) - Keep-Alive setelah kunjungan pertama */}
+      {visitedTabs.has('activity_retention') && permissions.isOwnerSuperAdmin && callerRole === 'super_admin' && (
+        <div className={activeTab === 'activity_retention' ? '' : 'hidden'}>
+          <DevActivityRetentionTab
+            getAccessToken={getAccessToken}
+            isActive={activeTab === 'activity_retention'}
+            refreshTrigger={childRefreshSignal}
+            onChanged={() => void loadAllSuperAdminData(true)}
+          />
+        </div>
+      )}
+
       {/* Tab 2: Verifikasi Pembayaran & Invoice */}
       {activeTab === 'billing' && (
         <div className="space-y-6">
@@ -3847,22 +3860,31 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 Total {auditLogsTotal} catatan
               </span>
               {permissions.isOwnerSuperAdmin && callerRole === 'super_admin' && (
-                <button
-                  type="button"
-                  disabled={isPruningAuditLogs || isLoadingAuditLogs || auditLogsTotal <= 10}
-                  onClick={handlePruneAuditLogs}
-                  title={
-                    auditLogsTotal <= 10
-                      ? 'Minimal 10 catatan terbaru selalu dipertahankan'
-                      : 'Hapus log lama dan sisakan 10 catatan terbaru'
-                  }
-                  className="inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
-                >
-                  <TrashIcon className="h-3.5 w-3.5" />
-                  <span>
-                    {isPruningAuditLogs ? 'Membersihkan...' : 'Hapus Log Lama (Sisakan 10)'}
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('activity_retention')}
+                    className="inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-lg border border-pink-200 bg-pink-50 text-pink-700 text-xs font-semibold hover:bg-pink-100 whitespace-nowrap transition-colors"
+                  >
+                    <span>Retensi Log Aktivitas →</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isPruningAuditLogs || isLoadingAuditLogs || auditLogsTotal <= 10}
+                    onClick={handlePruneAuditLogs}
+                    title={
+                      auditLogsTotal <= 10
+                        ? 'Minimal 10 catatan terbaru selalu dipertahankan'
+                        : 'Hapus log lama dan sisakan 10 catatan terbaru'
+                    }
+                    className="inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-xs font-semibold hover:bg-red-100 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap transition-colors"
+                  >
+                    <TrashIcon className="h-3.5 w-3.5" />
+                    <span>
+                      {isPruningAuditLogs ? 'Membersihkan...' : 'Hapus Log Lama (Sisakan 10)'}
+                    </span>
+                  </button>
+                </>
               )}
             </div>
           </div>

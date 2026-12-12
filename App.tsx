@@ -914,6 +914,7 @@ const App: React.FC = () => {
   const [stockOpnameLogs, setStockOpnameLogs] = useState<StockOpnameRecord[]>([]);
   const stockOpnameLogsRef = React.useRef<StockOpnameRecord[]>([]);
   const activityLogTableUnavailableRef = React.useRef<boolean>(false);
+  const lastActivityRetentionTickMsRef = React.useRef<Record<string, number>>({});
   useEffect(() => {
     stockOpnameLogsRef.current = stockOpnameLogs;
   }, [stockOpnameLogs]);
@@ -5687,6 +5688,32 @@ const App: React.FC = () => {
     );
   };
 
+  const triggerActivityLogAutoRetentionTick = useCallback((branchId?: string | null) => {
+    if (isDemoMode || !isSupabaseConfigured || activityLogTableUnavailableRef.current) return;
+    const key = branchId || 'default';
+    const nowMs = Date.now();
+    const lastMs = lastActivityRetentionTickMsRef.current[key] || 0;
+    if (nowMs - lastMs < 30 * 60 * 1000) return;
+    lastActivityRetentionTickMsRef.current[key] = nowMs;
+
+    void (async () => {
+      try {
+        const token = await getAccessToken();
+        if (!token) return;
+        await fetch('/api/activity-logs/retention-tick', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(branchId ? { branchId } : {}),
+        });
+      } catch {
+        // Non-blocking: kegagalan jaringan pada tick retensi tidak mengganggu operasional
+      }
+    })();
+  }, [isDemoMode, getAccessToken]);
+
   const recordActivityLog = useCallback((input: RecordActivityLogInput) => {
     if (!isDemoMode && activityLogTableUnavailableRef.current) return;
     if (!isDemoMode && !isSupabaseConfigured) return;
@@ -5727,12 +5754,14 @@ const App: React.FC = () => {
           } else {
             console.warn('[ActivityLog] Gagal merekam log aktivitas:', error.message);
           }
+        } else {
+          triggerActivityLogAutoRetentionTick(activeBranchIdRef.current);
         }
       } catch (err) {
         console.warn('[ActivityLog] Error non-blocking:', err);
       }
     })();
-  }, [isDemoMode, isOwnerFlag, tenantInfo?.ownerUserId, profile?.id, profile?.name, profile?.level, branches, storeInfo.name]);
+  }, [isDemoMode, isOwnerFlag, tenantInfo?.ownerUserId, profile?.id, profile?.name, profile?.level, branches, storeInfo.name, triggerActivityLogAutoRetentionTick]);
 
   const fetchActivityLogs = useCallback(async (params: ActivityLogQueryParams): Promise<ActivityLogQueryResult> => {
     const ownerActive =
@@ -5742,6 +5771,10 @@ const App: React.FC = () => {
     const canView = ownerActive || profile?.level === 'Admin';
     if (!canView) {
       return { rows: [], totalCount: 0, hasMore: false, permissionDenied: true };
+    }
+
+    if (!isDemoMode) {
+      triggerActivityLogAutoRetentionTick(activeBranchIdRef.current);
     }
 
     const safePage = Math.max(1, Math.floor(params.page || 1));
@@ -5769,17 +5802,29 @@ const App: React.FC = () => {
         query = query.eq('category', params.category);
       }
 
-      if (params.startDate && isValidYmd(params.startDate)) {
-        const startBound = new Date(`${params.startDate}T00:00:00`);
-        if (!isNaN(startBound.getTime())) {
-          query = query.gte('created_at', startBound.toISOString());
+      const effectiveRange = params.timeRange || (!params.startDate && !params.endDate ? '7d' : undefined);
+      if (effectiveRange) {
+        const rangeMs =
+          effectiveRange === '60m'
+            ? 60 * 60 * 1000
+            : effectiveRange === '24h'
+            ? 24 * 60 * 60 * 1000
+            : 7 * 24 * 60 * 60 * 1000;
+        const sinceIso = new Date(Date.now() - rangeMs).toISOString();
+        query = query.gte('created_at', sinceIso);
+      } else {
+        if (params.startDate && isValidYmd(params.startDate)) {
+          const startBound = new Date(`${params.startDate}T00:00:00`);
+          if (!isNaN(startBound.getTime())) {
+            query = query.gte('created_at', startBound.toISOString());
+          }
         }
-      }
 
-      if (params.endDate && isValidYmd(params.endDate)) {
-        const endBound = new Date(`${params.endDate}T23:59:59.999`);
-        if (!isNaN(endBound.getTime())) {
-          query = query.lte('created_at', endBound.toISOString());
+        if (params.endDate && isValidYmd(params.endDate)) {
+          const endBound = new Date(`${params.endDate}T23:59:59.999`);
+          if (!isNaN(endBound.getTime())) {
+            query = query.lte('created_at', endBound.toISOString());
+          }
         }
       }
 
@@ -5826,7 +5871,7 @@ const App: React.FC = () => {
         error: err instanceof Error ? err.message : 'Gagal memuat log aktivitas.',
       };
     }
-  }, [isDemoMode, isOwnerFlag, tenantInfo?.ownerUserId, profile?.id, profile?.level]);
+  }, [isDemoMode, isOwnerFlag, tenantInfo?.ownerUserId, profile?.id, profile?.level, triggerActivityLogAutoRetentionTick]);
 
   const handleUpdateOrder = useCallback(async (updatedOrder: SavedOrder) => {
       const prevOrder = allOrders.find(o => o.id === updatedOrder.id);

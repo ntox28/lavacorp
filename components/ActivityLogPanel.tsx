@@ -4,6 +4,7 @@ import {
   type ActivityLogItem,
   type ActivityLogQueryParams,
   type ActivityLogQueryResult,
+  type ActivityLogTimeRange,
   type BranchItem,
 } from '../types';
 import { MagnifyingGlassIcon, ShieldCheckIcon, ExclamationTriangleIcon } from './Icons';
@@ -17,6 +18,12 @@ interface ActivityLogPanelProps {
 }
 
 const PAGE_SIZE = 20;
+
+const TIME_RANGE_OPTIONS: Array<{ key: ActivityLogTimeRange; label: string }> = [
+  { key: '60m', label: '60 Menit Terakhir' },
+  { key: '24h', label: '24 Jam Terakhir' },
+  { key: '7d', label: '7 Hari Terakhir' },
+];
 
 const CATEGORY_OPTIONS: Array<{ key: ActivityLogCategory | 'all'; label: string }> = [
   { key: 'all', label: 'Semua' },
@@ -136,8 +143,7 @@ const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
   isDemoMode = false,
 }) => {
   const [category, setCategory] = useState<ActivityLogCategory | 'all'>('all');
-  const [startDate, setStartDate] = useState<string>('');
-  const [endDate, setEndDate] = useState<string>('');
+  const [timeRange, setTimeRange] = useState<ActivityLogTimeRange>('7d');
   const [actorInput, setActorInput] = useState<string>('');
   const [searchInput, setSearchInput] = useState<string>('');
   const [appliedActor, setAppliedActor] = useState<string>('');
@@ -158,13 +164,16 @@ const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
 
   // Debounce pencarian & aktor agar tidak menembak query di setiap ketikan
   useEffect(() => {
+    const nextSearch = searchInput.trim();
+    const nextActor = actorInput.trim();
+    if (nextSearch === appliedSearch && nextActor === appliedActor) return;
     const timer = window.setTimeout(() => {
-      setAppliedSearch(searchInput.trim());
-      setAppliedActor(actorInput.trim());
+      setAppliedSearch(nextSearch);
+      setAppliedActor(nextActor);
       setPage(1);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [searchInput, actorInput]);
+  }, [searchInput, actorInput, appliedSearch, appliedActor]);
 
   const loadLogs = useCallback(async () => {
     setIsLoading(true);
@@ -173,8 +182,7 @@ const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
       page,
       pageSize: PAGE_SIZE,
       category,
-      startDate: startDate || undefined,
-      endDate: endDate || undefined,
+      timeRange,
       actorQuery: appliedActor || undefined,
       searchQuery: appliedSearch || undefined,
       branchScope: canSwitchBranchScope ? branchScope : 'active',
@@ -191,8 +199,7 @@ const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
     onFetchActivityLogs,
     page,
     category,
-    startDate,
-    endDate,
+    timeRange,
     appliedActor,
     appliedSearch,
     branchScope,
@@ -205,13 +212,14 @@ const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
 
   const totalPages = useMemo(() => Math.max(1, Math.ceil(totalCount / PAGE_SIZE)), [totalCount]);
   const hasActiveFilters = Boolean(
-    category !== 'all' || startDate || endDate || searchInput.trim() || actorInput.trim()
+    category !== 'all' || timeRange !== '7d' || searchInput.trim() || actorInput.trim()
   );
+  const activeTimeRangeLabel =
+    TIME_RANGE_OPTIONS.find(opt => opt.key === timeRange)?.label || '7 Hari Terakhir';
 
   const handleResetFilters = () => {
     setCategory('all');
-    setStartDate('');
-    setEndDate('');
+    setTimeRange('7d');
     setActorInput('');
     setSearchInput('');
     setAppliedActor('');
@@ -317,32 +325,62 @@ const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
       {/* Filter Bar */}
       {!migrationMissing && !permissionDenied && (
         <>
-          {/* Chip Kategori 1 Baris (Mobile & Desktop Friendly) */}
-          <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1">
-            {CATEGORY_OPTIONS.map(opt => {
-              const isActive = category === opt.key;
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => {
-                    setCategory(opt.key);
-                    setPage(1);
-                  }}
-                  className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
-                    isActive
-                      ? 'bg-pink-600 text-white border-pink-600'
-                      : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+          {/* Kontrol Rentang Waktu Cepat (Gaya Owner Dashboard) + Chip Kategori */}
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
+            <div
+              role="group"
+              aria-label="Filter rentang waktu log aktivitas"
+              className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-full border border-slate-200/80 w-fit max-w-full"
+            >
+              {TIME_RANGE_OPTIONS.map(opt => {
+                const isActive = timeRange === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    aria-pressed={isActive}
+                    onClick={() => {
+                      setTimeRange(opt.key);
+                      setPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-full text-xs font-semibold transition-colors whitespace-nowrap ${
+                      isActive
+                        ? 'bg-white text-pink-700 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-0.5">
+              {CATEGORY_OPTIONS.map(opt => {
+                const isActive = category === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => {
+                      setCategory(opt.key);
+                      setPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+                      isActive
+                        ? 'bg-pink-600 text-white border-pink-600'
+                        : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          {/* Filter Pencarian, Aktor, dan Tanggal */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 bg-gray-50 p-3 rounded-xl border border-gray-200">
+          {/* Filter Pencarian & Pelaku (Tanpa Rentang Tanggal Manual) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-gray-50 p-3 rounded-xl border border-gray-200">
             <div className="relative">
               <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
                 <MagnifyingGlassIcon className="h-4 w-4 text-gray-400" />
@@ -365,37 +403,11 @@ const ActivityLogPanel: React.FC<ActivityLogPanelProps> = ({
                 className="w-full px-3 py-2 border rounded-lg bg-white text-xs sm:text-sm focus:ring-pink-500 focus:border-pink-500"
               />
             </div>
-
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-gray-500 whitespace-nowrap">Dari:</span>
-              <input
-                type="date"
-                value={startDate}
-                onChange={e => {
-                  setStartDate(e.target.value);
-                  setPage(1);
-                }}
-                className="w-full px-2.5 py-2 border rounded-lg bg-white text-xs sm:text-sm"
-              />
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-gray-500 whitespace-nowrap">Sampai:</span>
-              <input
-                type="date"
-                value={endDate}
-                onChange={e => {
-                  setEndDate(e.target.value);
-                  setPage(1);
-                }}
-                className="w-full px-2.5 py-2 border rounded-lg bg-white text-xs sm:text-sm"
-              />
-            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600">
             <span>
-              Menampilkan <b>{rows.length}</b> dari <b>{totalCount}</b> log aktivitas
+              Menampilkan <b>{rows.length}</b> dari <b>{totalCount}</b> log aktivitas ({activeTimeRangeLabel})
               {isDemoMode ? ' (sesi Mode Demo lokal)' : ''}.
             </span>
             {hasActiveFilters && (
