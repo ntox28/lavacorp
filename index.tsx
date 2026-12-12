@@ -5,7 +5,11 @@ import { registerSW } from 'virtual:pwa-register';
 import App from './App';
 
 if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
-  registerSW({ immediate: true });
+  const pathLower = (window.location.pathname || '/').toLowerCase();
+  const isPublicTrackingRoute = pathLower === '/cek-order' || pathLower.startsWith('/cek-order/');
+  if (!isPublicTrackingRoute) {
+    registerSW({ immediate: true });
+  }
 }
 
 const rootElement = document.getElementById('root');

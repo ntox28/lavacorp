@@ -1436,27 +1436,65 @@ export function createApiApp(): express.Express {
       const resultObj = typeof rpcResult === 'object' ? (rpcResult as Record<string, any>) : {};
       const storeData = resultObj.store && typeof resultObj.store === 'object' ? (resultObj.store as Record<string, any>) : null;
 
-      if (storeData && typeof storeData.logo_url === 'string' && storeData.logo_url.startsWith('storage:')) {
-        const rawLogo = storeData.logo_url;
-        const storagePath = rawLogo.slice('storage:'.length).trim();
-        try {
-          const { data: resolvedTenantId } = await adminClient.rpc('resolve_public_active_tenant_id', {
-            p_store_identifier: storeIdentifier,
-          });
-          if (resolvedTenantId && storagePath.startsWith(`${resolvedTenantId}/`) && !storagePath.includes('..')) {
-            const { data: signedData } = await adminClient.storage
-              .from('store-logos')
-              .createSignedUrl(storagePath, 60 * 60 * 24);
-            if (signedData?.signedUrl) {
-              storeData.logo_url = signedData.signedUrl;
+      if (resultObj.found === true && storeData) {
+        let rawLogo = typeof storeData.logo_url === 'string' ? storeData.logo_url.trim() : '';
+        let resolvedTenantId: string | null = null;
+
+        if (!rawLogo || rawLogo.startsWith('storage:')) {
+          try {
+            const { data: tenantIdFromRpc } = await adminClient.rpc('resolve_public_active_tenant_id', {
+              p_store_identifier: storeIdentifier,
+            });
+            if (typeof tenantIdFromRpc === 'string' && tenantIdFromRpc.trim()) {
+              resolvedTenantId = tenantIdFromRpc.trim();
+            }
+          } catch {
+            resolvedTenantId = null;
+          }
+        }
+
+        if (!rawLogo && resolvedTenantId) {
+          try {
+            const { data: storeSettingRow } = await adminClient
+              .from('app_settings')
+              .select('value')
+              .eq('tenant_id', resolvedTenantId)
+              .is('branch_id', null)
+              .eq('key', 'storeInfo')
+              .maybeSingle();
+
+            const settingVal =
+              storeSettingRow?.value && typeof storeSettingRow.value === 'object'
+                ? (storeSettingRow.value as Record<string, unknown>)
+                : null;
+            if (settingVal && typeof settingVal.logoUrl === 'string' && settingVal.logoUrl.trim()) {
+              rawLogo = settingVal.logoUrl.trim();
+            }
+          } catch {
+            // Abaikan error fallback logo dari app_settings
+          }
+        }
+
+        if (rawLogo.startsWith('storage:')) {
+          const storagePath = rawLogo.slice('storage:'.length).trim();
+          try {
+            if (resolvedTenantId && storagePath.startsWith(`${resolvedTenantId}/`) && !storagePath.includes('..')) {
+              const { data: signedData } = await adminClient.storage
+                .from('store-logos')
+                .createSignedUrl(storagePath, 60 * 60 * 24);
+              if (signedData?.signedUrl && isSafePlatformLogoUrl(signedData.signedUrl)) {
+                storeData.logo_url = signedData.signedUrl;
+              } else {
+                storeData.logo_url = null;
+              }
             } else {
               storeData.logo_url = null;
             }
-          } else {
+          } catch {
             storeData.logo_url = null;
           }
-        } catch {
-          storeData.logo_url = null;
+        } else if (rawLogo && isSafePlatformLogoUrl(rawLogo)) {
+          storeData.logo_url = rawLogo;
         }
       }
 

@@ -639,7 +639,7 @@ const App: React.FC = () => {
   const isCekOrderRoute = currentPathname === '/cek-order' || currentPathname.startsWith('/cek-order/');
 
   const [isDemoMode, setIsDemoMode] = useState<boolean>(() => {
-    if (isDevRoute || isRegisterRoute) {
+    if (isDevRoute || isRegisterRoute || isCekOrderRoute) {
       demoModeClientFlag = false;
       return false;
     }
@@ -795,7 +795,7 @@ const App: React.FC = () => {
           },
         };
         setPlatformBranding(merged);
-        if (typeof document !== 'undefined') {
+        if (typeof document !== 'undefined' && !isCekOrderRoute) {
           document.title = formatPlatformDocumentTitle(merged);
         }
       } catch {
@@ -805,7 +805,7 @@ const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [isDemoMode]);
+  }, [isDemoMode, isCekOrderRoute]);
 
   useEffect(() => {
     let cancelled = false;
@@ -3818,7 +3818,13 @@ const App: React.FC = () => {
           const isAllowedLocalDevPath =
             !isAppDomain &&
             (activePath === '/dev' || activePath === '/dev/admin' || activePath.startsWith('/dev/'));
-          if (activePath !== '/register' && activePath !== '/demo' && !isAllowedLocalDevPath) {
+          if (
+            activePath !== '/register' &&
+            activePath !== '/demo' &&
+            activePath !== '/cek-order' &&
+            !activePath.startsWith('/cek-order/') &&
+            !isAllowedLocalDevPath
+          ) {
             const nextPath = getStoredSelectedTenant() ? '/login' : '/';
             window.history.replaceState({}, '', nextPath);
             setCurrentPathname(nextPath);
@@ -9997,7 +10003,7 @@ const App: React.FC = () => {
   };
 
   if (isCekOrderRoute) {
-    return <PublicOrderTrackingView />;
+    return <PublicOrderTrackingView loginBackground={platformBranding?.loginBackground} />;
   }
 
   if (isDevRoute) {
