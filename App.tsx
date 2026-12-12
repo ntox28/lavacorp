@@ -636,6 +636,7 @@ const App: React.FC = () => {
   const isDevRoute = isAdminDomain || (!isAppDomain && isDevPath);
   const isRegisterRoute = !isAdminDomain && currentPathname === '/register';
   const isDemoRoute = !isAdminDomain && currentPathname === '/demo';
+  const isCekOrderRoute = currentPathname === '/cek-order' || currentPathname.startsWith('/cek-order/');
 
   const [isDemoMode, setIsDemoMode] = useState<boolean>(() => {
     if (isDevRoute || isRegisterRoute) {
@@ -725,7 +726,7 @@ const App: React.FC = () => {
       setCurrentPathname('/');
       return;
     }
-    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isDemoRoute && !isDemoMode && !isLoading) {
+    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isDemoRoute && !isCekOrderRoute && !isDemoMode && !isLoading) {
       if (session) {
         if (currentPathname === '/login') {
           window.history.replaceState({}, '', '/');
@@ -9995,7 +9996,6 @@ const App: React.FC = () => {
     }
   };
 
-  const isCekOrderRoute = currentPathname === '/cek-order' || currentPathname.startsWith('/cek-order/');
   if (isCekOrderRoute) {
     return <PublicOrderTrackingView />;
   }
