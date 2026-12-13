@@ -155,6 +155,9 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
   onAddCashTransfer,
   userLevel,
   isTenantOwner = false,
+  activeBranchId = null,
+  activeBranchName,
+  getAccessToken,
   onAddAsset,
   onUpdateAsset,
   onDeleteAsset,
@@ -2113,6 +2116,13 @@ const OwnerFinance: React.FC<OwnerFinanceProps> = ({
             monthlyMachineDepreciation={config.monthlyMachineDepreciation || 0}
             monthlyPrintheadReserve={config.monthlyPrintheadReserve || 0}
             isDemoMode={isDemoMode}
+            isTenantOwner={isTenantOwner}
+            activeBranchId={activeBranchId}
+            activeBranchName={activeBranchName}
+            storeName={storeInfo?.name}
+            ownerName={config.ownerName}
+            wasteRecords={wasteRecords}
+            getAccessToken={getAccessToken}
             isFullHistoryLoaded={isFullHistoryLoaded}
             loadedCutoffYmd={loadedCutoffYmd}
             onLoadFullHistory={!isDemoMode ? onLoadFullHistory : undefined}

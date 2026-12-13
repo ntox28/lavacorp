@@ -67,6 +67,11 @@ import {
   upsertSuperAdminTenantAiEntitlement,
 } from './server/services/branchChatAiService.js';
 import {
+  getOwnerNalaAnalystStatus,
+  runOwnerNalaAnalyst,
+} from './server/services/ownerAnalystAiService.js';
+import type { OwnerNalaAnalyzeRequest } from './shared/ownerNalaAnalystTypes.js';
+import {
   ACTIVITY_LOG_RETENTION_SETTINGS_KEY,
   getActivityLogRetentionOverview,
   pruneExpiredActivityLogsInBatches,
@@ -7464,6 +7469,96 @@ export function createApiApp(): express.Express {
     } catch (err: unknown) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal memuat laporan gabungan semua cabang.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // NALA ON-DEMAND AI ANALYST (KHUSUS OWNER UTAMA, HUMAN-IN-THE-LOOP, READ-ONLY)
+  // ============================================================================
+  app.get('/api/owner/ai-analyst/status', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false, requireOwner: true });
+      if (!ctx) return;
+
+      const requestedBranchId =
+        typeof req.query?.branchId === 'string' ? req.query.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const statusPayload = await getOwnerNalaAnalystStatus({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        tenantPlan: ctx.tenant.plan,
+        branch: {
+          id: branchRes.branch.id,
+          name: branchRes.branch.name,
+        },
+      });
+      return res.json(statusPayload);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memeriksa status Nala AI Analyst.',
+      });
+    }
+  });
+
+  app.post('/api/owner/ai-analyst/analyze', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false, requireOwner: true });
+      if (!ctx) return;
+
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as OwnerNalaAnalyzeRequest;
+      const requestedBranchId =
+        typeof body.branchId === 'string' && body.branchId.trim()
+          ? body.branchId.trim()
+          : typeof body.digest?.context?.branchId === 'string'
+          ? body.digest.context.branchId.trim()
+          : '';
+
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const result = await runOwnerNalaAnalyst({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        tenantPlan: ctx.tenant.plan,
+        branch: {
+          id: branchRes.branch.id,
+          name: branchRes.branch.name,
+        },
+        requestBody: body,
+      });
+
+      if (result.ok === false) {
+        return res.status(result.status).json({
+          ok: false,
+          code: result.code,
+          error: result.error,
+          ...(result.quota ? { quota: result.quota } : {}),
+        });
+      }
+
+      return res.json(result);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memproses analisis Nala AI Analyst.',
       });
     }
   });

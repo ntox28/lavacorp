@@ -26,7 +26,10 @@ import {
   CheckCircleIcon,
   ExclamationTriangleIcon,
   ChartBarIcon,
+  SparklesIcon,
 } from './Icons';
+import type { WasteRecord } from '../types';
+import OwnerNalaAnalystModal from './OwnerNalaAnalystModal';
 
 export type OwnerDashboardTabNavigateKey =
   | 'overview'
@@ -59,6 +62,13 @@ interface OwnerDashboardOverviewTabProps {
   monthlyMachineDepreciation?: number;
   monthlyPrintheadReserve?: number;
   isDemoMode?: boolean;
+  isTenantOwner?: boolean;
+  activeBranchId?: string | null;
+  activeBranchName?: string;
+  storeName?: string;
+  ownerName?: string;
+  wasteRecords?: WasteRecord[];
+  getAccessToken?: () => Promise<string | null>;
   isFullHistoryLoaded?: boolean;
   loadedCutoffYmd?: string;
   onLoadFullHistory?: () => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
@@ -125,6 +135,13 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
   monthlyMachineDepreciation = 0,
   monthlyPrintheadReserve = 0,
   isDemoMode = false,
+  isTenantOwner = false,
+  activeBranchId = null,
+  activeBranchName,
+  storeName,
+  ownerName,
+  wasteRecords = [],
+  getAccessToken,
   isFullHistoryLoaded = true,
   loadedCutoffYmd = '',
   onLoadFullHistory,
@@ -137,6 +154,7 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
   const [customStartDate, setCustomStartDate] = useState<string>(() => `${todayYmd.slice(0, 7)}-01`);
   const [customEndDate, setCustomEndDate] = useState<string>(todayYmd);
   const [compareMode, setCompareMode] = useState<ComparisonMode>('mom');
+  const [isNalaModalOpen, setIsNalaModalOpen] = useState(false);
 
   const availableYears = useMemo(() => {
     const yrs = new Set<string>([todayYmd.slice(0, 4)]);
@@ -215,6 +233,17 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {isTenantOwner && !isDemoMode && (
+              <button
+                type="button"
+                onClick={() => setIsNalaModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold shadow-sm whitespace-nowrap transition-colors"
+                title="Buka Nala (AI Analyst On-Demand) untuk membaca ringkasan strategi, prioritas aksi & mentor bisnis"
+              >
+                <SparklesIcon className="h-3.5 w-3.5" />
+                <span>Tanya Nala</span>
+              </button>
+            )}
             {onRefreshServerSummary && (
               <button
                 type="button"
@@ -788,6 +817,38 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Modal Nala On-Demand AI Analyst (100% hanya aktif saat tombol diklik & terisolasi Error Boundary lokal) */}
+      {isNalaModalOpen && (
+        <OwnerNalaAnalystModal
+          isOpen={isNalaModalOpen}
+          onClose={() => setIsNalaModalOpen(false)}
+          analyticsInput={analyticsInput}
+          summary={summary}
+          scope={scope}
+          selectedMonth={selectedMonth || defaultMonth}
+          selectedYear={selectedYear}
+          customStartDate={customStartDate}
+          customEndDate={customEndDate}
+          cumulativeRecap={cumulativeRecap}
+          dataSourceLabel={dataSourceLabel}
+          monthlyProvisionTotal={monthlyProvisionTotal}
+          periodProvisionAmount={periodProvisionAmount}
+          profitAfterProvision={profitAfterProvision}
+          wasteRecords={wasteRecords}
+          activeBranchId={activeBranchId}
+          activeBranchName={activeBranchName}
+          storeName={storeName}
+          ownerName={ownerName}
+          isTenantOwner={isTenantOwner}
+          isDemoMode={isDemoMode}
+          isFullHistoryLoaded={isFullHistoryLoaded}
+          loadedCutoffYmd={loadedCutoffYmd}
+          isHppLimitedTo30Days={isHppLimitedTo30Days}
+          onLoadFullHistory={onLoadFullHistory}
+          getAccessToken={getAccessToken}
+        />
+      )}
     </div>
   );
 };

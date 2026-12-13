@@ -1305,6 +1305,9 @@ export interface OwnerFinanceProps {
   onAddCashTransfer: (payload: Omit<CashTransferRecord, 'id' | 'timestamp' | 'createdBy'>) => Promise<boolean | void>;
   userLevel?: UserLevel;
   isTenantOwner?: boolean;
+  activeBranchId?: string | null;
+  activeBranchName?: string;
+  getAccessToken?: () => Promise<string | null>;
   serverCashBalances?: ServerCashBalancesPayload | null;
   serverMonthlySummary?: OwnerServerMonthlySummaryPayload | null;
   isLoadingServerMonthlySummary?: boolean;
