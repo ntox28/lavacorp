@@ -1021,12 +1021,29 @@ const appendDemoChatMessage = (utcYmd: string, msg: BranchDailyChatMessage): voi
   }
 };
 
-const simulateDemoAiReplyText = (message: string, settings: BranchChatAiSettings): string => {
+const DEMO_PAYMENT_ALLOWED_ROOMS = new Set<string>(['Admin', 'Kasir', 'Office']);
+const DEMO_PAYMENT_OR_PRICE_RE =
+  /\b(harga|harganya|biaya|biayanya|tarif|ongkos|total(?:nya)?|nominal|piutang|hutang|utang|tagihan|belum\s+lunas|lunas|sudah\s+bayar|udah\s+bayar|belum\s+bayar|sisa(?:nya)?\s+(?:bayar|tagihan|piutang|berapa)|kurang(?:nya)?\s+(?:bayar|berapa)|pembayaran|pelunasan|bayar(?:nya)?|tempo|dp|uang\s+muka|cicil(?:an)?|diskon|potongan|omzet|omset)\b/i;
+
+const isDemoPaymentBlockedInRoom = (message: string, roomTag: string): boolean => {
+  return !DEMO_PAYMENT_ALLOWED_ROOMS.has(roomTag) && DEMO_PAYMENT_OR_PRICE_RE.test(message);
+};
+
+const simulateDemoAiReplyText = (
+  message: string,
+  settings: BranchChatAiSettings,
+  roomTag = 'Semua'
+): string => {
   const low = message.toLowerCase();
   const lang = settings.chatPreferences.languageStyle;
+  const canRevealPaymentInRoom = DEMO_PAYMENT_ALLOWED_ROOMS.has(roomTag);
 
   if (/(coding|koding|source\s*code|supabase|postgres|react|typescript|system\s*prompt|hpp|modal|gaji|prive)/i.test(low)) {
     return 'Maaf, informasi teknis sistem maupun data sensitif tidak dapat diakses melalui chat tim.';
+  }
+
+  if (!canRevealPaymentInRoom && DEMO_PAYMENT_OR_PRICE_RE.test(low)) {
+    return 'Informasi harga, tagihan, dan status pembayaran hanya dapat diakses di ruang Admin, Kasir, atau Office.';
   }
 
   if (/\bbudi\b/i.test(low) && !/santoso|pratama/i.test(low)) {
@@ -1037,8 +1054,11 @@ const simulateDemoAiReplyText = (message: string, settings: BranchChatAiSettings
     if (!settings.allowedTopics.orders) {
       return 'Akses info order sedang dinonaktifkan di pengaturan cabang ini.';
     }
-    const wantsPay = /(harga|biaya|bayar|lunas|piutang|tagihan|sisa|dp)/i.test(low);
-    const payPart = wantsPay && settings.allowedTopics.receivables ? ' · Bayar: DP (Sisa Rp150.000)' : '';
+    const wantsPay = DEMO_PAYMENT_OR_PRICE_RE.test(low);
+    const payPart =
+      canRevealPaymentInRoom && wantsPay && settings.allowedTopics.receivables
+        ? ' · Bayar: DP (Sisa Rp150.000)'
+        : '';
     const prodPart = settings.allowedTopics.production ? ' · Produksi: Proses Cetak' : '';
     return `#INV-104 | Budi Santoso | Spanduk Flexi 340 (3x1m)${prodPart}${payPart}`;
   }
@@ -1047,13 +1067,19 @@ const simulateDemoAiReplyText = (message: string, settings: BranchChatAiSettings
     if (!settings.allowedTopics.orders) {
       return 'Akses info order sedang dinonaktifkan di pengaturan cabang ini.';
     }
-    const wantsPay = /(harga|biaya|bayar|lunas|piutang|tagihan|sisa|dp)/i.test(low);
-    const payPart = wantsPay && settings.allowedTopics.receivables ? ' · Bayar: Lunas' : '';
+    const wantsPay = DEMO_PAYMENT_OR_PRICE_RE.test(low);
+    const payPart =
+      canRevealPaymentInRoom && wantsPay && settings.allowedTopics.receivables
+        ? ' · Bayar: Lunas'
+        : '';
     const prodPart = settings.allowedTopics.production ? ' · Produksi: Siap Ambil' : '';
     return `#INV-109 | Budi Pratama | X-Banner 60x160cm (2 pcs)${prodPart}${payPart}`;
   }
 
   if (/(piutang|tagihan|belum\s+lunas|tempo)/i.test(low)) {
+    if (!canRevealPaymentInRoom) {
+      return 'Informasi harga, tagihan, dan status pembayaran hanya dapat diakses di ruang Admin, Kasir, atau Office.';
+    }
     if (!settings.allowedTopics.receivables) {
       return 'Akses info piutang/tagihan sedang dinonaktifkan di pengaturan cabang ini.';
     }
@@ -1328,6 +1354,7 @@ export const requestBranchChatAiReply = async (params: {
     }
 
     let replyText = '';
+    const safeDemoRoomTag = params.roomTag || 'Semua';
     if (limitHitReason) {
       replyText = buildMentionLimitReplyPreview({
         reason: limitHitReason,
@@ -1339,14 +1366,18 @@ export const requestBranchChatAiReply = async (params: {
         maxInputChars: limits.maxInputChars,
       });
     } else {
-      const cleanSimulated = stripRawHtmlTags(simulateDemoAiReplyText(params.message, settings));
+      const cleanSimulated = stripRawHtmlTags(
+        simulateDemoAiReplyText(params.message, settings, safeDemoRoomTag)
+      );
       const lines = cleanSimulated.split('\n').slice(0, limits.maxReplyLines).join('\n');
       replyText = stripRawHtmlTags(
         lines.length > limits.maxReplyChars
           ? `${lines.slice(0, Math.max(20, limits.maxReplyChars - 3))}...`
           : lines
       );
-      writeDemoMentionTimestamps(utcYmd, [...timestamps, nowMs]);
+      if (!isDemoPaymentBlockedInRoom(strippedForLen, safeDemoRoomTag)) {
+        writeDemoMentionTimestamps(utcYmd, [...timestamps, nowMs]);
+      }
     }
 
     const botMsg: BranchDailyChatMessage = {
@@ -1357,7 +1388,7 @@ export const requestBranchChatAiReply = async (params: {
       senderUserId: '00000000-0000-4000-a000-000000000001',
       senderName: settings.botName,
       senderRole: 'AI Bot',
-      roomTag: params.roomTag || 'Semua',
+      roomTag: safeDemoRoomTag,
       message: replyText,
       isPinned: false,
       pinnedAt: null,

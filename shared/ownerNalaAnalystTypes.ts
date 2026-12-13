@@ -10,6 +10,12 @@ export type OwnerNalaScope =
   | 'custom_range'
   | 'all_time';
 
+export type OwnerNalaTrendPreset =
+  | 'semester_1'
+  | 'semester_2'
+  | 'annual'
+  | 'biennial';
+
 export interface OwnerNalaDeltaCompact {
   current: number;
   previous: number | null;
@@ -26,6 +32,9 @@ export interface OwnerNalaTrendPointCompact {
   netCashFlow: number;
   orderCount: number;
   isClosed: boolean;
+  hasData: boolean;
+  isPartialOngoingMonth: boolean;
+  isFutureMonth: boolean;
 }
 
 export interface OwnerNalaProductSignalCompact {
@@ -67,6 +76,10 @@ export interface OwnerNalaDigestPayload {
     endYmd: string;
     comparisonLabel?: string;
     analysisWindowMonths: 6 | 12 | 24;
+    trendPreset: OwnerNalaTrendPreset;
+    trendYear: string;
+    trendRangeLabel: string;
+    overviewFilterNote?: string;
     includeLegacy: boolean;
     dataSourceLabel?: string;
     todayYmd: string;
@@ -84,6 +97,14 @@ export interface OwnerNalaDigestPayload {
     isUsingServerMonthlySummary: boolean;
     hasLegacyData: boolean;
     hasPartialRangeSkippedLegacy: boolean;
+    earliestActiveMonth?: string;
+    latestActiveMonth?: string;
+    activeMonthsInRangeCount: number;
+    completedActiveMonthsInRangeCount: number;
+    emptyMonthsInRangeCount: number;
+    partialOngoingMonth?: string;
+    partialOngoingCutoffYmd?: string;
+    isSelectedTrendPartial: boolean;
   };
   executiveKpis: {
     totalRevenue: number;

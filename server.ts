@@ -53,12 +53,14 @@ import {
   validateLoginBackgroundConfigPayload,
 } from './shared/loginBackgroundConfig.js';
 import {
+  canRoleAccessChatRoom,
   evaluateEffectiveAiAccess,
   getSuperAdminAiControlsOverview,
   handleBranchChatAiReply,
   loadBranchChatAiSettings,
   loadPlatformAiConfig,
   loadTenantAiEntitlement,
+  matchValidChatRoomTag,
   previewBranchScheduleSlot,
   processBranchScheduledDispatches,
   saveBranchChatAiSettings,
@@ -7682,7 +7684,32 @@ export function createApiApp(): express.Express {
       }
 
       const userMessage = typeof body.message === 'string' ? body.message : '';
-      const roomTag = typeof body.roomTag === 'string' ? body.roomTag.trim() : 'Semua';
+      const rawRoomTag =
+        body.roomTag === undefined || body.roomTag === null || body.roomTag === ''
+          ? 'Semua'
+          : body.roomTag;
+      const resolvedRoomTag = matchValidChatRoomTag(rawRoomTag);
+      if (!resolvedRoomTag) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_ROOM_TAG',
+          error: 'Ruang chat tidak valid.',
+        });
+      }
+
+      if (
+        !canRoleAccessChatRoom({
+          roomTag: resolvedRoomTag,
+          isOwner: ctx.isOwner,
+          level: ctx.callerProfile.level,
+        })
+      ) {
+        return res.status(403).json({
+          ok: false,
+          code: 'ROOM_ACCESS_DENIED',
+          error: `Anda tidak memiliki akses ke ruang chat ${resolvedRoomTag}.`,
+        });
+      }
 
       const replyRes = await handleBranchChatAiReply({
         adminClient: ctx.adminClient,
@@ -7692,7 +7719,9 @@ export function createApiApp(): express.Express {
         branchName: branchRes.branch.name,
         callerUserId: ctx.callerUser.id,
         callerName: ctx.callerProfile.name || (ctx.isOwner ? 'Owner' : 'Anggota Tim'),
-        roomTag,
+        callerIsOwner: ctx.isOwner,
+        callerLevel: ctx.callerProfile.level,
+        roomTag: resolvedRoomTag,
         userMessage,
       });
 
@@ -7747,7 +7776,24 @@ export function createApiApp(): express.Express {
         callerUserId: ctx.callerUser.id,
       });
 
-      return res.json(tickRes);
+      const filteredDispatched = Array.isArray(tickRes.dispatched)
+        ? tickRes.dispatched.filter((msg) =>
+            canRoleAccessChatRoom({
+              roomTag:
+                msg && typeof msg === 'object'
+                  ? (msg as Record<string, unknown>).room_tag ??
+                    (msg as Record<string, unknown>).roomTag
+                  : null,
+              isOwner: ctx.isOwner,
+              level: ctx.callerProfile.level,
+            })
+          )
+        : [];
+
+      return res.json({
+        ...tickRes,
+        dispatched: filteredDispatched,
+      });
     } catch (err: unknown) {
       return res.status(500).json({
         ok: false,

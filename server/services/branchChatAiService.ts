@@ -229,7 +229,47 @@ const VALID_SCHEDULE_STYLE_PRESETS = new Set<ScheduleStylePreset>([
   'custom_prompt',
 ]);
 
-const VALID_ROOM_TAGS = new Set(['Semua', 'Admin', 'Kasir', 'Office', 'Produksi']);
+export type ValidChatRoomTag = 'Semua' | 'Admin' | 'Kasir' | 'Office' | 'Produksi';
+
+const VALID_ROOM_TAGS = new Set<string>(['Semua', 'Admin', 'Kasir', 'Office', 'Produksi']);
+const CANONICAL_ROOM_TAG_MAP: Record<string, ValidChatRoomTag> = {
+  semua: 'Semua',
+  admin: 'Admin',
+  kasir: 'Kasir',
+  office: 'Office',
+  produksi: 'Produksi',
+};
+const PAYMENT_ALLOWED_CHAT_ROOMS = new Set<ValidChatRoomTag>(['Admin', 'Kasir', 'Office']);
+
+export function matchValidChatRoomTag(raw: unknown): ValidChatRoomTag | null {
+  if (typeof raw !== 'string') return null;
+  const key = raw.trim().toLowerCase();
+  return CANONICAL_ROOM_TAG_MAP[key] || null;
+}
+
+export function canRoleAccessChatRoom(params: {
+  roomTag: unknown;
+  isOwner: boolean;
+  level?: string | null;
+}): boolean {
+  const validRoom = matchValidChatRoomTag(params.roomTag);
+  if (!validRoom) return false;
+  if (validRoom === 'Semua') return true;
+  const normalizedLevel = typeof params.level === 'string' ? params.level.trim() : '';
+  if (params.isOwner || normalizedLevel === 'Admin') return true;
+  return validRoom === normalizedLevel;
+}
+
+function buildRoomContextDirective(roomTag: ValidChatRoomTag): string {
+  if (roomTag === 'Produksi') {
+    return '- Konteks ruang aktif: Produksi (fokus antrian cetak, finishing, pengiriman, dan stok bahan; dilarang menyebut harga/rupiah/piutang).';
+  }
+  if (roomTag === 'Semua') {
+    return '- Konteks ruang aktif: Semua (ruang koordinasi umum tim cabang; dilarang menyebut nominal harga/rupiah maupun status piutang/pembayaran).';
+  }
+  return `- Konteks ruang aktif: ${roomTag} (sesuaikan jawaban dengan operasional divisi ${roomTag} dan batas topik cabang).`;
+}
+
 const HHMM_REGEX = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const HANDLE_REGEX = /^[a-z0-9][a-z0-9._-]{1,23}$/;
 const MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{1,79}$/;
@@ -2289,6 +2329,7 @@ async function loadRecentBranchInvoiceReference(params: {
   tenantId: string;
   branchId: string;
   utcYmd: string;
+  roomTag: ValidChatRoomTag;
   botHandle: string;
   currentUserMessage: string;
 }): Promise<string | null> {
@@ -2299,6 +2340,7 @@ async function loadRecentBranchInvoiceReference(params: {
       .eq('tenant_id', params.tenantId)
       .eq('branch_id', params.branchId)
       .eq('chat_date_utc', params.utcYmd)
+      .eq('room_tag', params.roomTag)
       .order('created_at', { ascending: false })
       .limit(10);
 
@@ -2407,6 +2449,7 @@ async function gatherBranchOperationalContext(params: {
   tenantId: string;
   branchId: string;
   branchName: string;
+  roomTag: ValidChatRoomTag;
   settings: BranchChatAiSettingsRecord;
   question: string;
   rawUserMessage: string;
@@ -2414,6 +2457,7 @@ async function gatherBranchOperationalContext(params: {
   const { allowedTopics } = params.settings;
   const chatPrefs = normalizeBranchAiChatPreferences(params.settings.chatPreferences);
   const localTime = getLocalDateParts(params.settings.timezone);
+  const canRevealPaymentInRoom = PAYMENT_ALLOWED_CHAT_ROOMS.has(params.roomTag);
 
   const buildCasual = (styleOverride?: 'banter' | 'pantun' | 'entertainment') =>
     buildCasualQueryOutcome({
@@ -2480,6 +2524,16 @@ async function gatherBranchOperationalContext(params: {
         wantsTodayOnly: false,
       };
 
+  // Pembatasan privasi ruang: ruang Semua & Produksi memblokir pertanyaan harga/nominal/piutang secara bawaan (0 token AI, 0 query DB)
+  if (topics.wantsPriceOrPayment && !canRevealPaymentInRoom) {
+    return {
+      directReply:
+        'Informasi harga, tagihan, dan status pembayaran hanya dapat diakses di ruang Admin, Kasir, atau Office.',
+      includePaymentInfo: false,
+      contextText: '',
+    };
+  }
+
   // Explicit refusal if user specifically asks for a topic that is turned OFF
   const explicitlyReceivablesOnly =
     topics.wantsReceivables && !topics.wantsOrders && !topics.wantsProduction && !topics.wantsInventory;
@@ -2529,8 +2583,10 @@ async function gatherBranchOperationalContext(params: {
     };
   }
 
-  // Harga & status Lunas/Belum Lunas HANYA boleh disertakan jika giliran SAAT INI menanyakannya
-  const includePaymentInfo = Boolean(topics.wantsPriceOrPayment && allowedTopics.receivables);
+  // Harga & status Lunas/Belum Lunas HANYA boleh disertakan di ruang Admin/Kasir/Office DAN jika giliran SAAT INI menanyakannya
+  const includePaymentInfo = Boolean(
+    canRevealPaymentInRoom && topics.wantsPriceOrPayment && allowedTopics.receivables
+  );
 
   let invoiceKw = extractInvoiceKeyword(params.question);
   const customerKw = invoiceKw
@@ -2555,6 +2611,7 @@ async function gatherBranchOperationalContext(params: {
       tenantId: params.tenantId,
       branchId: params.branchId,
       utcYmd: localTime.utcYmd,
+      roomTag: params.roomTag,
       botHandle: params.settings.botHandle,
       currentUserMessage: params.rawUserMessage,
     });
@@ -2571,6 +2628,7 @@ async function gatherBranchOperationalContext(params: {
 
   const lines: string[] = [
     `Cabang Aktif: ${params.branchName}${params.settings.cityRegion ? ` (${params.settings.cityRegion})` : ''}`,
+    `Ruang Chat Aktif: ${params.roomTag}`,
     `Waktu Lokal Cabang: ${localTime.ymd} ${localTime.hhmm} ${localTime.tzLabel}`,
     `Topik Diizinkan: Order=${allowedTopics.orders ? 'YA' : 'TIDAK'}, Piutang=${allowedTopics.receivables ? 'YA' : 'TIDAK'}, Produksi=${allowedTopics.production ? 'YA' : 'TIDAK'}, Stok=${allowedTopics.inventory ? 'YA' : 'TIDAK'}`,
     `Tampilkan Harga & Status Pembayaran pada Giliran Ini: ${includePaymentInfo ? 'YA (diminta secara eksplisit)' : 'TIDAK (JANGAN sebutkan nominal Rp maupun status Lunas/Belum Lunas/DP)'}`,
@@ -2895,6 +2953,8 @@ export async function handleBranchChatAiReply(params: {
   branchName: string;
   callerUserId: string;
   callerName: string;
+  callerIsOwner?: boolean;
+  callerLevel?: string | null;
   roomTag: string;
   userMessage: string;
 }): Promise<
@@ -2904,6 +2964,27 @@ export async function handleBranchChatAiReply(params: {
   const cleanedMessage = params.userMessage.trim().slice(0, 1200);
   if (!cleanedMessage) {
     return { ok: false, status: 400, code: 'EMPTY_MESSAGE', error: 'Pesan tidak boleh kosong.' };
+  }
+
+  const resolvedRoomTag = matchValidChatRoomTag(params.roomTag);
+  if (!resolvedRoomTag) {
+    return { ok: false, status: 400, code: 'INVALID_ROOM_TAG', error: 'Ruang chat tidak valid.' };
+  }
+
+  if (
+    typeof params.callerIsOwner === 'boolean' &&
+    !canRoleAccessChatRoom({
+      roomTag: resolvedRoomTag,
+      isOwner: params.callerIsOwner,
+      level: params.callerLevel,
+    })
+  ) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'ROOM_ACCESS_DENIED',
+      error: `Anda tidak memiliki akses ke ruang chat ${resolvedRoomTag}.`,
+    };
   }
 
   const [platformConfig, entitlement, settingsRes] = await Promise.all([
@@ -2948,7 +3029,7 @@ export async function handleBranchChatAiReply(params: {
 
   const chatPrefs = normalizeBranchAiChatPreferences(settings.chatPreferences);
   const mentionLimits = chatPrefs.mentionLimits;
-  const safeRoomTag = VALID_ROOM_TAGS.has(params.roomTag) ? params.roomTag : 'Semua';
+  const safeRoomTag: ValidChatRoomTag = resolvedRoomTag;
   const normalizedQuestion = normalizeUserQuestion(cleanedMessage, settings.botHandle);
   const unavailableFallbackMessage = buildAiUnavailableFallbackMessage(settings.botName);
   const connectionFallbackMessage = buildAiConnectionIssueMessage(settings.botName);
@@ -3081,6 +3162,7 @@ export async function handleBranchChatAiReply(params: {
 
   let finalReplyText = '';
   let usedFallback = false;
+  let usedAiModel = false;
 
   // Lapisan 1: Pre-filter keamanan/privasi (0 biaya AI)
   const forbiddenCheck = isForbiddenUserPrompt(normalizedQuestion || cleanedMessage);
@@ -3096,12 +3178,13 @@ export async function handleBranchChatAiReply(params: {
       finalReplyText = unavailableFallbackMessage;
       usedFallback = true;
     } else {
-      // Lapisan 2: Ambil data terisolasi khusus cabang + cek obrolan santai / disambiguasi / sakelar topik
+      // Lapisan 2: Ambil data terisolasi khusus cabang & ruang + cek obrolan santai / disambiguasi / sakelar topik
       const operational = await gatherBranchOperationalContext({
         adminClient: params.adminClient,
         tenantId: params.tenantId,
         branchId: params.branchId,
         branchName: params.branchName,
+        roomTag: safeRoomTag,
         settings,
         question: normalizedQuestion,
         rawUserMessage: cleanedMessage,
@@ -3120,6 +3203,7 @@ export async function handleBranchChatAiReply(params: {
 
         const systemInstruction = [
           `Kamu adalah ${settings.botName} (@${settings.botHandle}), asisten internal tim percetakan yang santai, gaul, ramah, dan sigap untuk cabang "${params.branchName}".`,
+          buildRoomContextDirective(safeRoomTag),
           'ATURAN GAYA, BAHASA & FORMAT WAJIB:',
           buildLanguageStyleInstruction(chatPrefs.languageStyle),
           '- KEJELASAN DATA: Untuk angka, nominal, nomor nota, nama pelanggan, item cetak, dan status operasional, WAJIB tetap jernih, akurat, dan mudah dibaca.',
@@ -3155,6 +3239,7 @@ export async function handleBranchChatAiReply(params: {
           operational.contextText,
         ].join('\n');
 
+        usedAiModel = true;
         const genRes = await generateContentWithTransientRetry({
           aiClient,
           model: activeModel,
@@ -3231,8 +3316,8 @@ export async function handleBranchChatAiReply(params: {
     };
   }
 
-  // Catat pemakaian hanya untuk respons normal (fallback gagal tidak memotong batas harian maupun jendela menit/jam)
-  if (!usedFallback) {
+  // Catat pemakaian hanya saat model AI benar-benar dipanggil & berhasil (balasan lokal 0-token & fallback gagal tidak memotong kuota harian)
+  if (!usedFallback && usedAiModel) {
     const updatedHistory = [...lastHourHistory, nowMs].slice(-600);
     branchMentionHistoryMap.set(branchWindowKey, updatedHistory);
     if (branchMentionHistoryMap.size > 300) {

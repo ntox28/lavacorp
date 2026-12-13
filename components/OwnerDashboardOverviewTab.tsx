@@ -164,8 +164,31 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
     analyticsInput.legacyMonthlyIncomes.forEach(l => {
       if (l.month_date && /^\d{4}/.test(l.month_date)) yrs.add(l.month_date.slice(0, 4));
     });
+    analyticsInput.legacyMonthlyExpenses.forEach(l => {
+      if (l.month_date && /^\d{4}/.test(l.month_date)) yrs.add(l.month_date.slice(0, 4));
+    });
+    if (analyticsInput.serverMonthlySummary?.ok && Array.isArray(analyticsInput.serverMonthlySummary.months)) {
+      analyticsInput.serverMonthlySummary.months.forEach(row => {
+        if (!row || typeof row.month !== 'string' || !/^\d{4}-\d{2}$/.test(row.month)) return;
+        const hasActivity =
+          Number(row.systemRevenue || 0) > 0 ||
+          Number(row.legacyRevenue || 0) > 0 ||
+          Number(row.orderCount || 0) > 0 ||
+          Number(row.otherOperationalExpenses || 0) > 0 ||
+          Number(row.lunasMaterialPurchases || 0) > 0 ||
+          Number(row.creditSupplierInvoices || 0) > 0 ||
+          Number(row.legacyExpense || 0) > 0;
+        if (hasActivity) yrs.add(row.month.slice(0, 4));
+      });
+    }
     return Array.from(yrs).sort((a, b) => b.localeCompare(a));
-  }, [analyticsInput.allOrders, analyticsInput.legacyMonthlyIncomes, todayYmd]);
+  }, [
+    analyticsInput.allOrders,
+    analyticsInput.legacyMonthlyIncomes,
+    analyticsInput.legacyMonthlyExpenses,
+    analyticsInput.serverMonthlySummary,
+    todayYmd,
+  ]);
 
   const summary = useMemo(
     () =>

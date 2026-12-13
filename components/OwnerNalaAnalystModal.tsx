@@ -21,6 +21,8 @@ import {
   type OwnerNalaQuotaSnapshot,
   type OwnerNalaStatusResponse,
   type OwnerNalaStructuredReport,
+  type OwnerNalaTrendPointCompact,
+  type OwnerNalaTrendPreset,
 } from '../shared/ownerNalaAnalystTypes';
 import {
   CheckCircleIcon,
@@ -33,7 +35,167 @@ import {
 } from './Icons';
 import { supabase } from '../supabaseClient';
 
-const SESSION_CACHE_PREFIX = 'nala_owner_analyst_cache_v1:';
+const SESSION_CACHE_PREFIX = 'nala_owner_analyst_cache_v2:';
+
+const MONTH_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agt', 'Sep', 'Okt', 'Nov', 'Des'];
+
+const TREND_PRESET_LIST: Array<{
+  id: OwnerNalaTrendPreset;
+  label: string;
+  subLabel: string;
+  windowMonths: 6 | 12 | 24;
+}> = [
+  { id: 'semester_1', label: 'Semester 1', subLabel: 'Jan–Jun', windowMonths: 6 },
+  { id: 'semester_2', label: 'Semester 2', subLabel: 'Jul–Des', windowMonths: 6 },
+  { id: 'annual', label: 'Tahunan', subLabel: '1 Tahun', windowMonths: 12 },
+  { id: 'biennial', label: 'Dwi Tahunan', subLabel: '2 Tahun', windowMonths: 24 },
+];
+
+function formatYmShortId(ym: string): string {
+  if (!/^\d{4}-\d{2}$/.test(ym)) return ym;
+  const year = ym.slice(0, 4);
+  const mIdx = Number(ym.slice(5, 7)) - 1;
+  return `${MONTH_SHORT_ID[mIdx] || ym.slice(5, 7)} ${year}`;
+}
+
+function formatYmdShortId(ymd: string): string {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return ymd;
+  const day = Number(ymd.slice(8, 10));
+  const mIdx = Number(ymd.slice(5, 7)) - 1;
+  return `${day} ${MONTH_SHORT_ID[mIdx] || ymd.slice(5, 7)} ${ymd.slice(0, 4)}`;
+}
+
+function getMonthLastDayYmd(ym: string): string {
+  const y = Number(ym.slice(0, 4));
+  const m = Number(ym.slice(5, 7));
+  if (!Number.isFinite(y) || !Number.isFinite(m) || m < 1 || m > 12) return `${ym}-28`;
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return `${ym}-${String(lastDay).padStart(2, '0')}`;
+}
+
+function listMonthsBetween(startYm: string, endYm: string): string[] {
+  if (!/^\d{4}-\d{2}$/.test(startYm) || !/^\d{4}-\d{2}$/.test(endYm) || startYm > endYm) return [];
+  const res: string[] = [];
+  let y = Number(startYm.slice(0, 4));
+  let m = Number(startYm.slice(5, 7));
+  const endY = Number(endYm.slice(0, 4));
+  const endM = Number(endYm.slice(5, 7));
+  let guard = 0;
+  while ((y < endY || (y === endY && m <= endM)) && guard < 48) {
+    res.push(`${y}-${String(m).padStart(2, '0')}`);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+    guard += 1;
+  }
+  return res;
+}
+
+interface ResolvedTrendRangeConfig {
+  preset: OwnerNalaTrendPreset;
+  year: string;
+  windowMonths: 6 | 12 | 24;
+  startYm: string;
+  endYm: string;
+  anchorMonth: string;
+  monthsList: string[];
+  startYmd: string;
+  endYmd: string;
+  rangeLabel: string;
+  shortRangeLabel: string;
+  prevWindowMonths: 6 | 12 | 24;
+  prevStartYm: string;
+  prevAnchorMonth: string;
+  prevMonthsList: string[];
+  prevLabel: string;
+}
+
+function resolveTrendRangeConfig(
+  preset: OwnerNalaTrendPreset,
+  yearStr: string,
+  currentYm: string,
+  todayYmd: string
+): ResolvedTrendRangeConfig {
+  const parsedYear = Number(yearStr);
+  const y = Number.isFinite(parsedYear) && parsedYear >= 2000 && parsedYear <= 2100
+    ? Math.trunc(parsedYear)
+    : Number(todayYmd.slice(0, 4)) || 2026;
+  const safeYear = String(y);
+
+  let startYm = `${safeYear}-01`;
+  let endYm = `${safeYear}-12`;
+  let windowMonths: 6 | 12 | 24 = 12;
+  let rangeLabel = `Tahunan ${safeYear}`;
+  let shortRangeLabel = `Tahunan ${safeYear}`;
+  let prevStartYm = `${y - 1}-01`;
+  let prevAnchorMonth = `${y - 1}-12`;
+  let prevWindowMonths: 6 | 12 | 24 = 12;
+  let prevLabel = `Tahun ${y - 1}`;
+
+  if (preset === 'semester_1') {
+    startYm = `${safeYear}-01`;
+    endYm = `${safeYear}-06`;
+    windowMonths = 6;
+    rangeLabel = `Semester 1 ${safeYear} (Jan–Jun ${safeYear})`;
+    shortRangeLabel = `Semester 1 ${safeYear}`;
+    prevStartYm = `${y - 1}-07`;
+    prevAnchorMonth = `${y - 1}-12`;
+    prevWindowMonths = 6;
+    prevLabel = `Semester 2 ${y - 1}`;
+  } else if (preset === 'semester_2') {
+    startYm = `${safeYear}-07`;
+    endYm = `${safeYear}-12`;
+    windowMonths = 6;
+    rangeLabel = `Semester 2 ${safeYear} (Jul–Des ${safeYear})`;
+    shortRangeLabel = `Semester 2 ${safeYear}`;
+    prevStartYm = `${safeYear}-01`;
+    prevAnchorMonth = `${safeYear}-06`;
+    prevWindowMonths = 6;
+    prevLabel = `Semester 1 ${safeYear}`;
+  } else if (preset === 'biennial') {
+    startYm = `${y - 1}-01`;
+    endYm = `${safeYear}-12`;
+    windowMonths = 24;
+    rangeLabel = `Dwi Tahunan ${y - 1}–${safeYear} (Jan ${y - 1}–Des ${safeYear})`;
+    shortRangeLabel = `Dwi Tahunan ${y - 1}–${safeYear}`;
+    prevStartYm = `${y - 3}-01`;
+    prevAnchorMonth = `${y - 2}-12`;
+    prevWindowMonths = 24;
+    prevLabel = `Dwi Tahunan ${y - 3}–${y - 2}`;
+  } else {
+    rangeLabel = `Tahunan ${safeYear} (Jan–Des ${safeYear})`;
+    shortRangeLabel = `Tahunan ${safeYear}`;
+  }
+
+  const startYmd = `${startYm}-01`;
+  const endYmd =
+    currentYm >= startYm && currentYm <= endYm
+      ? todayYmd
+      : endYm > currentYm && startYm <= currentYm
+      ? todayYmd
+      : getMonthLastDayYmd(endYm);
+
+  return {
+    preset,
+    year: safeYear,
+    windowMonths,
+    startYm,
+    endYm,
+    anchorMonth: endYm,
+    monthsList: listMonthsBetween(startYm, endYm),
+    startYmd,
+    endYmd,
+    rangeLabel,
+    shortRangeLabel,
+    prevWindowMonths,
+    prevStartYm,
+    prevAnchorMonth,
+    prevMonthsList: listMonthsBetween(prevStartYm, prevAnchorMonth),
+    prevLabel,
+  };
+}
 
 interface ClientCachedAnalysisEntry {
   expiresAt: number;
@@ -98,10 +260,129 @@ function safeNullableOneDecimal(val: unknown): number | null {
   return Number.isFinite(n) ? Math.round(n * 10) / 10 : null;
 }
 
+const ANALYZE_REQUEST_TIMEOUT_MS = 45_000;
+
 function safeText(val: unknown, fallback = ''): string {
   if (typeof val === 'string') return val;
   if (val === null || val === undefined) return fallback;
   return String(val);
+}
+
+async function parseJsonResponseSafely(res: Response): Promise<{
+  body: Record<string, unknown> | null;
+  isJson: boolean;
+  status: number;
+}> {
+  const status = res.status;
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch {
+    return { body: null, isJson: false, status };
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { body: null, isJson: false, status };
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { body: parsed as Record<string, unknown>, isJson: true, status };
+    }
+    return { body: null, isJson: false, status };
+  } catch {
+    return { body: null, isJson: false, status };
+  }
+}
+
+function sanitizeUserFacingErrorText(raw: string): string {
+  const cleaned = raw
+    .replace(/\s*\((?:HTTP\s*[A-Z0-9_-]+|[A-Z][A-Z0-9_]{2,})\)/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 280);
+
+  if (!cleaned) return '';
+
+  // Tolak pesan mentah teknis / kode internal / stack error agar tidak bocor ke UI pengguna
+  const hasTechnicalPattern =
+    /\b(?:HTTP\s*\d{3}|HTTP\s+ERR|JSON|Endpoint|SyntaxError|TypeError|ReferenceError|Failed to fetch|Load failed|Unexpected token|fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|stack trace)\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:AI|CLIENT|AUTH|NETWORK|RATE_LIMITED|DAILY_QUOTA|SESSION)_[A-Z0-9_]+\b/.test(cleaned) ||
+    /\b[A-Z]{2,}_[A-Z0-9_]{2,}\b/.test(cleaned);
+
+  if (hasTechnicalPattern) {
+    return '';
+  }
+
+  return cleaned;
+}
+
+function formatHttpOrApiErrorMessage(params: {
+  status: number;
+  body: Record<string, unknown> | null;
+  isJson: boolean;
+  context: 'initial' | 'follow_up';
+}): string {
+  const rawErr =
+    params.body && typeof params.body.error === 'string'
+      ? sanitizeUserFacingErrorText(params.body.error)
+      : '';
+
+  if (rawErr) {
+    return rawErr;
+  }
+
+  const retryAction = params.context === 'follow_up' ? 'coba kirim ulang' : 'coba Analisis Ulang';
+  if (params.status === 504) {
+    return `Layanan membutuhkan waktu terlalu lama saat menyusun tanggapan. Hasil sebelumnya tetap aman—tunggu beberapa detik lalu ${retryAction}.`;
+  }
+  if (params.status === 502 || params.status === 503) {
+    return `Layanan analisis sedang sibuk atau sementara tidak terjangkau. Tunggu sebentar lalu ${retryAction}.`;
+  }
+  if (params.status === 429) {
+    return `Permintaan terlalu cepat atau kuota harian telah tercapai. Tunggu 1 menit lalu ${retryAction}.`;
+  }
+  if (params.status === 413) {
+    return `Ringkasan data untuk rentang ini terlalu padat untuk diproses sekaligus. Coba pilih rentang yang lebih ringkas lalu ${retryAction}.`;
+  }
+  if (params.status === 401 || params.status === 403) {
+    return 'Sesi login atau izin akses Owner tidak valid. Silakan muat ulang halaman atau masuk kembali.';
+  }
+  if (params.status === 404) {
+    return `Layanan Nala sedang tidak dapat dijangkau. Muat ulang halaman lalu ${retryAction}.`;
+  }
+  if (params.status >= 500) {
+    return `Terjadi gangguan sementara pada layanan saat memproses permintaan. Data keuangan Anda tetap aman, silakan ${retryAction} sebentar lagi.`;
+  }
+  if (!params.isJson) {
+    return `Tanggapan layanan belum dapat dibaca dengan utuh saat ini. Hasil sebelumnya tetap aman—silakan ${retryAction} sebentar lagi.`;
+  }
+  return params.context === 'follow_up'
+    ? 'Nala belum dapat memproses pertanyaan lanjutan saat ini. Silakan coba kirim ulang sebentar lagi.'
+    : 'Nala belum dapat menyusun analisis saat ini. Data keuangan Anda tetap aman, silakan coba Analisis Ulang sebentar lagi.';
+}
+
+function formatNetworkOrTimeoutError(
+  err: unknown,
+  timedOut: boolean,
+  context: 'initial' | 'follow_up'
+): string {
+  const retryAction = context === 'follow_up' ? 'coba kirim ulang' : 'coba Analisis Ulang';
+  if (timedOut) {
+    return `Waktu tunggu permintaan habis sebelum analisis selesai. Hasil sebelumnya tetap aman—tunggu sebentar lalu ${retryAction}.`;
+  }
+  const msg = String(err instanceof Error ? err.message : err || '').toLowerCase();
+  if (
+    msg.includes('failed to fetch') ||
+    msg.includes('network') ||
+    msg.includes('load failed') ||
+    err instanceof TypeError
+  ) {
+    return `Koneksi internet terputus atau jaringan sedang tidak stabil. Periksa koneksi Anda lalu ${retryAction}.`;
+  }
+  return `Belum dapat terhubung ke layanan Nala saat ini. Data keuangan Anda tetap aman, silakan ${retryAction} sebentar lagi.`;
 }
 
 function normalizeClientReport(raw: unknown): OwnerNalaStructuredReport | null {
@@ -408,7 +689,97 @@ const OwnerNalaAnalystModalInner = ({
   onLoadFullHistory,
   getAccessToken,
 }: OwnerNalaAnalystModalProps) => {
-  const [trendWindowMonths, setTrendWindowMonths] = useState<6 | 12 | 24>(12);
+  const safeTodayYmd = useMemo(() => {
+    const raw = typeof summary?.todayYmd === 'string' ? summary.todayYmd.trim() : '';
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+    return getBusinessTodayYmd(analyticsInput?.now);
+  }, [summary?.todayYmd, analyticsInput?.now]);
+
+  const currentYm = useMemo(() => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(safeTodayYmd)) return safeTodayYmd.slice(0, 7);
+    return getBusinessCurrentMonth(analyticsInput?.now);
+  }, [safeTodayYmd, analyticsInput?.now]);
+
+  const currentYear = currentYm.slice(0, 4);
+
+  // Pindai seluruh bulan yang benar-benar memiliki aktivitas nyata (server monthly summary + data lokal)
+  const { activeMonthsSet, earliestActiveMonth, latestActiveMonth, availableTrendYears } = useMemo(() => {
+    const activeSet = new Set<string>();
+    const addMonthIfValid = (rawDate: unknown) => {
+      if (typeof rawDate !== 'string') return;
+      const ym = rawDate.trim().slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(ym) && ym <= currentYm) {
+        activeSet.add(ym);
+      }
+    };
+
+    if (analyticsInput?.serverMonthlySummary?.ok && Array.isArray(analyticsInput.serverMonthlySummary.months)) {
+      analyticsInput.serverMonthlySummary.months.forEach((row) => {
+        if (!row || typeof row.month !== 'string' || !/^\d{4}-\d{2}$/.test(row.month)) return;
+        const hasActivity =
+          safeFinite(row.systemRevenue, 0) > 0 ||
+          safeFinite(row.legacyRevenue, 0) > 0 ||
+          safeFinite(row.orderCount, 0) > 0 ||
+          safeFinite(row.otherOperationalExpenses, 0) > 0 ||
+          safeFinite(row.lunasMaterialPurchases, 0) > 0 ||
+          safeFinite(row.creditSupplierInvoices, 0) > 0 ||
+          safeFinite(row.legacyExpense, 0) > 0 ||
+          safeFinite(row.cashOrderPayments, 0) > 0;
+        if (hasActivity) addMonthIfValid(row.month);
+      });
+    }
+
+    if (Array.isArray(analyticsInput?.allOrders)) {
+      analyticsInput.allOrders.forEach((o) => {
+        if (!o) return;
+        if (safeFinite(o.totalPrice, 0) > 0) addMonthIfValid(o.orderDate);
+      });
+    }
+
+    if (Array.isArray(analyticsInput?.expenses)) {
+      analyticsInput.expenses.forEach((e) => {
+        if (!e) return;
+        if (safeFinite(e.amount, 0) > 0) addMonthIfValid(e.date);
+      });
+    }
+
+    if (Array.isArray(analyticsInput?.legacyMonthlyIncomes)) {
+      analyticsInput.legacyMonthlyIncomes.forEach((l) => {
+        if (!l) return;
+        if (safeFinite(l.amount, 0) > 0) addMonthIfValid(l.month_date);
+      });
+    }
+
+    if (Array.isArray(analyticsInput?.legacyMonthlyExpenses)) {
+      analyticsInput.legacyMonthlyExpenses.forEach((l) => {
+        if (!l) return;
+        if (safeFinite(l.amount, 0) > 0) addMonthIfValid(l.month_date);
+      });
+    }
+
+    const sortedMonths = Array.from(activeSet).sort((a, b) => a.localeCompare(b));
+    const yearsSet = new Set<string>();
+    sortedMonths.forEach((ym) => yearsSet.add(ym.slice(0, 4)));
+    const yearsList =
+      yearsSet.size > 0
+        ? Array.from(yearsSet).sort((a, b) => b.localeCompare(a))
+        : [currentYear];
+
+    return {
+      activeMonthsSet: activeSet,
+      earliestActiveMonth: sortedMonths[0] || undefined,
+      latestActiveMonth: sortedMonths[sortedMonths.length - 1] || undefined,
+      availableTrendYears: yearsList,
+    };
+  }, [analyticsInput, currentYm, currentYear]);
+
+  const defaultTrendYear = useMemo(() => {
+    if (availableTrendYears.includes(currentYear)) return currentYear;
+    return availableTrendYears[0] || currentYear;
+  }, [availableTrendYears, currentYear]);
+
+  const [trendPreset, setTrendPreset] = useState<OwnerNalaTrendPreset>('annual');
+  const [trendYear, setTrendYear] = useState<string>(() => defaultTrendYear);
   const [statusInfo, setStatusInfo] = useState<OwnerNalaStatusResponse | null>(null);
   const [isLoadingStatus, setIsLoadingStatus] = useState(false);
   const [statusError, setStatusError] = useState('');
@@ -429,53 +800,112 @@ const OwnerNalaAnalystModalInner = ({
   const [isLoadingFullHistory, setIsLoadingFullHistory] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const analyzeAbortRef = useRef<AbortController | null>(null);
+  const analyzeTimeoutRef = useRef<number | null>(null);
+  const followUpAbortRef = useRef<AbortController | null>(null);
+  const followUpTimeoutRef = useRef<number | null>(null);
 
-  const safeTodayYmd = useMemo(() => {
-    const raw = typeof summary?.todayYmd === 'string' ? summary.todayYmd.trim() : '';
-    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
-    return getBusinessTodayYmd(analyticsInput?.now);
-  }, [summary?.todayYmd, analyticsInput?.now]);
-
-  const anchorMonth = useMemo(() => {
-    if (scope === 'selected_month' && typeof selectedMonth === 'string' && /^\d{4}-\d{2}$/.test(selectedMonth)) {
-      return selectedMonth;
+  // Pastikan trendYear selalu valid terhadap tahun yang memiliki data
+  useEffect(() => {
+    if (!availableTrendYears.includes(trendYear)) {
+      setTrendYear(defaultTrendYear);
     }
-    return getBusinessCurrentMonth(analyticsInput?.now);
-  }, [scope, selectedMonth, analyticsInput?.now]);
+  }, [availableTrendYears, trendYear, defaultTrendYear]);
+
+  const effectiveTrendYear = availableTrendYears.includes(trendYear) ? trendYear : defaultTrendYear;
+
+  // Evaluasi ketersediaan 4 jenis tren untuk tahun terpilih (membedakan kosong 100% vs terisi sebagian)
+  const presetAvailabilityMap = useMemo(() => {
+    const result = {} as Record<
+      OwnerNalaTrendPreset,
+      {
+        config: ResolvedTrendRangeConfig;
+        activeCount: number;
+        isAvailable: boolean;
+        disabledReason: string;
+      }
+    >;
+
+    for (const item of TREND_PRESET_LIST) {
+      const cfg = resolveTrendRangeConfig(item.id, effectiveTrendYear, currentYm, safeTodayYmd);
+      const nonFutureMonths = cfg.monthsList.filter((ym) => ym <= currentYm);
+      const activeCount = nonFutureMonths.filter((ym) => activeMonthsSet.has(ym)).length;
+      const isAvailable = activeCount > 0;
+
+      let disabledReason = '';
+      if (!isAvailable) {
+        if (cfg.startYm > currentYm) {
+          disabledReason = 'Periode belum dimulai';
+        } else if (earliestActiveMonth && cfg.endYm < earliestActiveMonth) {
+          disabledReason = `Belum ada data (mulai ${formatYmShortId(earliestActiveMonth)})`;
+        } else {
+          disabledReason = 'Belum ada data transaksi pada rentang ini';
+        }
+      }
+
+      result[item.id] = {
+        config: cfg,
+        activeCount,
+        isAvailable,
+        disabledReason,
+      };
+    }
+
+    return result;
+  }, [effectiveTrendYear, currentYm, safeTodayYmd, activeMonthsSet, earliestActiveMonth]);
+
+  // Jika preset terpilih kosong 100% pada tahun tersebut, pindah otomatis ke preset pertama yang tersedia
+  useEffect(() => {
+    const currentAvail = presetAvailabilityMap[trendPreset];
+    if (currentAvail && !currentAvail.isAvailable) {
+      const fallbackOrder: OwnerNalaTrendPreset[] = ['annual', 'semester_2', 'semester_1', 'biennial'];
+      const nextValid = fallbackOrder.find((p) => presetAvailabilityMap[p]?.isAvailable);
+      if (nextValid && nextValid !== trendPreset) {
+        setTrendPreset(nextValid);
+      }
+    }
+  }, [presetAvailabilityMap, trendPreset]);
+
+  const activePresetInfo = presetAvailabilityMap[trendPreset];
+  const selectedTrendConfig = activePresetInfo.config;
 
   const periodKey = useMemo(() => {
-    if (scope === 'selected_month') return selectedMonth || anchorMonth;
-    if (scope === 'selected_year') return selectedYear || safeTodayYmd.slice(0, 4);
-    if (scope === 'custom_range') return `${customStartDate || ''}_${customEndDate || ''}`;
-    return 'all_time';
-  }, [scope, selectedMonth, anchorMonth, selectedYear, safeTodayYmd, customStartDate, customEndDate]);
+    return `${selectedTrendConfig.preset}_${selectedTrendConfig.year}`;
+  }, [selectedTrendConfig.preset, selectedTrendConfig.year]);
 
-  // Hitung ringkasan digest kompak HANYA ketika modal terbuka, dengan proteksi null/undefined penuh
-  const { digest, clientCacheKey, isBreakdownLimitedTo30Days, digestBuildError } = useMemo(() => {
+  // Hitung ringkasan digest kompak HANYA ketika modal terbuka, selaras dengan jenis tren + tahun terpilih
+  const {
+    digest,
+    clientCacheKey,
+    isBreakdownLimitedTo30Days,
+    digestBuildError,
+    rangeCoverageBanner,
+    hasActiveDataInSelectedRange,
+  } = useMemo(() => {
     if (!isOpen || !analyticsInput || !summary) {
       return {
         digest: null as OwnerNalaDigestPayload | null,
         clientCacheKey: '',
         isBreakdownLimitedTo30Days: false,
         digestBuildError: '',
+        rangeCoverageBanner: '',
+        hasActiveDataInSelectedRange: false,
       };
     }
 
     try {
       const analysis = computeOwnerBusinessAnalysis(analyticsInput, {
-        windowMonths: trendWindowMonths,
-        anchorMonth,
+        windowMonths: selectedTrendConfig.windowMonths,
+        anchorMonth: selectedTrendConfig.anchorMonth,
         includeLegacy: true,
       });
 
       const monthlySeries = Array.isArray(analysis?.monthlySeries) ? analysis.monthlySeries : [];
-      const firstSeriesMonth = monthlySeries[0]?.month;
       const breakdownLimited =
         !isDemoMode &&
         !isFullHistoryLoaded &&
-        (!firstSeriesMonth || !loadedCutoffYmd || `${firstSeriesMonth}-01` < loadedCutoffYmd);
+        (!loadedCutoffYmd || selectedTrendConfig.startYmd < loadedCutoffYmd);
 
-      // Perbaikan utama: properti resmi pada OwnerAnalyticsInput adalah `ownerMonthlyClosings`
       const closingsList = Array.isArray(analyticsInput.ownerMonthlyClosings)
         ? analyticsInput.ownerMonthlyClosings
         : [];
@@ -485,17 +915,147 @@ const OwnerNalaAnalystModalInner = ({
           .filter(Boolean)
       );
 
-      const trendSlice = monthlySeries.slice(-12).map((m) => ({
-        month: safeText(m?.month, ''),
-        totalRevenue: safeRound(m?.totalRevenue, 0),
-        netProfit: safeRound(m?.netProfit, 0),
-        netMarginPct: safeOneDecimal(m?.netMarginPct, 0),
-        netCashFlow: safeRound(m?.netCashFlow, 0),
-        orderCount: Math.max(0, Math.trunc(safeFinite(m?.orderCount, 0))),
-        isClosed: closedMonthsSet.has(safeText(m?.month, '')),
-      }));
+      // Kirim seluruh deret bulan dalam rentang tren terpilih (6 / 12 / 24 bulan utuh, tanpa .slice(-12))
+      const trendPoints: OwnerNalaTrendPointCompact[] = monthlySeries.slice(-24).map((m) => {
+        const ym = safeText(m?.month, '');
+        const isFutureMonth = Boolean(ym && ym > currentYm);
+        const isPartialOngoingMonth = Boolean(ym && ym === currentYm);
+        const hasPointActivity =
+          safeFinite(m?.totalRevenue, 0) > 0 ||
+          safeFinite(m?.orderCount, 0) > 0 ||
+          safeFinite(m?.totalCosts, 0) > 0 ||
+          safeFinite(m?.cashInflow, 0) > 0 ||
+          safeFinite(m?.cashOutflow, 0) > 0;
+        const hasData = !isFutureMonth && (activeMonthsSet.has(ym) || hasPointActivity);
 
-      // Hitung ringkasan waste 30 hari terakhir secara aman (anti Invalid Date / non-array)
+        return {
+          month: ym,
+          totalRevenue: isFutureMonth ? 0 : safeRound(m?.totalRevenue, 0),
+          netProfit: isFutureMonth ? 0 : safeRound(m?.netProfit, 0),
+          netMarginPct: isFutureMonth || !hasData ? 0 : safeOneDecimal(m?.netMarginPct, 0),
+          netCashFlow: isFutureMonth ? 0 : safeRound(m?.netCashFlow, 0),
+          orderCount: isFutureMonth ? 0 : Math.max(0, Math.trunc(safeFinite(m?.orderCount, 0))),
+          isClosed: closedMonthsSet.has(ym),
+          hasData,
+          isPartialOngoingMonth,
+          isFutureMonth,
+        };
+      });
+
+      const nonFutureSeries = monthlySeries.filter((m) => {
+        const ym = safeText(m?.month, '');
+        return Boolean(ym && ym <= currentYm);
+      });
+
+      const nonFutureTrendPoints = trendPoints.filter((p) => !p.isFutureMonth);
+      const activePoints = nonFutureTrendPoints.filter((p) => p.hasData);
+      const completedActivePoints = activePoints.filter((p) => !p.isPartialOngoingMonth);
+      const emptyPoints = nonFutureTrendPoints.filter((p) => !p.hasData);
+      const partialPoint = nonFutureTrendPoints.find((p) => p.isPartialOngoingMonth && p.hasData);
+      const hasFutureMonthsInRange = trendPoints.some((p) => p.isFutureMonth);
+      const isSelectedTrendPartial =
+        emptyPoints.length > 0 || hasFutureMonthsInRange || Boolean(partialPoint);
+
+      // Agregasi KPI yang selaras dengan rentang tren + tahun terpilih (dari seri bulanan terhidrasi server)
+      let rangeTotalRevenue = 0;
+      let rangeSystemRevenue = 0;
+      let rangeLegacyRevenue = 0;
+      let rangeOrderCount = 0;
+      let rangeTotalCosts = 0;
+      let rangeMaterialSpendTotal = 0;
+      let rangeSystemHpp = 0;
+      let rangeHppNormalizedNetProfit = 0;
+      let rangeCapexAssetPurchases = 0;
+      let rangeEstimatedNetProfit = 0;
+      let rangeCashInflow = 0;
+      let rangeCashOutflow = 0;
+      let rangeNetCashMutation = 0;
+
+      for (const m of nonFutureSeries) {
+        rangeTotalRevenue += safeFinite(m?.totalRevenue, 0);
+        rangeSystemRevenue += safeFinite(m?.systemRevenue, 0);
+        rangeLegacyRevenue += safeFinite(m?.legacyRevenue, 0);
+        rangeOrderCount += Math.max(0, Math.trunc(safeFinite(m?.orderCount, 0)));
+        rangeTotalCosts += safeFinite(m?.totalCosts, 0);
+        rangeMaterialSpendTotal += safeFinite(m?.materialSpendTotal, 0);
+        rangeSystemHpp += safeFinite(m?.systemHpp, 0);
+        rangeHppNormalizedNetProfit += safeFinite(m?.hppNormalizedNetProfit, 0);
+        rangeCapexAssetPurchases += safeFinite(m?.capexAssetPurchases, 0);
+        rangeEstimatedNetProfit += safeFinite(m?.netProfit, 0);
+        rangeCashInflow += safeFinite(m?.cashInflow, 0);
+        rangeCashOutflow += safeFinite(m?.cashOutflow, 0);
+        rangeNetCashMutation += safeFinite(m?.netCashFlow, 0);
+      }
+
+      const rangeNetMarginPct =
+        rangeTotalRevenue > 0 ? (rangeEstimatedNetProfit / rangeTotalRevenue) * 100 : 0;
+      const rangeMaterialSpendVsHppDiff = rangeMaterialSpendTotal - rangeSystemHpp;
+      const rangeProvisionMonths = activePoints.length;
+      const rangePeriodProvisionAmount = safeFinite(monthlyProvisionTotal, 0) * rangeProvisionMonths;
+      const rangeProfitAfterProvision = rangeEstimatedNetProfit - rangePeriodProvisionAmount;
+
+      // Hitung pembanding periode sebelumnya HANYA bila periode pembanding benar-benar punya data aktif
+      const prevHasActiveData = selectedTrendConfig.prevMonthsList.some(
+        (ym) => ym <= currentYm && activeMonthsSet.has(ym)
+      );
+      let revDeltaPayload = {
+        current: safeRound(rangeTotalRevenue, 0),
+        previous: null as number | null,
+        diff: null as number | null,
+        pct: null as number | null,
+        available: false,
+      };
+      let profDeltaPayload = {
+        current: safeRound(rangeEstimatedNetProfit, 0),
+        previous: null as number | null,
+        diff: null as number | null,
+        pct: null as number | null,
+        available: false,
+      };
+      let effectiveComparisonLabel: string | undefined = undefined;
+
+      if (prevHasActiveData && activePoints.length > 0) {
+        const prevAnalysis = computeOwnerBusinessAnalysis(analyticsInput, {
+          windowMonths: selectedTrendConfig.prevWindowMonths,
+          anchorMonth: selectedTrendConfig.prevAnchorMonth,
+          includeLegacy: true,
+        });
+        const prevSeries = (Array.isArray(prevAnalysis?.monthlySeries) ? prevAnalysis.monthlySeries : []).filter(
+          (m) => {
+            const ym = safeText(m?.month, '');
+            return Boolean(ym && ym <= currentYm);
+          }
+        );
+        let prevRev = 0;
+        let prevProfit = 0;
+        for (const m of prevSeries) {
+          prevRev += safeFinite(m?.totalRevenue, 0);
+          prevProfit += safeFinite(m?.netProfit, 0);
+        }
+        if (prevRev > 0 || prevProfit !== 0) {
+          const revDiff = rangeTotalRevenue - prevRev;
+          const revPct = prevRev !== 0 ? (revDiff / Math.abs(prevRev)) * 100 : null;
+          const profDiff = rangeEstimatedNetProfit - prevProfit;
+          const profPct = prevProfit !== 0 ? (profDiff / Math.abs(prevProfit)) * 100 : null;
+          revDeltaPayload = {
+            current: safeRound(rangeTotalRevenue, 0),
+            previous: safeRound(prevRev, 0),
+            diff: safeRound(revDiff, 0),
+            pct: safeNullableOneDecimal(revPct),
+            available: true,
+          };
+          profDeltaPayload = {
+            current: safeRound(rangeEstimatedNetProfit, 0),
+            previous: safeRound(prevProfit, 0),
+            diff: safeRound(profDiff, 0),
+            pct: safeNullableOneDecimal(profPct),
+            available: true,
+          };
+          effectiveComparisonLabel = `vs ${selectedTrendConfig.prevLabel}`;
+        }
+      }
+
+      // Hitung ringkasan waste 30 hari terakhir secara aman
       const parsedToday = new Date(`${safeTodayYmd}T00:00:00.000Z`);
       const safeTodayMs = Number.isNaN(parsedToday.getTime()) ? Date.now() : parsedToday.getTime();
       const cutoff30 = new Date(safeTodayMs - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -509,13 +1069,8 @@ const OwnerNalaAnalystModalInner = ({
         }
       }
 
-      const fullCoveredMonthsCount =
-        summary.period?.fullCoveredMonths instanceof Set
-          ? summary.period.fullCoveredMonths.size
-          : 0;
-      const unclosedCompletedMonthsCount = Array.isArray(summary.closingStatus?.unclosedCompletedMonths)
-        ? summary.closingStatus.unclosedCompletedMonths.length
-        : 0;
+      const closedInRangeCount = activePoints.filter((p) => p.isClosed).length;
+      const unclosedCompletedInRangeCount = completedActivePoints.filter((p) => !p.isClosed).length;
 
       const topProducts = Array.isArray(analysis?.topProducts) ? analysis.topProducts : [];
       const attentionProducts = Array.isArray(analysis?.lowMarginOrMissingHppProducts)
@@ -525,8 +1080,34 @@ const OwnerNalaAnalystModalInner = ({
       const insights = Array.isArray(analysis?.insights) ? analysis.insights : [];
       const warnings = Array.isArray(summary.warnings) ? summary.warnings : [];
 
-      const revDelta = summary.revenue?.delta;
-      const profDelta = summary.profit?.delta;
+      const overviewLabel = safeText(summary.period?.label, '');
+      const overviewFilterNote = overviewLabel
+        ? `Filter tab Ringkasan saat ini: ${overviewLabel}; saldo kas/piutang/hutang mencerminkan posisi live per ${formatYmdShortId(safeTodayYmd)}.`
+        : undefined;
+
+      // Rangkai teks 1 baris status cakupan data yang jujur untuk UI modal
+      const rangeParts: string[] = [];
+      if (activePoints.length === 0) {
+        rangeParts.push(
+          earliestActiveMonth
+            ? `Belum ada data transaksi pada ${selectedTrendConfig.shortRangeLabel} (data mulai ${formatYmShortId(earliestActiveMonth)}).`
+            : `Belum ada data transaksi pada ${selectedTrendConfig.shortRangeLabel}.`
+        );
+      } else {
+        const firstActiveInRange = activePoints[0].month;
+        const lastActiveInRange = activePoints[activePoints.length - 1].month;
+        rangeParts.push(
+          `${selectedTrendConfig.shortRangeLabel}: ${activePoints.length}/${selectedTrendConfig.windowMonths} bln aktif (${formatYmShortId(firstActiveInRange)}–${formatYmShortId(lastActiveInRange)})`
+        );
+        if (emptyPoints.length > 0) {
+          rangeParts.push(`${emptyPoints.length} bln kosong tidak dianalisis`);
+        }
+        if (partialPoint) {
+          rangeParts.push(
+            `${formatYmShortId(partialPoint.month)} berjalan s/d ${formatYmdShortId(safeTodayYmd)} (dikecualikan dari bulan tersepi)`
+          );
+        }
+      }
 
       const payload: OwnerNalaDigestPayload = {
         context: {
@@ -536,13 +1117,15 @@ const OwnerNalaAnalystModalInner = ({
           ownerName: ownerName || undefined,
           scope,
           periodKey,
-          periodLabel: safeText(summary.period?.label, 'Periode Aktif'),
-          startYmd: safeText(summary.period?.startYmd, ''),
-          endYmd: safeText(summary.period?.endYmd, ''),
-          comparisonLabel: summary.period?.comparisonRange?.available
-            ? safeText(summary.period.comparisonRange.label, '') || undefined
-            : undefined,
-          analysisWindowMonths: trendWindowMonths,
+          periodLabel: selectedTrendConfig.rangeLabel,
+          startYmd: selectedTrendConfig.startYmd,
+          endYmd: selectedTrendConfig.endYmd,
+          comparisonLabel: effectiveComparisonLabel,
+          analysisWindowMonths: selectedTrendConfig.windowMonths,
+          trendPreset: selectedTrendConfig.preset,
+          trendYear: selectedTrendConfig.year,
+          trendRangeLabel: selectedTrendConfig.rangeLabel,
+          overviewFilterNote,
           includeLegacy: true,
           dataSourceLabel: dataSourceLabel || undefined,
           todayYmd: safeTodayYmd,
@@ -550,71 +1133,81 @@ const OwnerNalaAnalystModalInner = ({
         dataCoverageMeta: {
           isFullHistoryLoaded: Boolean(isFullHistoryLoaded),
           loadedCutoffYmd: loadedCutoffYmd || undefined,
-          isHppLimitedTo30Days: Boolean(isHppLimitedTo30Days),
+          isHppLimitedTo30Days: Boolean(isHppLimitedTo30Days || breakdownLimited),
           isBreakdownLimitedTo30Days: breakdownLimited,
           hppSnapshotCoveragePct: safeOneDecimal(summary.dataSources?.hppSnapshotCoveragePct, 0),
-          missingHppProductCount: Math.max(0, Math.trunc(safeFinite(summary.dataSources?.missingHppProductCount, 0))),
-          closedMonthsCount: closingsList.length,
-          unclosedCompletedMonthsCount,
-          totalCoveredMonths: fullCoveredMonthsCount,
+          missingHppProductCount: Math.max(
+            0,
+            Math.trunc(safeFinite(summary.dataSources?.missingHppProductCount, 0))
+          ),
+          closedMonthsCount: closedInRangeCount,
+          unclosedCompletedMonthsCount: unclosedCompletedInRangeCount,
+          totalCoveredMonths: activePoints.length,
           isUsingServerMonthlySummary: Boolean(
             Array.isArray(analyticsInput.serverMonthlySummary?.months) &&
               analyticsInput.serverMonthlySummary.months.length > 0
           ),
-          hasLegacyData: Boolean(summary.dataSources?.hasLegacyData),
+          hasLegacyData: Boolean(
+            summary.dataSources?.hasLegacyData || rangeLegacyRevenue > 0
+          ),
           hasPartialRangeSkippedLegacy: Boolean(summary.dataSources?.hasPartialRangeSkippedLegacy),
+          earliestActiveMonth,
+          latestActiveMonth,
+          activeMonthsInRangeCount: activePoints.length,
+          completedActiveMonthsInRangeCount: completedActivePoints.length,
+          emptyMonthsInRangeCount: emptyPoints.length,
+          partialOngoingMonth: partialPoint?.month,
+          partialOngoingCutoffYmd: partialPoint ? safeTodayYmd : undefined,
+          isSelectedTrendPartial,
         },
         executiveKpis: {
-          totalRevenue: safeRound(summary.revenue?.total, 0),
-          systemRevenue: safeRound(summary.revenue?.system, 0),
-          legacyRevenue: safeRound(summary.revenue?.legacy, 0),
-          orderCount: Math.max(0, Math.trunc(safeFinite(summary.revenue?.orderCount, 0))),
-          revenueDelta: {
-            current: safeRound(revDelta?.current, 0),
-            previous: safeNullableRound(revDelta?.previous),
-            diff: safeNullableRound(revDelta?.diff),
-            pct: safeNullableOneDecimal(revDelta?.pct),
-            available: Boolean(revDelta?.available),
-          },
-          estimatedNetProfit: safeRound(summary.profit?.estimatedNetProfit, 0),
-          netMarginPct: safeOneDecimal(summary.profit?.netMarginPct, 0),
-          profitDelta: {
-            current: safeRound(profDelta?.current, 0),
-            previous: safeNullableRound(profDelta?.previous),
-            diff: safeNullableRound(profDelta?.diff),
-            pct: safeNullableOneDecimal(profDelta?.pct),
-            available: Boolean(profDelta?.available),
-          },
-          totalCosts: safeRound(summary.profit?.totalCosts, 0),
-          materialSpendTotal: safeRound(summary.profit?.materialSpendTotal, 0),
-          systemHpp: safeRound(summary.profit?.systemHpp, 0),
-          materialSpendVsHppDiff: safeRound(summary.profit?.materialSpendVsHppDiff, 0),
-          hppNormalizedNetProfit: safeRound(summary.profit?.hppNormalizedNetProfit, 0),
-          capexAssetPurchases: safeRound(summary.profit?.capexAssetPurchases, 0),
+          totalRevenue: safeRound(rangeTotalRevenue, 0),
+          systemRevenue: safeRound(rangeSystemRevenue, 0),
+          legacyRevenue: safeRound(rangeLegacyRevenue, 0),
+          orderCount: rangeOrderCount,
+          revenueDelta: revDeltaPayload,
+          estimatedNetProfit: safeRound(rangeEstimatedNetProfit, 0),
+          netMarginPct: safeOneDecimal(rangeNetMarginPct, 0),
+          profitDelta: profDeltaPayload,
+          totalCosts: safeRound(rangeTotalCosts, 0),
+          materialSpendTotal: safeRound(rangeMaterialSpendTotal, 0),
+          systemHpp: safeRound(rangeSystemHpp, 0),
+          materialSpendVsHppDiff: safeRound(rangeMaterialSpendVsHppDiff, 0),
+          hppNormalizedNetProfit: safeRound(rangeHppNormalizedNetProfit, 0),
+          capexAssetPurchases: safeRound(rangeCapexAssetPurchases, 0),
           monthlyProvisionTotal: safeRound(monthlyProvisionTotal, 0),
-          periodProvisionAmount: safeRound(periodProvisionAmount, 0),
-          profitAfterProvision: safeRound(profitAfterProvision, 0),
+          periodProvisionAmount: safeRound(rangePeriodProvisionAmount, 0),
+          profitAfterProvision: safeRound(rangeProfitAfterProvision, 0),
         },
         cashAndWorkingCapital: {
           currentLiquidCash: safeRound(summary.cash?.currentLiquidCash, 0),
           cashDrawerBalance: safeRound(summary.cash?.cashDrawerBalance, 0),
           totalBankBalance: safeRound(summary.cash?.totalBankBalance, 0),
           ownerHoldBalance: safeRound(summary.cash?.ownerHoldBalance, 0),
-          periodInflow: safeRound(summary.cash?.periodInflow, 0),
-          periodOutflow: safeRound(summary.cash?.periodOutflow, 0),
-          periodNetMutation: safeRound(summary.cash?.periodNetMutation, 0),
+          periodInflow: safeRound(rangeCashInflow, 0),
+          periodOutflow: safeRound(rangeCashOutflow, 0),
+          periodNetMutation: safeRound(rangeNetCashMutation, 0),
           activeReceivables: safeRound(summary.receivables?.currentActiveReceivables, 0),
           overdueReceivablesAmount: safeRound(summary.receivables?.overdueAmount, 0),
-          overdueReceivablesCount: Math.max(0, Math.trunc(safeFinite(summary.receivables?.overdueCount, 0))),
+          overdueReceivablesCount: Math.max(
+            0,
+            Math.trunc(safeFinite(summary.receivables?.overdueCount, 0))
+          ),
           unprocessedOrdersAmount: safeRound(summary.receivables?.unprocessedOrdersAmount, 0),
-          unprocessedOrdersCount: Math.max(0, Math.trunc(safeFinite(summary.receivables?.unprocessedOrdersCount, 0))),
+          unprocessedOrdersCount: Math.max(
+            0,
+            Math.trunc(safeFinite(summary.receivables?.unprocessedOrdersCount, 0))
+          ),
           collectionRatePct: safeOneDecimal(analysis?.receivablesAndDebts?.collectionRatePct, 0),
           currentTotalDebts: safeRound(summary.debts?.currentTotalDebts, 0),
           supplierDebt: safeRound(summary.debts?.supplierDebt, 0),
           bankAndManualDebt: safeRound(summary.debts?.bankAndManualDebt, 0),
           ownerObligations: safeRound(summary.debts?.ownerObligations, 0),
           monthlyBankCommitment: safeRound(summary.debts?.monthlyBankCommitment, 0),
-          workingCapitalExclInventory: safeRound(analysis?.workingCapital?.workingCapitalExclInventory, 0),
+          workingCapitalExclInventory: safeRound(
+            analysis?.workingCapital?.workingCapitalExclInventory,
+            0
+          ),
           ...(cumulativeRecap
             ? {
                 netWorth: safeRound(cumulativeRecap.netWorth, 0),
@@ -624,7 +1217,7 @@ const OwnerNalaAnalystModalInner = ({
               }
             : {}),
         },
-        crossPeriodTrendCompact: trendSlice,
+        crossPeriodTrendCompact: trendPoints,
         topOperationalSignals: {
           topProducts: topProducts.slice(0, 5).map((p) => ({
             name: safeText(p?.productName, 'Produk'),
@@ -646,7 +1239,9 @@ const OwnerNalaAnalystModalInner = ({
             shareOfCostPct: safeOneDecimal(e?.shareOfTotalCostPct, 0),
             momPct: safeNullableOneDecimal(e?.momPct),
           })),
-          ...(wasteCount30d > 0 ? { wasteCount30d, wasteValue30d: safeRound(wasteValue30d, 0) } : {}),
+          ...(wasteCount30d > 0
+            ? { wasteCount30d, wasteValue30d: safeRound(wasteValue30d, 0) }
+            : {}),
           existingInsights: insights.slice(0, 5).map((ins) => ({
             severity: safeText(ins?.severity, 'info'),
             title: safeText(ins?.title, ''),
@@ -660,12 +1255,14 @@ const OwnerNalaAnalystModalInner = ({
       };
 
       const digestHash = buildStableClientHash(JSON.stringify(payload));
-      const key = `${activeBranchId || 'default'}:${scope}:${periodKey}:${trendWindowMonths}:${digestHash}`;
+      const key = `${activeBranchId || 'default'}:${selectedTrendConfig.preset}:${selectedTrendConfig.year}:${digestHash}`;
       return {
         digest: payload,
         clientCacheKey: key,
         isBreakdownLimitedTo30Days: breakdownLimited,
         digestBuildError: '',
+        rangeCoverageBanner: rangeParts.join(' · '),
+        hasActiveDataInSelectedRange: activePoints.length > 0,
       };
     } catch (err: unknown) {
       console.error('[OwnerNalaAnalystModal] Gagal merangkum digest:', err);
@@ -675,13 +1272,18 @@ const OwnerNalaAnalystModalInner = ({
         isBreakdownLimitedTo30Days: false,
         digestBuildError:
           'Ringkasan angka periode ini belum siap dibaca oleh Nala. Coba segarkan rekap lalu buka lagi.',
+        rangeCoverageBanner: '',
+        hasActiveDataInSelectedRange: false,
       };
     }
   }, [
     isOpen,
     analyticsInput,
-    trendWindowMonths,
-    anchorMonth,
+    selectedTrendConfig,
+    currentYm,
+    activeMonthsSet,
+    earliestActiveMonth,
+    latestActiveMonth,
     isDemoMode,
     isFullHistoryLoaded,
     loadedCutoffYmd,
@@ -697,8 +1299,6 @@ const OwnerNalaAnalystModalInner = ({
     dataSourceLabel,
     isHppLimitedTo30Days,
     monthlyProvisionTotal,
-    periodProvisionAmount,
-    profitAfterProvision,
     cumulativeRecap,
   ]);
 
@@ -716,6 +1316,16 @@ const OwnerNalaAnalystModalInner = ({
   useEffect(() => {
     if (!isOpen) {
       abortRef.current?.abort();
+      analyzeAbortRef.current?.abort();
+      followUpAbortRef.current?.abort();
+      if (analyzeTimeoutRef.current !== null) {
+        window.clearTimeout(analyzeTimeoutRef.current);
+        analyzeTimeoutRef.current = null;
+      }
+      if (followUpTimeoutRef.current !== null) {
+        window.clearTimeout(followUpTimeoutRef.current);
+        followUpTimeoutRef.current = null;
+      }
       return;
     }
 
@@ -766,7 +1376,10 @@ const OwnerNalaAnalystModalInner = ({
         const body = await res.json().catch(() => ({}));
         if (controller.signal.aborted) return;
         if (!res.ok) {
-          setStatusError(safeText(body?.error, 'Tidak dapat memeriksa status akses Nala.'));
+          const cleanStatusErr = sanitizeUserFacingErrorText(safeText(body?.error, ''));
+          setStatusError(
+            cleanStatusErr || 'Tidak dapat memeriksa status layanan saat ini. Silakan buka ulang panel ini.'
+          );
           return;
         }
         const typed = body as OwnerNalaStatusResponse;
@@ -777,7 +1390,9 @@ const OwnerNalaAnalystModalInner = ({
         if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
           return;
         }
-        setStatusError(err instanceof Error ? err.message : 'Gagal terhubung ke server.');
+        setStatusError(
+          'Tidak dapat memeriksa status layanan saat ini. Periksa koneksi internet Anda lalu buka ulang panel ini.'
+        );
       } finally {
         if (!controller.signal.aborted) {
           setIsLoadingStatus(false);
@@ -791,12 +1406,29 @@ const OwnerNalaAnalystModalInner = ({
     };
   }, [isOpen, clientCacheKey, isDemoMode, isTenantOwner, activeBranchId]);
 
+  // Bersihkan request analisis / tanya lanjutan yang sedang berjalan saat modal unmount
+  useEffect(() => {
+    return () => {
+      analyzeAbortRef.current?.abort();
+      followUpAbortRef.current?.abort();
+      if (analyzeTimeoutRef.current !== null) {
+        window.clearTimeout(analyzeTimeoutRef.current);
+        analyzeTimeoutRef.current = null;
+      }
+      if (followUpTimeoutRef.current !== null) {
+        window.clearTimeout(followUpTimeoutRef.current);
+        followUpTimeoutRef.current = null;
+      }
+    };
+  }, []);
+
   if (!isOpen) return null;
 
   const canRunAnalyze =
     !isDemoMode &&
     isTenantOwner &&
     Boolean(digest) &&
+    hasActiveDataInSelectedRange &&
     !digestBuildError &&
     !isAnalyzing &&
     !isSubmittingFollowUp &&
@@ -806,7 +1438,7 @@ const OwnerNalaAnalystModalInner = ({
   const remainingFollowUps = Math.max(0, OWNER_NALA_MAX_FOLLOW_UPS_PER_SESSION - safeFollowUps.length);
 
   const handleRunAnalysis = async (forceRefresh = false) => {
-    if (isDemoMode || !isTenantOwner || !digest || isAnalyzing) return;
+    if (isDemoMode || !isTenantOwner || !digest || !hasActiveDataInSelectedRange || isAnalyzing) return;
 
     if (!forceRefresh && clientCacheKey) {
       const localCached = readClientSessionCache(clientCacheKey);
@@ -821,14 +1453,30 @@ const OwnerNalaAnalystModalInner = ({
       }
     }
 
+    analyzeAbortRef.current?.abort();
+    if (analyzeTimeoutRef.current !== null) {
+      window.clearTimeout(analyzeTimeoutRef.current);
+      analyzeTimeoutRef.current = null;
+    }
+
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
+    let didTimeout = false;
+
+    analyzeTimeoutRef.current = window.setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, ANALYZE_REQUEST_TIMEOUT_MS);
+
     setIsAnalyzing(true);
     setAnalyzeError('');
     setFollowUpError('');
 
     try {
       const token = await resolveBearerToken();
+      if (controller.signal.aborted) return;
       if (!token) {
-        setAnalyzeError('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        setAnalyzeError('Sesi login tidak ditemukan atau telah berakhir. Silakan muat ulang halaman atau masuk kembali.');
         return;
       }
 
@@ -846,24 +1494,44 @@ const OwnerNalaAnalystModalInner = ({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify(reqBody),
+        signal: controller.signal,
       });
 
-      const body = await res.json().catch(() => ({}));
+      const { body, isJson, status } = await parseJsonResponseSafely(res);
+      if (controller.signal.aborted) return;
+
       const cleanQuota = normalizeClientQuota(body?.quota);
       if (cleanQuota) {
         setQuota(cleanQuota);
       }
 
-      const cleanReport = normalizeClientReport(body?.report);
-      if (!res.ok || !body?.ok || !cleanReport) {
-        setAnalyzeError(safeText(body?.error, 'Nala belum dapat menyusun analisis saat ini.'));
+      if (!res.ok || !body?.ok) {
+        // Pertahankan laporan cache sebelumnya tetap tampil di bawah banner error
+        setAnalyzeError(
+          formatHttpOrApiErrorMessage({
+            status,
+            body,
+            isJson,
+            context: 'initial',
+          })
+        );
         return;
       }
 
-      const typed = body as OwnerNalaAnalyzeResponse;
+      const cleanReport = normalizeClientReport(body?.report);
+      if (!cleanReport) {
+        // Pertahankan laporan tersimpan sebelumnya bila struktur laporan baru tidak lengkap
+        setAnalyzeError(
+          'Hasil analisis dari layanan belum lengkap saat ini. Hasil sebelumnya tetap aman—silakan coba Analisis Ulang sebentar lagi.'
+        );
+        return;
+      }
+
+      const typed = body as unknown as OwnerNalaAnalyzeResponse;
       const nextSessionId = safeText(typed.sessionId, `nala-${Date.now()}`);
       const nextGeneratedAt = safeText(typed.generatedAt, new Date().toISOString());
 
+      setAnalyzeError('');
       setReport(cleanReport);
       setSessionId(nextSessionId);
       setGeneratedAt(nextGeneratedAt);
@@ -882,8 +1550,20 @@ const OwnerNalaAnalystModalInner = ({
         });
       }
     } catch (err: unknown) {
-      setAnalyzeError(err instanceof Error ? err.message : 'Gagal menghubungi server Nala AI Analyst.');
+      const isAbort =
+        controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError');
+      if (isAbort && !didTimeout) {
+        return;
+      }
+      setAnalyzeError(formatNetworkOrTimeoutError(err, didTimeout, 'initial'));
     } finally {
+      if (analyzeTimeoutRef.current !== null) {
+        window.clearTimeout(analyzeTimeoutRef.current);
+        analyzeTimeoutRef.current = null;
+      }
+      if (analyzeAbortRef.current === controller) {
+        analyzeAbortRef.current = null;
+      }
       setIsAnalyzing(false);
     }
   };
@@ -900,13 +1580,29 @@ const OwnerNalaAnalystModalInner = ({
       return;
     }
 
+    followUpAbortRef.current?.abort();
+    if (followUpTimeoutRef.current !== null) {
+      window.clearTimeout(followUpTimeoutRef.current);
+      followUpTimeoutRef.current = null;
+    }
+
+    const controller = new AbortController();
+    followUpAbortRef.current = controller;
+    let didTimeout = false;
+
+    followUpTimeoutRef.current = window.setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, ANALYZE_REQUEST_TIMEOUT_MS);
+
     setIsSubmittingFollowUp(true);
     setFollowUpError('');
 
     try {
       const token = await resolveBearerToken();
+      if (controller.signal.aborted) return;
       if (!token) {
-        setFollowUpError('Sesi login tidak ditemukan. Silakan masuk ulang.');
+        setFollowUpError('Sesi login tidak ditemukan atau telah berakhir. Silakan muat ulang halaman atau masuk kembali.');
         return;
       }
 
@@ -930,22 +1626,40 @@ const OwnerNalaAnalystModalInner = ({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify(reqBody),
+        signal: controller.signal,
       });
 
-      const body = await res.json().catch(() => ({}));
+      const { body, isJson, status } = await parseJsonResponseSafely(res);
+      if (controller.signal.aborted) return;
+
       const cleanQuota = normalizeClientQuota(body?.quota);
       if (cleanQuota) {
         setQuota(cleanQuota);
       }
 
-      const cleanFollowUp = normalizeClientFollowUp(body?.followUpAnswer);
-      if (!res.ok || !body?.ok || !cleanFollowUp) {
-        setFollowUpError(safeText(body?.error, 'Nala belum dapat menjawab pertanyaan lanjutan saat ini.'));
+      if (!res.ok || !body?.ok) {
+        setFollowUpError(
+          formatHttpOrApiErrorMessage({
+            status,
+            body,
+            isJson,
+            context: 'follow_up',
+          })
+        );
         return;
       }
 
-      const typed = body as OwnerNalaAnalyzeResponse;
+      const cleanFollowUp = normalizeClientFollowUp(body?.followUpAnswer);
+      if (!cleanFollowUp) {
+        setFollowUpError(
+          'Jawaban lanjutan dari layanan belum lengkap saat ini. Silakan coba kirim ulang sebentar lagi.'
+        );
+        return;
+      }
+
+      const typed = body as unknown as OwnerNalaAnalyzeResponse;
       const nextFollowUps = [...safeFollowUps, cleanFollowUp];
+      setFollowUpError('');
       setFollowUps(nextFollowUps);
       setFollowUpInput('');
 
@@ -960,8 +1674,20 @@ const OwnerNalaAnalystModalInner = ({
         });
       }
     } catch (err: unknown) {
-      setFollowUpError(err instanceof Error ? err.message : 'Gagal mengirim pertanyaan lanjutan.');
+      const isAbort =
+        controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError');
+      if (isAbort && !didTimeout) {
+        return;
+      }
+      setFollowUpError(formatNetworkOrTimeoutError(err, didTimeout, 'follow_up'));
     } finally {
+      if (followUpTimeoutRef.current !== null) {
+        window.clearTimeout(followUpTimeoutRef.current);
+        followUpTimeoutRef.current = null;
+      }
+      if (followUpAbortRef.current === controller) {
+        followUpAbortRef.current = null;
+      }
       setIsSubmittingFollowUp(false);
     }
   };
@@ -977,7 +1703,13 @@ const OwnerNalaAnalystModalInner = ({
   };
 
   const has30DayLimitation = Boolean(isHppLimitedTo30Days || isBreakdownLimitedTo30Days);
-  const periodLabelDisplay = safeText(summary?.period?.label, 'Periode Aktif');
+  const periodLabelDisplay = selectedTrendConfig.shortRangeLabel;
+  const unavailablePresetsSummary = TREND_PRESET_LIST.filter(
+    (item) => !presetAvailabilityMap[item.id]?.isAvailable
+  )
+    .map((item) => `${item.label} ${effectiveTrendYear}: ${presetAvailabilityMap[item.id]?.disabledReason}`)
+    .slice(0, 2)
+    .join(' · ');
 
   const safeHighlights = Array.isArray(report?.strategyAndNumbers?.keyHighlights)
     ? report.strategyAndNumbers.keyHighlights
@@ -1008,12 +1740,12 @@ const OwnerNalaAnalystModalInner = ({
                   Nala · AI Analyst untuk Owner
                 </h3>
                 <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 text-[11px] font-semibold">
-                  On-Demand · Read-Only
+                  Sesuai Permintaan · Hanya Baca
                 </span>
               </div>
               <p className="text-xs text-slate-600 mt-0.5">
                 Ahli strategi, mentor &amp; motivator bisnis · Cabang{' '}
-                <strong className="text-slate-800">{activeBranchName || 'Aktif'}</strong> · Periode{' '}
+                <strong className="text-slate-800">{activeBranchName || 'Aktif'}</strong> ·{' '}
                 <strong className="text-slate-800">{periodLabelDisplay}</strong>
               </p>
             </div>
@@ -1053,27 +1785,57 @@ const OwnerNalaAnalystModalInner = ({
             </div>
           ) : (
             <>
-              {/* Bar Kontrol Rentang Tren, Status Kuota, & Tombol Aksi */}
-              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3">
+              {/* Bar Kontrol Jenis Tren, Tahun, Status Kuota, & Tombol Aksi */}
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-slate-600">Tren lintas periode:</span>
-                    <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5">
-                      {([6, 12, 24] as const).map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          disabled={isAnalyzing}
-                          onClick={() => setTrendWindowMonths(m)}
-                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
-                            trendWindowMonths === m
-                              ? 'bg-indigo-600 text-white'
-                              : 'text-slate-600 hover:bg-slate-100'
-                          }`}
-                        >
-                          {m} Bln
-                        </button>
-                      ))}
+                    <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-white p-0.5">
+                      {TREND_PRESET_LIST.map((item) => {
+                        const avail = presetAvailabilityMap[item.id];
+                        const isSelected = trendPreset === item.id;
+                        const isDisabled = isAnalyzing || !avail?.isAvailable;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            disabled={isDisabled}
+                            title={
+                              avail?.isAvailable
+                                ? `${item.label} (${item.subLabel})`
+                                : `${item.label} ${effectiveTrendYear} tidak tersedia: ${avail?.disabledReason || 'Belum ada data'}`
+                            }
+                            onClick={() => setTrendPreset(item.id)}
+                            className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                              isSelected
+                                ? 'bg-indigo-600 text-white'
+                                : avail?.isAvailable
+                                ? 'text-slate-600 hover:bg-slate-100'
+                                : 'text-slate-400 bg-slate-50/70 line-through cursor-not-allowed opacity-65'
+                            }`}
+                          >
+                            {item.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="inline-flex items-center gap-1.5">
+                      <label htmlFor="nala-trend-year-select" className="text-xs font-semibold text-slate-600">
+                        Tahun:
+                      </label>
+                      <select
+                        id="nala-trend-year-select"
+                        value={effectiveTrendYear}
+                        disabled={isAnalyzing}
+                        onChange={(e) => setTrendYear(e.target.value)}
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 disabled:opacity-60"
+                      >
+                        {availableTrendYears.map((yr) => (
+                          <option key={yr} value={yr}>
+                            {yr}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                   </div>
 
@@ -1109,26 +1871,36 @@ const OwnerNalaAnalystModalInner = ({
                   </div>
                 </div>
 
-                {/* Strip Kejujuran Cakupan Data */}
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 pt-2 border-t border-slate-200/80">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <ShieldCheckIcon className="h-4 w-4 text-emerald-600 shrink-0" />
-                    <span>
-                      {has30DayLimitation
-                        ? 'Rekap bulanan & saldo kas sudah lintas periode; rincian produk/HPP & kategori biaya mencakup ~30 hari terakhir (Mode Hemat).'
-                        : 'Rekap lintas periode, kas, dan rincian produk/biaya terbaca sesuai filter aktif.'}
-                    </span>
-                  </div>
-                  {has30DayLimitation && onLoadFullHistory && (
-                    <button
-                      type="button"
-                      disabled={isLoadingFullHistory || isAnalyzing}
-                      onClick={handleLoadFullHistoryInsideModal}
-                      className="text-indigo-700 hover:text-indigo-900 font-semibold underline whitespace-nowrap disabled:opacity-50"
-                    >
-                      {isLoadingFullHistory ? 'Memuat riwayat...' : 'Muat Riwayat Penuh'}
-                    </button>
+                {/* Strip Kejujuran Cakupan Rentang & Batas 30 Hari */}
+                <div className="space-y-1.5 pt-2 border-t border-slate-200/80 text-[11px] text-slate-600">
+                  {rangeCoverageBanner && (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-medium text-slate-700">{rangeCoverageBanner}</span>
+                      {unavailablePresetsSummary && (
+                        <span className="text-[10px] text-slate-500">{unavailablePresetsSummary}</span>
+                      )}
+                    </div>
                   )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <ShieldCheckIcon className="h-4 w-4 text-emerald-600 shrink-0" />
+                      <span>
+                        {has30DayLimitation
+                          ? 'Rekap bulanan & saldo kas live terbaca lintas periode; rincian produk/HPP & kategori biaya mencakup ~30 hari terakhir (Mode Hemat).'
+                          : 'Rekap bulanan, posisi kas live, dan rincian produk/biaya terbaca penuh sesuai rentang terpilih.'}
+                      </span>
+                    </div>
+                    {has30DayLimitation && onLoadFullHistory && (
+                      <button
+                        type="button"
+                        disabled={isLoadingFullHistory || isAnalyzing}
+                        onClick={handleLoadFullHistoryInsideModal}
+                        className="text-indigo-700 hover:text-indigo-900 font-semibold underline whitespace-nowrap disabled:opacity-50"
+                      >
+                        {isLoadingFullHistory ? 'Memuat riwayat...' : 'Muat Riwayat Penuh'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1162,9 +1934,20 @@ const OwnerNalaAnalystModalInner = ({
               )}
 
               {analyzeError && (
-                <div className="bg-rose-50 border border-rose-200 rounded-xl p-3.5 text-xs text-rose-800 flex items-start gap-2.5">
-                  <ExclamationTriangleIcon className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
-                  <span>{analyzeError}</span>
+                <div className="bg-rose-50 border border-rose-200 rounded-xl p-3.5 text-xs text-rose-800 flex items-start justify-between gap-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <ExclamationTriangleIcon className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{analyzeError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAnalyzeError('')}
+                    className="p-0.5 rounded text-rose-500 hover:text-rose-800 hover:bg-rose-100 transition-colors shrink-0"
+                    aria-label="Tutup pemberitahuan"
+                    title="Tutup pemberitahuan"
+                  >
+                    <XMarkIcon className="h-4 w-4" />
+                  </button>
                 </div>
               )}
 
@@ -1175,10 +1958,14 @@ const OwnerNalaAnalystModalInner = ({
                     <SparklesIcon className="h-6 w-6" />
                   </div>
                   <h4 className="text-sm font-bold text-slate-900">
-                    Siap Membaca Ringkasan {periodLabelDisplay}
+                    {hasActiveDataInSelectedRange
+                      ? `Siap Membaca Ringkasan ${selectedTrendConfig.rangeLabel}`
+                      : `Belum Ada Data untuk ${selectedTrendConfig.shortRangeLabel}`}
                   </h4>
                   <p className="text-xs text-slate-600 max-w-lg mx-auto leading-relaxed">
-                    Nala hanya bekerja saat Anda klik <strong>Analisis Sekarang</strong>. Hanya ringkasan angka terhitung yang dibaca (hemat kuota, otomatis disimpan di cache sesi), dan Nala tidak pernah mengubah data atau transaksi secara otomatis.
+                    {hasActiveDataInSelectedRange
+                      ? 'Nala hanya bekerja saat Anda klik Analisis Sekarang. Hanya ringkasan angka aktual yang tersedia yang dibaca (tanpa mengarang bulan kosong, hemat kuota, otomatis tersimpan selama sesi ini), dan Nala tidak pernah mengubah data atau transaksi secara otomatis.'
+                      : 'Pilih jenis tren atau tahun yang memiliki rekap transaksi agar Nala dapat menyusun analisis berbasis fakta data.'}
                   </p>
                   <div className="pt-1">
                     <button
@@ -1199,7 +1986,7 @@ const OwnerNalaAnalystModalInner = ({
                 <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-5 space-y-3 animate-pulse">
                   <div className="flex items-center gap-2 text-xs font-semibold text-indigo-800">
                     <SparklesIcon className="h-4 w-4" />
-                    <span>Nala sedang menyusun evaluasi strategi, prioritas aksi, dan catatan mentor...</span>
+                    <span>Nala sedang menyusun evaluasi {selectedTrendConfig.shortRangeLabel}, prioritas aksi, dan catatan mentor...</span>
                   </div>
                   <div className="h-3 bg-indigo-200/70 rounded w-3/4" />
                   <div className="h-3 bg-indigo-200/60 rounded w-full" />
@@ -1214,12 +2001,12 @@ const OwnerNalaAnalystModalInner = ({
                   <div className="bg-slate-900 text-white rounded-xl p-4 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                       <span className="font-semibold text-indigo-300 uppercase tracking-wide">
-                        Ringkasan Utama Nala
+                        Ringkasan Utama Nala · {selectedTrendConfig.shortRangeLabel}
                       </span>
                       <div className="flex items-center gap-2">
                         {isFromCache && (
                           <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 font-semibold">
-                            Dari Cache · Hemat Kuota
+                            Tersimpan di Sesi · Hemat Kuota
                           </span>
                         )}
                         {generatedAt && formatTimeWib(generatedAt) && (
@@ -1240,7 +2027,7 @@ const OwnerNalaAnalystModalInner = ({
                     <div className="flex items-center justify-between gap-2">
                       <h4 className="text-sm font-bold text-slate-900">1. Strategi &amp; Angka</h4>
                       <span className="text-[11px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
-                        Tren {trendWindowMonths} Bln + Periode Aktif
+                        {selectedTrendConfig.shortRangeLabel}
                       </span>
                     </div>
                     <p className="text-xs sm:text-sm text-slate-700 leading-relaxed whitespace-pre-line">

@@ -4,21 +4,23 @@ import type { BranchItem, Profile } from '../types';
 import {
   BRANCH_CHAT_SETTINGS_EVENT,
   BRANCH_CHAT_SETTINGS_KEY,
+  canAccessChatRoom,
   canDeleteBranchChatMessage,
   canPinBranchChatMessage,
-  CHAT_DIVISION_TARGETS,
   DEFAULT_BRANCH_CHAT_SETTINGS,
   fetchBranchChatSettings,
   fetchTodayBranchChats,
   formatChatTimeWib,
   formatUtcDayWibHint,
+  getAllowedChatRoomsForUser,
   getCurrentUtcDateYmd,
   loadLastReadTimestamp,
-  loadSavedDivisionTarget,
+  loadSavedActiveChatRoom,
   mapDbRowToBranchChatMessage,
   normalizeBranchChatSettings,
+  normalizeChatRoomTag,
   runLazyExpiredChatCleanup,
-  saveDivisionTargetPreference,
+  saveActiveChatRoomPreference,
   saveLastReadTimestamp,
   sendBranchChatMessage,
   softDeleteBranchChatMessage,
@@ -115,10 +117,12 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [schemaNotReady, setSchemaNotReady] = useState(false);
-  const [activeDivisionFilter, setActiveDivisionFilter] =
-    useState<ChatDivisionTarget>('Semua');
-  const [selectedDivisionTarget, setSelectedDivisionTarget] = useState<ChatDivisionTarget>(
-    () => loadSavedDivisionTarget()
+  const allowedRooms = useMemo<ChatDivisionTarget[]>(
+    () => getAllowedChatRoomsForUser(currentUser, isTenantOwner),
+    [currentUser, isTenantOwner]
+  );
+  const [activeRoom, setActiveRoom] = useState<ChatDivisionTarget>(() =>
+    loadSavedActiveChatRoom(getAllowedChatRoomsForUser(currentUser, isTenantOwner))
   );
   const [draftMessage, setDraftMessage] = useState('');
   const [isPinnedExpanded, setIsPinnedExpanded] = useState(true);
@@ -135,6 +139,8 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   const utcYmdRef = useRef(utcYmd);
   const chatSettingsRef = useRef(chatSettings);
   const messagesRef = useRef(messages);
+  const allowedRoomsRef = useRef<ChatDivisionTarget[]>(allowedRooms);
+  const activeRoomRef = useRef<ChatDivisionTarget>(activeRoom);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const bottomAnchorRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef<boolean>(true);
@@ -158,6 +164,19 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
+
+  useEffect(() => {
+    allowedRoomsRef.current = allowedRooms;
+    if (!allowedRooms.includes(activeRoomRef.current)) {
+      const fallbackRoom = loadSavedActiveChatRoom(allowedRooms);
+      setActiveRoom(fallbackRoom);
+      saveActiveChatRoomPreference(fallbackRoom);
+    }
+  }, [allowedRooms]);
+
+  useEffect(() => {
+    activeRoomRef.current = activeRoom;
+  }, [activeRoom]);
 
   // Track viewport breakpoint so only ONE panelBody instance (Desktop OR Mobile) is mounted in DOM
   useEffect(() => {
@@ -237,6 +256,10 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     if (!chatSettingsRef.current.enabled || !chatSettingsRef.current.showClosedToast) {
       return;
     }
+    const normalizedRoom = normalizeChatRoomTag(msg.roomTag);
+    if (!allowedRoomsRef.current.includes(normalizedRoom)) {
+      return;
+    }
     if (toastTimerRef.current) {
       window.clearTimeout(toastTimerRef.current);
       toastTimerRef.current = null;
@@ -245,7 +268,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
       id: msg.id,
       senderName: msg.senderName,
       senderRole: msg.senderRole,
-      roomTag: msg.roomTag,
+      roomTag: normalizedRoom,
       preview: msg.message,
     });
     toastTimerRef.current = window.setTimeout(() => {
@@ -348,10 +371,14 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         isDemoMode,
       });
       if (cancelled || !res.ok || res.dispatched.length === 0) return;
+      const accessibleDispatched = res.dispatched.filter((msg) =>
+        allowedRoomsRef.current.includes(normalizeChatRoomTag(msg.roomTag))
+      );
+      if (accessibleDispatched.length === 0) return;
       setMessages((prev) => {
         const next = [...prev];
         let changed = false;
-        for (const msg of res.dispatched) {
+        for (const msg of accessibleDispatched) {
           if (!next.some((item) => item.id === msg.id)) {
             next.push(msg);
             changed = true;
@@ -428,6 +455,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         branchId: effectiveBranchId,
         utcYmd: currentDay,
         isDemoMode,
+        allowedRooms,
       });
 
       if (isNearBottomRef.current) {
@@ -440,14 +468,16 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
       }
       setIsLoading(false);
     },
-    [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode, isReadOnly]
+    [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode, isReadOnly, allowedRooms]
   );
 
   // Reload whenever tenant / activeBranch / UTC day changes
   useEffect(() => {
     setToast(null);
     setConfirmDeleteId(null);
-    setActiveDivisionFilter('Semua');
+    setActiveRoom((prev) =>
+      allowedRoomsRef.current.includes(prev) ? prev : loadSavedActiveChatRoom(allowedRoomsRef.current)
+    );
     aiRequestSeqRef.current += 1;
     setIsAiThinking(false);
     setAiInlineNotice(null);
@@ -519,11 +549,15 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
           if (!rawNew) return;
           const incoming = mapDbRowToBranchChatMessage(rawNew);
 
-          // Strict client-side guard: tenant, branch, and active UTC day
+          // Strict client-side guard: tenant, branch, active UTC day, and allowed role room
           if (incoming.tenantId !== effectiveTenantId || incoming.branchId !== effectiveBranchId) {
             return;
           }
           if (incoming.chatDateUtc !== utcYmdRef.current) {
+            return;
+          }
+          const incomingRoom = normalizeChatRoomTag(incoming.roomTag);
+          if (!allowedRoomsRef.current.includes(incomingRoom)) {
             return;
           }
 
@@ -544,10 +578,12 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
             if (isOpenRef.current) {
               const msgMs = new Date(incoming.createdAt).getTime();
               markAllAsRead(Number.isFinite(msgMs) ? Math.max(Date.now(), msgMs) : Date.now());
-              if (!isFromOther || isNearBottomRef.current) {
-                pendingScrollBehaviorRef.current = 'smooth';
-              } else {
-                setHasUnseenBelow(true);
+              if (incomingRoom === activeRoomRef.current) {
+                if (!isFromOther || isNearBottomRef.current) {
+                  pendingScrollBehaviorRef.current = 'smooth';
+                } else {
+                  setHasUnseenBelow(true);
+                }
               }
             } else if (isFromOther) {
               showIncomingToast(incoming);
@@ -622,12 +658,12 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     markAllAsRead(latestMs);
   }, [isOpen, markAllAsRead]);
 
-  // Snap to bottom whenever drawer opens, division filter changes, or viewport mode switches
+  // Snap to bottom whenever drawer opens, active room changes, or viewport mode switches
   useLayoutEffect(() => {
     if (!isOpen) return;
     isNearBottomRef.current = true;
     scrollToBottom('auto');
-  }, [isOpen, activeDivisionFilter, isDesktop, scrollToBottom]);
+  }, [isOpen, activeRoom, isDesktop, scrollToBottom]);
 
   // Execute queued scroll (after initial fetch, own message send, or incoming message while near bottom)
   useLayoutEffect(() => {
@@ -650,40 +686,59 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen]);
 
+  const accessibleMessages = useMemo(
+    () =>
+      messages.filter((item) => allowedRooms.includes(normalizeChatRoomTag(item.roomTag))),
+    [messages, allowedRooms]
+  );
+
+  const roomMessages = useMemo(
+    () =>
+      accessibleMessages.filter((item) => normalizeChatRoomTag(item.roomTag) === activeRoom),
+    [accessibleMessages, activeRoom]
+  );
+
   const pinnedMessages = useMemo(
     () =>
-      messages
+      roomMessages
         .filter((item) => item.isPinned && !item.isDeleted)
         .sort((a, b) => (b.pinnedAt || b.createdAt).localeCompare(a.pinnedAt || a.createdAt)),
-    [messages]
+    [roomMessages]
+  );
+
+  const hasAnyAccessiblePinned = useMemo(
+    () => accessibleMessages.some((item) => item.isPinned && !item.isDeleted),
+    [accessibleMessages]
   );
 
   const unreadCount = useMemo(() => {
     if (isOpen || !chatSettings.enabled) return 0;
-    return messages.filter((item) => {
+    return accessibleMessages.filter((item) => {
       if (item.isDeleted || item.senderUserId === currentUser.id) return false;
       const createdMs = new Date(item.createdAt).getTime();
       return Number.isFinite(createdMs) && createdMs > lastReadMs;
     }).length;
-  }, [isOpen, chatSettings.enabled, messages, currentUser.id, lastReadMs]);
+  }, [isOpen, chatSettings.enabled, accessibleMessages, currentUser.id, lastReadMs]);
 
-  const filteredMessages = useMemo(() => {
-    if (activeDivisionFilter === 'Semua') return messages;
-    return messages.filter(
-      (item) => item.roomTag === activeDivisionFilter || item.roomTag === 'Semua'
-    );
-  }, [messages, activeDivisionFilter]);
-
-  const handleSelectDivisionTarget = (nextTarget: ChatDivisionTarget) => {
-    setSelectedDivisionTarget(nextTarget);
-    saveDivisionTargetPreference(nextTarget);
-  };
+  const handleSelectActiveRoom = useCallback((nextRoom: ChatDivisionTarget) => {
+    if (!allowedRoomsRef.current.includes(nextRoom)) return;
+    setActiveRoom(nextRoom);
+    saveActiveChatRoomPreference(nextRoom);
+    setHasUnseenBelow(false);
+    setAiInlineNotice(null);
+  }, []);
 
   const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (isSending || isReadOnly || !canUseChat || !chatSettings.enabled) return;
     const text = draftMessage.trim();
     if (!text) return;
+
+    const targetRoom = activeRoomRef.current;
+    if (!canAccessChatRoom(targetRoom, currentUser, isTenantOwner)) {
+      setErrorMessage(`Anda tidak memiliki akses untuk mengirim pesan ke ruang ${targetRoom}.`);
+      return;
+    }
 
     setIsSending(true);
     setErrorMessage(null);
@@ -697,7 +752,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
       tenantId: effectiveTenantId,
       branchId: effectiveBranchId,
       utcYmd: currentDay,
-      roomTag: selectedDivisionTarget,
+      roomTag: targetRoom,
       message: text,
       currentUser,
       isTenantOwner,
@@ -713,8 +768,10 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     }
 
     setDraftMessage('');
-    isNearBottomRef.current = true;
-    pendingScrollBehaviorRef.current = 'smooth';
+    if (activeRoomRef.current === targetRoom) {
+      isNearBottomRef.current = true;
+      pendingScrollBehaviorRef.current = 'smooth';
+    }
     if (res.message) {
       const inserted = res.message;
       setMessages((prev) => {
@@ -722,7 +779,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         return [...prev, inserted];
       });
       markAllAsRead(Date.now());
-    } else {
+    } else if (activeRoomRef.current === targetRoom) {
       scrollToBottom('smooth');
     }
 
@@ -754,7 +811,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
           try {
             const aiRes = await requestBranchChatAiReply({
               branchId: reqBranchId,
-              roomTag: selectedDivisionTarget,
+              roomTag: targetRoom,
               message: text,
               callerName: currentUser.name,
               isDemoMode,
@@ -770,8 +827,10 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
             if (aiRes.chatMessage) {
               const botMsg = aiRes.chatMessage;
               setAiInlineNotice(null);
-              isNearBottomRef.current = true;
-              pendingScrollBehaviorRef.current = 'smooth';
+              if (activeRoomRef.current === normalizeChatRoomTag(botMsg.roomTag)) {
+                isNearBottomRef.current = true;
+                pendingScrollBehaviorRef.current = 'smooth';
+              }
               setMessages((prev) => {
                 if (prev.some((item) => item.id === botMsg.id)) return prev;
                 return [...prev, botMsg].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -974,22 +1033,23 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         </div>
       )}
 
-      {/* 1-Line Division Quick Filter Bar */}
+      {/* 1-Line Dedicated Room Selector Bar (Role-Scoped) */}
       <div className="px-3 py-1.5 border-b border-gray-100 bg-gray-50/80 flex items-center gap-1 overflow-x-auto flex-shrink-0">
-        {CHAT_DIVISION_TARGETS.map((division) => {
-          const isActive = activeDivisionFilter === division;
+        {allowedRooms.map((room) => {
+          const isActive = activeRoom === room;
           return (
             <button
-              key={division}
+              key={room}
               type="button"
-              onClick={() => setActiveDivisionFilter(division)}
+              onClick={() => handleSelectActiveRoom(room)}
               className={`px-2.5 py-1 rounded-md text-[11px] font-semibold whitespace-nowrap border transition-colors flex-shrink-0 ${
                 isActive
                   ? 'bg-pink-600 text-white border-pink-600'
                   : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-100'
               }`}
+              aria-pressed={isActive}
             >
-              {division}
+              {room}
             </button>
           );
         })}
@@ -1030,19 +1090,19 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
                 Layanan Chat Tim untuk cabang ini belum diaktifkan. Silakan hubungi pengembang atau admin sistem.
               </p>
             </div>
-          ) : filteredMessages.length === 0 ? (
+          ) : roomMessages.length === 0 ? (
             <div className="py-10 px-4 text-center space-y-1">
               <p className="text-xs font-semibold text-gray-700">
-                {activeDivisionFilter === 'Semua'
-                  ? 'Belum ada obrolan hari ini.'
-                  : `Belum ada pesan untuk divisi ${activeDivisionFilter}.`}
+                {activeRoom === 'Semua'
+                  ? 'Belum ada obrolan di ruang Semua hari ini.'
+                  : `Belum ada obrolan di ruang ${activeRoom} hari ini.`}
               </p>
               <p className="text-[11px] text-gray-500">
-                Kirim info cepat antar-divisi, arahan Owner, atau sematkan catatan estafet antar-shift.
+                Kirim info cepat di ruang ini, arahan Owner, atau sematkan catatan estafet antar-shift.
               </p>
             </div>
           ) : (
-            filteredMessages.map((msg) => {
+            roomMessages.map((msg) => {
               const isOwn = msg.senderUserId === currentUser.id;
               const normalizedRole = msg.senderRole.toLowerCase();
               const isOwnerMsg = normalizedRole === 'owner';
@@ -1113,7 +1173,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
                           className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border leading-none ${getTargetChipClasses(
                             msg.roomTag
                           )}`}
-                          title={`Peruntukan: ${msg.roomTag}`}
+                          title={`Ruang: ${msg.roomTag}`}
                         >
                           {msg.roomTag}
                         </span>
@@ -1251,23 +1311,16 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
         ) : (
           <>
             <div className="flex items-center justify-between gap-2 text-[11px]">
-              <label className="flex items-center gap-1.5 text-gray-600 font-medium min-w-0">
-                <span className="flex-shrink-0">Peruntukan:</span>
-                <select
-                  value={selectedDivisionTarget}
-                  onChange={(e) =>
-                    handleSelectDivisionTarget(e.target.value as ChatDivisionTarget)
-                  }
-                  className="bg-gray-100 border border-gray-200 rounded-md px-2 py-0.5 text-[11px] font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-pink-500"
-                  aria-label="Pilih divisi peruntukan pesan"
+              <div className="flex items-center gap-1.5 text-gray-600 font-medium min-w-0">
+                <span className="flex-shrink-0">Ruang aktif:</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold leading-none truncate ${getTargetChipClasses(
+                    activeRoom
+                  )}`}
                 >
-                  {CHAT_DIVISION_TARGETS.map((division) => (
-                    <option key={division} value={division}>
-                      {division}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  {activeRoom}
+                </span>
+              </div>
 
               <div className="flex items-center gap-2 flex-shrink-0">
                 {aiAccess.canUseInteractiveAi && aiSettings.aiEnabled && (
@@ -1308,11 +1361,11 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
                     void handleSend();
                   }
                 }}
-                placeholder={`Tulis pesan untuk ${
-                  selectedDivisionTarget === 'Semua'
-                    ? `semua tim ${branchDisplayName}`
-                    : `divisi ${selectedDivisionTarget}`
-                }...`}
+                placeholder={
+                  activeRoom === 'Semua'
+                    ? `Tulis pesan ke ruang Semua (${branchDisplayName})...`
+                    : `Tulis pesan ke ruang ${activeRoom}...`
+                }
                 className="flex-1 min-h-[38px] max-h-24 resize-none rounded-xl border border-gray-300 bg-gray-50 px-3 py-2 text-xs sm:text-sm text-gray-900 placeholder-gray-400 focus:bg-white focus:border-pink-500 focus:outline-none focus:ring-2 focus:ring-pink-500/20"
               />
               <button
@@ -1352,7 +1405,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
           <span className="absolute top-1 right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold leading-none flex items-center justify-center border-2 border-white">
             {unreadCount > 9 ? '9+' : unreadCount}
           </span>
-        ) : pinnedMessages.length > 0 ? (
+        ) : hasAnyAccessiblePinned ? (
           <span
             className="absolute top-1.5 right-1.5 h-2.5 w-2.5 rounded-full bg-amber-500 border-2 border-white"
             aria-hidden="true"
@@ -1370,6 +1423,10 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
           <button
             type="button"
             onClick={() => {
+              const toastRoom = normalizeChatRoomTag(toast.roomTag);
+              if (allowedRoomsRef.current.includes(toastRoom)) {
+                handleSelectActiveRoom(toastRoom);
+              }
               setToast(null);
               setIsOpen(true);
             }}

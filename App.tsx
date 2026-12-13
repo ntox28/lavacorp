@@ -983,7 +983,7 @@ const App: React.FC = () => {
     try {
       const { data, error } = await prodSupabase.rpc('get_owner_monthly_summary', {
         p_branch_id: effectiveBranchId,
-        p_months_back: 24,
+        p_months_back: 36,
       });
       if (error || !data || typeof data !== 'object' || !(data as any).ok || !Array.isArray((data as any).months)) {
         return null;

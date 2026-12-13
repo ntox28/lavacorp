@@ -73,13 +73,20 @@ export interface ManualCleanupResult {
   message: string;
 }
 
-const DIVISION_TARGET_STORAGE_KEY = 'nala_branch_chat_division_target_v1';
+const ACTIVE_ROOM_STORAGE_KEY = 'nala_branch_chat_active_room_v2';
 const LAST_READ_STORAGE_PREFIX = 'nala_branch_chat_last_read_v1';
 const CLEANUP_STORAGE_PREFIX = 'nala_branch_chat_cleanup_v1';
 const DEMO_CHAT_STORAGE_KEY = 'nala_demo_branch_daily_chats_v2';
 const DEMO_CHAT_SETTINGS_STORAGE_KEY = 'nala_demo_branch_chat_settings_v1';
 
 const VALID_DIVISION_SET = new Set<string>(CHAT_DIVISION_TARGETS);
+const CANONICAL_ROOM_MAP: Record<string, ChatDivisionTarget> = {
+  semua: 'Semua',
+  admin: 'Admin',
+  kasir: 'Kasir',
+  office: 'Office',
+  produksi: 'Produksi',
+};
 
 export const normalizeBranchChatSettings = (raw: unknown): BranchChatSettings => {
   if (!raw || typeof raw !== 'object') {
@@ -134,23 +141,58 @@ export const formatUtcDayWibHint = (utcYmd: string): string => {
   }
 };
 
-export const loadSavedDivisionTarget = (): ChatDivisionTarget => {
-  if (typeof window === 'undefined') return 'Semua';
+export const matchValidChatRoom = (raw: string | null | undefined): ChatDivisionTarget | null => {
+  const key = String(raw || '').trim().toLowerCase();
+  return CANONICAL_ROOM_MAP[key] || null;
+};
+
+export const normalizeChatRoomTag = (raw: string | null | undefined): ChatDivisionTarget => {
+  return matchValidChatRoom(raw) || 'Semua';
+};
+
+export const getAllowedChatRoomsForUser = (
+  currentUser: Profile | null | undefined,
+  isTenantOwner: boolean
+): ChatDivisionTarget[] => {
+  if (isTenantOwner || currentUser?.level === 'Admin') {
+    return [...CHAT_DIVISION_TARGETS];
+  }
+  const userRoom = matchValidChatRoom(currentUser?.level);
+  if (userRoom && userRoom !== 'Semua') {
+    return ['Semua', userRoom];
+  }
+  return ['Semua'];
+};
+
+export const canAccessChatRoom = (
+  roomTag: string | null | undefined,
+  currentUser: Profile | null | undefined,
+  isTenantOwner: boolean
+): boolean => {
+  const matched = matchValidChatRoom(roomTag);
+  if (!matched) return false;
+  return getAllowedChatRoomsForUser(currentUser, isTenantOwner).includes(matched);
+};
+
+export const loadSavedActiveChatRoom = (
+  allowedRooms: readonly ChatDivisionTarget[]
+): ChatDivisionTarget => {
+  if (typeof window === 'undefined' || allowedRooms.length === 0) return 'Semua';
   try {
-    const saved = window.localStorage.getItem(DIVISION_TARGET_STORAGE_KEY)?.trim();
-    if (saved && VALID_DIVISION_SET.has(saved)) {
-      return saved as ChatDivisionTarget;
+    const saved = matchValidChatRoom(window.localStorage.getItem(ACTIVE_ROOM_STORAGE_KEY));
+    if (saved && allowedRooms.includes(saved)) {
+      return saved;
     }
   } catch {
     // Ignore storage access errors
   }
-  return 'Semua';
+  return allowedRooms[0] || 'Semua';
 };
 
-export const saveDivisionTargetPreference = (target: ChatDivisionTarget): void => {
-  if (!VALID_DIVISION_SET.has(target) || typeof window === 'undefined') return;
+export const saveActiveChatRoomPreference = (room: ChatDivisionTarget): void => {
+  if (!VALID_DIVISION_SET.has(room) || typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(DIVISION_TARGET_STORAGE_KEY, target);
+    window.localStorage.setItem(ACTIVE_ROOM_STORAGE_KEY, room);
   } catch {
     // Ignore storage access errors
   }
@@ -223,7 +265,7 @@ export const mapDbRowToBranchChatMessage = (row: Record<string, any>): BranchDai
   senderUserId: String(row.sender_user_id ?? ''),
   senderName: String(row.sender_name ?? 'Anggota Tim'),
   senderRole: String(row.sender_role ?? 'Staf'),
-  roomTag: String(row.room_tag ?? 'Semua'),
+  roomTag: normalizeChatRoomTag(row.room_tag),
   message: String(row.message ?? ''),
   isPinned: Boolean(row.is_pinned),
   pinnedAt: row.pinned_at ? String(row.pinned_at) : null,
@@ -407,11 +449,32 @@ const buildInitialDemoMessages = (utcYmd: string): BranchDailyChatMessage[] => {
       tenantId: 'demo-tenant',
       branchId: 'demo-branch',
       chatDateUtc: utcYmd,
+      senderUserId: 'demo-kasir',
+      senderName: 'Sinta',
+      senderRole: 'Kasir',
+      roomTag: 'Kasir',
+      message: 'Nota #INV-104 Budi Santoso sudah DP, sisa tagihan siap ditagih saat pengambilan sore.',
+      isPinned: false,
+      pinnedAt: null,
+      pinnedByUserId: null,
+      pinnedByName: null,
+      isDeleted: false,
+      deletedAt: null,
+      deletedByUserId: null,
+      deletedByName: null,
+      deletedByRole: null,
+      createdAt: new Date(now - 60 * 60 * 1000).toISOString(),
+    },
+    {
+      id: 'demo-chat-3',
+      tenantId: 'demo-tenant',
+      branchId: 'demo-branch',
+      chatDateUtc: utcYmd,
       senderUserId: 'demo-desain',
       senderName: 'Raka',
       senderRole: 'Office',
-      roomTag: 'Produksi',
-      message: 'File siap cetak sudah masuk folder RIP Mesin A. Warna sudah di-cek.',
+      roomTag: 'Office',
+      message: 'File siap cetak nota #INV-104 sudah masuk folder RIP Mesin A. Warna sudah di-cek.',
       isPinned: false,
       pinnedAt: null,
       pinnedByUserId: null,
@@ -424,7 +487,7 @@ const buildInitialDemoMessages = (utcYmd: string): BranchDailyChatMessage[] => {
       createdAt: new Date(now - 45 * 60 * 1000).toISOString(),
     },
     {
-      id: 'demo-chat-3',
+      id: 'demo-chat-4',
       tenantId: 'demo-tenant',
       branchId: 'demo-branch',
       chatDateUtc: utcYmd,
@@ -571,21 +634,40 @@ export const fetchTodayBranchChats = async (params: {
   branchId: string;
   utcYmd: string;
   isDemoMode: boolean;
+  allowedRooms?: readonly ChatDivisionTarget[];
 }): Promise<BranchChatFetchResult> => {
-  const { tenantId, branchId, utcYmd, isDemoMode } = params;
+  const { tenantId, branchId, utcYmd, isDemoMode, allowedRooms } = params;
+  const normalizedAllowedRooms =
+    Array.isArray(allowedRooms) && allowedRooms.length > 0
+      ? Array.from(new Set(allowedRooms.map((r) => normalizeChatRoomTag(r))))
+      : null;
+
   if (isDemoMode) {
-    return { messages: readDemoMessages(utcYmd) };
+    const allDemo = readDemoMessages(utcYmd);
+    if (!normalizedAllowedRooms) {
+      return { messages: allDemo };
+    }
+    const allowedSet = new Set<string>(normalizedAllowedRooms);
+    return {
+      messages: allDemo.filter((msg) => allowedSet.has(normalizeChatRoomTag(msg.roomTag))),
+    };
   }
   if (!isSupabaseConfigured || !prodSupabase || !tenantId || !branchId) {
     return { messages: [] };
   }
 
-  const { data, error } = await prodSupabase
+  let query = prodSupabase
     .from('branch_daily_chats')
     .select('*')
     .eq('tenant_id', tenantId)
     .eq('branch_id', branchId)
-    .eq('chat_date_utc', utcYmd)
+    .eq('chat_date_utc', utcYmd);
+
+  if (normalizedAllowedRooms && normalizedAllowedRooms.length < CHAT_DIVISION_TARGETS.length) {
+    query = query.in('room_tag', normalizedAllowedRooms);
+  }
+
+  const { data, error } = await query
     .order('created_at', { ascending: true })
     .limit(500);
 
@@ -603,8 +685,16 @@ export const fetchTodayBranchChats = async (params: {
     };
   }
 
+  const mapped = (data || []).map(mapDbRowToBranchChatMessage);
+  if (normalizedAllowedRooms) {
+    const allowedSet = new Set<string>(normalizedAllowedRooms);
+    return {
+      messages: mapped.filter((msg) => allowedSet.has(normalizeChatRoomTag(msg.roomTag))),
+    };
+  }
+
   return {
-    messages: (data || []).map(mapDbRowToBranchChatMessage),
+    messages: mapped,
   };
 };
 
@@ -619,7 +709,15 @@ export const sendBranchChatMessage = async (params: {
   isDemoMode: boolean;
 }): Promise<BranchChatActionResult> => {
   const cleanedMessage = params.message.trim();
-  const cleanedRoomTag = params.roomTag.trim().slice(0, 40) || 'Semua';
+  const matchedRoom = matchValidChatRoom(params.roomTag);
+
+  if (!matchedRoom) {
+    return { ok: false, error: 'Ruang chat tujuan tidak valid.' };
+  }
+  if (!canAccessChatRoom(matchedRoom, params.currentUser, params.isTenantOwner)) {
+    return { ok: false, error: `Anda tidak memiliki akses untuk mengirim pesan ke ruang ${matchedRoom}.` };
+  }
+  const cleanedRoomTag = matchedRoom;
 
   if (!cleanedMessage) {
     return { ok: false, error: 'Pesan tidak boleh kosong.' };

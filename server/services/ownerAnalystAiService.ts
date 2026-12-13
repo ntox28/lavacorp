@@ -23,6 +23,7 @@ import {
   type OwnerNalaScope,
   type OwnerNalaStatusResponse,
   type OwnerNalaStructuredReport,
+  type OwnerNalaTrendPreset,
 } from '../../shared/ownerNalaAnalystTypes.js';
 
 const MAX_DIGEST_JSON_BYTES = 28 * 1024;
@@ -36,6 +37,13 @@ const VALID_SCOPES = new Set<OwnerNalaScope>([
   'selected_year',
   'custom_range',
   'all_time',
+]);
+
+const VALID_TREND_PRESETS = new Set<OwnerNalaTrendPreset>([
+  'semester_1',
+  'semester_2',
+  'annual',
+  'biennial',
 ]);
 
 interface CachedInitialEntry {
@@ -221,17 +229,38 @@ function normalizeDigest(
   const rawWin = Number(ctxRaw.analysisWindowMonths);
   const analysisWindowMonths: 6 | 12 | 24 = rawWin === 6 || rawWin === 24 ? rawWin : 12;
 
+  const presetCandidate = String(ctxRaw.trendPreset || 'annual') as OwnerNalaTrendPreset;
+  const trendPreset: OwnerNalaTrendPreset = VALID_TREND_PRESETS.has(presetCandidate)
+    ? presetCandidate
+    : analysisWindowMonths === 24
+    ? 'biennial'
+    : analysisWindowMonths === 6
+    ? 'semester_2'
+    : 'annual';
+
   const trendRaw = Array.isArray(obj.crossPeriodTrendCompact) ? obj.crossPeriodTrendCompact : [];
-  const crossPeriodTrendCompact = trendRaw.slice(-12).map((item) => {
+  const crossPeriodTrendCompact = trendRaw.slice(-36).map((item) => {
     const r = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+    const rev = safeNum(r.totalRevenue, 0);
+    const orders = Math.max(0, Math.trunc(safeNum(r.orderCount, 0)));
+    const profit = safeNum(r.netProfit, 0);
+    const cashFlow = safeNum(r.netCashFlow, 0);
+    const isFutureMonth = Boolean(r.isFutureMonth);
+    const hasData =
+      r.hasData !== undefined
+        ? Boolean(r.hasData) && !isFutureMonth
+        : !isFutureMonth && (rev > 0 || orders > 0 || profit !== 0 || cashFlow !== 0);
     return {
       month: stripRawHtmlAndControlChars(r.month, 10),
-      totalRevenue: safeNum(r.totalRevenue, 0),
-      netProfit: safeNum(r.netProfit, 0),
+      totalRevenue: rev,
+      netProfit: profit,
       netMarginPct: safeNum(r.netMarginPct, 0),
-      netCashFlow: safeNum(r.netCashFlow, 0),
-      orderCount: Math.max(0, Math.trunc(safeNum(r.orderCount, 0))),
+      netCashFlow: cashFlow,
+      orderCount: orders,
       isClosed: Boolean(r.isClosed),
+      hasData,
+      isPartialOngoingMonth: Boolean(r.isPartialOngoingMonth),
+      isFutureMonth,
     };
   });
 
@@ -280,6 +309,17 @@ function normalizeDigest(
       };
     });
 
+  const activeTrendPoints = crossPeriodTrendCompact.filter((p) => p.hasData && !p.isFutureMonth);
+  const completedActiveTrendPoints = activeTrendPoints.filter((p) => !p.isPartialOngoingMonth);
+  const emptyTrendPoints = crossPeriodTrendCompact.filter((p) => !p.hasData && !p.isFutureMonth);
+  const fallbackTodayYmd = stripRawHtmlAndControlChars(ctxRaw.todayYmd, 16) || getUtcBusinessYmd();
+  const safeTrendYear =
+    stripRawHtmlAndControlChars(ctxRaw.trendYear, 8) || fallbackTodayYmd.slice(0, 4);
+  const safePeriodLabel =
+    stripRawHtmlAndControlChars(ctxRaw.periodLabel, 90) || 'Periode Aktif';
+  const safeTrendRangeLabel =
+    stripRawHtmlAndControlChars(ctxRaw.trendRangeLabel, 90) || safePeriodLabel;
+
   const digest: OwnerNalaDigestPayload = {
     context: {
       branchId: resolvedBranch.id,
@@ -287,15 +327,19 @@ function normalizeDigest(
       storeName: stripRawHtmlAndControlChars(ctxRaw.storeName, 80) || undefined,
       ownerName: stripRawHtmlAndControlChars(ctxRaw.ownerName, 60) || undefined,
       scope,
-      periodKey: stripRawHtmlAndControlChars(ctxRaw.periodKey, 40) || scope,
-      periodLabel: stripRawHtmlAndControlChars(ctxRaw.periodLabel, 80) || 'Periode Aktif',
+      periodKey: stripRawHtmlAndControlChars(ctxRaw.periodKey, 40) || `${trendPreset}_${safeTrendYear}`,
+      periodLabel: safePeriodLabel,
       startYmd: stripRawHtmlAndControlChars(ctxRaw.startYmd, 16),
       endYmd: stripRawHtmlAndControlChars(ctxRaw.endYmd, 16),
       comparisonLabel: stripRawHtmlAndControlChars(ctxRaw.comparisonLabel, 60) || undefined,
       analysisWindowMonths,
+      trendPreset,
+      trendYear: safeTrendYear,
+      trendRangeLabel: safeTrendRangeLabel,
+      overviewFilterNote: stripRawHtmlAndControlChars(ctxRaw.overviewFilterNote, 180) || undefined,
       includeLegacy: Boolean(ctxRaw.includeLegacy),
       dataSourceLabel: stripRawHtmlAndControlChars(ctxRaw.dataSourceLabel, 80) || undefined,
-      todayYmd: stripRawHtmlAndControlChars(ctxRaw.todayYmd, 16) || getUtcBusinessYmd(),
+      todayYmd: fallbackTodayYmd,
     },
     dataCoverageMeta: {
       isFullHistoryLoaded: Boolean(covRaw.isFullHistoryLoaded),
@@ -306,10 +350,27 @@ function normalizeDigest(
       missingHppProductCount: Math.max(0, Math.trunc(safeNum(covRaw.missingHppProductCount, 0))),
       closedMonthsCount: Math.max(0, Math.trunc(safeNum(covRaw.closedMonthsCount, 0))),
       unclosedCompletedMonthsCount: Math.max(0, Math.trunc(safeNum(covRaw.unclosedCompletedMonthsCount, 0))),
-      totalCoveredMonths: Math.max(0, Math.trunc(safeNum(covRaw.totalCoveredMonths, 0))),
+      totalCoveredMonths: Math.max(0, Math.trunc(safeNum(covRaw.totalCoveredMonths, activeTrendPoints.length))),
       isUsingServerMonthlySummary: Boolean(covRaw.isUsingServerMonthlySummary),
       hasLegacyData: Boolean(covRaw.hasLegacyData),
       hasPartialRangeSkippedLegacy: Boolean(covRaw.hasPartialRangeSkippedLegacy),
+      earliestActiveMonth: stripRawHtmlAndControlChars(covRaw.earliestActiveMonth, 10) || undefined,
+      latestActiveMonth: stripRawHtmlAndControlChars(covRaw.latestActiveMonth, 10) || undefined,
+      activeMonthsInRangeCount: Math.max(
+        0,
+        Math.trunc(safeNum(covRaw.activeMonthsInRangeCount, activeTrendPoints.length))
+      ),
+      completedActiveMonthsInRangeCount: Math.max(
+        0,
+        Math.trunc(safeNum(covRaw.completedActiveMonthsInRangeCount, completedActiveTrendPoints.length))
+      ),
+      emptyMonthsInRangeCount: Math.max(
+        0,
+        Math.trunc(safeNum(covRaw.emptyMonthsInRangeCount, emptyTrendPoints.length))
+      ),
+      partialOngoingMonth: stripRawHtmlAndControlChars(covRaw.partialOngoingMonth, 10) || undefined,
+      partialOngoingCutoffYmd: stripRawHtmlAndControlChars(covRaw.partialOngoingCutoffYmd, 16) || undefined,
+      isSelectedTrendPartial: Boolean(covRaw.isSelectedTrendPartial),
     },
     executiveKpis: {
       totalRevenue: safeNum(kpiRaw.totalRevenue, 0),
@@ -375,6 +436,9 @@ function normalizeDigest(
 function computeDigestFingerprint(digest: OwnerNalaDigestPayload): string {
   const stableSubset = {
     scope: digest.context.scope,
+    trendPreset: digest.context.trendPreset,
+    trendYear: digest.context.trendYear,
+    trendRangeLabel: digest.context.trendRangeLabel,
     periodKey: digest.context.periodKey,
     startYmd: digest.context.startYmd,
     endYmd: digest.context.endYmd,
@@ -408,29 +472,36 @@ function getGeminiClient(): GoogleGenAI | null {
 
 function buildInitialSystemInstruction(): string {
   return [
-    'Kamu adalah "Nala", asisten analis bisnis, ahli strategi, mentor, dan motivator khusus untuk Owner usaha percetakan digital.',
-    'Gunakan bahasa Indonesia yang hangat, tajam, membumi, ringkas, dan profesional seperti konsultan bisnis senior sekaligus partner diskusi Owner.',
+    'Kamu adalah "Nala", ahli strategi bisnis, mentor, dan motivator khusus untuk Owner usaha percetakan digital.',
+    'Tulis dalam bahasa Indonesia yang natural, lugas, hangat, dan spesifik seperti konsultan bisnis senior yang sedang berdiskusi langsung dengan Owner—hindari kalimat klise/template yang berulang.',
     'ATURAN KEJUJURAN DATA MUTLAK:',
-    '1. Hanya gunakan angka yang ada di ringkasan data yang diberikan. DILARANG mengarang angka, nama produk, atau fakta yang tidak ada di data.',
-    '2. Perhatikan field dataCoverageMeta: jika isHppLimitedTo30Days=true atau isBreakdownLimitedTo30Days=true, WAJIB jelaskan dengan jujur di dataCaveatNotice bahwa total bulanan/kumulatif & kas sudah lintas periode, tetapi rincian HPP produk & kategori biaya baru mencakup ~30 hari terakhir (karena mode hemat belum memuat riwayat penuh).',
-    '3. Bedakan dengan jelas antara estimasi laba akrual (omzet - biaya periode) vs arus kas riil (kas masuk/keluar, piutang belum tertagih, belanja bahan, dan CapEx).',
+    '1. Hanya gunakan angka dan bulan yang benar-benar ada pada RINGKASAN_DATA. DILARANG KERAS mengarang angka, bulan, produk, atau penyebab yang tidak tercatat di data.',
+    '2. Perhatikan flag per bulan di crossPeriodTrendCompact (`hasData`, `isPartialOngoingMonth`, `isFutureMonth`) serta `dataCoverageMeta` (`earliestActiveMonth`, `latestActiveMonth`, `activeMonthsInRangeCount`, `emptyMonthsInRangeCount`, `partialOngoingMonth`, `partialOngoingCutoffYmd`):',
+    '   - Bulan dengan `hasData=false` atau `isFutureMonth=true` BUKAN bulan sepi/tutup—nyatakan jujur bahwa data belum tersedia sebelum `earliestActiveMonth` (atau periode belum terjadi), dan JANGAN masukkan ke rata-rata maupun perbandingan bulan sepi.',
+    '   - Bulan dengan `isPartialOngoingMonth=true` (misalnya bulan berjalan s/d `partialOngoingCutoffYmd`) WAJIB DIKECUALIKAN dari predikat "bulan paling sepi" atau "penurunan tajam". Sebutkan terpisah sebagai progres berjalan sementara.',
+    '   - Untuk memetakan BULAN RAMAI vs BULAN SEPI, bandingkan HANYA bulan-bulan penuh yang `hasData=true`, `isPartialOngoingMonth=false`, dan `isFutureMonth=false`.',
+    '3. Bedakan dengan jelas tiga cakupan informasi: (a) performa rentang tren & tahun terpilih (`context.trendRangeLabel`, `executiveKpis`, `crossPeriodTrendCompact`), (b) posisi saldo kas likuid, piutang, dan hutang saat ini (`cashAndWorkingCapital` per `context.todayYmd`), serta (c) rincian produk/HPP/kategori biaya yang jika `isHppLimitedTo30Days=true` atau `isBreakdownLimitedTo30Days=true` HANYA mencakup ~30 hari terakhir (wajib disebutkan jujur di `dataCaveatNotice`).',
+    '4. Bedakan estimasi laba akrual vs arus kas riil (piutang belum tertagih, belanja stok bahan, CapEx, dan cicilan/hutang).',
+    'GAYA ANALISIS KONTEKSTUAL (ANTI-TEMPLATE):',
+    '5. Fokus langsung menjawab pola pada tren & tahun yang dipilih (`context.trendRangeLabel`). Jika bulan aktif penuh >= 2 bulan, sebutkan secara konkret bulan puncak (ramai) vs bulan landai (sepi) beserta angkanya, lalu kaitkan ke kesiapan tim/shift operator, kapasitas mesin, stok bahan, dan strategi pemasaran/promo.',
+    '6. Proporsional terhadap panjang data: jika Dwi Tahunan atau Tahunan belum penuh seluruh bulannya (mis. baru mulai `earliestActiveMonth`), akui cakupannya secara jujur dan jangan mengklaim siklus multi-tahun yang belum terbukti.',
+    '7. Di blok `priorityActions` (maks 3 aksi), berikan langkah operasional percetakan yang konkret dan langsung menjawab temuan utama rentang tersebut (bukan nasihat generik). Di `suggestedFollowUps`, berikan 2-3 pertanyaan lanjutan spesifik terkait pola bulan ramai/sepi, kesiapan tim, margin, atau kas pada tren yang sedang dilihat.',
     'ATURAN HUMAN-IN-THE-LOOP MUTLAK:',
-    '4. Kamu hanya memberikan analisis dan rekomendasi untuk dipertimbangkan Owner. DILARANG mengklaim telah mengubah data, membuat transaksi, mengirim tagihan, atau mengeksekusi tindakan apa pun.',
-    '5. DILARANG menyebut istilah teknis internal seperti nama model AI, database, tabel, kueri, token, kuota, atau format kode.',
-    '6. Format semua angka Rupiah secara ringkas dan mudah dibaca (mis. Rp 12,5 jt atau Rp 450 rb).',
-    '7. Berikan maksimal 3 saran aksi prioritas yang konkret dan relevan dengan operasional percetakan digital.',
+    '8. Kamu hanya memberi analisis dan rekomendasi untuk diputuskan Owner. DILARANG mengklaim telah mengubah data, membuat transaksi, atau mengeksekusi tindakan otomatis.',
+    '9. DILARANG menyebut istilah teknis internal (nama model AI, database, tabel, kueri, token, kuota, atau format kode). Format Rupiah secara ringkas (mis. Rp 12,5 jt atau Rp 450 rb).',
   ].join('\n');
 }
 
 function buildFollowUpSystemInstruction(): string {
   return [
-    'Kamu adalah "Nala", ahli strategi dan mentor bisnis percetakan digital khusus untuk Owner.',
-    'Jawab pertanyaan lanjutan singkat Owner secara langsung, tajam, empatik, dan berbasis data ringkasan yang diberikan.',
+    'Kamu adalah "Nala", ahli strategi dan mentor bisnis percetakan digital untuk Owner.',
+    'Jawab pertanyaan lanjutan Owner secara langsung, natural, membumi, dan benar-benar mengacu pada tren & tahun yang sedang aktif (`context.trendRangeLabel`) beserta fakta angka di RINGKASAN_DATA.',
     'ATURAN WAJIB:',
-    '1. Jangan mengarang angka di luar data. Jika pertanyaan meminta rincian yang belum tersedia (mis. data produk >30 hari saat isBreakdownLimitedTo30Days=true), nyatakan secara jujur dan sarankan Owner klik Muat Riwayat Penuh bila ingin melihat detail historisnya.',
-    '2. Prinsip human-in-the-loop: hanya beri saran langkah taktis, jangan mengklaim melakukan perubahan data otomatis.',
-    '3. Jawaban ringkas maksimal 2 paragraf pendek + maksimal 3 poin kunci praktis.',
-    '4. DILARANG menyebut istilah teknis internal (nama model AI, database, token, kuota, kode).',
+    '1. DILARANG mengarang angka atau fakta. Patuhi `hasData`, `isPartialOngoingMonth`, dan `earliestActiveMonth`: jangan menyebut bulan kosong sebagai bulan sepi, dan jangan menyebut bulan berjalan parsial (`partialOngoingMonth` s/d `partialOngoingCutoffYmd`) sebagai bulan tersepi.',
+    '2. Jika pertanyaan menyentuh detail produk/HPP/biaya >30 hari sementara `isBreakdownLimitedTo30Days=true` atau `isHppLimitedTo30Days=true`, nyatakan dengan jujur bahwa detail tersebut masih mencakup ~30 hari terakhir dan Owner bisa klik Muat Riwayat Penuh bila perlu.',
+    '3. Prinsip human-in-the-loop: beri pertimbangan strategis/operasional praktis (termasuk kesiapan tim, produksi, stok, atau kas sesuai pertanyaan), jangan mengklaim melakukan perubahan data otomatis.',
+    '4. Gaya lugas dan tidak kaku: maksimal 2 paragraf pendek + maksimal 3 poin kunci praktis yang spesifik.',
+    '5. DILARANG menyebut istilah teknis internal (nama model AI, database, token, kuota, kode).',
   ].join('\n');
 }
 
@@ -448,16 +519,36 @@ function normalizeStructuredReport(
       ? (obj.mentorAndMotivator as Record<string, unknown>)
       : {};
 
+  const caveatPieces: string[] = [];
+  if (digest.dataCoverageMeta.isSelectedTrendPartial) {
+    const startInfo = digest.dataCoverageMeta.earliestActiveMonth
+      ? `data tercatat mulai ${digest.dataCoverageMeta.earliestActiveMonth}`
+      : `${digest.dataCoverageMeta.activeMonthsInRangeCount} bulan aktif`;
+    caveatPieces.push(
+      `Rentang ${digest.context.trendRangeLabel} terisi sebagian (${startInfo}); bulan tanpa data tidak dihitung sebagai bulan sepi.`
+    );
+  }
+  if (digest.dataCoverageMeta.partialOngoingMonth) {
+    caveatPieces.push(
+      `Bulan ${digest.dataCoverageMeta.partialOngoingMonth} masih berjalan (s/d ${digest.dataCoverageMeta.partialOngoingCutoffYmd || digest.context.todayYmd}) sehingga dikecualikan dari perbandingan bulan tersepi.`
+    );
+  }
+  if (digest.dataCoverageMeta.isHppLimitedTo30Days || digest.dataCoverageMeta.isBreakdownLimitedTo30Days) {
+    caveatPieces.push(
+      'Rekap bulanan & saldo kas live sudah lintas periode, sedangkan rincian HPP produk dan kategori biaya masih mencakup ~30 hari terakhir (Mode Hemat).'
+    );
+  } else if (digest.dataCoverageMeta.missingHppProductCount > 0) {
+    caveatPieces.push(
+      `Terdapat ${digest.dataCoverageMeta.missingHppProductCount} produk yang belum memiliki data HPP lengkap.`
+    );
+  }
   const defaultCaveat =
-    digest.dataCoverageMeta.isHppLimitedTo30Days || digest.dataCoverageMeta.isBreakdownLimitedTo30Days
-      ? 'Rekap bulanan, tren lintas periode, dan saldo kas sudah membaca data lintas periode dari ringkasan server; namun rincian HPP produk dan kategori biaya masih mengikuti jendela 30 hari terakhir (Mode Hemat) sampai riwayat penuh dimuat.'
-      : digest.dataCoverageMeta.missingHppProductCount > 0
-      ? `Seluruh periode utama terbaca, namun terdapat ${digest.dataCoverageMeta.missingHppProductCount} produk yang belum memiliki data HPP lengkap.`
-      : 'Ringkasan angka periode, tren lintas bulan, dan posisi kas terbaca utuh sesuai cakupan yang dipilih.';
+    caveatPieces.join(' ') ||
+    `Ringkasan angka ${digest.context.trendRangeLabel} dan posisi kas live terbaca utuh sesuai data yang tersedia.`;
 
   const rawHighlights = Array.isArray(strat.keyHighlights) ? strat.keyHighlights : [];
   const keyHighlights = rawHighlights
-    .map((x) => sanitizeAiOutputText(x, 220))
+    .map((x) => sanitizeAiOutputText(x, 240))
     .filter(Boolean)
     .slice(0, 4);
 
@@ -470,9 +561,9 @@ function normalizeStructuredReport(
       return {
         priority: pr,
         title: sanitizeAiOutputText(r.title, 110) || `Prioritas ${pr}`,
-        rationale: sanitizeAiOutputText(r.rationale, 240) || 'Perlu peninjauan langsung dari data periode berjalan.',
+        rationale: sanitizeAiOutputText(r.rationale, 260) || 'Perlu peninjauan langsung dari data rentang terpilih.',
         targetArea: sanitizeAiOutputText(r.targetArea, 60) || 'Operasional & Keuangan',
-        expectedImpact: sanitizeAiOutputText(r.expectedImpact, 160) || 'Menjaga kesehatan arus kas dan margin bersih.',
+        expectedImpact: sanitizeAiOutputText(r.expectedImpact, 180) || 'Menjaga kesehatan arus kas dan margin bersih.',
       };
     });
 
@@ -485,8 +576,8 @@ function normalizeStructuredReport(
   return {
     headline:
       sanitizeAiOutputText(obj.headline, 180) ||
-      `Evaluasi ${digest.context.periodLabel} untuk ${digest.context.branchName}.`,
-    dataCaveatNotice: sanitizeAiOutputText(obj.dataCaveatNotice, 360) || defaultCaveat,
+      `Evaluasi ${digest.context.trendRangeLabel} untuk ${digest.context.branchName}.`,
+    dataCaveatNotice: sanitizeAiOutputText(obj.dataCaveatNotice, 420) || defaultCaveat,
     strategyAndNumbers: {
       summary:
         sanitizeAiOutputText(strat.summary, 700) ||
@@ -550,20 +641,172 @@ function normalizeFollowUpAnswer(rawObj: unknown, question: string): OwnerNalaFo
   };
 }
 
+function sanitizeServerErrorSnippet(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  return raw
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/key=[A-Za-z0-9._-]+/gi, 'key=[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
+function logNalaServerError(meta: {
+  mode: 'initial' | 'follow_up';
+  tenantId: string;
+  branchId: string;
+  modelName: string;
+  trendPreset: string;
+  trendYear: string;
+  code: string;
+  status: number;
+  finishReason?: string;
+  rawTextLength?: number;
+  detail?: string;
+}) {
+  console.error('[OwnerNalaAnalyst]', {
+    mode: meta.mode,
+    tenantId: meta.tenantId,
+    branchId: meta.branchId,
+    modelName: meta.modelName,
+    trendPreset: meta.trendPreset,
+    trendYear: meta.trendYear,
+    code: meta.code,
+    status: meta.status,
+    ...(meta.finishReason ? { finishReason: meta.finishReason } : {}),
+    ...(meta.rawTextLength !== undefined ? { rawTextLength: meta.rawTextLength } : {}),
+    ...(meta.detail ? { detail: meta.detail } : {}),
+  });
+}
+
+function parseAiJsonText(rawText: string): Record<string, unknown> | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  try {
+    const direct = JSON.parse(trimmed);
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct as Record<string, unknown>;
+    }
+  } catch {
+    // Lanjut coba ekstraksi blok kurung kurawal secara aman
+  }
+
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const extracted = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      if (extracted && typeof extracted === 'object' && !Array.isArray(extracted)) {
+        return extracted as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractFinishReason(response: unknown): string {
+  try {
+    const candidates = (response as { candidates?: Array<{ finishReason?: unknown }> })?.candidates;
+    if (Array.isArray(candidates) && candidates.length > 0) {
+      return String(candidates[0]?.finishReason || '').trim().toUpperCase();
+    }
+  } catch {
+    // Abaikan jika struktur kandidat tidak ada
+  }
+  return '';
+}
+
+function mapInvalidAiFormatResult(
+  finishReason: string,
+  mode: 'initial' | 'follow_up'
+): { status: number; code: string; error: string } {
+  const retryText = mode === 'follow_up' ? 'coba kirim ulang' : 'coba Analisis Ulang';
+  if (finishReason === 'MAX_TOKENS') {
+    return {
+      status: 502,
+      code: 'AI_RESPONSE_TRUNCATED',
+      error: `Tanggapan Nala terpotong sebelum selesai. Silakan ${retryText} sebentar lagi.`,
+    };
+  }
+  if (finishReason === 'SAFETY' || finishReason === 'RECITATION' || finishReason === 'BLOCKLIST') {
+    return {
+      status: 502,
+      code: 'AI_SAFETY_BLOCKED',
+      error: `Tanggapan Nala tertahan oleh pemeriksaan keamanan layanan. Silakan ${retryText} atau ubah pertanyaan Anda.`,
+    };
+  }
+  return {
+    status: 502,
+    code: 'AI_INVALID_FORMAT',
+    error: `Hasil analisis Nala belum terbaca secara utuh saat ini. Silakan ${retryText} sebentar lagi.`,
+  };
+}
+
 function mapGeminiErrorToUserMessage(err: unknown): { status: number; code: string; error: string } {
   const msg = String(err instanceof Error ? err.message : err || '').toLowerCase();
   if (msg.includes('429') || msg.includes('resource_exhausted') || msg.includes('rate') || msg.includes('quota')) {
     return {
       status: 429,
       code: 'AI_PROVIDER_BUSY',
-      error: 'Layanan Nala sedang menerima banyak permintaan. Tunggu 1 menit lalu coba klik lagi.',
+      error: 'Layanan Nala sedang menerima banyak permintaan saat ini. Tunggu 1 menit lalu silakan coba lagi.',
     };
   }
-  if (msg.includes('api key') || msg.includes('401') || msg.includes('403') || msg.includes('permission')) {
+  if (
+    msg.includes('api key') ||
+    msg.includes('401') ||
+    msg.includes('403') ||
+    msg.includes('permission') ||
+    msg.includes('unauthenticated')
+  ) {
     return {
       status: 503,
       code: 'AI_NOT_CONFIGURED',
-      error: 'Layanan Nala AI Analyst belum siap di server. Hubungi pengembang untuk memeriksa konfigurasi.',
+      error: 'Layanan Nala sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.',
+    };
+  }
+  if (
+    msg.includes('404') ||
+    msg.includes('not_found') ||
+    (msg.includes('model') &&
+      (msg.includes('not found') || msg.includes('unavailable') || msg.includes('unsupported') || msg.includes('does not exist')))
+  ) {
+    return {
+      status: 502,
+      code: 'AI_MODEL_UNAVAILABLE',
+      error: 'Layanan analisis Nala sedang tidak tersedia sementara. Silakan coba lagi nanti atau hubungi tim pengelola.',
+    };
+  }
+  if (
+    msg.includes('400') ||
+    msg.includes('invalid_argument') ||
+    msg.includes('context length') ||
+    msg.includes('too many tokens')
+  ) {
+    return {
+      status: 400,
+      code: 'AI_REQUEST_REJECTED',
+      error: 'Permintaan analisis belum dapat diproses untuk rentang yang dipilih. Coba pilih rentang waktu lain lalu ulangi.',
+    };
+  }
+  if (
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('etimedout') ||
+    msg.includes('econnreset') ||
+    msg.includes('enotfound') ||
+    msg.includes('fetch failed') ||
+    msg.includes('network') ||
+    msg.includes('abort') ||
+    msg.includes('deadline_exceeded') ||
+    msg.includes('504')
+  ) {
+    return {
+      status: 504,
+      code: 'AI_UPSTREAM_TIMEOUT',
+      error: 'Layanan Nala membutuhkan waktu terlalu lama untuk merespons. Data keuangan Anda tetap aman—tunggu beberapa detik lalu coba Analisis Ulang.',
     };
   }
   return {
@@ -612,7 +855,7 @@ export async function getOwnerNalaAnalystStatus(params: {
     lockMessage: !access.canUseInteractiveAi
       ? lockMessage
       : !apiKeyConfigured
-      ? 'Layanan Nala AI Analyst belum aktif di konfigurasi server.'
+      ? 'Layanan Nala sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.'
       : '',
     branch: params.branch,
     quota,
@@ -684,7 +927,17 @@ export async function runOwnerNalaAnalyst(params: {
   // MODE 1: INITIAL ANALYSIS (3 BLOK)
   // --------------------------------------------------------------------------
   if (mode === 'initial') {
-    const cacheKey = `${params.tenantId}::${params.branch.id}::initial::${digest.context.scope}::${digest.context.periodKey}::${fingerprint}`;
+    if (digest.dataCoverageMeta.activeMonthsInRangeCount <= 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'NO_DATA_IN_RANGE',
+        error: `Belum ada data transaksi pada rentang ${digest.context.trendRangeLabel}. Pilih tren atau tahun lain yang memiliki data.`,
+        quota: buildQuotaSnapshot(params.tenantId, todayYmd),
+      };
+    }
+
+    const cacheKey = `${params.tenantId}::${params.branch.id}::initial::${digest.context.trendPreset}::${digest.context.trendYear}::${digest.context.periodKey}::${fingerprint}`;
 
     if (!forceRefresh) {
       const cached = initialReportCache.get(cacheKey);
@@ -709,7 +962,7 @@ export async function runOwnerNalaAnalyst(params: {
         ok: false,
         status: 429,
         code: 'DAILY_QUOTA_EXCEEDED',
-        error: `Batas ${quotaBefore.dailyLimit} evaluasi baru Nala hari ini telah tercapai. Anda masih dapat melihat hasil cache periode yang sudah dianalisis hari ini, atau coba lagi besok.`,
+        error: `Batas ${quotaBefore.dailyLimit} evaluasi baru Nala hari ini telah tercapai. Anda masih dapat melihat hasil analisis periode yang sudah tersimpan hari ini, atau coba lagi besok.`,
         quota: quotaBefore,
       };
     }
@@ -731,7 +984,7 @@ export async function runOwnerNalaAnalyst(params: {
         ok: false,
         status: 503,
         code: 'AI_NOT_CONFIGURED',
-        error: 'Layanan Nala AI Analyst belum dikonfigurasi di server.',
+        error: 'Layanan Nala sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.',
         quota: quotaBefore,
       };
     }
@@ -742,12 +995,13 @@ export async function runOwnerNalaAnalyst(params: {
       const response = await ai.models.generateContent({
         model: modelName,
         contents: [
-          'Analisis ringkasan performa cabang berikut dan berikan 3 blok output terstruktur (Strategi & Angka, Saran Aksi Prioritas, Mentor & Motivator) serta 2-3 saran pertanyaan lanjutan singkat.',
+          `Susun evaluasi strategis Nala khusus untuk rentang terpilih: ${digest.context.trendRangeLabel} (Cabang: ${digest.context.branchName}).`,
+          'Pastikan analisis: (1) memetakan bulan ramai vs bulan sepi HANYA dari bulan penuh yang hasData=true dan bukan bulan berjalan parsial, (2) tidak mengarang data bulan kosong, (3) memberi saran kesiapan tim/produksi, kas, & margin dalam 3 blok terstruktur dengan bahasa konsultatif yang natural dan tidak kaku, serta (4) 2-3 saran pertanyaan lanjutan yang relevan dengan rentang ini.',
           `RINGKASAN_DATA:\n${JSON.stringify(digest)}`,
         ].join('\n\n'),
         config: {
           systemInstruction: buildInitialSystemInstruction(),
-          temperature: 0.45,
+          temperature: 0.55,
           maxOutputTokens: 1400,
           responseMimeType: 'application/json',
           responseSchema: {
@@ -808,23 +1062,26 @@ export async function runOwnerNalaAnalyst(params: {
       });
 
       const rawText = (response.text || '').trim();
-      let parsed: unknown = null;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        const firstBrace = rawText.indexOf('{');
-        const lastBrace = rawText.lastIndexOf('}');
-        if (firstBrace >= 0 && lastBrace > firstBrace) {
-          parsed = JSON.parse(rawText.slice(firstBrace, lastBrace + 1));
-        }
-      }
+      const finishReason = extractFinishReason(response);
+      const parsed = parseAiJsonText(rawText);
 
-      if (!parsed || typeof parsed !== 'object') {
+      if (!parsed) {
+        const formatErr = mapInvalidAiFormatResult(finishReason, 'initial');
+        logNalaServerError({
+          mode: 'initial',
+          tenantId: params.tenantId,
+          branchId: params.branch.id,
+          modelName,
+          trendPreset: digest.context.trendPreset,
+          trendYear: digest.context.trendYear,
+          code: formatErr.code,
+          status: formatErr.status,
+          finishReason: finishReason || 'UNKNOWN',
+          rawTextLength: rawText.length,
+        });
         return {
           ok: false,
-          status: 502,
-          code: 'AI_INVALID_FORMAT',
-          error: 'Format respons Nala tidak terbaca dengan baik. Silakan coba klik analisis ulang.',
+          ...formatErr,
           quota: buildQuotaSnapshot(params.tenantId, todayYmd),
         };
       }
@@ -855,6 +1112,17 @@ export async function runOwnerNalaAnalyst(params: {
       };
     } catch (err: unknown) {
       const mapped = mapGeminiErrorToUserMessage(err);
+      logNalaServerError({
+        mode: 'initial',
+        tenantId: params.tenantId,
+        branchId: params.branch.id,
+        modelName,
+        trendPreset: digest.context.trendPreset,
+        trendYear: digest.context.trendYear,
+        code: mapped.code,
+        status: mapped.status,
+        detail: sanitizeServerErrorSnippet(err),
+      });
       return {
         ok: false,
         ...mapped,
@@ -954,7 +1222,7 @@ export async function runOwnerNalaAnalyst(params: {
       ok: false,
       status: 503,
       code: 'AI_NOT_CONFIGURED',
-      error: 'Layanan Nala AI Analyst belum dikonfigurasi di server.',
+      error: 'Layanan Nala sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.',
       quota: quotaBefore,
     };
   }
@@ -967,6 +1235,7 @@ export async function runOwnerNalaAnalyst(params: {
     const response = await ai.models.generateContent({
       model: modelName,
       contents: [
+        `FOKUS_RENTANG_AKTIF: ${digest.context.trendRangeLabel} (Cabang: ${digest.context.branchName})`,
         prevHeadline || prevSummary
           ? `KONTEKS_ANALISIS_SEBELUMNYA:\nHeadline: ${prevHeadline}\nRingkasan: ${prevSummary}`
           : '',
@@ -977,7 +1246,7 @@ export async function runOwnerNalaAnalyst(params: {
         .join('\n\n'),
       config: {
         systemInstruction: buildFollowUpSystemInstruction(),
-        temperature: 0.4,
+        temperature: 0.45,
         maxOutputTokens: 700,
         responseMimeType: 'application/json',
         responseSchema: {
@@ -996,23 +1265,26 @@ export async function runOwnerNalaAnalyst(params: {
     });
 
     const rawText = (response.text || '').trim();
-    let parsed: unknown = null;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      const firstBrace = rawText.indexOf('{');
-      const lastBrace = rawText.lastIndexOf('}');
-      if (firstBrace >= 0 && lastBrace > firstBrace) {
-        parsed = JSON.parse(rawText.slice(firstBrace, lastBrace + 1));
-      }
-    }
+    const finishReason = extractFinishReason(response);
+    const parsed = parseAiJsonText(rawText);
 
-    if (!parsed || typeof parsed !== 'object') {
+    if (!parsed) {
+      const formatErr = mapInvalidAiFormatResult(finishReason, 'follow_up');
+      logNalaServerError({
+        mode: 'follow_up',
+        tenantId: params.tenantId,
+        branchId: params.branch.id,
+        modelName,
+        trendPreset: digest.context.trendPreset,
+        trendYear: digest.context.trendYear,
+        code: formatErr.code,
+        status: formatErr.status,
+        finishReason: finishReason || 'UNKNOWN',
+        rawTextLength: rawText.length,
+      });
       return {
         ok: false,
-        status: 502,
-        code: 'AI_INVALID_FORMAT',
-        error: 'Format jawaban lanjutan Nala belum terbaca. Silakan coba kirim ulang.',
+        ...formatErr,
         quota: buildQuotaSnapshot(params.tenantId, todayYmd),
       };
     }
@@ -1044,6 +1316,17 @@ export async function runOwnerNalaAnalyst(params: {
     };
   } catch (err: unknown) {
     const mapped = mapGeminiErrorToUserMessage(err);
+    logNalaServerError({
+      mode: 'follow_up',
+      tenantId: params.tenantId,
+      branchId: params.branch.id,
+      modelName,
+      trendPreset: digest.context.trendPreset,
+      trendYear: digest.context.trendYear,
+      code: mapped.code,
+      status: mapped.status,
+      detail: sanitizeServerErrorSnippet(err),
+    });
     return {
       ok: false,
       ...mapped,
