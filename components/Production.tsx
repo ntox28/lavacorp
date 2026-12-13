@@ -1,12 +1,30 @@
 
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { type KanbanData, type CardData, type ProductionStatus, type SavedOrder, type ProductData, type CategoryData, type ReceivableItem, type NotificationSettings, type UserLevel } from '../types';
 import { ShoppingCartIcon, WrenchScrewdriverIcon, CubeIcon, HomeIcon, MagnifyingGlassIcon } from './Icons';
 import Pagination from './Pagination';
 import { type HistorySearchSummary } from '../src/utils/supabaseRangeQuery';
 
 const ITEMS_PER_PAGE = 10;
+
+const normalizeProductionSearchQuery = (raw: string): string => {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const url = new URL(trimmed);
+      const entries = Array.from(url.searchParams.entries());
+      for (const key of ['inv', 'nota', 'order', 'id']) {
+        const matched = entries.find(([k, v]) => k.toLowerCase() === key && v.trim());
+        if (matched) return matched[1].trim();
+      }
+    } catch {
+      // Fallback to raw trimmed string
+    }
+  }
+  return trimmed;
+};
 
 type QueueQuickFilter = 'all' | 'today' | 'older';
 type StageQuickFilter = 'all' | 'deadline_urgent' | 'due_soon' | 'unpaid' | 'order_today' | 'order_older';
@@ -203,6 +221,11 @@ interface ProductionProps {
   notificationSettings?: NotificationSettings;
   userLevel?: UserLevel;
   isTenantOwner?: boolean;
+  externalSearchPreset?: {
+    query: string;
+    tab?: ProductionStatus;
+    nonce: number;
+  } | null;
   onSearchDeliveredHistory?: (params: {
     query?: string;
     startDate?: string;
@@ -233,6 +256,7 @@ const Production: React.FC<ProductionProps> = ({
   notificationSettings,
   userLevel,
   isTenantOwner = false,
+  externalSearchPreset = null,
   onSearchDeliveredHistory,
 }) => {
   const canViewBillingInfo = Boolean(isTenantOwner || userLevel === 'Admin' || userLevel === 'Kasir');
@@ -250,6 +274,7 @@ const Production: React.FC<ProductionProps> = ({
     tone: 'info' | 'success' | 'empty' | 'error';
     message: string;
   } | null>(null);
+  const lastHandledPresetNonceRef = useRef<number | null>(null);
 
   // Filters for Delivered tab
   const today = new Date().toISOString().substring(0, 10);
@@ -257,13 +282,65 @@ const Production: React.FC<ProductionProps> = ({
   const [filterStartDate, setFilterStartDate] = useState(today);
   const [filterEndDate, setFilterEndDate] = useState(today);
 
-  useEffect(() => {
+  const handleSelectTab = useCallback((nextTab: ProductionStatus) => {
+    if (nextTab === activeTab) return;
+    setActiveTab(nextTab);
     setCurrentPage(1);
     setSearchQuery('');
     setQueueQuickFilter('all');
     setStageQuickFilter('all');
     setDeliveredSearchStatus(null);
   }, [activeTab]);
+
+  const resolveOrderTabFromLocalData = useCallback((rawQuery: string): ProductionStatus | null => {
+    const clean = normalizeProductionSearchQuery(rawQuery);
+    if (!clean) return null;
+    const upper = clean.toUpperCase();
+
+    // Exact match across all production stages first
+    if (boardData.printing.some(c => c.id.toUpperCase() === upper)) return 'printing';
+    if (boardData.warehouse.some(c => c.id.toUpperCase() === upper)) return 'warehouse';
+    if (
+      receivables.some(r => r.id.toUpperCase() === upper && r.productionStatus === 'Telah Dikirim') ||
+      boardData.delivered.some(c => c.id.toUpperCase() === upper)
+    ) {
+      return 'delivered';
+    }
+    if (
+      unprocessedOrders.some(o => o.id.toUpperCase() === upper) ||
+      boardData.queue.some(c => c.id.toUpperCase() === upper)
+    ) {
+      return 'queue';
+    }
+
+    const exactRec = receivables.find(r => r.id.toUpperCase() === upper);
+    if (exactRec) {
+      switch (exactRec.productionStatus) {
+        case 'Proses Cetak': return 'printing';
+        case 'Siap Ambil': return 'warehouse';
+        case 'Telah Dikirim': return 'delivered';
+        default: return 'queue';
+      }
+    }
+
+    // Substring fallback if exact invoice ID was not matched
+    if (boardData.printing.some(c => c.id.toUpperCase().includes(upper))) return 'printing';
+    if (boardData.warehouse.some(c => c.id.toUpperCase().includes(upper))) return 'warehouse';
+    if (
+      receivables.some(r => r.id.toUpperCase().includes(upper) && r.productionStatus === 'Telah Dikirim') ||
+      boardData.delivered.some(c => c.id.toUpperCase().includes(upper))
+    ) {
+      return 'delivered';
+    }
+    if (
+      unprocessedOrders.some(o => o.id.toUpperCase().includes(upper)) ||
+      boardData.queue.some(c => c.id.toUpperCase().includes(upper))
+    ) {
+      return 'queue';
+    }
+
+    return null;
+  }, [boardData.printing, boardData.warehouse, boardData.delivered, boardData.queue, receivables, unprocessedOrders]);
 
   useEffect(() => {
     if (!canViewBillingInfo && (stageQuickFilter === 'deadline_urgent' || stageQuickFilter === 'due_soon' || stageQuickFilter === 'unpaid')) {
@@ -277,7 +354,34 @@ const Production: React.FC<ProductionProps> = ({
     setCurrentPage(1);
   }, [searchQuery, filterStartDate, filterEndDate, queueQuickFilter, stageQuickFilter]);
 
-  const handleSearchDeliveredAcrossHistory = async () => {
+  const handleSearchDeliveredAcrossHistory = useCallback(async (
+    overrideQuery?: string,
+    options?: { skipArchiveIfLocalMatch?: boolean; autoSwitchToDeliveredOnFound?: boolean }
+  ) => {
+    const rawQuery = (overrideQuery !== undefined ? overrideQuery : searchQuery).trim();
+    const trimmed = normalizeProductionSearchQuery(rawQuery);
+    if (trimmed && (overrideQuery !== undefined || trimmed !== rawQuery)) {
+      setSearchQuery(trimmed);
+    }
+
+    if (options?.skipArchiveIfLocalMatch && trimmed) {
+      const lower = trimmed.toLowerCase();
+      const localDelivered = receivables.filter(
+        r =>
+          r.productionStatus === 'Telah Dikirim' &&
+          Boolean(r.deliveryDate) &&
+          (r.id.toLowerCase().includes(lower) || r.customer.toLowerCase().includes(lower))
+      );
+      if (localDelivered.length > 0) {
+        setFilterStartDate('');
+        setFilterEndDate('');
+        if (options.autoSwitchToDeliveredOnFound) {
+          setActiveTab('delivered');
+        }
+        return;
+      }
+    }
+
     if (isDemoMode || !onSearchDeliveredHistory) {
       setDeliveredSearchStatus({
         tone: 'info',
@@ -285,7 +389,7 @@ const Production: React.FC<ProductionProps> = ({
       });
       return;
     }
-    const trimmed = searchQuery.trim();
+
     setIsSearchingDelivered(true);
     setDeliveredSearchStatus({
       tone: 'info',
@@ -304,6 +408,9 @@ const Production: React.FC<ProductionProps> = ({
         setFilterStartDate('');
         setFilterEndDate('');
       }
+      if (options?.autoSwitchToDeliveredOnFound && res.foundCount > 0) {
+        setActiveTab('delivered');
+      }
       setDeliveredSearchStatus({
         tone: res.foundCount > 0 ? 'success' : 'empty',
         message: res.message,
@@ -317,7 +424,44 @@ const Production: React.FC<ProductionProps> = ({
     } finally {
       setIsSearchingDelivered(false);
     }
-  };
+  }, [searchQuery, receivables, isDemoMode, onSearchDeliveredHistory, filterStartDate, filterEndDate]);
+
+  useEffect(() => {
+    if (!externalSearchPreset?.query) return;
+    if (lastHandledPresetNonceRef.current === externalSearchPreset.nonce) return;
+    lastHandledPresetNonceRef.current = externalSearchPreset.nonce;
+
+    const cleanQuery = normalizeProductionSearchQuery(externalSearchPreset.query);
+    if (!cleanQuery) return;
+
+    const localTab = resolveOrderTabFromLocalData(cleanQuery);
+    const targetTab: ProductionStatus = localTab || externalSearchPreset.tab || 'queue';
+
+    setActiveTab(targetTab);
+    setSearchQuery(cleanQuery);
+    setCurrentPage(1);
+    setQueueQuickFilter('all');
+    setStageQuickFilter('all');
+    setDeliveredSearchStatus(null);
+
+    if (targetTab === 'delivered') {
+      setFilterStartDate('');
+      setFilterEndDate('');
+    }
+
+    if (!localTab && !isDemoMode && onSearchDeliveredHistory) {
+      void handleSearchDeliveredAcrossHistory(cleanQuery, {
+        skipArchiveIfLocalMatch: true,
+        autoSwitchToDeliveredOnFound: true,
+      });
+    }
+  }, [
+    externalSearchPreset,
+    resolveOrderTabFromLocalData,
+    isDemoMode,
+    onSearchDeliveredHistory,
+    handleSearchDeliveredAcrossHistory,
+  ]);
 
 
   const ordersMap = useMemo(() => {
@@ -381,7 +525,7 @@ const Production: React.FC<ProductionProps> = ({
   };
 
   const queueQuickCounts = useMemo(() => {
-    const lowerCaseQuery = searchQuery.trim().toLowerCase();
+    const lowerCaseQuery = normalizeProductionSearchQuery(searchQuery).toLowerCase();
     let all = 0;
     let todayCount = 0;
     let older = 0;
@@ -405,7 +549,7 @@ const Production: React.FC<ProductionProps> = ({
     if (activeTab !== 'printing' && activeTab !== 'warehouse') {
       return { all: 0, deadlineUrgent: 0, dueSoon: 0, unpaid: 0, orderToday: 0, orderOlder: 0 };
     }
-    const lowerCaseQuery = searchQuery.trim().toLowerCase();
+    const lowerCaseQuery = normalizeProductionSearchQuery(searchQuery).toLowerCase();
     const cards = activeTab === 'printing' ? boardData.printing : boardData.warehouse;
     let all = 0;
     let deadlineUrgent = 0;
@@ -442,7 +586,7 @@ const Production: React.FC<ProductionProps> = ({
   }, [activeTab, boardData.printing, boardData.warehouse, ordersMap, receivablesMap, searchQuery, today, dueSoonThresholdDays, canViewBillingInfo]);
 
   const filteredData = useMemo(() => {
-    const lowerCaseQuery = searchQuery.trim().toLowerCase();
+    const lowerCaseQuery = normalizeProductionSearchQuery(searchQuery).toLowerCase();
     let data: (CardData | ReceivableItem | SavedOrder)[] = [];
 
     switch(activeTab) {
@@ -562,10 +706,10 @@ const Production: React.FC<ProductionProps> = ({
       {detailModalOrder && <OrderDetailModal order={detailModalOrder} onClose={() => setDetailModalOrder(null)} />}
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-6 mb-4 md:mb-8">
-           <StatCard icon={<ShoppingCartIcon />} title="Antrian Cetak" value={`${unprocessedItemsCount} Item`} onClick={() => setActiveTab('queue')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" tooltip="Jumlah item pesanan yang menunggu masuk ke proses cetak" />
-           <StatCard icon={<WrenchScrewdriverIcon />} title="Proses Cetak" value={`${printingItemsCount} Item`} onClick={() => setActiveTab('printing')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" tooltip="Jumlah item pesanan yang sedang dikerjakan oleh tim produksi" />
-           <StatCard icon={<CubeIcon />} title="Siap Ambil Hari Ini" value={`${readyForPickupTodayCount} Item`} onClick={() => setActiveTab('warehouse')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" tooltip="Jumlah item pesanan yang sudah selesai dan siap diambil pelanggan hari ini" />
-           <StatCard icon={<HomeIcon />} title="Terkirim Hari Ini" value={`${deliveredTodayCount} Nota`} onClick={() => setActiveTab('delivered')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" tooltip="Jumlah nota pesanan yang telah diserahkan atau dikirim pada hari ini" />
+           <StatCard icon={<ShoppingCartIcon />} title="Antrian Cetak" value={`${unprocessedItemsCount} Item`} onClick={() => handleSelectTab('queue')} gradient="bg-gradient-to-br from-blue-500 to-sky-500" tooltip="Jumlah item pesanan yang menunggu masuk ke proses cetak" />
+           <StatCard icon={<WrenchScrewdriverIcon />} title="Proses Cetak" value={`${printingItemsCount} Item`} onClick={() => handleSelectTab('printing')} gradient="bg-gradient-to-br from-amber-500 to-yellow-500" tooltip="Jumlah item pesanan yang sedang dikerjakan oleh tim produksi" />
+           <StatCard icon={<CubeIcon />} title="Siap Ambil Hari Ini" value={`${readyForPickupTodayCount} Item`} onClick={() => handleSelectTab('warehouse')} gradient="bg-gradient-to-br from-teal-500 to-cyan-500" tooltip="Jumlah item pesanan yang sudah selesai dan siap diambil pelanggan hari ini" />
+           <StatCard icon={<HomeIcon />} title="Terkirim Hari Ini" value={`${deliveredTodayCount} Nota`} onClick={() => handleSelectTab('delivered')} gradient="bg-gradient-to-br from-pink-500 to-rose-500" tooltip="Jumlah nota pesanan yang telah diserahkan atau dikirim pada hari ini" />
       </div>
       <div className="bg-white p-3.5 sm:p-6 rounded-xl shadow-md min-w-0">
         <div className="mb-3">
@@ -590,7 +734,7 @@ const Production: React.FC<ProductionProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={activeTab === tab.key}
-                onClick={() => setActiveTab(tab.key)}
+                onClick={() => handleSelectTab(tab.key)}
                 title={PRODUCTION_TAB_DESCRIPTIONS[tab.key]}
                 className={`min-h-[38px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold text-center leading-tight transition-colors ${
                   activeTab === tab.key
@@ -605,7 +749,7 @@ const Production: React.FC<ProductionProps> = ({
         </div>
 
         {/* Desktop Tabs (md: ke atas — 100% utuh seperti semula) */}
-        <div className="hidden md:block border-b border-gray-200"><nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">{TABS.map(tab => (<button key={tab.key} onClick={() => setActiveTab(tab.key)} title={PRODUCTION_TAB_DESCRIPTIONS[tab.key]} className={`${ activeTab === tab.key ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-3.5 px-1 border-b-2 font-medium text-sm transition-colors`}>{tab.label}</button>))} </nav></div>
+        <div className="hidden md:block border-b border-gray-200"><nav className="-mb-px flex space-x-6 overflow-x-auto" aria-label="Tabs">{TABS.map(tab => (<button key={tab.key} onClick={() => handleSelectTab(tab.key)} title={PRODUCTION_TAB_DESCRIPTIONS[tab.key]} className={`${ activeTab === tab.key ? 'border-pink-500 text-pink-600' : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300' } whitespace-nowrap py-3.5 px-1 border-b-2 font-medium text-sm transition-colors`}>{tab.label}</button>))} </nav></div>
         <p className="text-xs text-gray-500 mt-2.5">{PRODUCTION_TAB_DESCRIPTIONS[activeTab]}</p>
 
         <div className="mt-4">
@@ -616,11 +760,61 @@ const Production: React.FC<ProductionProps> = ({
                   type="text"
                   placeholder={activeTab === 'delivered' ? 'Cari No. Nota (mis. INV-1234) / pelanggan...' : 'Cari order...'}
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    const rawVal = e.target.value;
+                    if (/^https?:\/\//i.test(rawVal.trim())) {
+                      const extracted = normalizeProductionSearchQuery(rawVal);
+                      if (extracted && extracted !== rawVal.trim()) {
+                        setSearchQuery(extracted);
+                        setCurrentPage(1);
+                        setQueueQuickFilter('all');
+                        setStageQuickFilter('all');
+                        const matchedTab = resolveOrderTabFromLocalData(extracted);
+                        if (matchedTab) {
+                          setActiveTab(matchedTab);
+                          if (matchedTab === 'delivered') {
+                            setFilterStartDate('');
+                            setFilterEndDate('');
+                          }
+                        } else if (!isDemoMode && onSearchDeliveredHistory) {
+                          void handleSearchDeliveredAcrossHistory(extracted, {
+                            skipArchiveIfLocalMatch: true,
+                            autoSwitchToDeliveredOnFound: true,
+                          });
+                        }
+                        return;
+                      }
+                    }
+                    setSearchQuery(rawVal);
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && activeTab === 'delivered' && !isDemoMode && onSearchDeliveredHistory) {
-                      e.preventDefault();
-                      void handleSearchDeliveredAcrossHistory();
+                    if (e.key === 'Enter') {
+                      const cleaned = normalizeProductionSearchQuery(searchQuery);
+                      if (!cleaned) return;
+                      const matchedTab = resolveOrderTabFromLocalData(cleaned);
+                      if (matchedTab && (matchedTab !== activeTab || matchedTab === 'delivered')) {
+                        e.preventDefault();
+                        setSearchQuery(cleaned);
+                        setActiveTab(matchedTab);
+                        setCurrentPage(1);
+                        setQueueQuickFilter('all');
+                        setStageQuickFilter('all');
+                        if (matchedTab === 'delivered') {
+                          setFilterStartDate('');
+                          setFilterEndDate('');
+                        }
+                        return;
+                      }
+                      if (activeTab === 'delivered' && !isDemoMode && onSearchDeliveredHistory) {
+                        e.preventDefault();
+                        void handleSearchDeliveredAcrossHistory(cleaned);
+                      } else if (!matchedTab && !isDemoMode && onSearchDeliveredHistory) {
+                        e.preventDefault();
+                        void handleSearchDeliveredAcrossHistory(cleaned, {
+                          skipArchiveIfLocalMatch: true,
+                          autoSwitchToDeliveredOnFound: true,
+                        });
+                      }
                     }
                   }}
                   className="w-full pl-10 pr-4 py-2 border rounded-lg focus:ring-pink-500 focus:border-pink-500"

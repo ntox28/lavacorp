@@ -4,6 +4,7 @@ import {
     type KanbanData,
     type MenuKey,
     type ProductData,
+    type ProductionStatus,
     type ReceivableItem,
     type SavedOrder,
 } from '../types';
@@ -48,6 +49,7 @@ export interface QRScannerModalProps {
     canViewBillingInfo: boolean;
     allowedMenus: string[];
     onSelectOrderInReceivables: (orderId: string) => void;
+    onSelectOrderInProduction?: (orderId: string, targetTab?: ProductionStatus) => void;
     onSearchArchiveOrder?: (query: string) => Promise<HistorySearchSummary>;
     onNavigateMenu: (menu: MenuKey) => void;
 }
@@ -120,6 +122,7 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
     canViewBillingInfo,
     allowedMenus,
     onSelectOrderInReceivables,
+    onSelectOrderInProduction,
     onSearchArchiveOrder,
     onNavigateMenu,
 }) => {
@@ -164,6 +167,29 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
             if (kanbanData.delivered.some((c) => c.id.toUpperCase() === upper)) return 'Telah Dikirim';
             if (receivable?.productionStatus) return receivable.productionStatus;
             return 'Tercatat di Sistem';
+        },
+        [kanbanData]
+    );
+
+    const resolveProductionTab = useCallback(
+        (orderId: string, receivable: ReceivableItem | null, isUnprocessed: boolean): ProductionStatus => {
+            if (isUnprocessed) return 'queue';
+            const upper = orderId.toUpperCase();
+            if (kanbanData.printing.some((c) => c.id.toUpperCase() === upper)) return 'printing';
+            if (kanbanData.warehouse.some((c) => c.id.toUpperCase() === upper)) return 'warehouse';
+            if (kanbanData.delivered.some((c) => c.id.toUpperCase() === upper)) return 'delivered';
+            if (kanbanData.queue.some((c) => c.id.toUpperCase() === upper)) return 'queue';
+            switch (receivable?.productionStatus) {
+                case 'Proses Cetak':
+                    return 'printing';
+                case 'Siap Ambil':
+                    return 'warehouse';
+                case 'Telah Dikirim':
+                    return 'delivered';
+                case 'Dalam Antrian':
+                default:
+                    return 'queue';
+            }
         },
         [kanbanData]
     );
@@ -824,7 +850,16 @@ const QRScannerModal: React.FC<QRScannerModalProps> = ({
                                     <button
                                         type="button"
                                         onClick={() => {
-                                            onNavigateMenu('production');
+                                            const targetTab = resolveProductionTab(
+                                                matchResult.orderId,
+                                                matchResult.receivable,
+                                                matchResult.isUnprocessed
+                                            );
+                                            if (onSelectOrderInProduction) {
+                                                onSelectOrderInProduction(matchResult.orderId, targetTab);
+                                            } else {
+                                                onNavigateMenu('production');
+                                            }
                                             onClose();
                                         }}
                                         className="flex-1 min-w-[130px] py-2.5 px-3 rounded-xl bg-slate-800 text-white text-xs font-bold hover:bg-slate-900 flex items-center justify-center gap-1.5"

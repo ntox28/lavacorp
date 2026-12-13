@@ -611,6 +611,7 @@ const App: React.FC = () => {
   const activeBranchIdRef = React.useRef<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
   const [receivablesSearchPreset, setReceivablesSearchPreset] = useState<{ query: string; nonce: number } | null>(null);
+  const [productionSearchPreset, setProductionSearchPreset] = useState<{ query: string; tab?: ProductionStatus; nonce: number } | null>(null);
   const [showSuspendedExport, setShowSuspendedExport] = useState(false);
   const [platformBranding, setPlatformBranding] = useState<PlatformBranding>(DEFAULT_PLATFORM_BRANDING);
   const [currentPathname, setCurrentPathname] = useState<string>(() =>
@@ -1197,6 +1198,7 @@ const App: React.FC = () => {
     setBranches([]);
     setSettingsInitialTab(undefined);
     setReceivablesSearchPreset(null);
+    setProductionSearchPreset(null);
     setShowSuspendedExport(false);
     setUnprovisionedNotice('');
     setIsExpiryBannerDismissed(false);
@@ -2709,6 +2711,15 @@ const App: React.FC = () => {
     setReceivablesSearchPreset({ query: orderId, nonce: Date.now() });
     setShowSuspendedExport(false);
     setActiveMenu('receivables');
+  }, []);
+
+  const handleSelectOrderInProduction = useCallback((orderId: string, targetTab?: ProductionStatus) => {
+    const cleaned = (orderId || '').trim();
+    if (cleaned) {
+      setProductionSearchPreset({ query: cleaned, tab: targetTab, nonce: Date.now() });
+    }
+    setShowSuspendedExport(false);
+    setActiveMenu('production');
   }, []);
 
   const handleOpenQRScannerGlobal = useCallback(() => {
@@ -11638,6 +11649,9 @@ const App: React.FC = () => {
     if (menu !== 'settings') {
       setSettingsInitialTab(undefined);
     }
+    if (menu === 'production') {
+      setProductionSearchPreset(null);
+    }
     setActiveMenu(menu);
   };
   const handleLogout = async () => {
@@ -11916,7 +11930,7 @@ const App: React.FC = () => {
       case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeInfo={displayStoreInfo} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
       case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} supplierBills={supplierBills} expenseMetadata={expenseMetadata} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddPurchase={handleAddPurchase} onUpdatePurchasePayment={handleUpdatePurchasePayment} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
       case 'inventory': return <Inventory inventory={inventory} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} stockOpnameLogs={stockOpnameLogs} wasteRecords={wasteRecords} wasteItemProfiles={wasteItemProfiles} productCostGroups={productCostGroups} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onRecordStockOpname={handleRecordStockOpname} onDeleteStockOpnameRecord={isTenantOwner || profile?.level === 'Admin' ? handleDeleteStockOpnameRecord : undefined} onAddWasteRecord={handleAddWasteRecord} onDeleteWasteRecord={handleDeleteWasteRecord} onSaveWasteItemProfile={handleSaveWasteItemProfile} onDeleteWasteItemProfile={handleDeleteWasteItemProfile} onUseStock={handleUseStock} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} onConfirmInventoryCheck={handleConfirmInventoryCheck} notificationSettings={notificationSettings} />;
-      case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} notificationSettings={notificationSettings} userLevel={profile?.level} isTenantOwner={isTenantOwner} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
+      case 'production': return <Production boardData={boardData} allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} onProductionMove={handleProductionMove} onDeliverOrder={handleDeliverOrder} onCancelQueue={handleCancelQueue} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} notificationSettings={notificationSettings} userLevel={profile?.level} isTenantOwner={isTenantOwner} externalSearchPreset={productionSearchPreset} onSearchDeliveredHistory={handleSearchProductionDeliveredHistory} />;
       case 'printLayout': return <PrintLayout allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} products={products} categories={categories} finishings={finishings} storeInfo={displayStoreInfo} finishingSpaceRules={finishingSpaceRules} onSaveFinishingSpaceRules={handleSaveFinishingSpaceRules} />;
       case 'payroll': return <Payroll salaries={salaries} employees={employees} attendance={attendance} payrollRecords={payrollRecords} payrollExpenseLinks={payrollExpenseLinks} expenses={expenses} expenseMetadata={expenseMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} storeInfo={displayStoreInfo} onAddAttendance={handleAddAttendance} onUpdateAttendance={handleUpdateAttendance} onDeleteAttendance={handleDeleteAttendance} onBulkDeleteAttendance={handleBulkDeleteAttendance} onProcessPayroll={handleProcessPayroll} onUpdatePayroll={handleUpdatePayroll} onRevertPayroll={handleRevertPayroll} onDeletePayrollPermanently={handleDeletePayrollPermanently} onBulkDeletePayrollPermanently={handleBulkDeletePayrollPermanently} onPayPayrollToExpense={handlePayPayrollToExpense} onUpdatePayrollPayment={handleUpdatePayrollPayment} isDemoMode={isDemoMode} isFullPayrollLoaded={isFullPayrollLoaded} loadedCutoffYmd={payrollLoadedCutoffYmd} loadedPayrollRanges={loadedPayrollRanges} onLoadPayrollPeriod={handleLoadPayrollPeriod} />;
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onBulkUpdateProductCategory={handleBulkUpdateProductCategory} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
@@ -12619,6 +12633,7 @@ const App: React.FC = () => {
               });
             })}
           onSelectOrderInReceivables={handleSelectOrderFromGlobalSearch}
+          onSelectOrderInProduction={handleSelectOrderInProduction}
           onSearchArchiveOrder={isDemoMode ? undefined : handleSearchArchiveOrderForQR}
           onNavigateMenu={handleMenuClick}
         />
