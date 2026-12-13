@@ -24,6 +24,7 @@ export default defineConfig(({ mode }) => {
             'pwa-192x192.png',
             'pwa-512x512.png',
             'pwa-maskable-512x512.png',
+            'pwa-badge-monochrome-96x96.png',
             'logo-square.svg',
           ],
           injectManifest: {

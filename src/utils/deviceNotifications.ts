@@ -292,7 +292,7 @@ export const dispatchDeviceNotification = async (params: {
       const options: NotificationOptions & { vibrate?: number[] } = {
         body,
         icon: '/pwa-192x192.png',
-        badge: '/pwa-192x192.png',
+        badge: '/pwa-badge-monochrome-96x96.png',
         tag: tag || `nala-${eventType}`,
         vibrate: prefs.vibrateEnabled ? VIBRATION_PATTERNS[eventType] : undefined,
       };

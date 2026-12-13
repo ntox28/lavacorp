@@ -148,7 +148,7 @@ self.addEventListener('push', (event) => {
       const notifOptions: NotificationOptions & { vibrate?: number[] } = {
         body,
         icon: '/pwa-192x192.png',
-        badge: '/pwa-192x192.png',
+        badge: '/pwa-badge-monochrome-96x96.png',
         tag,
         data: { url: safeUrl },
         vibrate:
