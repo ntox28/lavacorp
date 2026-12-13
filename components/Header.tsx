@@ -122,6 +122,7 @@ interface HeaderProps {
   currentUser: Profile | null;
   onLogout: () => void;
   onNavigateToSettings: (tab?: string) => void;
+  onOpenMyAccount?: (tab: 'profile' | 'devices') => void;
   onNavigateToPage: (menu: MenuKey) => void;
   allOrders: SavedOrder[];
   customers: CustomerData[];
@@ -164,7 +165,7 @@ const getInitials = (text: string, fallback = 'TC'): string => {
 };
 
 const Header: React.FC<HeaderProps> = ({ 
-    title, onToggleSidebar, currentUser, onLogout, onNavigateToSettings, 
+    title, onToggleSidebar, currentUser, onLogout, onNavigateToSettings, onOpenMyAccount,
     onNavigateToPage, allOrders, customers, products, expenses, employees, suppliers = [], inventory = [],
     onEnsureSearchDataLoaded, onSearchGlobalArchive, onSelectOrderFromSearch, isSearchDataLoading = false, menuPermissions,
     notifications, onDismissNotification, storeInfo, resolvedLogoUrl,
@@ -471,7 +472,11 @@ const Header: React.FC<HeaderProps> = ({
                       href="#"
                       onClick={(e) => {
                           e.preventDefault();
-                          onNavigateToSettings();
+                          if (onOpenMyAccount) {
+                              onOpenMyAccount('profile');
+                          } else {
+                              onNavigateToSettings();
+                          }
                           setProfileOpen(false);
                       }}
                       className="flex items-center min-h-[44px] px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"
@@ -483,7 +488,11 @@ const Header: React.FC<HeaderProps> = ({
                         href="#"
                         onClick={(e) => {
                             e.preventDefault();
-                            onNavigateToSettings('linkedDevices');
+                            if (onOpenMyAccount) {
+                                onOpenMyAccount('devices');
+                            } else {
+                                onNavigateToSettings('linkedDevices');
+                            }
                             setProfileOpen(false);
                         }}
                         className="flex items-center min-h-[44px] px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"

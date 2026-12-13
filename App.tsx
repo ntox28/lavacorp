@@ -16,6 +16,7 @@ import Settings from './components/Settings';
 import Header from './components/Header';
 import MobileNav from './components/MobileNav';
 import QRScannerModal from './components/QRScannerModal';
+import MyAccountModal, { type MyAccountModalTab } from './components/MyAccountModal';
 import { useWakeLock } from './src/hooks/useWakeLock';
 import {
   dispatchOperationalWebPushClient,
@@ -628,6 +629,10 @@ const App: React.FC = () => {
   const [isSwitchingBranch, setIsSwitchingBranch] = useState<boolean>(false);
   const activeBranchIdRef = React.useRef<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
+  const [myAccountModalState, setMyAccountModalState] = useState<{
+    isOpen: boolean;
+    tab: MyAccountModalTab;
+  }>({ isOpen: false, tab: 'profile' });
   const [receivablesSearchPreset, setReceivablesSearchPreset] = useState<{ query: string; nonce: number } | null>(null);
   const [productionSearchPreset, setProductionSearchPreset] = useState<{ query: string; tab?: ProductionStatus; nonce: number } | null>(null);
   const [showSuspendedExport, setShowSuspendedExport] = useState(false);
@@ -3426,6 +3431,7 @@ const App: React.FC = () => {
     clearAllData();
     setSession(null);
     setProfile(null);
+    setMyAccountModalState({ isOpen: false, tab: 'profile' });
     setDemoRemainingMs(0);
     setIsDemoMode(false);
     setHasLoadedInitialData(false);
@@ -3509,6 +3515,7 @@ const App: React.FC = () => {
       tenantIdRef.current = null;
       clearAllData();
       setSession(null);
+      setMyAccountModalState({ isOpen: false, tab: 'profile' });
       setHasLoadedInitialData(false);
       setWorkspaceLoadError(null);
       setIsInitializingWorkspace(false);
@@ -11825,6 +11832,7 @@ const App: React.FC = () => {
     void clearAppBadge();
     clearWorkspaceSessionCache();
     setAuthSessionNotice(null);
+    setMyAccountModalState({ isOpen: false, tab: 'profile' });
     if (isDemoMode) {
       handleExitDemoMode();
       return;
@@ -12601,6 +12609,9 @@ const App: React.FC = () => {
             setSettingsInitialTab(tab);
             setActiveMenu('settings');
           }}
+          onOpenMyAccount={(tab) => {
+            setMyAccountModalState({ isOpen: true, tab });
+          }}
           onNavigateToPage={handleMenuClick}
           allOrders={allOrders}
           customers={customers}
@@ -12829,6 +12840,22 @@ const App: React.FC = () => {
           onSelectOrderInProduction={handleSelectOrderInProduction}
           onSearchArchiveOrder={isDemoMode ? undefined : handleSearchArchiveOrderForQR}
           onNavigateMenu={handleMenuClick}
+        />
+      )}
+      {profile && (
+        <MyAccountModal
+          isOpen={myAccountModalState.isOpen}
+          initialTab={myAccountModalState.tab}
+          onClose={() => setMyAccountModalState((prev) => ({ ...prev, isOpen: false }))}
+          currentUser={profile}
+          activeBranch={activeBranch}
+          storeName={displayStoreInfo.name}
+          isTenantOwner={isTenantOwner}
+          isDemoMode={isDemoMode}
+          getAccessToken={getAccessToken}
+          onForceLocalLogout={() => {
+            void handleLogout();
+          }}
         />
       )}
     </div>
