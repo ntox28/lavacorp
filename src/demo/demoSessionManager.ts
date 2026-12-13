@@ -64,6 +64,7 @@ export const DEMO_LOCKED_TABS: readonly string[] = [
   'expenses/private',
   'settings/userManagement',
   'settings/notifications',
+  'settings/linkedDevices',
 ] as const;
 
 const ALLOWED_MENU_SET = new Set<string>(DEMO_ALLOWED_MENUS);

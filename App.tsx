@@ -42,6 +42,24 @@ import {
   saveSelectedTenant,
   type SelectedTenant,
 } from './src/utils/tenantSelection';
+import {
+  clearDeviceAuthSession,
+  getRememberDevicePreference,
+  getStoredDeviceSession,
+  readSavedActiveBranch,
+  writeSavedActiveBranch,
+} from './src/utils/authStorageAdapter';
+import { captureInitialPlatformSignals } from './src/utils/deviceDetection';
+import {
+  getCurrentDeviceSessionHeader,
+  registerCurrentDeviceSession,
+  revokeCurrentDeviceSession,
+  sendDeviceHeartbeat,
+} from './src/utils/linkedDevicesClient';
+
+if (typeof window !== 'undefined') {
+  captureInitialPlatformSignals();
+}
 
 const DeveloperPortal = React.lazy(() => import('./components/DeveloperPortal'));
 import Purchases from './components/Purchases';
@@ -623,6 +641,10 @@ const App: React.FC = () => {
   const isVerifyingTenantLoginRef = React.useRef<boolean>(false);
   const initializeSessionRef = React.useRef<(() => Promise<void>) | null>(null);
   const [unprovisionedNotice, setUnprovisionedNotice] = useState<string>('');
+  const [authSessionNotice, setAuthSessionNotice] = useState<string | null>(null);
+  const lastHeartbeatAtRef = React.useRef<number>(0);
+  const isHeartbeatInFlightRef = React.useRef<boolean>(false);
+  const isHandlingRemoteRevokeRef = React.useRef<boolean>(false);
   const [isExpiryBannerDismissed, setIsExpiryBannerDismissed] = useState<boolean>(false);
   const [forcedNewPassword, setForcedNewPassword] = useState('');
   const [forcedConfirmPassword, setForcedConfirmPassword] = useState('');
@@ -3318,7 +3340,7 @@ const App: React.FC = () => {
       setActiveBranchId(nextBranchId);
       try {
         if (tenantIdRef.current) {
-          sessionStorage.setItem(`active_branch_${tenantIdRef.current}`, nextBranchId);
+          writeSavedActiveBranch(tenantIdRef.current, nextBranchId);
         }
       } catch {
         // Ignore storage error
@@ -3449,11 +3471,13 @@ const App: React.FC = () => {
 
   const handleSignInStart = useCallback(() => {
     isVerifyingTenantLoginRef.current = true;
+    setAuthSessionNotice(null);
   }, []);
 
   const handleSignInComplete = useCallback((success: boolean, verifiedSession?: any) => {
     isVerifyingTenantLoginRef.current = false;
     if (success && verifiedSession) {
+      setAuthSessionNotice(null);
       clearAllDemoStorage();
       resetDemoDatabase();
       setWorkspaceLoadError(null);
@@ -3471,6 +3495,29 @@ const App: React.FC = () => {
       void initializeSessionRef.current?.();
     }
   }, []);
+
+  const handleRemoteSessionInvalidated = useCallback(async (noticeMessage: string) => {
+    if (isHandlingRemoteRevokeRef.current) return;
+    isHandlingRemoteRevokeRef.current = true;
+    try {
+      void clearAppBadge();
+      clearWorkspaceSessionCache();
+      clearDeviceAuthSession();
+      setAuthSessionNotice(noticeMessage);
+      await prodSupabase.auth.signOut({ scope: 'local' }).catch(() => {});
+      activeUserIdRef.current = null;
+      tenantIdRef.current = null;
+      clearAllData();
+      setSession(null);
+      setHasLoadedInitialData(false);
+      setWorkspaceLoadError(null);
+      setIsInitializingWorkspace(false);
+      setIsLoadingInitialData(false);
+      setIsSyncingWorkspace(false);
+    } finally {
+      isHandlingRemoteRevokeRef.current = false;
+    }
+  }, [clearAllData]);
 
   const handleRestartDemo = useCallback(() => {
     const fresh = generateDemoCredentials({
@@ -3625,6 +3672,24 @@ const App: React.FC = () => {
         setSession(session);
         
         if (session?.user) {
+          // Validasi status perangkat tertaut jika ada token perangkat lokal
+          const localDeviceSession = getStoredDeviceSession();
+          if (localDeviceSession && localDeviceSession.userId === session.user.id && session.access_token) {
+            const hb = await sendDeviceHeartbeat({
+              accessToken: session.access_token,
+              userId: session.user.id,
+              branchId: activeBranchIdRef.current,
+            });
+            if (runId !== sessionInitRunIdRef.current) return;
+            if (hb.status === 'revoked' || hb.status === 'expired') {
+              await handleRemoteSessionInvalidated(hb.message);
+              return;
+            }
+            if (hb.status === 'valid') {
+              lastHeartbeatAtRef.current = Date.now();
+            }
+          }
+
           setUnprovisionedNotice('');
           setIsLoadingInitialData(true);
           setWorkspaceLoadProgress({
@@ -3786,7 +3851,7 @@ const App: React.FC = () => {
               let savedBranchId: string | null = null;
               try {
                 if (userProfile.tenant_id) {
-                  savedBranchId = sessionStorage.getItem(`active_branch_${userProfile.tenant_id}`);
+                  savedBranchId = readSavedActiveBranch(userProfile.tenant_id);
                 }
               } catch {
                 savedBranchId = null;
@@ -3804,6 +3869,26 @@ const App: React.FC = () => {
             activeBranchIdRef.current = initialBranchId;
             activeBranchIdGlobal = initialBranchId;
             setActiveBranchId(initialBranchId);
+
+            // Jika sesi lama belum memiliki catatan perangkat lokal, daftarkan di latar belakang secara aman
+            const existingLocalDevice = getStoredDeviceSession();
+            if (
+              (!existingLocalDevice || existingLocalDevice.userId !== session.user.id) &&
+              session.access_token
+            ) {
+              void registerCurrentDeviceSession({
+                accessToken: session.access_token,
+                userId: session.user.id,
+                rememberDevice: getRememberDevicePreference(),
+                branchId: initialBranchId,
+              })
+                .then((reg) => {
+                  if (reg.ok && reg.storedSession) {
+                    lastHeartbeatAtRef.current = Date.now();
+                  }
+                })
+                .catch(() => {});
+            }
 
             await fetchCoreData(initialBranchId, {
               title: 'Memuat data inti toko & riwayat transaksi...',
@@ -3900,7 +3985,89 @@ const App: React.FC = () => {
       initializeSessionRef.current = null;
       subscription.unsubscribe();
     };
-  }, [fetchCoreData, fetchBranches, clearAllData, handleExitDemoMode, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute, isDemoMode]);
+  }, [fetchCoreData, fetchBranches, clearAllData, handleExitDemoMode, handleRemoteSessionInvalidated, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute, isDemoMode]);
+
+  // Heartbeat & validasi status perangkat tertaut secara berkala (fokus tab, kembali aktif, & tiap 3 menit)
+  // Terisolasi penuh dari Mode Demo dan Portal Developer (/dev/admin, admin.nalamedia.com)
+  useEffect(() => {
+    if (isDemoMode || isDevRoute || isAdminDomain || isRegisterRoute || isCekOrderRoute || !session?.user?.id) {
+      return;
+    }
+
+    const activeUserId = session.user.id;
+    let cancelled = false;
+
+    const runHeartbeatCheck = async (minIntervalMs: number) => {
+      if (cancelled || isHeartbeatInFlightRef.current || isHandlingRemoteRevokeRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastHeartbeatAtRef.current < minIntervalMs) return;
+
+      isHeartbeatInFlightRef.current = true;
+      try {
+        const token = await getAccessToken();
+        if (!token || cancelled) return;
+
+        const hb = await sendDeviceHeartbeat({
+          accessToken: token,
+          userId: activeUserId,
+          branchId: activeBranchIdRef.current,
+        });
+        if (cancelled) return;
+
+        if (hb.status === 'revoked' || hb.status === 'expired') {
+          await handleRemoteSessionInvalidated(hb.message);
+          return;
+        }
+        if (hb.status === 'missing_local') {
+          await registerCurrentDeviceSession({
+            accessToken: token,
+            userId: activeUserId,
+            rememberDevice: getRememberDevicePreference(),
+            branchId: activeBranchIdRef.current,
+          }).catch(() => {});
+          lastHeartbeatAtRef.current = Date.now();
+          return;
+        }
+        if (hb.status === 'valid') {
+          lastHeartbeatAtRef.current = Date.now();
+        }
+      } finally {
+        isHeartbeatInFlightRef.current = false;
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void runHeartbeatCheck(20_000);
+      }
+    };
+    const handleWindowFocus = () => {
+      void runHeartbeatCheck(20_000);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWindowFocus);
+    const intervalId = window.setInterval(() => {
+      void runHeartbeatCheck(60_000);
+    }, 180_000);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWindowFocus);
+      window.clearInterval(intervalId);
+    };
+  }, [
+    getAccessToken,
+    handleRemoteSessionInvalidated,
+    isAdminDomain,
+    isCekOrderRoute,
+    isDemoMode,
+    isDevRoute,
+    isRegisterRoute,
+    session?.user?.id,
+  ]);
 
   // Countdown timer tepat 1 jam untuk mode Uji Cepat Demo
   useEffect(() => {
@@ -11657,19 +11824,26 @@ const App: React.FC = () => {
   const handleLogout = async () => {
     void clearAppBadge();
     clearWorkspaceSessionCache();
+    setAuthSessionNotice(null);
     if (isDemoMode) {
       handleExitDemoMode();
       return;
     }
     try {
-      await unsubscribeWebPush({
-        branchId: activeBranchId,
-        isDemoMode: false,
-        timeoutMs: 2000,
-      }).catch(() => {});
-      // @FIX: Corrected method call for compatibility.
-      await prodSupabase.auth.signOut();
+      const currentToken = session?.access_token || (await getAccessToken().catch(() => null));
+      await Promise.allSettled([
+        unsubscribeWebPush({
+          branchId: activeBranchId,
+          isDemoMode: false,
+          timeoutMs: 2000,
+        }),
+        revokeCurrentDeviceSession(currentToken),
+      ]);
+      clearDeviceAuthSession();
+      // Gunakan scope: 'local' agar keluar di 1 perangkat tidak memutus perangkat tertaut lain milik user
+      await prodSupabase.auth.signOut({ scope: 'local' });
     } finally {
+      clearDeviceAuthSession();
       clearWorkspaceSessionCache();
       setWorkspaceLoadError(null);
       setHasLoadedInitialData(false);
@@ -11936,7 +12110,7 @@ const App: React.FC = () => {
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onBulkUpdateProductCategory={handleBulkUpdateProductCategory} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} expenseMetadata={expenseMetadata} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
       case 'reports': return <Reports allOrders={allOrders} unprocessedOrders={unprocessedOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
-      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} onFetchActivityLogs={fetchActivityLogs} onRecordActivityLog={recordActivityLog} />;
+      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onForceLocalLogout={() => { void handleLogout(); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} onFetchActivityLogs={fetchActivityLogs} onRecordActivityLog={recordActivityLog} />;
       default: return dashboardElement;
     }
   };
@@ -12080,6 +12254,7 @@ const App: React.FC = () => {
         <Login
           selectedTenant={selectedTenant}
           platformBranding={platformBranding}
+          sessionNotice={authSessionNotice}
           onChangeTenant={handleChangeTenant}
           onSignInStart={handleSignInStart}
           onSignInComplete={handleSignInComplete}
@@ -12087,12 +12262,29 @@ const App: React.FC = () => {
       );
     }
     return (
-      <TenantSelector
-        platformBranding={platformBranding}
-        onTenantSelected={handleTenantSelected}
-        onNavigateToRegister={handleNavigateToRegister}
-        onEnterDemoMode={handleEnterDemoMode}
-      />
+      <>
+        {authSessionNotice && (
+          <div className="fixed top-3 inset-x-0 z-50 px-4 flex justify-center pointer-events-none">
+            <div className="pointer-events-auto max-w-lg w-full bg-amber-50 border border-amber-300 text-amber-900 rounded-lg shadow-md px-3.5 py-2.5 flex items-start justify-between gap-3 text-xs leading-relaxed">
+              <span>{authSessionNotice}</span>
+              <button
+                type="button"
+                onClick={() => setAuthSessionNotice(null)}
+                className="text-amber-700 hover:text-amber-950 font-bold flex-shrink-0"
+                aria-label="Tutup pemberitahuan"
+              >
+                &times;
+              </button>
+            </div>
+          </div>
+        )}
+        <TenantSelector
+          platformBranding={platformBranding}
+          onTenantSelected={handleTenantSelected}
+          onNavigateToRegister={handleNavigateToRegister}
+          onEnterDemoMode={handleEnterDemoMode}
+        />
+      </>
     );
   }
 
@@ -12168,6 +12360,7 @@ const App: React.FC = () => {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
+            ...getCurrentDeviceSessionHeader(),
           },
           body: JSON.stringify({
             newPassword: forcedNewPassword,
@@ -12400,12 +12593,12 @@ const App: React.FC = () => {
           onToggleSidebar={handleToggleSidebar}
           currentUser={profile}
           onLogout={handleLogout}
-          onNavigateToSettings={() => {
+          onNavigateToSettings={(tab?: string) => {
             if (!isMenuAllowed('settings', { isDemoMode, plan: tenantInfo?.plan, menuOverrides: tenantInfo?.menuOverrides })) {
               return;
             }
             setShowSuspendedExport(false);
-            setSettingsInitialTab(undefined);
+            setSettingsInitialTab(tab);
             setActiveMenu('settings');
           }}
           onNavigateToPage={handleMenuClick}

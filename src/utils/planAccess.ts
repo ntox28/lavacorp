@@ -168,6 +168,11 @@ export const isTabAllowed = (
 
   const [menuPart, subPart] = normalizedKey.split('/');
 
+  // Fitur keamanan akun "Perangkat Tertaut" tersedia di seluruh paket (non-demo)
+  if (menuPart === 'settings' && subPart === 'linkedDevices') {
+    return true;
+  }
+
   // Izinkan tab langganan khusus saat workspace suspended agar admin tetap bisa aktivasi/pembayaran
   if (ctx.isSuspended && menuPart === 'settings' && subPart === 'subscription') {
     return true;

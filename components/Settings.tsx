@@ -21,6 +21,8 @@ import TenantBillingPanel from './TenantBillingPanel';
 import BackupImportPanel from './BackupImportPanel';
 import ActivityLogPanel from './ActivityLogPanel';
 import DeviceNotificationPanel from './DeviceNotificationPanel';
+import LinkedDevicesPanel from './LinkedDevicesPanel';
+import { getCurrentDeviceSessionHeader } from '../src/utils/linkedDevicesClient';
 import { ALL_MENU_ITEMS } from '../constants';
 import { isTabAllowed, isMenuHiddenByDeveloper, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
 import {
@@ -2750,6 +2752,7 @@ interface SettingsProps {
     onRefreshTenant: () => Promise<void>;
     onImportCompleted?: () => Promise<void> | void;
     onOpenSuspendedExport?: () => void;
+    onForceLocalLogout?: () => void;
     onCreateTeamMember: (payload: {
         name: string;
         email: string;
@@ -2783,6 +2786,7 @@ const TABS_ADMIN = [
     { key: 'storeInfo', label: 'Toko & Tema Warna' },
     { key: 'paymentMethods', label: 'Metode Pembayaran' },
     { key: 'userManagement', label: 'Manajemen Tim & Akses' },
+    { key: 'linkedDevices', label: 'Perangkat Tertaut' },
     { key: 'branches', label: 'Manajemen Cabang' },
     { key: 'subscription', label: 'Paket & Langganan' },
     { key: 'notifications', label: 'Notifikasi' },
@@ -2794,6 +2798,7 @@ const TABS_BRANCH_ADMIN = [
     { key: 'storeInfo', label: 'Identitas & Kontak Cabang' },
     { key: 'paymentMethods', label: 'Metode Pembayaran' },
     { key: 'userManagement', label: 'Manajemen Tim Cabang' },
+    { key: 'linkedDevices', label: 'Perangkat Tertaut' },
     { key: 'notifications', label: 'Notifikasi' },
     { key: 'activityLogs', label: 'Log Aktivitas' },
     { key: 'backupImport', label: 'Backup & Restore Data' },
@@ -2801,6 +2806,7 @@ const TABS_BRANCH_ADMIN = [
 
 const TABS_USER = [
     { key: 'userManagement', label: 'Profil Saya' },
+    { key: 'linkedDevices', label: 'Perangkat Tertaut' },
 ];
 
 const OwnerPasswordChangeCard: React.FC<{
@@ -2926,6 +2932,7 @@ const OwnerPasswordChangeCard: React.FC<{
                 headers: {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${token}`,
+                    ...getCurrentDeviceSessionHeader(),
                 },
                 body: JSON.stringify({ newPassword, confirmPassword }),
             });
@@ -3150,6 +3157,7 @@ const Settings: React.FC<SettingsProps> = ({
     onRefreshTenant,
     onImportCompleted,
     onOpenSuspendedExport,
+    onForceLocalLogout,
     onCreateTeamMember,
     onResetTeamPassword,
     onDeleteTeamMember,
@@ -3194,6 +3202,11 @@ const Settings: React.FC<SettingsProps> = ({
             ? initialTab
             : accessibleTabs[0]?.key || ''
     );
+    useEffect(() => {
+        if (initialTab && accessibleTabs.some((t) => t.key === initialTab)) {
+            setActiveTab(initialTab);
+        }
+    }, [initialTab, accessibleTabs]);
     const [modalState, setModalState] = useState<{ isOpen: boolean; user?: Profile | null }>({ isOpen: false });
     const [isAddModalOpen, setIsAddModalOpen] = useState(false);
     const [resetPasswordUser, setResetPasswordUser] = useState<Profile | null>(null);
@@ -4253,6 +4266,16 @@ const Settings: React.FC<SettingsProps> = ({
                                 )
                             )}
                         </div>
+                    )}
+
+                    {activeTab === 'linkedDevices' && isTabAllowed('settings/linkedDevices', accessCtx) && (
+                        <LinkedDevicesPanel
+                            getAccessToken={getAccessToken}
+                            currentUser={currentUser}
+                            isTenantOwner={effectiveIsOwner}
+                            isDemoMode={isDemoMode}
+                            onForceLocalLogout={onForceLocalLogout}
+                        />
                     )}
 
                     {activeTab === 'branches' && effectiveIsOwner && currentUserLevel === 'Admin' && isTabAllowed('settings/branches', accessCtx) && (

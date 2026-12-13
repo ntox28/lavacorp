@@ -10,11 +10,17 @@ import {
   sanitizeTenantLogoUrl,
   type SelectedTenant,
 } from '../src/utils/tenantSelection';
+import {
+  clearDeviceAuthSession,
+  setRememberDevicePreference,
+} from '../src/utils/authStorageAdapter';
+import { registerCurrentDeviceSession } from '../src/utils/linkedDevicesClient';
 import LoginBackgroundShell from './LoginBackgroundShell';
 
 interface LoginProps {
   selectedTenant: SelectedTenant;
   platformBranding?: PlatformBranding;
+  sessionNotice?: string | null;
   onChangeTenant: () => void;
   onSignInStart?: () => void;
   onSignInComplete?: (success: boolean, session?: any) => void;
@@ -23,12 +29,14 @@ interface LoginProps {
 const Login: React.FC<LoginProps> = ({
   selectedTenant,
   platformBranding,
+  sessionNotice,
   onChangeTenant,
   onSignInStart,
   onSignInComplete,
 }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberDevice, setRememberDevice] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showForgotInfo, setShowForgotInfo] = useState(false);
   const [error, setError] = useState('');
@@ -75,6 +83,10 @@ const Login: React.FC<LoginProps> = ({
       return;
     }
 
+    // Atur target storage auth (localStorage bila Ingat Perangkat ON, sessionStorage bila OFF)
+    // sebelum signInWithPassword agar Supabase menulis token ke storage yang tepat.
+    setRememberDevicePreference(rememberDevice);
+
     onSignInStart?.();
     let didSucceed = false;
 
@@ -85,6 +97,7 @@ const Login: React.FC<LoginProps> = ({
       });
 
       if (signInError || !authData?.user) {
+        clearDeviceAuthSession();
         onSignInComplete?.(false);
         setError('Email atau password salah.');
         return;
@@ -95,7 +108,7 @@ const Login: React.FC<LoginProps> = ({
       // Validasi keanggotaan user terhadap tenant_id yang dipilih
       const { data: userProfile, error: profileError } = await supabase
         .from('profiles')
-        .select('tenant_id')
+        .select('tenant_id, branch_id')
         .eq('uuid', authData.user.id)
         .maybeSingle();
 
@@ -106,11 +119,24 @@ const Login: React.FC<LoginProps> = ({
         userProfile.tenant_id !== selectedTenant.id
       ) {
         await supabase.auth.signOut();
+        clearDeviceAuthSession();
         onSignInComplete?.(false);
         setError(
           `Akun Anda tidak terdaftar pada toko "${selectedTenant.name}". Pastikan Anda memilih toko percetakan yang benar.`
         );
         return;
+      }
+
+      if (authData.session?.access_token) {
+        setSubmitStage('Mencatat perangkat...');
+        await registerCurrentDeviceSession({
+          accessToken: authData.session.access_token,
+          userId: authData.user.id,
+          rememberDevice,
+          branchId: userProfile.branch_id || null,
+        }).catch(() => {
+          // Graceful fallback: jangan pernah blokir login jika pencatatan perangkat gagal
+        });
       }
 
       setSubmitStage('Membuka workspace toko...');
@@ -122,6 +148,7 @@ const Login: React.FC<LoginProps> = ({
       } catch {
         // Abaikan error signOut saat koneksi terputus
       }
+      clearDeviceAuthSession();
       onSignInComplete?.(false);
       setError('Terjadi gangguan koneksi. Silakan coba lagi.');
     } finally {
@@ -171,6 +198,12 @@ const Login: React.FC<LoginProps> = ({
               </p>
             </div>
           </div>
+
+          {sessionNotice && !error && (
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2.5 text-xs text-amber-900 leading-relaxed">
+              {sessionNotice}
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="space-y-4" autoComplete="off">
             <div>
@@ -230,6 +263,28 @@ const Login: React.FC<LoginProps> = ({
                   Silahkan hubungi CS Aplikasi Printing Digital untuk mendapatkan password kembali.
                 </div>
               )}
+            </div>
+
+            <div className="pt-0.5">
+              <label
+                htmlFor="remember-device"
+                className="flex items-start gap-2.5 cursor-pointer select-none"
+              >
+                <input
+                  id="remember-device"
+                  name="remember-device"
+                  type="checkbox"
+                  checked={rememberDevice}
+                  onChange={(e) => setRememberDevice(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500"
+                />
+                <span className="text-xs leading-snug text-gray-700">
+                  <span className="font-semibold text-gray-800">Ingat perangkat ini</span>{' '}
+                  <span className="text-gray-500">
+                    — Tetap masuk saat aplikasi ditutup. Jangan aktifkan di perangkat bersama.
+                  </span>
+                </span>
+              </label>
             </div>
 
             {error && (

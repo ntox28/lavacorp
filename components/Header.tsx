@@ -121,7 +121,7 @@ interface HeaderProps {
   onToggleSidebar: () => void;
   currentUser: Profile | null;
   onLogout: () => void;
-  onNavigateToSettings: () => void;
+  onNavigateToSettings: (tab?: string) => void;
   onNavigateToPage: (menu: MenuKey) => void;
   allOrders: SavedOrder[];
   customers: CustomerData[];
@@ -348,7 +348,7 @@ const Header: React.FC<HeaderProps> = ({
           ) : (
             <button
               type="button"
-              onClick={onNavigateToSettings}
+              onClick={() => onNavigateToSettings()}
               className={`hidden md:inline-flex min-h-[40px] min-w-[40px] xl:px-2.5 items-center justify-center gap-1.5 rounded-lg border text-xs font-semibold transition-colors ${
                 activeMenu === 'settings'
                   ? 'border-pink-600 bg-pink-600 text-white shadow-sm'
@@ -478,6 +478,19 @@ const Header: React.FC<HeaderProps> = ({
                   >
                       Profil Saya
                   </a>
+                  {!isDemoMode && (
+                    <a
+                        href="#"
+                        onClick={(e) => {
+                            e.preventDefault();
+                            onNavigateToSettings('linkedDevices');
+                            setProfileOpen(false);
+                        }}
+                        className="flex items-center min-h-[44px] px-4 py-2 text-sm text-gray-700 hover:bg-gray-100"
+                    >
+                        Perangkat Tertaut
+                    </a>
+                  )}
                   <a
                       href="#"
                       onClick={(e) => {

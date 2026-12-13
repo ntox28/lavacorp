@@ -81,6 +81,17 @@ import {
   runAutoRetentionSweepForBranch,
   updateActivityLogRetentionPolicy,
 } from './server/services/activityLogRetentionService.js';
+import {
+  heartbeatDeviceSession,
+  listUserDeviceSessions,
+  registerDeviceSession,
+  renameUserDeviceSession,
+  revokeAllDeviceSessionsForUser,
+  revokeCurrentUserDeviceSession,
+  revokeOtherUserDeviceSessions,
+  revokeSingleUserDeviceSession,
+  validateRegisterDevicePayload,
+} from './server/services/linkedDevicesService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1750,6 +1761,13 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: updateErr.message });
       }
 
+      // Cabut seluruh sesi perangkat tertaut milik anggota tim yang password-nya direset
+      await revokeAllDeviceSessionsForUser(adminClient, {
+        targetUserId,
+        actorUserId: callerUser.id,
+        reason: 'password_changed',
+      });
+
       return res.json({ ok: true });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Terjadi kesalahan server.';
@@ -2024,6 +2042,23 @@ export function createApiApp(): express.Express {
           .eq('tenant_id', callerProfile.tenant_id)
           .eq('user_id', callerUser.id)
           .eq('status', 'approved');
+      }
+
+      // Cabut semua sesi perangkat lain milik user yang mengganti password sendiri
+      const currentDeviceSessionId =
+        typeof req.headers['x-device-session-id'] === 'string'
+          ? req.headers['x-device-session-id'].trim()
+          : null;
+      await revokeAllDeviceSessionsForUser(adminClient, {
+        targetUserId: callerUser.id,
+        actorUserId: callerUser.id,
+        reason: 'password_changed',
+        exceptSessionId: currentDeviceSessionId,
+      });
+      const callerAuthHeader = req.headers.authorization || '';
+      const callerJwt = callerAuthHeader.startsWith('Bearer ') ? callerAuthHeader.slice(7).trim() : '';
+      if (callerJwt) {
+        await adminClient.auth.admin.signOut(callerJwt, 'others').catch(() => {});
       }
 
       await writeAdminAuditLog(adminClient, {
@@ -4630,6 +4665,13 @@ export function createApiApp(): express.Express {
       if (updateErr) {
         return res.status(500).json({ error: `Gagal mereset password owner: ${updateErr.message}` });
       }
+
+      // Cabut seluruh sesi perangkat tertaut milik Owner yang password-nya direset
+      await revokeAllDeviceSessionsForUser(adminClient, {
+        targetUserId: ownerUserId,
+        actorUserId: callerUser.id,
+        reason: 'password_changed',
+      });
 
       const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
         ? req.body.reason.trim().slice(0, 300)
@@ -8351,6 +8393,352 @@ export function createApiApp(): express.Express {
         deletedCount: 0,
         hasMore: false,
         error: err instanceof Error ? err.message : 'Gagal memproses retensi otomatis log aktivitas.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // MANAJEMEN PERANGKAT TERTAUT & SIMPAN LOGIN (LINKED DEVICES)
+  // ============================================================================
+  app.post('/api/devices/register', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const validated = validateRegisterDevicePayload(req.body);
+      if ('error' in validated) {
+        return res.status(400).json({ ok: false, error: validated.error });
+      }
+
+      let resolvedBranchId: string | null = ctx.callerProfile.branch_id || null;
+      if (validated.value.branchId) {
+        const branchRes = await resolveBranchForRequest(
+          ctx.adminClient,
+          ctx.tenant.id,
+          ctx.callerProfile.branch_id,
+          ctx.isOwner,
+          validated.value.branchId
+        );
+        if (branchRes.ok) {
+          resolvedBranchId = branchRes.branch.id;
+        }
+      }
+
+      const regRes = await registerDeviceSession(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        branchId: resolvedBranchId,
+        userId: ctx.callerUser.id,
+        userLevel: ctx.callerProfile.level,
+        isOwner: ctx.isOwner,
+        clientDeviceId: validated.value.clientDeviceId,
+        platformType: validated.value.platformType,
+        appPackage: validated.value.appPackage,
+        browserName: validated.value.browserName,
+        osName: validated.value.osName,
+        userAgent: validated.value.userAgent || String(req.headers['user-agent'] || '').slice(0, 512) || null,
+        ipAddress: req.ip || null,
+        deviceLabel: validated.value.deviceLabel,
+        rememberDevice: validated.value.rememberDevice,
+      });
+
+      if (regRes.ok === false) {
+        if (regRes.schemaNotReady) {
+          // Graceful fallback: jangan pernah memblokir login operasional jika migrasi 21 belum dijalankan
+          return res.json({
+            ok: false,
+            schemaNotReady: true,
+            message: regRes.error,
+          });
+        }
+        return res.status(500).json({ ok: false, error: regRes.error });
+      }
+
+      return res.status(201).json({
+        ok: true,
+        schemaNotReady: false,
+        session: regRes.session,
+        deviceToken: regRes.deviceToken,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mendaftarkan sesi perangkat.',
+      });
+    }
+  });
+
+  app.post('/api/devices/heartbeat', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const sessionId =
+        typeof body.sessionId === 'string'
+          ? body.sessionId.trim()
+          : typeof req.headers['x-device-session-id'] === 'string'
+            ? req.headers['x-device-session-id'].trim()
+            : '';
+      const deviceToken =
+        typeof body.deviceToken === 'string'
+          ? body.deviceToken.trim()
+          : typeof req.headers['x-device-token'] === 'string'
+            ? req.headers['x-device-token'].trim()
+            : '';
+
+      if (!sessionId || !deviceToken) {
+        return res.status(400).json({
+          ok: false,
+          valid: false,
+          code: 'DEVICE_TOKEN_MISSING',
+          error: 'Identitas sesi perangkat tidak lengkap.',
+        });
+      }
+
+      const rawBranchId = typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      let resolvedBranchId: string | null = null;
+      if (rawBranchId && UUID_REGEX.test(rawBranchId)) {
+        const branchRes = await resolveBranchForRequest(
+          ctx.adminClient,
+          ctx.tenant.id,
+          ctx.callerProfile.branch_id,
+          ctx.isOwner,
+          rawBranchId
+        );
+        if (branchRes.ok) {
+          resolvedBranchId = branchRes.branch.id;
+        }
+      }
+
+      const hbRes = await heartbeatDeviceSession(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        userId: ctx.callerUser.id,
+        sessionId,
+        deviceToken,
+        branchId: resolvedBranchId,
+        ipAddress: req.ip || null,
+      });
+
+      if (hbRes.valid === false) {
+        const code =
+          hbRes.status === 'expired'
+            ? 'DEVICE_SESSION_EXPIRED'
+            : hbRes.status === 'revoked'
+              ? 'DEVICE_SESSION_REVOKED'
+              : 'DEVICE_SESSION_INVALID';
+        return res.status(401).json({
+          ok: false,
+          valid: false,
+          code,
+          revokeReason: hbRes.revokeReason || null,
+          error: hbRes.message,
+        });
+      }
+
+      if (hbRes.status === 'schema_not_ready') {
+        return res.json({
+          ok: true,
+          valid: true,
+          schemaNotReady: true,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        valid: true,
+        schemaNotReady: false,
+        expiresAt: hbRes.expiresAt,
+        rememberDevice: hbRes.rememberDevice,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memverifikasi status perangkat.',
+      });
+    }
+  });
+
+  app.get('/api/devices', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const currentSessionId =
+        typeof req.headers['x-device-session-id'] === 'string'
+          ? req.headers['x-device-session-id'].trim()
+          : typeof req.query?.currentSessionId === 'string'
+            ? req.query.currentSessionId.trim()
+            : null;
+
+      const listRes = await listUserDeviceSessions(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        userId: ctx.callerUser.id,
+        currentSessionId,
+      });
+
+      if (listRes.ok === false) {
+        return res.status(500).json({ ok: false, error: listRes.error });
+      }
+
+      return res.json({
+        ok: true,
+        schemaNotReady: listRes.schemaNotReady,
+        devices: listRes.devices,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memuat daftar perangkat tertaut.',
+      });
+    }
+  });
+
+  app.patch('/api/devices/:sessionId/label', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const sessionId = String(req.params.sessionId || '').trim();
+      const rawLabel =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).deviceLabel : null;
+
+      if (rawLabel !== null && rawLabel !== undefined && typeof rawLabel !== 'string') {
+        return res.status(400).json({ ok: false, error: 'Label perangkat harus berupa teks.' });
+      }
+
+      const renameRes = await renameUserDeviceSession(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        userId: ctx.callerUser.id,
+        sessionId,
+        deviceLabel: typeof rawLabel === 'string' ? rawLabel : null,
+      });
+
+      if (renameRes.ok === false) {
+        return res.status(renameRes.status).json({
+          ok: false,
+          schemaNotReady: Boolean(renameRes.schemaNotReady),
+          error: renameRes.error,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        deviceLabel: renameRes.deviceLabel,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memperbarui nama perangkat.',
+      });
+    }
+  });
+
+  app.post('/api/devices/:sessionId/revoke', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const sessionId = String(req.params.sessionId || '').trim();
+      const revokeRes = await revokeSingleUserDeviceSession(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        userId: ctx.callerUser.id,
+        sessionId,
+      });
+
+      if (revokeRes.ok === false) {
+        return res.status(revokeRes.status).json({
+          ok: false,
+          schemaNotReady: Boolean(revokeRes.schemaNotReady),
+          error: revokeRes.error,
+        });
+      }
+
+      return res.json({ ok: true, revoked: true });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memutuskan sesi perangkat.',
+      });
+    }
+  });
+
+  app.post('/api/devices/revoke-others', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const currentSessionId =
+        typeof body.currentSessionId === 'string'
+          ? body.currentSessionId.trim()
+          : typeof req.headers['x-device-session-id'] === 'string'
+            ? req.headers['x-device-session-id'].trim()
+            : null;
+      const authHeader = req.headers.authorization || '';
+      const callerAccessToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+      const revokeRes = await revokeOtherUserDeviceSessions(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        userId: ctx.callerUser.id,
+        currentSessionId,
+        callerAccessToken,
+      });
+
+      if (revokeRes.ok === false) {
+        return res.status(revokeRes.status).json({
+          ok: false,
+          schemaNotReady: Boolean(revokeRes.schemaNotReady),
+          error: revokeRes.error,
+        });
+      }
+
+      return res.json({
+        ok: true,
+        revokedCount: revokeRes.revokedCount,
+        authOthersSignedOut: revokeRes.authOthersSignedOut,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mengeluarkan semua perangkat lain.',
+      });
+    }
+  });
+
+  app.post('/api/devices/revoke-current', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const sessionId =
+        typeof body.sessionId === 'string'
+          ? body.sessionId.trim()
+          : typeof req.headers['x-device-session-id'] === 'string'
+            ? req.headers['x-device-session-id'].trim()
+            : null;
+      const deviceToken =
+        typeof body.deviceToken === 'string'
+          ? body.deviceToken.trim()
+          : typeof req.headers['x-device-token'] === 'string'
+            ? req.headers['x-device-token'].trim()
+            : null;
+
+      const revokeRes = await revokeCurrentUserDeviceSession(ctx.adminClient, {
+        tenantId: ctx.tenant.id,
+        userId: ctx.callerUser.id,
+        sessionId,
+        deviceToken,
+      });
+
+      return res.json({
+        ok: true,
+        schemaNotReady: Boolean(revokeRes.schemaNotReady),
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menandai keluar sesi perangkat.',
       });
     }
   });

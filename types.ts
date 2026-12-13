@@ -1516,3 +1516,37 @@ export interface DeferredObjectItem {
   qty: number;
   reason: string;
 }
+
+// --- Linked Devices / Persistent Session Management Types ---
+export type DevicePlatformType = 'android_twa' | 'pwa_standalone' | 'web_browser';
+
+export type DeviceRevokeReason =
+  | 'user_logout'
+  | 'remote_revoke'
+  | 'revoke_others'
+  | 'password_changed'
+  | 'replaced_by_relogin'
+  | 'expired';
+
+export interface LinkedDeviceSession {
+  id: string;
+  tenantId: string;
+  branchId: string | null;
+  branchName?: string | null;
+  userId: string;
+  userLevel: string;
+  clientDeviceId: string;
+  deviceLabel: string | null;
+  platformType: DevicePlatformType;
+  appPackage: string | null;
+  browserName: string | null;
+  osName: string | null;
+  rememberDevice: boolean;
+  isActive: boolean;
+  isCurrent: boolean;
+  lastActiveAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  revokeReason: DeviceRevokeReason | null;
+  createdAt: string;
+}
