@@ -10,18 +10,27 @@ export function isMobileViewport(): boolean {
     return window.innerWidth < 768 || /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
 }
 
+export interface GenerateQrOptions {
+    margin?: number;
+    errorCorrectionLevel?: 'L' | 'M' | 'Q' | 'H';
+}
+
 /**
  * Generates a lightweight offline QR code PNG Data URL for SPK & Thermal Receipts.
  */
-export async function generateQrDataUrl(text: string, width = 128): Promise<string> {
+export async function generateQrDataUrl(
+    text: string,
+    width = 128,
+    options?: GenerateQrOptions
+): Promise<string> {
     const clean = (text || '').trim();
     if (!clean) return '';
     try {
         const QRCode = await import('qrcode');
         return await QRCode.toDataURL(clean, {
             width,
-            margin: 1,
-            errorCorrectionLevel: 'M',
+            margin: options?.margin ?? 1,
+            errorCorrectionLevel: options?.errorCorrectionLevel ?? 'M',
             color: {
                 dark: '#000000',
                 light: '#FFFFFF',

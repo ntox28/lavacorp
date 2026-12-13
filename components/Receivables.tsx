@@ -4126,7 +4126,10 @@ const Receivables: React.FC<ReceivablesProps> = ({
     const isLegacyOrder = Boolean((order as DisplayReceivable).isLegacy);
     const qrTrackingUrl = buildPublicTrackingUrl(order.id, isLegacyOrder);
     const qrPayload = qrTrackingUrl || order.id;
-    const qrDataUrl = await generateQrDataUrl(qrPayload, 160);
+    const qrDataUrl = await generateQrDataUrl(qrPayload, 256, {
+      margin: 2,
+      errorCorrectionLevel: 'L',
+    });
     const qrCaption = qrTrackingUrl ? 'Scan untuk lacak pesanan' : `Scan Nota: ${order.id}`;
     const receiptFooter = resolveReceiptFooter({
       storeFooter: storeInfo?.receiptFooter,
@@ -4274,8 +4277,8 @@ const Receivables: React.FC<ReceivablesProps> = ({
                     </div>
                     ${qrDataUrl ? `
                     <div class="divider"></div>
-                    <div class="center" style="margin-top:4px;">
-                        <img src="${qrDataUrl}" alt="QR ${escapeHtml(order.id)}" style="width:24mm;height:24mm;display:block;margin:2px auto;" />
+                    <div class="center" style="margin-top:6px;">
+                        <img src="${qrDataUrl}" alt="QR ${escapeHtml(order.id)}" style="width:32mm;height:32mm;display:block;margin:4px auto;image-rendering:pixelated;" />
                         <p style="font-size:10px;font-weight:bold;">${escapeHtml(qrCaption)}</p>
                     </div>` : ''}
                     ${receiptFooter.enabled && (receiptFooter.title || receiptFooter.subtitle) ? `
