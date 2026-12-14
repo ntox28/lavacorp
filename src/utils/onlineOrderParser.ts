@@ -20,6 +20,7 @@ export interface ParsedOnlineOrderItem {
   materialFinishingRaw: string;
   materialHint: string;
   finishingHint: string;
+  itemDescription: string;
   itemNote: string;
   estimatedPrice: number | null;
 }
@@ -30,6 +31,7 @@ export interface ParsedOnlineOrderDraft {
   whatsapp: string;
   pickupMethod: string;
   designLink: string;
+  orderDescription: string;
   generalNote: string;
   estimatedTotal: number | null;
   items: ParsedOnlineOrderItem[];
@@ -37,7 +39,7 @@ export interface ParsedOnlineOrderDraft {
 
 export interface OnlineOrderCustomerMatch {
   matchedCustomer: CustomerData | null;
-  matchType: 'phone' | 'name' | 'none';
+  matchType: 'exact' | 'none';
 }
 
 export interface ConvertedOnlineOrderItemResult {
@@ -54,6 +56,7 @@ const EMPTY_DRAFT: ParsedOnlineOrderDraft = {
   whatsapp: '',
   pickupMethod: '',
   designLink: '',
+  orderDescription: '',
   generalNote: '',
   estimatedTotal: null,
   items: [],
@@ -86,11 +89,23 @@ export const sanitizeSafeExternalUrl = (raw: string | null | undefined): string 
 export const normalizeIndonesianPhone = (raw: string | null | undefined): string => {
   const digits = String(raw || '').replace(/[^\d]/g, '');
   if (!digits) return '';
+  if (digits.startsWith('620') && digits.length >= 11) {
+    return `0${digits.slice(3)}`;
+  }
   if (digits.startsWith('62') && digits.length >= 10) {
     return `0${digits.slice(2)}`;
   }
+  if (digits.startsWith('8') && digits.length >= 9) {
+    return `0${digits}`;
+  }
   return digits;
 };
+
+export const normalizeOnlineOrderCustomerName = (raw: string | null | undefined): string =>
+  String(raw || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
 
 const stripLineDecorators = (line: string): string =>
   line
@@ -220,6 +235,7 @@ export const parseOnlineOrderText = (rawText: string): ParsedOnlineOrderDraft =>
       Boolean(currentItem.productName) ||
       Boolean(currentItem.materialFinishingRaw) ||
       Boolean(currentItem.sizeRaw) ||
+      Boolean(currentItem.itemDescription) ||
       Boolean(currentItem.itemNote);
     if (hasContent) {
       draft.items.push(currentItem);
@@ -277,6 +293,7 @@ export const parseOnlineOrderText = (rawText: string): ParsedOnlineOrderDraft =>
         materialFinishingRaw: '',
         materialHint: '',
         finishingHint: '',
+        itemDescription: '',
         itemNote: '',
         estimatedPrice: null,
       };
@@ -334,7 +351,18 @@ export const parseOnlineOrderText = (rawText: string): ParsedOnlineOrderDraft =>
         continue;
       }
 
-      const itemNoteMatch = trimmed.match(/^(?:Catatan|Keterangan|Deskripsi)\s*:\s*(.*)$/i);
+      const itemDescMatch = trimmed.match(/^(?:Deskripsi(?:\s+Pesanan)?)\s*:\s*(.*)$/i);
+      if (itemDescMatch) {
+        const descVal = cleanFieldValue(itemDescMatch[1]);
+        if (descVal) {
+          currentItem.itemDescription = currentItem.itemDescription
+            ? `${currentItem.itemDescription} - ${descVal}`
+            : descVal;
+        }
+        continue;
+      }
+
+      const itemNoteMatch = trimmed.match(/^(?:Catatan|Keterangan)\s*:\s*(.*)$/i);
       if (itemNoteMatch) {
         const noteVal = cleanFieldValue(itemNoteMatch[1]);
         currentItem.itemNote = currentItem.itemNote
@@ -391,6 +419,15 @@ export const parseOnlineOrderText = (rawText: string): ParsedOnlineOrderDraft =>
       continue;
     }
 
+    const headerDescMatch = trimmed.match(/^(?:Deskripsi(?:\s+Pesanan)?)\s*:\s*(.*)$/i);
+    if (headerDescMatch) {
+      const descVal = cleanFieldValue(headerDescMatch[1]);
+      if (descVal) {
+        draft.orderDescription = descVal;
+      }
+      continue;
+    }
+
     // Fallback: if we already saw general note, append continuation lines
     if (generalNotes.length > 0 && !inItemsSection) {
       generalNotes.push(trimmed);
@@ -414,30 +451,170 @@ export const matchOnlineOrderCustomer = (
   whatsapp: string,
   customers: CustomerData[]
 ): OnlineOrderCustomerMatch => {
+  const normalizedName = normalizeOnlineOrderCustomerName(customerName);
   const normalizedWa = normalizeIndonesianPhone(whatsapp);
-  const normalizedName = customerName.trim().toLowerCase();
 
-  if (normalizedWa.length >= 8) {
-    const byPhone = customers.find((c) => {
-      const cPhone = normalizeIndonesianPhone(c.contact);
-      if (!cPhone || cPhone.length < 8) return false;
-      return cPhone === normalizedWa || cPhone.endsWith(normalizedWa.slice(-9)) || normalizedWa.endsWith(cPhone.slice(-9));
-    });
-    if (byPhone) {
-      return { matchedCustomer: byPhone, matchType: 'phone' };
-    }
+  if (!normalizedName || normalizedWa.length < 8) {
+    return { matchedCustomer: null, matchType: 'none' };
   }
 
-  if (normalizedName) {
-    const byName = customers.find(
-      (c) => (c.name || '').trim().toLowerCase() === normalizedName
-    );
-    if (byName) {
-      return { matchedCustomer: byName, matchType: 'name' };
-    }
+  const exactMatch = customers.find((c) => {
+    const cName = normalizeOnlineOrderCustomerName(c.name);
+    const cPhone = normalizeIndonesianPhone(c.contact);
+    if (!cName || cPhone.length < 8) return false;
+    return cName === normalizedName && cPhone === normalizedWa;
+  });
+
+  if (exactMatch) {
+    return { matchedCustomer: exactMatch, matchType: 'exact' };
   }
 
   return { matchedCustomer: null, matchType: 'none' };
+};
+
+export interface SmartCustomerSuggestion {
+  customer: CustomerData;
+  score: number;
+  hasValidPhone: boolean;
+}
+
+const scoreNameAgainstCustomer = (queryName: string, customerName: string): number => {
+  const qNorm = normalizeOnlineOrderCustomerName(queryName);
+  const cNorm = normalizeOnlineOrderCustomerName(customerName);
+  if (qNorm.length < 2 || !cNorm) return 0;
+
+  if (cNorm === qNorm) return 100;
+  if (cNorm.startsWith(qNorm)) return 90;
+
+  const cWords = cNorm.split(' ').filter(Boolean);
+  const qWords = qNorm.split(' ').filter(Boolean);
+
+  if (qWords.length === 1) {
+    if (cWords.some((w) => w === qWords[0])) return 88;
+    if (cWords.some((w) => w.startsWith(qWords[0]))) return 82;
+  } else {
+    if (qWords.every((qw) => cWords.some((cw) => cw.startsWith(qw)))) return 86;
+    if (qWords.every((qw) => cNorm.includes(qw))) return 75;
+  }
+
+  if (cNorm.includes(qNorm)) return 65;
+
+  if (qWords.length > 1) {
+    const matchedWords = qWords.filter(
+      (qw) => qw.length >= 2 && cWords.some((cw) => cw.startsWith(qw) || cw.includes(qw))
+    );
+    if (matchedWords.length > 0) {
+      return Math.round(45 + (matchedWords.length / qWords.length) * 20);
+    }
+  }
+
+  return 0;
+};
+
+const computeSharedPrefixLength = (a: string, b: string): number => {
+  const maxLen = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < maxLen && a[i] === b[i]) i += 1;
+  return i;
+};
+
+const computeBoundedLevenshtein = (a: string, b: string, maxDist: number): number => {
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  const prev = new Array<number>(b.length + 1);
+  const curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j += 1) prev[j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (curr[j] < rowMin) rowMin = curr[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    for (let j = 0; j <= b.length; j += 1) prev[j] = curr[j];
+  }
+  return prev[b.length];
+};
+
+const scorePhoneAgainstCustomer = (queryWa: string, customerContact: string): number => {
+  const qCanonical = normalizeIndonesianPhone(queryWa);
+  const qRawDigits = String(queryWa || '').replace(/[^\d]/g, '');
+  const cCanonical = normalizeIndonesianPhone(customerContact);
+
+  if (qCanonical.length < 5 || cCanonical.length < 8) return 0;
+
+  if (cCanonical === qCanonical) return 100;
+  if (cCanonical.startsWith(qCanonical)) return 92;
+  if (qCanonical.length >= 9 && qCanonical.startsWith(cCanonical)) return 88;
+  if (
+    cCanonical.includes(qCanonical) ||
+    (qRawDigits.length >= 5 && cCanonical.includes(qRawDigits))
+  ) {
+    return 82;
+  }
+
+  const sharedPrefix = computeSharedPrefixLength(qCanonical, cCanonical);
+  if (sharedPrefix >= 7) {
+    return 60 + Math.min(18, (sharedPrefix - 6) * 4);
+  }
+
+  if (qCanonical.length >= 8) {
+    const dist = computeBoundedLevenshtein(qCanonical, cCanonical, 2);
+    if (dist === 1) return 76;
+    if (dist === 2) return 64;
+  }
+
+  return 0;
+};
+
+export const suggestOnlineOrderCustomersByName = (
+  queryName: string,
+  currentWhatsapp: string,
+  customers: CustomerData[],
+  limit = 7
+): SmartCustomerSuggestion[] => {
+  if (normalizeOnlineOrderCustomerName(queryName).length < 2) return [];
+
+  const results: SmartCustomerSuggestion[] = [];
+  for (const customer of customers) {
+    const baseScore = scoreNameAgainstCustomer(queryName, customer.name);
+    if (baseScore <= 0) continue;
+    const phoneBonus = scorePhoneAgainstCustomer(currentWhatsapp, customer.contact) > 0 ? 25 : 0;
+    const hasValidPhone = normalizeIndonesianPhone(customer.contact).length >= 8;
+    results.push({
+      customer,
+      score: baseScore + phoneBonus + (hasValidPhone ? 5 : 0),
+      hasValidPhone,
+    });
+  }
+
+  results.sort((a, b) => b.score - a.score || a.customer.name.localeCompare(b.customer.name, 'id'));
+  return results.slice(0, limit);
+};
+
+export const suggestOnlineOrderCustomersByPhone = (
+  queryWa: string,
+  currentName: string,
+  customers: CustomerData[],
+  limit = 7
+): SmartCustomerSuggestion[] => {
+  if (normalizeIndonesianPhone(queryWa).length < 5) return [];
+
+  const results: SmartCustomerSuggestion[] = [];
+  for (const customer of customers) {
+    const baseScore = scorePhoneAgainstCustomer(queryWa, customer.contact);
+    if (baseScore <= 0) continue;
+    const nameBonus = scoreNameAgainstCustomer(currentName, customer.name) > 0 ? 25 : 0;
+    results.push({
+      customer,
+      score: baseScore + nameBonus,
+      hasValidPhone: true,
+    });
+  }
+
+  results.sort((a, b) => b.score - a.score || a.customer.name.localeCompare(b.customer.name, 'id'));
+  return results.slice(0, limit);
 };
 
 const tokenizeForMatch = (text: string): string[] =>
@@ -529,31 +706,31 @@ const findBestFinishingMatch = (
 export const buildOnlineOrderItemDescription = (
   item: ParsedOnlineOrderItem,
   draft: ParsedOnlineOrderDraft,
-  isFirstItem: boolean
+  _isFirstItem: boolean
 ): string => {
-  const parts: string[] = [];
-  const prefix = draft.refCode ? `[Online ${draft.refCode}]` : '[Online Order]';
+  const refCode = draft.refCode.trim();
+  const rawDesc = (item.itemDescription || draft.orderDescription || item.productName || '').trim();
 
-  const titleSegments: string[] = [];
-  if (item.productName) titleSegments.push(item.productName);
-  if (item.variantLabel) titleSegments.push(`(${item.variantLabel})`);
-  if (item.materialFinishingRaw && !item.productName.toLowerCase().includes(item.materialFinishingRaw.toLowerCase())) {
-    titleSegments.push(item.materialFinishingRaw);
-  }
-  parts.push(`${prefix} ${titleSegments.join(' ').trim() || 'Pesanan Online'}`);
-
-  if (item.itemNote) {
-    parts.push(`Catatan: ${item.itemNote}`);
+  if (!rawDesc) {
+    return refCode || 'Pesanan Online';
   }
 
-  if (isFirstItem) {
-    if (draft.pickupMethod) parts.push(`Ambil/Kirim: ${draft.pickupMethod}`);
-    if (draft.generalNote) parts.push(`Info: ${draft.generalNote}`);
-    const safeLink = sanitizeSafeExternalUrl(draft.designLink);
-    if (safeLink) parts.push(`Desain: ${safeLink}`);
+  if (refCode) {
+    const descLower = rawDesc.toLowerCase();
+    const refLower = refCode.toLowerCase();
+    const refNoHash = refLower.replace(/^#/, '');
+    const alreadyHasRef =
+      descLower.includes(refLower) ||
+      (refNoHash.length >= 4 && descLower.includes(refNoHash)) ||
+      /^#?onl-/i.test(rawDesc);
+
+    if (alreadyHasRef) {
+      return rawDesc;
+    }
+    return `${refCode} - ${rawDesc}`;
   }
 
-  return parts.join(' | ');
+  return rawDesc;
 };
 
 export const convertOnlineOrderDraftToOrderItems = (
@@ -579,6 +756,7 @@ export const convertOnlineOrderDraftToOrderItems = (
             materialFinishingRaw: '',
             materialHint: '',
             finishingHint: '',
+            itemDescription: draft.orderDescription || '',
             itemNote: '',
             estimatedPrice: draft.estimatedTotal,
           },

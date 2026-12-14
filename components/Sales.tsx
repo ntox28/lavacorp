@@ -63,6 +63,7 @@ import {
   convertOnlineOrderDraftToOrderItems,
   createEmptyOnlineOrderDraft,
   matchOnlineOrderCustomer,
+  normalizeIndonesianPhone,
   parseOnlineOrderText,
   sanitizeSafeExternalUrl,
   type ParsedOnlineOrderDraft,
@@ -1325,13 +1326,49 @@ const Sales: React.FC<SalesProps> = ({
     [onlineOrderDraft.customerName, onlineOrderDraft.whatsapp, customers]
   );
 
+  useEffect(() => {
+    if (!isOnlineOrderSimActive) return;
+    const matched = onlineOrderCustomerMatch.matchedCustomer;
+    if (matched) {
+      if (onlineOrderSelectedCustomerName !== matched.name) {
+        setOnlineOrderSelectedCustomerName(matched.name);
+      }
+      if (customer !== matched.name) {
+        setCustomer(matched.name);
+      }
+    } else {
+      if (onlineOrderSelectedCustomerName !== '') {
+        setOnlineOrderSelectedCustomerName('');
+      }
+      const fallbackCust = `Pelanggan (${onlineOrderNewCustomerLevel})`;
+      if (customer !== fallbackCust) {
+        setCustomer(fallbackCust);
+      }
+    }
+  }, [
+    isOnlineOrderSimActive,
+    onlineOrderCustomerMatch.matchedCustomer,
+    onlineOrderSelectedCustomerName,
+    onlineOrderNewCustomerLevel,
+    customer,
+  ]);
+
   const handleParseAndApplyOnlineOrder = (textOverride?: string) => {
     const sourceText = textOverride !== undefined ? textOverride : onlineOrderRawText;
     const parsed = parseOnlineOrderText(sourceText);
-    setOnlineOrderDraft(parsed);
+    const canonicalWa = normalizeIndonesianPhone(parsed.whatsapp);
+    const normalizedParsed: ParsedOnlineOrderDraft = {
+      ...parsed,
+      whatsapp: canonicalWa.length >= 8 ? canonicalWa : parsed.whatsapp,
+    };
+    setOnlineOrderDraft(normalizedParsed);
     setOnlineOrderHasParsed(true);
 
-    const match = matchOnlineOrderCustomer(parsed.customerName, parsed.whatsapp, customers);
+    const match = matchOnlineOrderCustomer(
+      normalizedParsed.customerName,
+      normalizedParsed.whatsapp,
+      customers
+    );
     if (match.matchedCustomer) {
       setOnlineOrderSelectedCustomerName(match.matchedCustomer.name);
       setCustomer(match.matchedCustomer.name);
@@ -1341,7 +1378,7 @@ const Sales: React.FC<SalesProps> = ({
     }
 
     const converted = convertOnlineOrderDraftToOrderItems(
-      parsed,
+      normalizedParsed,
       products,
       categories,
       finishings
@@ -1355,29 +1392,51 @@ const Sales: React.FC<SalesProps> = ({
     field: K,
     value: ParsedOnlineOrderDraft[K]
   ) => {
-    setOnlineOrderDraft((prev) => {
-      const next = { ...prev, [field]: value };
-      if (field === 'customerName' || field === 'whatsapp') {
-        const match = matchOnlineOrderCustomer(next.customerName, next.whatsapp, customers);
-        if (match.matchedCustomer) {
-          setOnlineOrderSelectedCustomerName(match.matchedCustomer.name);
-          if (isOnlineOrderSimActive) setCustomer(match.matchedCustomer.name);
-        }
-      }
-      return next;
-    });
+    setOnlineOrderDraft((prev) => ({ ...prev, [field]: value }));
   };
 
   const handleSelectOnlineOrderCustomerName = (nextName: string) => {
-    setOnlineOrderSelectedCustomerName(nextName);
-    if (isOnlineOrderSimActive) {
-      setCustomer(nextName || `Pelanggan (${onlineOrderNewCustomerLevel})`);
+    if (!nextName) {
+      setOnlineOrderDraft((prev) => ({
+        ...prev,
+        customerName: '',
+        whatsapp: '',
+      }));
+      setOnlineOrderSelectedCustomerName('');
+      if (isOnlineOrderSimActive) {
+        setCustomer(`Pelanggan (${onlineOrderNewCustomerLevel})`);
+      }
+      return;
     }
+
+    const selectedMaster = customers.find((c) => c.name === nextName);
+    if (selectedMaster) {
+      const canonicalMasterWa = normalizeIndonesianPhone(selectedMaster.contact);
+      setOnlineOrderDraft((prev) => ({
+        ...prev,
+        customerName: selectedMaster.name,
+        whatsapp: canonicalMasterWa.length >= 8 ? canonicalMasterWa : prev.whatsapp,
+      }));
+      if (canonicalMasterWa.length >= 8) {
+        setOnlineOrderSelectedCustomerName(selectedMaster.name);
+        if (isOnlineOrderSimActive) {
+          setCustomer(selectedMaster.name);
+        }
+      } else {
+        setOnlineOrderSelectedCustomerName('');
+        if (isOnlineOrderSimActive) {
+          setCustomer(`Pelanggan (${onlineOrderNewCustomerLevel})`);
+        }
+      }
+      return;
+    }
+
+    setOnlineOrderSelectedCustomerName(nextName);
   };
 
   const handleChangeOnlineOrderNewLevel = (lvl: CustomerData['level']) => {
     setOnlineOrderNewCustomerLevel(lvl);
-    if (isOnlineOrderSimActive && !onlineOrderSelectedCustomerName) {
+    if (isOnlineOrderSimActive && !onlineOrderCustomerMatch.matchedCustomer) {
       setCustomer(`Pelanggan (${lvl})`);
     }
   };
@@ -1385,8 +1444,10 @@ const Sales: React.FC<SalesProps> = ({
   const handleResetOnlineOrderAndItems = () => {
     resetOnlineOrderWorkspace();
     setOrderItems(getInitialState().orderItems);
+    setTouchedCostItemIds([]);
+    setExpandedSubconItemIds([]);
     if (isOnlineOrderSimActive) {
-      setCustomer(`Pelanggan (${onlineOrderNewCustomerLevel})`);
+      setCustomer('Pelanggan (End Customer)');
     }
   };
 
@@ -1394,35 +1455,25 @@ const Sales: React.FC<SalesProps> = ({
     const validItems = orderItems.filter((it) => Boolean(it.productId));
     if (validItems.length === 0) return;
 
-    const safeDesignLink = sanitizeSafeExternalUrl(onlineOrderDraft.designLink);
-    const transferredItems = validItems.map((it, idx) => {
+    const resolvedMaster = matchOnlineOrderCustomer(
+      onlineOrderDraft.customerName,
+      onlineOrderDraft.whatsapp,
+      customers
+    ).matchedCustomer;
+    if (!resolvedMaster) return;
+
+    const transferredItems = validItems.map((it) => {
       const clean = { ...it };
       delete clean.customPrice;
       delete clean.priceLockedAt;
-      if (idx === 0 && safeDesignLink && !clean.description.includes(safeDesignLink)) {
-        const baseDesc = clean.description.trim();
-        clean.description = baseDesc
-          ? `${baseDesc} | Desain: ${safeDesignLink}`
-          : `[Online Order] Desain: ${safeDesignLink}`;
-      }
       return clean;
     });
 
-    const explicitMaster = onlineOrderSelectedCustomerName
-      ? customers.find((c) => c.name === onlineOrderSelectedCustomerName)
-      : undefined;
-    const fallbackMatch = !explicitMaster
-      ? matchOnlineOrderCustomer(onlineOrderDraft.customerName, onlineOrderDraft.whatsapp, customers)
-          .matchedCustomer
-      : undefined;
-    const resolvedMaster = explicitMaster || fallbackMatch;
-
-    const cleanDraftName = onlineOrderDraft.customerName.trim();
-    const targetCustomerName = resolvedMaster
-      ? resolvedMaster.name
-      : cleanDraftName
-        ? `${cleanDraftName} (${onlineOrderNewCustomerLevel})`
-        : `Pelanggan (${onlineOrderNewCustomerLevel})`;
+    const targetCustomerName = resolvedMaster.name;
+    const canonicalWa =
+      normalizeIndonesianPhone(onlineOrderDraft.whatsapp) ||
+      normalizeIndonesianPhone(resolvedMaster.contact) ||
+      onlineOrderDraft.whatsapp.trim();
 
     setOrderItems(transferredItems);
     setCustomer(targetCustomerName);
@@ -1433,12 +1484,12 @@ const Sales: React.FC<SalesProps> = ({
     setTransferredQuoteBanner(null);
     setTransferredOnlineOrderBanner({
       refCode: onlineOrderDraft.refCode.trim(),
-      customerName: resolvedMaster?.name || cleanDraftName || targetCustomerName,
-      whatsapp: onlineOrderDraft.whatsapp.trim(),
+      customerName: resolvedMaster.name,
+      whatsapp: canonicalWa,
       pickupMethod: onlineOrderDraft.pickupMethod.trim(),
       designLink: sanitizeSafeExternalUrl(onlineOrderDraft.designLink),
       itemCount: transferredItems.length,
-      isRegisteredCustomer: Boolean(resolvedMaster),
+      isRegisteredCustomer: true,
     });
     setNalaSimSelection(null);
     setOnlineOrderSimSelected(false);
