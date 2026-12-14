@@ -940,8 +940,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
               <div className="min-w-0">
                 <p className="text-sm font-bold text-gray-900">Global Kill-Switch (Matikan Paksa Seluruh AI)</p>
                 <p className="text-xs text-gray-600 mt-0.5">
-                  Jika aktif, seluruh Asisten AI interaktif pada semua toko (termasuk Enterprise &amp; Custom) langsung
-                  terkunci. Pengingat otomatis berbasis template tetap berjalan.
+                  Gerbang utama: jika aktif, seluruh fitur AI pada semua toko (balasan chat AI, jadwal mode AI natural,
+                  Analistic Inteligent, &amp; Price Inteligent) langsung terkunci. Pengingat template non-AI tetap
+                  mengikuti paket &amp; saklar Owner.
                 </p>
               </div>
               <button
@@ -1085,8 +1086,8 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                 <span>Persetujuan &amp; Kontrol AI per Tenant</span>
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Setujui permintaan khusus di luar paket Enterprise, matikan paksa per toko (Force-Off), atau atur
-                override model &amp; kuota harian.
+                Kontrol satu pintu untuk seluruh modul AI tenant (Chat AI, jadwal mode AI natural, Analistic
+                Inteligent, &amp; Price Inteligent), override model, serta kuota harian.
               </p>
             </div>
             <p className="text-xs text-gray-500 tabular-nums">
@@ -1465,7 +1466,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                       {
                         value: 'revoked',
                         title: 'Cabut Akses',
-                        desc: 'Kunci akses AI meski tenant berpaket Enterprise.',
+                        desc: 'Matikan seluruh fitur AI tenant (Chat AI, jadwal AI, Analistic & Price Inteligent).',
                       },
                     ] as const
                   ).map((opt) => {
@@ -1508,7 +1509,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                       <span>Sakelar Force-Off Pengembang</span>
                     </p>
                     <p className="text-[11px] text-gray-600 mt-0.5">
-                      Mengunci sakelar AI di seluruh cabang toko ini tanpa mengubah paket langganan.
+                      Gerbang satu pintu: mematikan seluruh fitur AI toko ini (Chat AI, jadwal mode AI natural,
+                      Analistic Inteligent, &amp; Price Inteligent) tanpa mengubah paket langganan. Pengingat template
+                      non-AI tetap mengikuti paket &amp; saklar Owner.
                     </p>
                   </div>
                   <button

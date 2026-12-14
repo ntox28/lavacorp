@@ -57,10 +57,12 @@ import {
     buildLockedAccessFallback,
     buildMentionLimitReplyPreview,
     fetchBranchChatAiConfig,
+    fetchTenantAiSettings,
     normalizeClientChatPreferences,
     normalizeClientScheduleSlot,
     previewBranchScheduleSlot,
     saveBranchChatAiConfig,
+    saveTenantAiSettingsClient,
     sanitizeClientBotHandle,
     sendTestBranchScheduleSlot,
     type BranchAiLanguageStyle,
@@ -76,6 +78,17 @@ import {
     type SchedulePurpose,
     type ScheduleStylePreset,
 } from '../src/utils/branchChatAi';
+import {
+    DEFAULT_TENANT_AI_SETTINGS,
+    TENANT_AI_MAX_BASE_NAME_LENGTH,
+    deriveTenantAiLabels,
+    isDefaultBranchBotHandle,
+    isDefaultBranchBotName,
+    normalizeTenantAiBaseName,
+    normalizeTenantAiSettings,
+    sanitizeTenantAiBaseNameDraft,
+    type TenantAiSettings,
+} from '../shared/tenantAiTypes';
 
 const ROLE_DESCRIPTIONS: Record<UserLevel, string> = {
     Kasir: 'Fungsi Office + Pembayaran & input order saat tim office sibuk',
@@ -739,6 +752,8 @@ const MenuAccessManager: React.FC<{
 const NotificationSettingsManager: React.FC<{
     settings: NotificationSettings;
     onSave: (settings: NotificationSettings) => void;
+    tenantAiSettings?: TenantAiSettings;
+    onTenantAiSettingsUpdated?: (next: TenantAiSettings) => void;
     canEditNotifications: boolean;
     tenantId: string;
     activeBranch: BranchItem | null;
@@ -753,6 +768,8 @@ const NotificationSettingsManager: React.FC<{
 }> = ({
     settings,
     onSave,
+    tenantAiSettings: initialTenantAiSettings,
+    onTenantAiSettingsUpdated,
     canEditNotifications,
     tenantId,
     activeBranch,
@@ -777,6 +794,25 @@ const NotificationSettingsManager: React.FC<{
     const effectiveBranchId = isDemoMode ? 'demo-branch' : activeBranch?.id || '';
     const branchDisplayName = isDemoMode ? 'Cabang Demo' : activeBranch?.name || 'Cabang Aktif';
     const canEditChatSettings = Boolean(effectiveTenantId && effectiveBranchId) && (!isTenantSuspended || isDemoMode);
+
+    const [savedTenantAi, setSavedTenantAi] = useState<TenantAiSettings>(() =>
+        normalizeTenantAiSettings(initialTenantAiSettings || DEFAULT_TENANT_AI_SETTINGS)
+    );
+    const [tenantAiBaseNameInput, setTenantAiBaseNameInput] = useState<string>(
+        () => normalizeTenantAiSettings(initialTenantAiSettings || DEFAULT_TENANT_AI_SETTINGS).baseName
+    );
+    const [tenantAiModules, setTenantAiModules] = useState<TenantAiSettings['modules']>(
+        () => ({ ...normalizeTenantAiSettings(initialTenantAiSettings || DEFAULT_TENANT_AI_SETTINGS).modules })
+    );
+    const [isLoadingTenantAi, setIsLoadingTenantAi] = useState(false);
+    const [isSavingTenantAi, setIsSavingTenantAi] = useState(false);
+    const [tenantAiFeedback, setTenantAiFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+    const canEditTenantAi = Boolean(canEditNotifications) && (!isTenantSuspended || isDemoMode);
+    const derivedTenantAiLabels = useMemo(
+        () => deriveTenantAiLabels(tenantAiBaseNameInput),
+        [tenantAiBaseNameInput]
+    );
+    const isChatAndReminderEnabledByOwner = savedTenantAi.modules.chatAndReminder;
 
     const [aiSettings, setAiSettings] = useState<BranchChatAiSettings>(() =>
         buildDefaultBranchChatAiSettings(effectiveTenantId, effectiveBranchId)
@@ -812,7 +848,11 @@ const NotificationSettingsManager: React.FC<{
     >({});
 
     const canUseRemindersByPlan = isDemoMode || aiAccess.canUseReminders !== false;
-    const canEditAiSettings = canEditChatSettings && (isDemoMode || canEditAiFromServer) && canUseRemindersByPlan;
+    const canEditAiSettings =
+        canEditChatSettings &&
+        (isDemoMode || canEditAiFromServer) &&
+        canUseRemindersByPlan &&
+        isChatAndReminderEnabledByOwner;
     const activeChatPrefs = useMemo(
         () => normalizeClientChatPreferences(aiSettings.chatPreferences),
         [aiSettings.chatPreferences]
@@ -917,6 +957,96 @@ const NotificationSettingsManager: React.FC<{
             cancelled = true;
         };
     }, [effectiveTenantId, effectiveBranchId, isDemoMode, getAccessToken, tenantPlan]);
+
+    useEffect(() => {
+        if (!initialTenantAiSettings) return;
+        const normalized = normalizeTenantAiSettings(initialTenantAiSettings);
+        setSavedTenantAi(normalized);
+        setTenantAiBaseNameInput(normalized.baseName);
+        setTenantAiModules({ ...normalized.modules });
+    }, [initialTenantAiSettings]);
+
+    useEffect(() => {
+        let cancelled = false;
+        setTenantAiFeedback(null);
+        setIsLoadingTenantAi(true);
+
+        void fetchTenantAiSettings({
+            isDemoMode,
+            getAccessToken,
+        }).then((res) => {
+            if (cancelled) return;
+            setIsLoadingTenantAi(false);
+            if (res.ok) {
+                setSavedTenantAi(res.settings);
+                setTenantAiBaseNameInput(res.settings.baseName);
+                setTenantAiModules({ ...res.settings.modules });
+                if (res.access) setAiAccess(res.access);
+                onTenantAiSettingsUpdated?.(res.settings);
+            }
+        });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [effectiveTenantId, isDemoMode, getAccessToken, tenantPlan]);
+
+    const handleSaveTenantAiSettings = async () => {
+        if (!canEditTenantAi || isSavingTenantAi) return;
+        setIsSavingTenantAi(true);
+        setTenantAiFeedback(null);
+
+        const prevDerived = deriveTenantAiLabels(savedTenantAi.baseName);
+        const normalizedBase = normalizeTenantAiBaseName(tenantAiBaseNameInput);
+
+        const res = await saveTenantAiSettingsClient({
+            settings: {
+                baseName: normalizedBase,
+                modules: {
+                    chatAndReminder: Boolean(tenantAiModules.chatAndReminder),
+                    ownerAnalyst: Boolean(tenantAiModules.ownerAnalyst),
+                    priceAssistant: Boolean(tenantAiModules.priceAssistant),
+                },
+            },
+            isDemoMode,
+            getAccessToken,
+        });
+
+        setIsSavingTenantAi(false);
+        if (res.ok) {
+            setSavedTenantAi(res.settings);
+            setTenantAiBaseNameInput(res.settings.baseName);
+            setTenantAiModules({ ...res.settings.modules });
+            if (res.access) setAiAccess(res.access);
+            onTenantAiSettingsUpdated?.(res.settings);
+
+            // Terapkan nama & mention awal baru hanya bila cabang masih memakai bawaan (tidak menimpa kustomisasi cabang)
+            setAiSettings((prev) => {
+                const nextLabels = deriveTenantAiLabels(res.settings.baseName);
+                const matchesPrevDefaultName =
+                    isDefaultBranchBotName(prev.botName) ||
+                    prev.botName.trim().toLowerCase() === prevDerived.assistantDisplayName.toLowerCase();
+                const matchesPrevDefaultHandle =
+                    isDefaultBranchBotHandle(prev.botHandle) ||
+                    sanitizeClientBotHandle(prev.botHandle) === prevDerived.mentionHandle;
+                return {
+                    ...prev,
+                    botName: matchesPrevDefaultName ? nextLabels.assistantDisplayName : prev.botName,
+                    botHandle: matchesPrevDefaultHandle ? nextLabels.mentionHandle : prev.botHandle,
+                };
+            });
+
+            setTenantAiFeedback({
+                type: 'success',
+                text: `Pengaturan ${res.labels.assistantDisplayName} berhasil disimpan.`,
+            });
+        } else {
+            setTenantAiFeedback({
+                type: 'error',
+                text: res.error || 'Gagal menyimpan pengaturan Tenant Artificial Intelligence Assistant.',
+            });
+        }
+    };
 
     const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         if (!canEditNotifications) return;
@@ -1232,8 +1362,8 @@ const NotificationSettingsManager: React.FC<{
 
         const payload: BranchChatAiSettings = {
             ...aiSettings,
-            botName: aiSettings.botName.trim().slice(0, 40) || 'Nala Bot',
-            botHandle: sanitizeClientBotHandle(aiSettings.botHandle),
+            botName: aiSettings.botName.trim().slice(0, 40) || derivedTenantAiLabels.assistantDisplayName,
+            botHandle: sanitizeClientBotHandle(aiSettings.botHandle || derivedTenantAiLabels.mentionHandle),
             cityRegion: aiSettings.cityRegion.trim().slice(0, 80),
             aiEnabled: aiAccess.canUseInteractiveAi && !aiAccess.isForceDisabled ? aiSettings.aiEnabled : false,
             chatPreferences: normalizeClientChatPreferences(aiSettings.chatPreferences),
@@ -1590,6 +1720,233 @@ const NotificationSettingsManager: React.FC<{
             isDemoMode={isDemoMode}
         />
 
+        {/* Blok Tenant Artificial Intelligence Assistant (Tepat di atas Pengingat Otomatis & Asisten AI Chat Tim) */}
+        <div className="bg-white border border-indigo-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-gray-100">
+                <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                        <SparklesIcon className="h-5 w-5 text-indigo-600 flex-shrink-0" />
+                        <h3 className="text-lg font-bold text-gray-800">
+                            Tenant Artificial Intelligence Assistant
+                        </h3>
+                    </div>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                        Atur nama dasar asisten AI toko dan saklar aktif/nonaktif modul AI untuk seluruh cabang.
+                    </p>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                        className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border whitespace-nowrap ${
+                            canEditNotifications
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                : 'bg-gray-100 text-gray-600 border-gray-200'
+                        }`}
+                    >
+                        {canEditNotifications ? 'Khusus Owner' : 'Hanya Baca · Khusus Owner'}
+                    </span>
+                    <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border whitespace-nowrap ${aiStatusBadge.className}`}>
+                        {aiStatusBadge.label}
+                    </span>
+                </div>
+            </div>
+
+            {!canEditNotifications && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700 flex items-center gap-2">
+                    <LockClosedIcon className="h-4 w-4 text-slate-500 flex-shrink-0" />
+                    <span>
+                        Pengaturan nama asisten dan saklar modul AI hanya dapat diubah oleh <strong>Owner</strong>.
+                    </span>
+                </div>
+            )}
+
+            {aiAccess.isForceDisabled && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 space-y-1">
+                    <p className="font-semibold">Kontrol AI Pengembang Sedang Nonaktif</p>
+                    <p>
+                        {aiAccess.lockMessage ||
+                            'Seluruh fitur AI pada toko ini (balasan chat AI, jadwal mode AI natural, Analistic Inteligent, dan Price Inteligent) sedang dinonaktifkan oleh pengembang. Pengingat template non-AI tetap mengikuti izin paket & saklar Owner.'}
+                    </p>
+                </div>
+            )}
+
+            {isLoadingTenantAi ? (
+                <div className="py-6 text-center text-xs text-gray-500">
+                    Memuat pengaturan Tenant Artificial Intelligence Assistant...
+                </div>
+            ) : (
+                <div className="space-y-4">
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                        {/* Input Nama Dasar & Pratinjau Derivasi */}
+                        <div className="lg:col-span-5 space-y-2.5 p-3.5 rounded-xl border border-indigo-100 bg-indigo-50/30">
+                            <div className="flex items-center justify-between gap-2">
+                                <label
+                                    htmlFor="tenant-ai-base-name"
+                                    className="block text-xs font-semibold text-gray-800"
+                                >
+                                    Nama Tampilan Assistant Intelligence
+                                </label>
+                                <span className="text-[11px] font-mono text-gray-500">
+                                    {tenantAiBaseNameInput.length}/{TENANT_AI_MAX_BASE_NAME_LENGTH}
+                                </span>
+                            </div>
+                            <div className="flex items-center">
+                                <input
+                                    id="tenant-ai-base-name"
+                                    type="text"
+                                    maxLength={TENANT_AI_MAX_BASE_NAME_LENGTH}
+                                    value={tenantAiBaseNameInput}
+                                    disabled={!canEditTenantAi}
+                                    placeholder="Nala"
+                                    onChange={(e) => {
+                                        setTenantAiFeedback(null);
+                                        setTenantAiBaseNameInput(sanitizeTenantAiBaseNameDraft(e.target.value));
+                                    }}
+                                    className="w-full min-w-0 px-3 py-2 text-xs font-semibold text-gray-900 bg-white border border-gray-300 rounded-l-lg focus:outline-none focus:ring-2 focus:ring-indigo-200 disabled:bg-gray-100 disabled:text-gray-600"
+                                />
+                                <span className="px-2.5 py-2 text-xs font-semibold bg-indigo-100/80 text-indigo-800 border border-l-0 border-gray-300 rounded-r-lg whitespace-nowrap">
+                                    Assistant AI
+                                </span>
+                            </div>
+                            <p className="text-[11px] text-gray-500 leading-snug">
+                                Maksimal 10 karakter (default <strong>Nala</strong> bila kosong). Mention awal{' '}
+                                <strong className="font-mono text-indigo-700">{derivedTenantAiLabels.mentionTag}</strong>{' '}
+                                otomatis digunakan tanpa menimpa kustomisasi mention cabang yang sudah ada.
+                            </p>
+                            <div className="rounded-lg border border-indigo-200/70 bg-white px-3 py-2 text-[11px] text-gray-700 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="text-gray-500">Nama Asisten</span>
+                                    <strong className="text-gray-900">{derivedTenantAiLabels.assistantDisplayName}</strong>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="text-gray-500">Mention Awal</span>
+                                    <code className="font-mono font-semibold text-indigo-700">{derivedTenantAiLabels.mentionTag}</code>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="text-gray-500">Analitik Owner</span>
+                                    <strong className="text-gray-900">{derivedTenantAiLabels.ownerAnalystTitle}</strong>
+                                </div>
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="text-gray-500">Simulasi Harga</span>
+                                    <strong className="text-gray-900">{derivedTenantAiLabels.priceAssistantTitle}</strong>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* 3 Saklar Modul Khusus Owner */}
+                        <div className="lg:col-span-7 space-y-2.5">
+                            <p className="text-xs font-semibold text-gray-700">
+                                Saklar Modul AI (Khusus Owner)
+                            </p>
+                            <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-gray-200 bg-gray-50/60">
+                                <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-gray-900">
+                                        Pengingat Otomatis &amp; Asisten AI Chat Tim
+                                    </p>
+                                    <p className="text-[11px] text-gray-500">
+                                        Mengaktifkan jadwal pengingat cabang dan balasan {derivedTenantAiLabels.mentionTag} di Chat Tim.
+                                    </p>
+                                </div>
+                                <ToggleSwitch
+                                    name="tenant_ai_chat_reminder"
+                                    accent="violet"
+                                    checked={tenantAiModules.chatAndReminder}
+                                    disabled={!canEditTenantAi}
+                                    onChange={(e) => {
+                                        if (!canEditTenantAi) return;
+                                        setTenantAiFeedback(null);
+                                        setTenantAiModules((prev) => ({
+                                            ...prev,
+                                            chatAndReminder: e.target.checked,
+                                        }));
+                                    }}
+                                />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-gray-200 bg-gray-50/60">
+                                <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-gray-900">
+                                        AI Analyst untuk Owner ({derivedTenantAiLabels.ownerAnalystTitle})
+                                    </p>
+                                    <p className="text-[11px] text-gray-500">
+                                        Analisis strategi bisnis, tren, &amp; prioritas aksi on-demand pada menu Analitik Owner.
+                                    </p>
+                                </div>
+                                <ToggleSwitch
+                                    name="tenant_ai_owner_analyst"
+                                    accent="violet"
+                                    checked={tenantAiModules.ownerAnalyst}
+                                    disabled={!canEditTenantAi}
+                                    onChange={(e) => {
+                                        if (!canEditTenantAi) return;
+                                        setTenantAiFeedback(null);
+                                        setTenantAiModules((prev) => ({
+                                            ...prev,
+                                            ownerAnalyst: e.target.checked,
+                                        }));
+                                    }}
+                                />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-gray-200 bg-gray-50/60">
+                                <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-gray-900">
+                                        Price Inteligent ({derivedTenantAiLabels.priceAssistantTitle})
+                                    </p>
+                                    <p className="text-[11px] text-gray-500">
+                                        Analisis HPP, profil pelanggan, batas DP minimal, &amp; penawaran WA di sub-tab Simulasi Harga (Owner &amp; Admin).
+                                    </p>
+                                </div>
+                                <ToggleSwitch
+                                    name="tenant_ai_price_assistant"
+                                    accent="violet"
+                                    checked={tenantAiModules.priceAssistant}
+                                    disabled={!canEditTenantAi}
+                                    onChange={(e) => {
+                                        if (!canEditTenantAi) return;
+                                        setTenantAiFeedback(null);
+                                        setTenantAiModules((prev) => ({
+                                            ...prev,
+                                            priceAssistant: e.target.checked,
+                                        }));
+                                    }}
+                                />
+                            </div>
+                        </div>
+                    </div>
+
+                    {tenantAiFeedback && (
+                        <div
+                            className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                                tenantAiFeedback.type === 'success'
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : 'border-red-200 bg-red-50 text-red-700'
+                            }`}
+                        >
+                            {tenantAiFeedback.text}
+                        </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-gray-100">
+                        <span className="text-[11px] text-gray-500">
+                            {canEditNotifications
+                                ? 'Perubahan nama & saklar modul langsung diterapkan ke seluruh cabang tanpa mengubah data transaksi.'
+                                : 'Mode baca-saja untuk Admin Cabang · Hubungi Owner untuk mengubah pengaturan ini.'}
+                        </span>
+                        {canEditNotifications && (
+                            <button
+                                type="button"
+                                onClick={() => void handleSaveTenantAiSettings()}
+                                disabled={!canEditTenantAi || isSavingTenantAi}
+                                className="bg-indigo-600 text-white px-4 py-2 rounded-lg text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+                            >
+                                {isSavingTenantAi ? 'Menyimpan...' : 'Simpan Pengaturan AI Tenant'}
+                            </button>
+                        )}
+                    </div>
+                </div>
+            )}
+        </div>
+
         {/* Bagian Bawah (Lebar Penuh): Pengingat Otomatis & Asisten AI Chat Tim */}
         <div className="bg-white border border-gray-200 rounded-xl p-5">
             <div className="flex flex-wrap items-start justify-between gap-3 mb-4 pb-3 border-b border-gray-100">
@@ -1613,6 +1970,12 @@ const NotificationSettingsManager: React.FC<{
                     </span>
                 </div>
             </div>
+
+            {!isChatAndReminderEnabledByOwner && (
+                <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                    Modul <strong>Pengingat Otomatis &amp; Asisten AI Chat Tim</strong> sedang dinonaktifkan oleh Owner pada pengaturan <strong>Tenant Artificial Intelligence Assistant</strong> di atas.
+                </div>
+            )}
 
             {aiSchemaNotReady && !isDemoMode && (
                 <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
@@ -2294,7 +2657,7 @@ const NotificationSettingsManager: React.FC<{
                                         </div>
                                         <p className="leading-relaxed">
                                             {aiAccess.lockMessage ||
-                                                'Asisten AI pintar (@nala.bot) eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang.'}
+                                                `Asisten AI pintar (${derivedTenantAiLabels.mentionTag}) eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang.`}
                                         </p>
                                         <p className="text-[11px] text-amber-800">
                                             Selama belum aktif, cabang tetap dapat menggunakan <strong>Mode Pengingat & Sapaan Otomatis</strong> di sebelah kiri tanpa batas.
@@ -2325,7 +2688,7 @@ const NotificationSettingsManager: React.FC<{
                                                         value={aiSettings.botName}
                                                         disabled={!canEditAiSettings || !aiSettings.aiEnabled}
                                                         maxLength={40}
-                                                        placeholder="Nala Bot"
+                                                        placeholder={derivedTenantAiLabels.assistantDisplayName}
                                                         onChange={(e) => {
                                                             setAiFeedback(null);
                                                             setAiSettings((prev) => ({ ...prev, botName: e.target.value }));
@@ -2346,7 +2709,7 @@ const NotificationSettingsManager: React.FC<{
                                                             value={aiSettings.botHandle}
                                                             disabled={!canEditAiSettings || !aiSettings.aiEnabled}
                                                             maxLength={24}
-                                                            placeholder="nala.bot"
+                                                            placeholder={derivedTenantAiLabels.mentionHandle}
                                                             onChange={(e) => {
                                                                 setAiFeedback(null);
                                                                 setAiSettings((prev) => ({
@@ -2357,7 +2720,9 @@ const NotificationSettingsManager: React.FC<{
                                                             onBlur={() =>
                                                                 setAiSettings((prev) => ({
                                                                     ...prev,
-                                                                    botHandle: sanitizeClientBotHandle(prev.botHandle),
+                                                                    botHandle: sanitizeClientBotHandle(
+                                                                        prev.botHandle || derivedTenantAiLabels.mentionHandle
+                                                                    ),
                                                                 }))
                                                             }
                                                             className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-r-md bg-white focus:outline-none focus:ring-2 focus:ring-violet-200 disabled:bg-gray-100"
@@ -2740,6 +3105,8 @@ interface SettingsProps {
     currentUser: Profile | null;
     currentUserLevel: UserLevel;
     notificationSettings: NotificationSettings;
+    tenantAiSettings?: TenantAiSettings;
+    onTenantAiSettingsUpdated?: (next: TenantAiSettings) => void;
     storeInfo: StoreInfo | null;
     resolvedLogoUrl?: string;
     themeSettings: ThemeSettings;
@@ -3145,6 +3512,8 @@ const Settings: React.FC<SettingsProps> = ({
     currentUser,
     currentUserLevel,
     notificationSettings,
+    tenantAiSettings,
+    onTenantAiSettingsUpdated,
     storeInfo,
     resolvedLogoUrl,
     themeSettings,
@@ -4307,6 +4676,8 @@ const Settings: React.FC<SettingsProps> = ({
                         <NotificationSettingsManager
                             settings={notificationSettings}
                             onSave={onUpdateNotificationSettings}
+                            tenantAiSettings={tenantAiSettings}
+                            onTenantAiSettingsUpdated={onTenantAiSettingsUpdated}
                             canEditNotifications={effectiveIsOwner}
                             tenantId={tenantInfo?.id || currentUser?.tenantId || ''}
                             activeBranch={activeBranch}

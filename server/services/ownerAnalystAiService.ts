@@ -5,8 +5,10 @@ import {
   evaluateEffectiveAiAccess,
   loadPlatformAiConfig,
   loadTenantAiEntitlement,
+  loadTenantAiSettings,
   resolveEffectiveAiModel,
 } from './branchChatAiService.js';
+import { deriveTenantAiLabels } from '../../shared/tenantAiTypes.js';
 import {
   OWNER_NALA_CACHE_TTL_MS,
   OWNER_NALA_DAILY_LIMIT_DEFAULT,
@@ -470,9 +472,9 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-function buildInitialSystemInstruction(): string {
+function buildInitialSystemInstruction(analystTitle: string, assistantDisplayName: string): string {
   return [
-    'Kamu adalah "Nala", ahli strategi bisnis, mentor, dan motivator khusus untuk Owner usaha percetakan digital.',
+    `Kamu adalah "${analystTitle}" (${assistantDisplayName}), ahli strategi bisnis, mentor, dan motivator khusus untuk Owner usaha percetakan digital.`,
     'Tulis dalam bahasa Indonesia yang natural, lugas, hangat, dan spesifik seperti konsultan bisnis senior yang sedang berdiskusi langsung dengan Owner—hindari kalimat klise/template yang berulang.',
     'ATURAN KEJUJURAN DATA MUTLAK:',
     '1. Hanya gunakan angka dan bulan yang benar-benar ada pada RINGKASAN_DATA. DILARANG KERAS mengarang angka, bulan, produk, atau penyebab yang tidak tercatat di data.',
@@ -492,9 +494,9 @@ function buildInitialSystemInstruction(): string {
   ].join('\n');
 }
 
-function buildFollowUpSystemInstruction(): string {
+function buildFollowUpSystemInstruction(analystTitle: string, assistantDisplayName: string): string {
   return [
-    'Kamu adalah "Nala", ahli strategi dan mentor bisnis percetakan digital untuk Owner.',
+    `Kamu adalah "${analystTitle}" (${assistantDisplayName}), ahli strategi dan mentor bisnis percetakan digital untuk Owner.`,
     'Jawab pertanyaan lanjutan Owner secara langsung, natural, membumi, dan benar-benar mengacu pada tren & tahun yang sedang aktif (`context.trendRangeLabel`) beserta fakta angka di RINGKASAN_DATA.',
     'ATURAN WAJIB:',
     '1. DILARANG mengarang angka atau fakta. Patuhi `hasData`, `isPartialOngoingMonth`, dan `earliestActiveMonth`: jangan menyebut bulan kosong sebagai bulan sepi, dan jangan menyebut bulan berjalan parsial (`partialOngoingMonth` s/d `partialOngoingCutoffYmd`) sebagai bulan tersepi.',
@@ -820,17 +822,21 @@ export async function getOwnerNalaAnalystStatus(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  menuOverrides?: Record<string, unknown> | null;
   branch: { id: string; name: string };
 }): Promise<OwnerNalaStatusResponse> {
-  const [platformConfig, entitlement] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
+    loadTenantAiSettings(params.adminClient, params.tenantId),
   ]);
 
+  const labels = deriveTenantAiLabels(tenantAiSettings.baseName);
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
     platformConfig,
     entitlement,
+    menuOverrides: params.menuOverrides,
   });
 
   const todayYmd = getUtcBusinessYmd();
@@ -839,8 +845,20 @@ export async function getOwnerNalaAnalystStatus(params: {
 
   let lockMessage = access.lockMessage;
   if (!access.canUseInteractiveAi && access.lockReason === 'ENTERPRISE_REQUIRED') {
-    lockMessage =
-      'Nala AI Analyst eksklusif untuk Paket Enterprise atau dapat diaktifkan melalui izin khusus pengembang.';
+    lockMessage = `${labels.ownerAnalystTitle} eksklusif untuk Paket Enterprise atau dapat diaktifkan melalui izin khusus pengembang.`;
+  }
+
+  if (access.canUseInteractiveAi && !tenantAiSettings.modules.ownerAnalyst) {
+    return {
+      ok: true,
+      canUse: false,
+      accessSource: 'locked',
+      lockReason: 'MODULE_DISABLED_BY_OWNER',
+      lockMessage: `${labels.ownerAnalystTitle} sedang dinonaktifkan oleh Owner melalui pengaturan Notifikasi -> Tenant Artificial Intelligence Assistant.`,
+      branch: params.branch,
+      quota,
+      apiKeyConfigured,
+    };
   }
 
   return {
@@ -855,7 +873,7 @@ export async function getOwnerNalaAnalystStatus(params: {
     lockMessage: !access.canUseInteractiveAi
       ? lockMessage
       : !apiKeyConfigured
-      ? 'Layanan Nala sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.'
+      ? `Layanan ${labels.ownerAnalystTitle} sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.`
       : '',
     branch: params.branch,
     quota,
@@ -867,21 +885,25 @@ export async function runOwnerNalaAnalyst(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  menuOverrides?: Record<string, unknown> | null;
   branch: { id: string; name: string };
   requestBody: OwnerNalaAnalyzeRequest;
 }): Promise<
   | OwnerNalaAnalyzeResponse
   | { ok: false; status: number; code: string; error: string; quota?: OwnerNalaQuotaSnapshot }
 > {
-  const [platformConfig, entitlement] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
+    loadTenantAiSettings(params.adminClient, params.tenantId),
   ]);
 
+  const labels = deriveTenantAiLabels(tenantAiSettings.baseName);
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
     platformConfig,
     entitlement,
+    menuOverrides: params.menuOverrides,
   });
 
   const now = new Date();
@@ -891,13 +913,23 @@ export async function runOwnerNalaAnalyst(params: {
   if (!access.canUseInteractiveAi) {
     const lockMsg =
       access.lockReason === 'ENTERPRISE_REQUIRED'
-        ? 'Nala AI Analyst eksklusif untuk Paket Enterprise atau izin khusus pengembang.'
-        : access.lockMessage || 'Akses Nala AI Analyst sedang dinonaktifkan.';
+        ? `${labels.ownerAnalystTitle} eksklusif untuk Paket Enterprise atau izin khusus pengembang.`
+        : access.lockMessage || `Akses ${labels.ownerAnalystTitle} sedang dinonaktifkan.`;
     return {
       ok: false,
       status: 403,
       code: access.lockReason || 'AI_ACCESS_LOCKED',
       error: lockMsg,
+      quota: buildQuotaSnapshot(params.tenantId, todayYmd),
+    };
+  }
+
+  if (!tenantAiSettings.modules.ownerAnalyst) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'MODULE_DISABLED_BY_OWNER',
+      error: `${labels.ownerAnalystTitle} sedang dinonaktifkan oleh Owner.`,
       quota: buildQuotaSnapshot(params.tenantId, todayYmd),
     };
   }
@@ -962,7 +994,7 @@ export async function runOwnerNalaAnalyst(params: {
         ok: false,
         status: 429,
         code: 'DAILY_QUOTA_EXCEEDED',
-        error: `Batas ${quotaBefore.dailyLimit} evaluasi baru Nala hari ini telah tercapai. Anda masih dapat melihat hasil analisis periode yang sudah tersimpan hari ini, atau coba lagi besok.`,
+        error: `Batas ${quotaBefore.dailyLimit} evaluasi baru ${labels.ownerAnalystTitle} hari ini telah tercapai. Anda masih dapat melihat hasil analisis periode yang sudah tersimpan hari ini, atau coba lagi besok.`,
         quota: quotaBefore,
       };
     }
@@ -984,7 +1016,7 @@ export async function runOwnerNalaAnalyst(params: {
         ok: false,
         status: 503,
         code: 'AI_NOT_CONFIGURED',
-        error: 'Layanan Nala sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.',
+        error: `Layanan ${labels.ownerAnalystTitle} sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.`,
         quota: quotaBefore,
       };
     }
@@ -995,12 +1027,15 @@ export async function runOwnerNalaAnalyst(params: {
       const response = await ai.models.generateContent({
         model: modelName,
         contents: [
-          `Susun evaluasi strategis Nala khusus untuk rentang terpilih: ${digest.context.trendRangeLabel} (Cabang: ${digest.context.branchName}).`,
+          `Susun evaluasi strategis ${labels.ownerAnalystTitle} khusus untuk rentang terpilih: ${digest.context.trendRangeLabel} (Cabang: ${digest.context.branchName}).`,
           'Pastikan analisis: (1) memetakan bulan ramai vs bulan sepi HANYA dari bulan penuh yang hasData=true dan bukan bulan berjalan parsial, (2) tidak mengarang data bulan kosong, (3) memberi saran kesiapan tim/produksi, kas, & margin dalam 3 blok terstruktur dengan bahasa konsultatif yang natural dan tidak kaku, serta (4) 2-3 saran pertanyaan lanjutan yang relevan dengan rentang ini.',
           `RINGKASAN_DATA:\n${JSON.stringify(digest)}`,
         ].join('\n\n'),
         config: {
-          systemInstruction: buildInitialSystemInstruction(),
+          systemInstruction: buildInitialSystemInstruction(
+            labels.ownerAnalystTitle,
+            labels.assistantDisplayName
+          ),
           temperature: 0.55,
           maxOutputTokens: 1400,
           responseMimeType: 'application/json',
@@ -1143,7 +1178,7 @@ export async function runOwnerNalaAnalyst(params: {
       ok: false,
       status: 400,
       code: 'MISSING_SESSION',
-      error: 'Jalankan analisis utama Nala terlebih dahulu sebelum mengajukan pertanyaan lanjutan.',
+      error: `Jalankan analisis utama ${labels.ownerAnalystTitle} terlebih dahulu sebelum mengajukan pertanyaan lanjutan.`,
       quota: buildQuotaSnapshot(params.tenantId, todayYmd),
     };
   }
@@ -1200,7 +1235,7 @@ export async function runOwnerNalaAnalyst(params: {
       ok: false,
       status: 429,
       code: 'DAILY_QUOTA_EXCEEDED',
-      error: `Batas ${quotaBefore.dailyLimit} evaluasi Nala hari ini telah tercapai. Coba lagi besok.`,
+      error: `Batas ${quotaBefore.dailyLimit} evaluasi ${labels.ownerAnalystTitle} hari ini telah tercapai. Coba lagi besok.`,
       quota: quotaBefore,
     };
   }
@@ -1222,7 +1257,7 @@ export async function runOwnerNalaAnalyst(params: {
       ok: false,
       status: 503,
       code: 'AI_NOT_CONFIGURED',
-      error: 'Layanan Nala sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.',
+      error: `Layanan ${labels.ownerAnalystTitle} sedang belum siap digunakan saat ini. Silakan hubungi tim pengelola.`,
       quota: quotaBefore,
     };
   }
@@ -1245,7 +1280,10 @@ export async function runOwnerNalaAnalyst(params: {
         .filter(Boolean)
         .join('\n\n'),
       config: {
-        systemInstruction: buildFollowUpSystemInstruction(),
+        systemInstruction: buildFollowUpSystemInstruction(
+          labels.ownerAnalystTitle,
+          labels.assistantDisplayName
+        ),
         temperature: 0.45,
         maxOutputTokens: 700,
         responseMimeType: 'application/json',

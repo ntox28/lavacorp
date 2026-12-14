@@ -39,15 +39,23 @@ import {
 } from './Icons';
 import {
   BRANCH_CHAT_AI_CONFIG_EVENT,
+  TENANT_AI_SETTINGS_EVENT,
+  applyTenantAiDefaultsToClientBranchSettings,
   buildDefaultBranchChatAiSettings,
   buildLockedAccessFallback,
   fetchBranchChatAiConfig,
+  getCachedTenantAiSettings,
   hasAiBotMention,
   requestBranchChatAiReply,
   triggerBranchChatScheduleTick,
   type BranchChatAiSettings,
   type EffectiveAiAccessStatus,
 } from '../src/utils/branchChatAi';
+import {
+  deriveTenantAiLabels,
+  normalizeTenantAiSettings,
+  type TenantAiSettings,
+} from '../shared/tenantAiTypes';
 
 interface BranchTeamChatDrawerProps {
   currentUser: Profile;
@@ -103,11 +111,21 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   const [chatSettings, setChatSettings] = useState<BranchChatSettings>(
     DEFAULT_BRANCH_CHAT_SETTINGS
   );
+  const [tenantAiSettings, setTenantAiSettings] = useState<TenantAiSettings>(() =>
+    getCachedTenantAiSettings(isDemoMode)
+  );
   const [aiSettings, setAiSettings] = useState<BranchChatAiSettings>(() =>
-    buildDefaultBranchChatAiSettings()
+    applyTenantAiDefaultsToClientBranchSettings(
+      buildDefaultBranchChatAiSettings(),
+      getCachedTenantAiSettings(isDemoMode)
+    )
   );
   const [aiAccess, setAiAccess] = useState<EffectiveAiAccessStatus>(() =>
     buildLockedAccessFallback()
+  );
+  const tenantAiLabels = useMemo(
+    () => deriveTenantAiLabels(tenantAiSettings.baseName),
+    [tenantAiSettings.baseName]
   );
   const [isAiThinking, setIsAiThinking] = useState(false);
   const [aiInlineNotice, setAiInlineNotice] = useState<string | null>(null);
@@ -323,8 +341,15 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
 
   // Load per-branch AI & Automated Reminder configuration + listen for instant updates
   useEffect(() => {
+    const initialTenantAi = getCachedTenantAiSettings(isDemoMode);
+    setTenantAiSettings(initialTenantAi);
     if (!canUseChat) {
-      setAiSettings(buildDefaultBranchChatAiSettings());
+      setAiSettings(
+        applyTenantAiDefaultsToClientBranchSettings(
+          buildDefaultBranchChatAiSettings(),
+          initialTenantAi
+        )
+      );
       setAiAccess(buildLockedAccessFallback());
       return;
     }
@@ -336,6 +361,9 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
       isDemoMode,
     }).then((res) => {
       if (!cancelled) {
+        if (res.tenantAiSettings) {
+          setTenantAiSettings(res.tenantAiSettings);
+        }
         setAiSettings(res.settings);
         setAiAccess(res.access);
       }
@@ -350,16 +378,35 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
       }
     };
 
+    const handleTenantAiEvent = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail;
+      if (!detail?.settings) return;
+      const nextTenantAi = normalizeTenantAiSettings(detail.settings);
+      setTenantAiSettings(nextTenantAi);
+      setAiSettings((prev) => applyTenantAiDefaultsToClientBranchSettings(prev, nextTenantAi));
+      if (detail.access) {
+        setAiAccess(detail.access);
+      }
+    };
+
     window.addEventListener(BRANCH_CHAT_AI_CONFIG_EVENT, handleAiConfigEvent);
+    window.addEventListener(TENANT_AI_SETTINGS_EVENT, handleTenantAiEvent);
     return () => {
       cancelled = true;
       window.removeEventListener(BRANCH_CHAT_AI_CONFIG_EVENT, handleAiConfigEvent);
+      window.removeEventListener(TENANT_AI_SETTINGS_EVENT, handleTenantAiEvent);
     };
   }, [canUseChat, effectiveTenantId, effectiveBranchId, isDemoMode, plan]);
 
   // Lightweight throttled scheduled reminder/greeting ticker (atomic anti-double handled in DB)
   useEffect(() => {
-    if (!canUseChat || !chatSettings.enabled || !aiSettings.reminderEnabled || isReadOnly) {
+    if (
+      !canUseChat ||
+      !chatSettings.enabled ||
+      !tenantAiSettings.modules.chatAndReminder ||
+      !aiSettings.reminderEnabled ||
+      isReadOnly
+    ) {
       return;
     }
     let cancelled = false;
@@ -411,6 +458,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
   }, [
     canUseChat,
     chatSettings.enabled,
+    tenantAiSettings.modules.chatAndReminder,
     aiSettings.reminderEnabled,
     isReadOnly,
     effectiveBranchId,
@@ -625,6 +673,7 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
             isDemoMode: false,
           }).then((res) => {
             if (res.ok) {
+              if (res.tenantAiSettings) setTenantAiSettings(res.tenantAiSettings);
               setAiSettings(res.settings);
               setAiAccess(res.access);
             }
@@ -786,15 +835,25 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
     // Trigger opportunistic cleanup once per UTC day after sending
     void runLazyExpiredChatCleanup(effectiveTenantId, effectiveBranchId, currentDay, isDemoMode);
 
-    // Deteksi panggilan mention @<botHandle> (atau default @nala.bot) dari pesan manusia
+    // Deteksi panggilan mention @<botHandle>, @<tenantHandle>, atau default @nala.bot dari pesan manusia
     const mentionedConfiguredHandle = hasAiBotMention(text, aiSettings.botHandle);
-    const mentionedDefaultHandle =
-      aiSettings.botHandle !== 'nala.bot' && hasAiBotMention(text, 'nala.bot');
-    if (mentionedConfiguredHandle || mentionedDefaultHandle) {
-      const configuredBotName = (aiSettings.botName || '').trim() || 'Nala Bot';
+    const mentionedTenantDefaultHandle =
+      tenantAiLabels.mentionHandle !== aiSettings.botHandle &&
+      hasAiBotMention(text, tenantAiLabels.mentionHandle);
+    const mentionedLegacyHandle =
+      aiSettings.botHandle !== 'nala.bot' &&
+      tenantAiLabels.mentionHandle !== 'nala.bot' &&
+      hasAiBotMention(text, 'nala.bot');
+    if (mentionedConfiguredHandle || mentionedTenantDefaultHandle || mentionedLegacyHandle) {
+      const configuredBotName = (aiSettings.botName || '').trim() || tenantAiLabels.assistantDisplayName;
       const fallbackUnavailableText = `Maaf, fitur ${configuredBotName} belum diaktifkan.`;
 
-      if (!aiAccess.canUseInteractiveAi) {
+      if (!tenantAiSettings.modules.chatAndReminder) {
+        setAiInlineNotice(
+          'Fitur Pengingat Otomatis & Asisten AI Chat Tim sedang dinonaktifkan oleh Owner.'
+        );
+        if (isNearBottomRef.current) scrollToBottom('smooth');
+      } else if (!aiAccess.canUseInteractiveAi) {
         setAiInlineNotice(aiAccess.lockMessage || fallbackUnavailableText);
         if (isNearBottomRef.current) scrollToBottom('smooth');
       } else if (!aiSettings.aiEnabled) {
@@ -1323,7 +1382,9 @@ const BranchTeamChatDrawer: React.FC<BranchTeamChatDrawerProps> = ({
               </div>
 
               <div className="flex items-center gap-2 flex-shrink-0">
-                {aiAccess.canUseInteractiveAi && aiSettings.aiEnabled && (
+                {tenantAiSettings.modules.chatAndReminder &&
+                  aiAccess.canUseInteractiveAi &&
+                  aiSettings.aiEnabled && (
                   <button
                     type="button"
                     onClick={() => {

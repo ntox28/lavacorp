@@ -22,6 +22,39 @@ import {
   printHtmlViaIframe,
   printViaRawBT,
 } from '../src/utils/pdfAndThermalPrint';
+import SalesPriceAssistantPanel, { type PriceAssistantDecision } from './SalesPriceAssistantPanel';
+import {
+  NALA_SIM_NEW_CUSTOMER_VALUE,
+  NALA_SIM_REGISTERED_VALUE,
+  PRICE_ASSISTANT_MIN_SAFE_MARGIN_DEFAULT,
+  type PriceAssistantAiReport,
+  type PriceAssistantAnalyzeDigest,
+  type PriceAssistantAnalyzeResponse,
+  type PriceAssistantCustomerIntelResponse,
+  type PriceAssistantCustomerIntelligence,
+  type PriceAssistantCustomerLevel,
+  type PriceAssistantCustomerMode,
+  type PriceAssistantQuotaSnapshot,
+  type PriceAssistantStatusResponse,
+} from '../shared/priceAssistantTypes';
+import {
+  applyAgreedTotalToOrderItems,
+  buildNewCustomerIntelligence,
+  buildSimulationCustomerLabel,
+  calculateDeterministicPriceAnalysis,
+  computeLocalCustomerIntelligence,
+  formatIdr,
+} from '../src/utils/priceAssistantCalc';
+import {
+  deriveTenantAiLabels,
+  normalizeTenantAiSettings,
+  type TenantAiSettings,
+} from '../shared/tenantAiTypes';
+import {
+  TENANT_AI_SETTINGS_EVENT,
+  fetchTenantAiSettings,
+  getCachedTenantAiSettings,
+} from '../src/utils/branchChatAi';
 
 const getInitialState = () => ({
   orderItems: [{ 
@@ -400,13 +433,29 @@ interface SalesProps {
   finishingCostMetadata?: Record<number, FinishingCostMeta>;
   storeInfo?: StoreInfo;
   paymentMethods?: PaymentMethod[];
+  isTenantOwner?: boolean;
+  isDemoMode?: boolean;
+  tenantPlan?: string;
+  activeBranchId?: string | null;
+  getAccessToken?: () => Promise<string | null>;
+  isFullHistoryLoaded?: boolean;
+  tenantAiSettings?: TenantAiSettings;
 }
+
+const NALA_CUSTOMER_LEVELS: PriceAssistantCustomerLevel[] = [
+  'End Customer',
+  'Retail',
+  'Grosir',
+  'Reseller',
+  'Corporate',
+];
 
 const Sales: React.FC<SalesProps> = ({ 
   unprocessedOrders, onSaveOrder, onUpdateOrder, onProcessOrder, onDeleteOrder, 
   products, categories, finishings, customers,
   allOrders, boardData, noteCounter, notePrefix, onUpdateNoteSettings,
-  receivables, profile, onSaveLegacyOrder, productCostMetadata, productCostGroups, finishingCostMetadata, storeInfo, paymentMethods
+  receivables, profile, onSaveLegacyOrder, productCostMetadata, productCostGroups, finishingCostMetadata, storeInfo, paymentMethods,
+  isTenantOwner = false, isDemoMode = false, activeBranchId = null, getAccessToken, isFullHistoryLoaded = false, tenantAiSettings
 }) => {
   const [orderItems, setOrderItems] = useState<OrderItemData[]>(getInitialState().orderItems);
   const [customer, setCustomer] = useState(getInitialState().customer);
@@ -423,6 +472,111 @@ const Sales: React.FC<SalesProps> = ({
   const [isNotaSettingsOpen, setIsNotaSettingsOpen] = useState(false);
   const [mode, setMode] = useState<'order' | 'simulation' | 'markup' | 'legacy'>('order');
   const [simulationResult, setSimulationResult] = useState<SavedOrder | null>(null);
+
+  // --- NALA AI CENTER (On-Demand di Simulasi Harga, khusus Owner & Admin) ---
+  const canUseAiPriceAssistantRole = Boolean(isTenantOwner || profile?.level === 'Admin');
+  const [nalaSimSelection, setNalaSimSelection] = useState<PriceAssistantCustomerMode | null>(null);
+  const [nalaRegisteredCustomerName, setNalaRegisteredCustomerName] = useState<string>('');
+  const [nalaRegisteredSearch, setNalaRegisteredSearch] = useState<string>('');
+  const [isNalaRegDropdownOpen, setIsNalaRegDropdownOpen] = useState<boolean>(false);
+  const [nalaNewCustomerLevel, setNalaNewCustomerLevel] =
+    useState<PriceAssistantCustomerLevel>('End Customer');
+  const [nalaProspectName, setNalaProspectName] = useState<string>('');
+  const [nalaProposedPriceInput, setNalaProposedPriceInput] = useState<string>('');
+  const [nalaCompetitorPriceInput, setNalaCompetitorPriceInput] = useState<string>('');
+  const [nalaTargetMarginPct, setNalaTargetMarginPct] = useState<number>(
+    PRICE_ASSISTANT_MIN_SAFE_MARGIN_DEFAULT
+  );
+  const [nalaStatus, setNalaStatus] = useState<PriceAssistantStatusResponse | null>(null);
+  const [isLoadingNalaStatus, setIsLoadingNalaStatus] = useState<boolean>(false);
+  const [nalaStatusError, setNalaStatusError] = useState<string | null>(null);
+  const [nalaServerCustomerIntel, setNalaServerCustomerIntel] =
+    useState<PriceAssistantCustomerIntelligence | null>(null);
+  const [isLoadingNalaCustomerIntel, setIsLoadingNalaCustomerIntel] = useState<boolean>(false);
+  const [nalaCustomerIntelError, setNalaCustomerIntelError] = useState<string | null>(null);
+  const [nalaAiReport, setNalaAiReport] = useState<PriceAssistantAiReport | null>(null);
+  const [nalaAiMeta, setNalaAiMeta] = useState<{
+    cached: boolean;
+    generatedAt: string;
+    quota?: PriceAssistantQuotaSnapshot;
+  } | null>(null);
+  const [isAnalyzingNalaAi, setIsAnalyzingNalaAi] = useState<boolean>(false);
+  const [nalaAiError, setNalaAiError] = useState<string | null>(null);
+  const [nalaDecision, setNalaDecision] = useState<PriceAssistantDecision | null>(null);
+  const [transferredQuoteBanner, setTransferredQuoteBanner] = useState<{
+    finalPrice: number;
+    minDpAmount: number;
+    decisionType: 'approved' | 'counter';
+    customerLabel: string;
+  } | null>(null);
+
+  const [activeTenantAi, setActiveTenantAi] = useState<TenantAiSettings>(() =>
+    tenantAiSettings ? normalizeTenantAiSettings(tenantAiSettings) : getCachedTenantAiSettings(isDemoMode)
+  );
+  const [devAiForceDisabled, setDevAiForceDisabled] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (tenantAiSettings) {
+      setActiveTenantAi(normalizeTenantAiSettings(tenantAiSettings));
+    }
+  }, [tenantAiSettings]);
+
+  useEffect(() => {
+    const handleTenantAiEvent = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail;
+      if (detail?.settings) {
+        setActiveTenantAi(normalizeTenantAiSettings(detail.settings));
+        setNalaStatus(null);
+      }
+      if (detail?.access) {
+        setDevAiForceDisabled(Boolean(detail.access.isForceDisabled));
+      }
+    };
+    window.addEventListener(TENANT_AI_SETTINGS_EVENT, handleTenantAiEvent);
+    return () => window.removeEventListener(TENANT_AI_SETTINGS_EVENT, handleTenantAiEvent);
+  }, []);
+
+  useEffect(() => {
+    if (mode !== 'simulation' || !canUseAiPriceAssistantRole || isDemoMode) {
+      if (isDemoMode) setDevAiForceDisabled(false);
+      return;
+    }
+    let cancelled = false;
+    void fetchTenantAiSettings({ isDemoMode: false, getAccessToken }).then((res) => {
+      if (cancelled) return;
+      setActiveTenantAi(res.settings);
+      setDevAiForceDisabled(Boolean(res.access?.isForceDisabled));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, canUseAiPriceAssistantRole, isDemoMode, getAccessToken]);
+
+  const priceAssistantLabels = useMemo(
+    () => deriveTenantAiLabels(activeTenantAi.baseName),
+    [activeTenantAi.baseName]
+  );
+
+  const canShowPriceAssistant = Boolean(
+    canUseAiPriceAssistantRole && activeTenantAi.modules.priceAssistant && !devAiForceDisabled
+  );
+
+  const isNalaSimActive = Boolean(
+    mode === 'simulation' && canShowPriceAssistant && nalaSimSelection !== null
+  );
+
+  useEffect(() => {
+    if (!canShowPriceAssistant && nalaSimSelection !== null) {
+      setNalaSimSelection(null);
+      setNalaDecision(null);
+      setNalaAiReport(null);
+      setNalaAiMeta(null);
+      setNalaAiError(null);
+      if (mode === 'simulation' && !SIMULATION_CUSTOMERS.includes(customer)) {
+        setCustomer(SIMULATION_CUSTOMERS[0]);
+      }
+    }
+  }, [canShowPriceAssistant, nalaSimSelection, mode, customer]);
 
   const productsMap = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
   const categoriesMap = useMemo(() => new Map(categories.map(c => [c.name, c])), [categories]);
@@ -661,6 +815,10 @@ const Sales: React.FC<SalesProps> = ({
         delete updated.customPrice;
         delete updated.priceLockedAt;
       }
+      if ((field === 'length' || field === 'width' || field === 'qty') && updated.customPrice !== undefined) {
+        delete updated.customPrice;
+        delete updated.priceLockedAt;
+      }
       if (field === 'productId') {
         delete updated.costUnitSnapshot;
         delete updated.costGroupIdSnapshot;
@@ -749,6 +907,7 @@ const Sales: React.FC<SalesProps> = ({
     setEditingOriginalOrder(null);
     setHasPricingChanges(false);
     setTouchedCostItemIds([]);
+    setTransferredQuoteBanner(null);
   }, []);
 
   const handleModeChange = (newMode: 'order' | 'simulation' | 'markup' | 'legacy') => {
@@ -759,6 +918,11 @@ const Sales: React.FC<SalesProps> = ({
     }
     
     setMode(newMode);
+    setNalaSimSelection(null);
+    setNalaDecision(null);
+    setNalaAiReport(null);
+    setNalaAiMeta(null);
+    setNalaAiError(null);
     
     if (newMode === 'simulation') {
         if (!SIMULATION_CUSTOMERS.includes(customer)) {
@@ -771,6 +935,473 @@ const Sales: React.FC<SalesProps> = ({
             setCustomerInputValue('');
         }
     }
+  };
+
+  // --- NALA AI CENTER: Helpers, Effects, & Handlers ---
+  const filteredNalaRegisteredCustomers = useMemo(() => {
+    const q = nalaRegisteredSearch.trim().toLowerCase();
+    const list = q
+      ? customers.filter(c => c.name.toLowerCase().includes(q))
+      : customers;
+    return list.slice(0, 30);
+  }, [customers, nalaRegisteredSearch]);
+
+  const selectedNalaRegisteredRecord = useMemo(() => {
+    if (!nalaRegisteredCustomerName) return undefined;
+    return customersMap.get(nalaRegisteredCustomerName);
+  }, [customersMap, nalaRegisteredCustomerName]);
+
+  const effectiveNalaCustomerLevel: PriceAssistantCustomerLevel = useMemo(() => {
+    if (nalaSimSelection === 'registered') {
+      return selectedNalaRegisteredRecord?.level || 'End Customer';
+    }
+    return nalaNewCustomerLevel;
+  }, [nalaSimSelection, selectedNalaRegisteredRecord, nalaNewCustomerLevel]);
+
+  const effectiveNalaCustomerDisplayName = useMemo(() => {
+    if (nalaSimSelection === 'registered') {
+      return nalaRegisteredCustomerName || 'Pilih Pelanggan Terdaftar';
+    }
+    return buildSimulationCustomerLabel(
+      'new',
+      nalaNewCustomerLevel,
+      undefined,
+      nalaProspectName
+    );
+  }, [nalaSimSelection, nalaRegisteredCustomerName, nalaNewCustomerLevel, nalaProspectName]);
+
+  const effectiveNalaCustomerLabelForPricing = useMemo(() => {
+    if (nalaSimSelection === 'registered' && nalaRegisteredCustomerName) {
+      return nalaRegisteredCustomerName;
+    }
+    return `Pelanggan (${effectiveNalaCustomerLevel})`;
+  }, [nalaSimSelection, nalaRegisteredCustomerName, effectiveNalaCustomerLevel]);
+
+  const localNalaCustomerIntel = useMemo<PriceAssistantCustomerIntelligence>(() => {
+    if (nalaSimSelection !== 'registered' || !nalaRegisteredCustomerName) {
+      return buildNewCustomerIntelligence(effectiveNalaCustomerLevel, nalaProspectName);
+    }
+    return computeLocalCustomerIntelligence({
+      customerName: nalaRegisteredCustomerName,
+      customerRecord: selectedNalaRegisteredRecord,
+      allOrders,
+      receivables,
+      productsMap,
+      todayYmd: today,
+    });
+  }, [
+    nalaSimSelection,
+    nalaRegisteredCustomerName,
+    effectiveNalaCustomerLevel,
+    nalaProspectName,
+    selectedNalaRegisteredRecord,
+    allOrders,
+    receivables,
+    productsMap,
+    today,
+  ]);
+
+  const activeNalaCustomerIntel = useMemo<PriceAssistantCustomerIntelligence>(() => {
+    if (
+      nalaSimSelection === 'registered' &&
+      nalaServerCustomerIntel &&
+      nalaServerCustomerIntel.customerName.trim().toLowerCase() ===
+        nalaRegisteredCustomerName.trim().toLowerCase()
+    ) {
+      return nalaServerCustomerIntel;
+    }
+    return localNalaCustomerIntel;
+  }, [
+    nalaSimSelection,
+    nalaServerCustomerIntel,
+    nalaRegisteredCustomerName,
+    localNalaCustomerIntel,
+  ]);
+
+  const parsedNalaProposedPrice = useMemo(() => {
+    const clean = Number(String(nalaProposedPriceInput).replace(/[^\d]/g, ''));
+    return Number.isFinite(clean) && clean > 0 ? Math.round(clean) : null;
+  }, [nalaProposedPriceInput]);
+
+  const parsedNalaCompetitorPrice = useMemo(() => {
+    const clean = Number(String(nalaCompetitorPriceInput).replace(/[^\d]/g, ''));
+    return Number.isFinite(clean) && clean > 0 ? Math.round(clean) : null;
+  }, [nalaCompetitorPriceInput]);
+
+  const nalaValidItemsCount = useMemo(
+    () => orderItems.filter(it => Boolean(it.productId)).length,
+    [orderItems]
+  );
+
+  const nalaDeterministicSummary = useMemo(() => {
+    return calculateDeterministicPriceAnalysis({
+      orderItems: orderItems.filter(it => Boolean(it.productId)),
+      customerMode: nalaSimSelection || 'new',
+      customerLevel: effectiveNalaCustomerLevel,
+      customerLabelForPricing: effectiveNalaCustomerLabelForPricing,
+      customerIntel: activeNalaCustomerIntel,
+      productsMap,
+      categoriesMap,
+      customersMap,
+      finishingsMap,
+      productCostMetadata,
+      productCostGroups,
+      finishingCostMetadata,
+      proposedTotal: parsedNalaProposedPrice,
+      competitorPriceRef: parsedNalaCompetitorPrice,
+      targetSafeMarginPct: nalaTargetMarginPct,
+    });
+  }, [
+    orderItems,
+    nalaSimSelection,
+    effectiveNalaCustomerLevel,
+    effectiveNalaCustomerLabelForPricing,
+    activeNalaCustomerIntel,
+    productsMap,
+    categoriesMap,
+    customersMap,
+    finishingsMap,
+    productCostMetadata,
+    productCostGroups,
+    finishingCostMetadata,
+    parsedNalaProposedPrice,
+    parsedNalaCompetitorPrice,
+    nalaTargetMarginPct,
+  ]);
+
+  // Reset laporan AI & keputusan ketika angka/item simulasi berubah
+  const nalaInputSignature = useMemo(
+    () =>
+      JSON.stringify({
+        sel: nalaSimSelection,
+        cust: effectiveNalaCustomerDisplayName,
+        lvl: effectiveNalaCustomerLevel,
+        prop: parsedNalaProposedPrice,
+        comp: parsedNalaCompetitorPrice,
+        margin: nalaTargetMarginPct,
+        master: nalaDeterministicSummary.masterTotal,
+        hpp: nalaDeterministicSummary.totalHpp,
+        items: orderItems.map(i => ({
+          p: i.productId,
+          f: i.finishing,
+          l: i.length,
+          w: i.width,
+          q: i.qty,
+          s: i.subconCost || 0,
+        })),
+      }),
+    [
+      nalaSimSelection,
+      effectiveNalaCustomerDisplayName,
+      effectiveNalaCustomerLevel,
+      parsedNalaProposedPrice,
+      parsedNalaCompetitorPrice,
+      nalaTargetMarginPct,
+      nalaDeterministicSummary.masterTotal,
+      nalaDeterministicSummary.totalHpp,
+      orderItems,
+    ]
+  );
+
+  useEffect(() => {
+    setNalaAiReport(null);
+    setNalaAiMeta(null);
+    setNalaAiError(null);
+    setNalaDecision(null);
+  }, [nalaInputSignature]);
+
+  // Ambil status entitlement NALA AI secara on-demand hanya saat masuk mode NALA AI (dan bukan Mode Demo)
+  useEffect(() => {
+    if (!isNalaSimActive || isDemoMode || !getAccessToken) return;
+    if (nalaStatus && (!activeBranchId || nalaStatus.branch.id === activeBranchId)) return;
+
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const loadStatus = async () => {
+      setIsLoadingNalaStatus(true);
+      setNalaStatusError(null);
+      try {
+        const token = await getAccessToken();
+        if (!token || cancelled) return;
+        const query = activeBranchId ? `?branchId=${encodeURIComponent(activeBranchId)}` : '';
+        const resp = await fetch(`/api/sales/price-assistant/status${query}`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (cancelled) return;
+        if (!resp.ok) {
+          setNalaStatusError(
+            data?.error || `Gagal memeriksa status akses ${priceAssistantLabels.priceAssistantTitle}.`
+          );
+          return;
+        }
+        setNalaStatus(data as PriceAssistantStatusResponse);
+      } catch (err: unknown) {
+        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+        setNalaStatusError(
+          `Tidak dapat terhubung ke layanan status ${priceAssistantLabels.priceAssistantTitle}.`
+        );
+      } finally {
+        if (!cancelled) setIsLoadingNalaStatus(false);
+      }
+    };
+
+    void loadStatus();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [isNalaSimActive, isDemoMode, getAccessToken, activeBranchId, nalaStatus]);
+
+  // Ambil riwayat penuh pelanggan terdaftar dari server ketika startup 30 hari belum memuat seluruh riwayat
+  const fetchNalaServerCustomerIntel = useCallback(
+    async (targetCustomerName: string) => {
+      if (!targetCustomerName.trim() || isDemoMode || !canUseAiPriceAssistantRole || !getAccessToken) {
+        return;
+      }
+      setIsLoadingNalaCustomerIntel(true);
+      setNalaCustomerIntelError(null);
+      try {
+        const token = await getAccessToken();
+        if (!token) return;
+        const resp = await fetch('/api/sales/price-assistant/customer-intel', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            branchId: activeBranchId || undefined,
+            customerName: targetCustomerName.trim(),
+          }),
+        });
+        const data = (await resp.json().catch(() => ({}))) as Partial<PriceAssistantCustomerIntelResponse> & {
+          error?: string;
+        };
+        if (!resp.ok || !data?.intelligence) {
+          setNalaCustomerIntelError(data?.error || 'Gagal memuat riwayat penuh pelanggan.');
+          return;
+        }
+        setNalaServerCustomerIntel(data.intelligence);
+      } catch {
+        setNalaCustomerIntelError('Koneksi ke server riwayat pelanggan terganggu.');
+      } finally {
+        setIsLoadingNalaCustomerIntel(false);
+      }
+    },
+    [isDemoMode, canUseAiPriceAssistantRole, getAccessToken, activeBranchId]
+  );
+
+  useEffect(() => {
+    if (!isNalaSimActive || nalaSimSelection !== 'registered' || !nalaRegisteredCustomerName) {
+      setNalaServerCustomerIntel(null);
+      setNalaCustomerIntelError(null);
+      return;
+    }
+    if (isDemoMode || isFullHistoryLoaded) {
+      setNalaServerCustomerIntel(null);
+      setNalaCustomerIntelError(null);
+      return;
+    }
+    void fetchNalaServerCustomerIntel(nalaRegisteredCustomerName);
+  }, [
+    isNalaSimActive,
+    nalaSimSelection,
+    nalaRegisteredCustomerName,
+    isDemoMode,
+    isFullHistoryLoaded,
+    fetchNalaServerCustomerIntel,
+  ]);
+
+  const handleSimCustomerDropdownChange = (nextVal: string) => {
+    if (canShowPriceAssistant && nextVal === NALA_SIM_REGISTERED_VALUE) {
+      setNalaSimSelection('registered');
+      setCustomer(nalaRegisteredCustomerName || SIMULATION_CUSTOMERS[0]);
+      return;
+    }
+    if (canShowPriceAssistant && nextVal === NALA_SIM_NEW_CUSTOMER_VALUE) {
+      setNalaSimSelection('new');
+      setCustomer(`Pelanggan (${nalaNewCustomerLevel})`);
+      return;
+    }
+    setNalaSimSelection(null);
+    setCustomer(nextVal);
+  };
+
+  const handleSelectNalaRegisteredCustomer = (custName: string) => {
+    setNalaRegisteredCustomerName(custName);
+    setNalaRegisteredSearch(custName);
+    setIsNalaRegDropdownOpen(false);
+    setCustomer(custName);
+  };
+
+  const handleChangeNalaNewLevel = (lvl: PriceAssistantCustomerLevel) => {
+    setNalaNewCustomerLevel(lvl);
+    setCustomer(`Pelanggan (${lvl})`);
+  };
+
+  const handleRunNalaAiAnalysis = async (forceRefresh = false) => {
+    if (isDemoMode || !canUseAiPriceAssistantRole || !getAccessToken || nalaValidItemsCount === 0) {
+      return;
+    }
+    setIsAnalyzingNalaAi(true);
+    setNalaAiError(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) {
+        setNalaAiError('Sesi login tidak ditemukan. Silakan muat ulang halaman.');
+        return;
+      }
+
+      const digest: PriceAssistantAnalyzeDigest = {
+        storeName: storeInfo?.name || 'Toko Percetakan',
+        branchName: nalaStatus?.branch?.name || 'Cabang Aktif',
+        customerMode: nalaSimSelection || 'new',
+        customerDisplayName: effectiveNalaCustomerDisplayName,
+        customerLevel: effectiveNalaCustomerLevel,
+        customerIntel: activeNalaCustomerIntel,
+        itemsCompact: nalaDeterministicSummary.items.map(it => ({
+          productName: it.productName,
+          categoryName: it.categoryName,
+          description: it.description,
+          sizeLabel: it.isAreaBased ? `${it.length}x${it.width}m` : '-',
+          qty: it.qty,
+          finishing: it.finishing,
+          masterLineTotal: it.masterLineTotal,
+          totalHpp: it.totalHpp,
+          hasMissingHpp: it.hasMissingHpp,
+        })),
+        pricing: {
+          masterTotal: nalaDeterministicSummary.masterTotal,
+          proposedTotal: nalaDeterministicSummary.proposedTotal,
+          activePriceTotal: nalaDeterministicSummary.activePriceTotal,
+          competitorPriceRef: nalaDeterministicSummary.competitorPriceRef,
+          competitorPosition: nalaDeterministicSummary.competitorPosition,
+          totalHpp: nalaDeterministicSummary.totalHpp,
+          hasMissingHpp: nalaDeterministicSummary.hasMissingHpp,
+          grossProfit: nalaDeterministicSummary.grossProfit,
+          grossMarginPct: nalaDeterministicSummary.grossMarginPct,
+          breakEvenTotal: nalaDeterministicSummary.breakEvenTotal,
+          targetSafeMarginPct: nalaDeterministicSummary.targetSafeMarginPct,
+          safeMinPrice: nalaDeterministicSummary.safeMinPrice,
+          recommendedCounterPrice: nalaDeterministicSummary.recommendedCounterPrice,
+          feasibility: nalaDeterministicSummary.feasibility,
+          minDpAmount: nalaDeterministicSummary.minDpAmount,
+          minDpPct: nalaDeterministicSummary.minDpPct,
+          minDpReason: nalaDeterministicSummary.minDpReason,
+        },
+      };
+
+      const resp = await fetch('/api/sales/price-assistant/analyze', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          branchId: activeBranchId || undefined,
+          forceRefresh,
+          digest,
+        }),
+      });
+
+      const data = (await resp.json().catch(() => ({}))) as Partial<PriceAssistantAnalyzeResponse> & {
+        error?: string;
+        quota?: PriceAssistantQuotaSnapshot;
+      };
+
+      if (!resp.ok || !data?.report) {
+        if (data?.quota && nalaStatus) {
+          setNalaStatus({ ...nalaStatus, quota: data.quota });
+        }
+        setNalaAiError(
+          data?.error ||
+            `${priceAssistantLabels.priceAssistantTitle} gagal menyusun rekomendasi penawaran.`
+        );
+        return;
+      }
+
+      setNalaAiReport(data.report);
+      setNalaAiMeta({
+        cached: Boolean(data.cached),
+        generatedAt: data.generatedAt || new Date().toISOString(),
+        quota: data.quota,
+      });
+      if (data.quota && nalaStatus) {
+        setNalaStatus({ ...nalaStatus, quota: data.quota });
+      }
+    } catch {
+      setNalaAiError(
+        `Gagal menghubungi layanan ${priceAssistantLabels.priceAssistantTitle}. Periksa koneksi lalu coba lagi.`
+      );
+    } finally {
+      setIsAnalyzingNalaAi(false);
+    }
+  };
+
+  const handleProceedFromNalaToOrder = (decision: PriceAssistantDecision) => {
+    const validItems = orderItems.filter(it => Boolean(it.productId));
+    if (validItems.length === 0) return;
+
+    const needsCustomPrice =
+      decision.finalPrice > 0 &&
+      Math.abs(decision.finalPrice - nalaDeterministicSummary.masterTotal) >= 1;
+
+    const transferredItems = needsCustomPrice
+      ? applyAgreedTotalToOrderItems(
+          validItems,
+          nalaDeterministicSummary.items,
+          decision.finalPrice
+        )
+      : validItems.map(it => {
+          const clean = { ...it };
+          delete clean.customPrice;
+          delete clean.priceLockedAt;
+          return clean;
+        });
+
+    let targetCustomerName = '';
+    if (nalaSimSelection === 'registered' && nalaRegisteredCustomerName) {
+      targetCustomerName = nalaRegisteredCustomerName;
+    } else {
+      const prospectTrim = nalaProspectName.trim();
+      const matchedExisting = prospectTrim
+        ? customers.find(c => c.name.trim().toLowerCase() === prospectTrim.toLowerCase())
+        : undefined;
+      targetCustomerName =
+        matchedExisting?.name ||
+        buildSimulationCustomerLabel('new', nalaNewCustomerLevel, undefined, prospectTrim);
+    }
+
+    setOrderItems(transferredItems);
+    setCustomer(targetCustomerName);
+    setCustomerInputValue(targetCustomerName);
+    setEditingOrderId(null);
+    setEditingOriginalOrder(null);
+    setHasPricingChanges(false);
+    setTransferredQuoteBanner({
+      finalPrice: decision.finalPrice,
+      minDpAmount: decision.minDpAmount,
+      decisionType: decision.type,
+      customerLabel: targetCustomerName,
+    });
+    setNalaSimSelection(null);
+    setMode('order');
+  };
+
+  const handleResetTransferredCustomPrices = () => {
+    setOrderItems(prev =>
+      prev.map(it => {
+        const next = { ...it };
+        delete next.customPrice;
+        delete next.priceLockedAt;
+        return next;
+      })
+    );
+    setTransferredQuoteBanner(null);
   };
 
   const handleNewOrder = () => { resetForm(); alert("Formulir dibersihkan."); };
@@ -1383,12 +2014,34 @@ const Sales: React.FC<SalesProps> = ({
                     <label htmlFor="sim-customer" className="block text-sm font-medium">Tipe Pelanggan</label>
                     <select
                         id="sim-customer"
-                        value={customer}
-                        onChange={(e) => setCustomer(e.target.value)}
+                        value={
+                          nalaSimSelection === 'registered'
+                            ? NALA_SIM_REGISTERED_VALUE
+                            : nalaSimSelection === 'new'
+                            ? NALA_SIM_NEW_CUSTOMER_VALUE
+                            : customer
+                        }
+                        onChange={(e) => handleSimCustomerDropdownChange(e.target.value)}
                         className="mt-1 w-full p-2 border bg-white rounded-md"
                         required
                     >
-                        {SIMULATION_CUSTOMERS.map(c => <option key={c} value={c}>{c}</option>)}
+                        {canShowPriceAssistant ? (
+                          <>
+                            <optgroup label="Simulasi Reguler (Tanpa AI)">
+                              {SIMULATION_CUSTOMERS.map(c => <option key={c} value={c}>{c}</option>)}
+                            </optgroup>
+                            <optgroup label={`${priceAssistantLabels.priceAssistantTitle} (On-Demand)`}>
+                              <option value={NALA_SIM_REGISTERED_VALUE}>
+                                {priceAssistantLabels.priceAssistantTitle} — Pelanggan Terdaftar
+                              </option>
+                              <option value={NALA_SIM_NEW_CUSTOMER_VALUE}>
+                                {priceAssistantLabels.priceAssistantTitle} — Pelanggan Baru
+                              </option>
+                            </optgroup>
+                          </>
+                        ) : (
+                          SIMULATION_CUSTOMERS.map(c => <option key={c} value={c}>{c}</option>)
+                        )}
                     </select>
                 </div>
               ) : (
@@ -1424,6 +2077,177 @@ const Sales: React.FC<SalesProps> = ({
                 </div>
               )}
             </div>
+
+            {mode === 'order' && transferredQuoteBanner && (
+              <div className="p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="font-bold">
+                    Draf dari {priceAssistantLabels.priceAssistantTitle} ({transferredQuoteBanner.decisionType === 'counter' ? 'Harga Banding' : 'Penawaran Disetujui'}):
+                  </span>{' '}
+                  Total terkunci <strong>{formatIdr(transferredQuoteBanner.finalPrice)}</strong> • Saran DP minimal{' '}
+                  <strong>{formatIdr(transferredQuoteBanner.minDpAmount)}</strong>. Tinjau pelanggan &amp; rincian lalu klik <strong>Simpan Order</strong>.
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleResetTransferredCustomPrices}
+                    className="px-2.5 py-1 rounded-md border border-indigo-300 bg-white text-indigo-700 font-semibold hover:bg-indigo-100 whitespace-nowrap"
+                  >
+                    Reset ke Tarif Master
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTransferredQuoteBanner(null)}
+                    className="text-indigo-500 hover:text-indigo-800 font-bold px-1"
+                    title="Tutup info"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {isNalaSimActive && (
+              <div className="p-4 rounded-xl bg-indigo-50/60 border border-indigo-200 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-indigo-900">
+                    Parameter {priceAssistantLabels.priceAssistantTitle} ({nalaSimSelection === 'registered' ? 'Pelanggan Terdaftar' : 'Pelanggan Baru'})
+                  </p>
+                  <span className="text-[11px] text-indigo-700">
+                    Kalkulasi HPP &amp; DP berjalan instan; AI hanya dipanggil saat klik Analisa.
+                  </span>
+                </div>
+
+                {nalaSimSelection === 'registered' ? (
+                  <div className="relative">
+                    <label htmlFor="nala-registered-customer" className="block text-xs font-medium text-indigo-950">
+                      Pilih Nama Pelanggan Terdaftar
+                    </label>
+                    <input
+                      id="nala-registered-customer"
+                      type="text"
+                      value={nalaRegisteredSearch}
+                      onChange={(e) => {
+                        setNalaRegisteredSearch(e.target.value);
+                        setIsNalaRegDropdownOpen(true);
+                      }}
+                      onFocus={() => setIsNalaRegDropdownOpen(true)}
+                      onBlur={() => {
+                        setTimeout(() => {
+                          setIsNalaRegDropdownOpen(false);
+                          setNalaRegisteredSearch(nalaRegisteredCustomerName);
+                        }, 150);
+                      }}
+                      placeholder="Ketik nama pelanggan untuk membaca riwayat order & piutang..."
+                      autoComplete="off"
+                      className="mt-1 w-full p-2 border border-indigo-200 rounded-md text-sm bg-white"
+                    />
+                    {isNalaRegDropdownOpen && filteredNalaRegisteredCustomers.length > 0 && (
+                      <ul className="absolute z-20 w-full bg-white border border-indigo-200 rounded-md shadow-lg max-h-52 overflow-y-auto mt-1 text-sm">
+                        {filteredNalaRegisteredCustomers.map(c => (
+                          <li
+                            key={c.id}
+                            className="px-3 py-2 cursor-pointer hover:bg-indigo-50 flex items-center justify-between gap-2"
+                            onMouseDown={() => handleSelectNalaRegisteredCustomer(c.name)}
+                          >
+                            <span className="font-medium text-gray-800">{c.name}</span>
+                            <span className="text-xs text-gray-500">{c.level}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="nala-new-level" className="block text-xs font-medium text-indigo-950">
+                        Kategori / Level Harga Pelanggan Baru
+                      </label>
+                      <select
+                        id="nala-new-level"
+                        value={nalaNewCustomerLevel}
+                        onChange={(e) =>
+                          handleChangeNalaNewLevel(e.target.value as PriceAssistantCustomerLevel)
+                        }
+                        className="mt-1 w-full p-2 border border-indigo-200 rounded-md text-sm bg-white"
+                      >
+                        {NALA_CUSTOMER_LEVELS.map(lvl => (
+                          <option key={lvl} value={lvl}>
+                            {lvl}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="nala-prospect-name" className="block text-xs font-medium text-indigo-950">
+                        Nama Prospek / Instansi (Opsional)
+                      </label>
+                      <input
+                        id="nala-prospect-name"
+                        type="text"
+                        value={nalaProspectName}
+                        onChange={(e) => setNalaProspectName(e.target.value)}
+                        placeholder="Misal: Toko Berkah / Kak Andi"
+                        maxLength={80}
+                        className="mt-1 w-full p-2 border border-indigo-200 rounded-md text-sm bg-white"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label htmlFor="nala-proposed-price" className="block text-xs font-medium text-indigo-950">
+                      Harga Ajuan / Nego Pelanggan (Rp)
+                    </label>
+                    <input
+                      id="nala-proposed-price"
+                      type="number"
+                      min="0"
+                      step="500"
+                      value={nalaProposedPriceInput}
+                      onChange={(e) => setNalaProposedPriceInput(e.target.value)}
+                      placeholder="Kosong = tarif master"
+                      className="mt-1 w-full p-2 border border-indigo-200 rounded-md text-xs bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="nala-competitor-price" className="block text-xs font-medium text-indigo-950">
+                      Ref. Harga Pasar / Kompetitor (Opsional)
+                    </label>
+                    <input
+                      id="nala-competitor-price"
+                      type="number"
+                      min="0"
+                      step="500"
+                      value={nalaCompetitorPriceInput}
+                      onChange={(e) => setNalaCompetitorPriceInput(e.target.value)}
+                      placeholder="Opsional (Rp)"
+                      className="mt-1 w-full p-2 border border-indigo-200 rounded-md text-xs bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="nala-target-margin" className="block text-xs font-medium text-indigo-950">
+                      Target Margin Aman (%)
+                    </label>
+                    <input
+                      id="nala-target-margin"
+                      type="number"
+                      min="5"
+                      max="70"
+                      step="1"
+                      value={nalaTargetMarginPct}
+                      onChange={(e) =>
+                        setNalaTargetMarginPct(
+                          Math.max(5, Math.min(70, Number(e.target.value) || PRICE_ASSISTANT_MIN_SAFE_MARGIN_DEFAULT))
+                        )
+                      }
+                      className="mt-1 w-full p-2 border border-indigo-200 rounded-md text-xs bg-white"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
             {orderItems.map((item, index) => {
               const selectedProduct = products.find(p => p.id === item.productId);
               const productCategory = categories.find(c => c.name === selectedProduct?.category);
@@ -1468,7 +2292,7 @@ const Sales: React.FC<SalesProps> = ({
                     <div><label className="block text-sm font-medium">Lebar (m)</label><input type="number" value={item.width} onChange={(e) => handleItemChange(item.id, 'width', e.target.value)} placeholder="-" className={`mt-1 w-full p-2 border rounded-md ${!isAreaBased && 'bg-gray-100'}`} step="0.01" min="0" disabled={!isAreaBased}/></div>
                     <div><label className="block text-sm font-medium">Qty</label><input type="number" value={item.qty} onChange={(e) => handleItemChange(item.id, 'qty', parseInt(e.target.value, 10) || 1)} className="mt-1 w-full p-2 border rounded-md" min="1" /></div>
                   </div>
-                  {mode !== 'simulation' && (() => {
+                  {(mode !== 'simulation' || isNalaSimActive) && (() => {
                     const isSubconOpen = expandedSubconItemIds.includes(item.id) || Number(item.subconCost || 0) > 0;
                     return (
                       <div className="pt-1">
@@ -1743,14 +2567,47 @@ const Sales: React.FC<SalesProps> = ({
                 </div>
               </div>
           ) : mode === 'simulation' ? (
-              <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 bg-blue-50 rounded-lg">
-                <CurrencyDollarIcon className="h-16 w-16 text-blue-400 mb-4" />
-                <h3 className="text-lg font-semibold text-blue-800">Mode Simulasi Harga</h3>
-                <p className="mt-2 text-sm max-w-sm">
-                  Isi formulir di sebelah kiri untuk menghitung estimasi harga bagi pelanggan.
-                  Hasil simulasi tidak akan disimpan dan tidak akan masuk ke antrian produksi.
-                </p>
-              </div>
+              isNalaSimActive ? (
+                <SalesPriceAssistantPanel
+                  isDemoMode={isDemoMode}
+                  customerMode={nalaSimSelection || 'new'}
+                  customerDisplayName={effectiveNalaCustomerDisplayName}
+                  customerLevel={effectiveNalaCustomerLevel}
+                  customerIntel={activeNalaCustomerIntel}
+                  isLoadingCustomerIntel={isLoadingNalaCustomerIntel}
+                  customerIntelError={nalaCustomerIntelError}
+                  onRefreshCustomerIntel={
+                    nalaSimSelection === 'registered' && nalaRegisteredCustomerName && !isDemoMode
+                      ? () => void fetchNalaServerCustomerIntel(nalaRegisteredCustomerName)
+                      : undefined
+                  }
+                  summary={nalaDeterministicSummary}
+                  storeName={storeInfo?.name || 'Toko Percetakan'}
+                  hasValidItems={nalaValidItemsCount > 0}
+                  statusInfo={nalaStatus}
+                  isLoadingStatus={isLoadingNalaStatus}
+                  statusError={nalaStatusError}
+                  aiReport={nalaAiReport}
+                  aiMeta={nalaAiMeta}
+                  isAnalyzingAi={isAnalyzingNalaAi}
+                  aiError={nalaAiError}
+                  onRunAiAnalysis={(forceRefresh) => void handleRunNalaAiAnalysis(forceRefresh)}
+                  decision={nalaDecision}
+                  onSetDecision={setNalaDecision}
+                  onProceedToOrder={handleProceedFromNalaToOrder}
+                  priceAssistantTitle={priceAssistantLabels.priceAssistantTitle}
+                  assistantDisplayName={priceAssistantLabels.assistantDisplayName}
+                />
+              ) : (
+                <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 bg-blue-50 rounded-lg">
+                  <CurrencyDollarIcon className="h-16 w-16 text-blue-400 mb-4" />
+                  <h3 className="text-lg font-semibold text-blue-800">Mode Simulasi Harga</h3>
+                  <p className="mt-2 text-sm max-w-sm">
+                    Isi formulir di sebelah kiri untuk menghitung estimasi harga bagi pelanggan.
+                    Hasil simulasi tidak akan disimpan dan tidak akan masuk ke antrian produksi.
+                  </p>
+                </div>
+              )
           ) : ( // mode === 'legacy'
             <div className="flex flex-col items-center justify-center h-full text-center text-gray-500 bg-amber-50 rounded-lg">
                 <CurrencyDollarIcon className="h-16 w-16 text-amber-500 mb-4" />

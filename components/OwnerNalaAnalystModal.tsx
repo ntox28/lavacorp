@@ -34,6 +34,8 @@ import {
   XMarkIcon,
 } from './Icons';
 import { supabase } from '../supabaseClient';
+import { deriveTenantAiLabels } from '../shared/tenantAiTypes';
+import { getCachedTenantAiSettings } from '../src/utils/branchChatAi';
 
 const SESSION_CACHE_PREFIX = 'nala_owner_analyst_cache_v2:';
 
@@ -233,6 +235,7 @@ export interface OwnerNalaAnalystModalProps {
   isHppLimitedTo30Days: boolean;
   onLoadFullHistory?: () => Promise<{ loadedCount: number; addedCount: number; fromCache: boolean; message: string }>;
   getAccessToken?: () => Promise<string | null>;
+  aiBaseName?: string;
 }
 
 function safeFinite(val: unknown, fallback = 0): number {
@@ -324,7 +327,9 @@ function formatHttpOrApiErrorMessage(params: {
   body: Record<string, unknown> | null;
   isJson: boolean;
   context: 'initial' | 'follow_up';
+  assistantName?: string;
 }): string {
+  const assistantName = params.assistantName || 'Asisten AI';
   const rawErr =
     params.body && typeof params.body.error === 'string'
       ? sanitizeUserFacingErrorText(params.body.error)
@@ -351,7 +356,7 @@ function formatHttpOrApiErrorMessage(params: {
     return 'Sesi login atau izin akses Owner tidak valid. Silakan muat ulang halaman atau masuk kembali.';
   }
   if (params.status === 404) {
-    return `Layanan Nala sedang tidak dapat dijangkau. Muat ulang halaman lalu ${retryAction}.`;
+    return `Layanan ${assistantName} sedang tidak dapat dijangkau. Muat ulang halaman lalu ${retryAction}.`;
   }
   if (params.status >= 500) {
     return `Terjadi gangguan sementara pada layanan saat memproses permintaan. Data keuangan Anda tetap aman, silakan ${retryAction} sebentar lagi.`;
@@ -360,14 +365,15 @@ function formatHttpOrApiErrorMessage(params: {
     return `Tanggapan layanan belum dapat dibaca dengan utuh saat ini. Hasil sebelumnya tetap aman—silakan ${retryAction} sebentar lagi.`;
   }
   return params.context === 'follow_up'
-    ? 'Nala belum dapat memproses pertanyaan lanjutan saat ini. Silakan coba kirim ulang sebentar lagi.'
-    : 'Nala belum dapat menyusun analisis saat ini. Data keuangan Anda tetap aman, silakan coba Analisis Ulang sebentar lagi.';
+    ? `${assistantName} belum dapat memproses pertanyaan lanjutan saat ini. Silakan coba kirim ulang sebentar lagi.`
+    : `${assistantName} belum dapat menyusun analisis saat ini. Data keuangan Anda tetap aman, silakan coba Analisis Ulang sebentar lagi.`;
 }
 
 function formatNetworkOrTimeoutError(
   err: unknown,
   timedOut: boolean,
-  context: 'initial' | 'follow_up'
+  context: 'initial' | 'follow_up',
+  assistantName = 'Asisten AI'
 ): string {
   const retryAction = context === 'follow_up' ? 'coba kirim ulang' : 'coba Analisis Ulang';
   if (timedOut) {
@@ -382,7 +388,7 @@ function formatNetworkOrTimeoutError(
   ) {
     return `Koneksi internet terputus atau jaringan sedang tidak stabil. Periksa koneksi Anda lalu ${retryAction}.`;
   }
-  return `Belum dapat terhubung ke layanan Nala saat ini. Data keuangan Anda tetap aman, silakan ${retryAction} sebentar lagi.`;
+  return `Belum dapat terhubung ke layanan ${assistantName} saat ini. Data keuangan Anda tetap aman, silakan ${retryAction} sebentar lagi.`;
 }
 
 function normalizeClientReport(raw: unknown): OwnerNalaStructuredReport | null {
@@ -424,7 +430,7 @@ function normalizeClientReport(raw: unknown): OwnerNalaStructuredReport | null {
   if (!headline && !summaryText) return null;
 
   return {
-    headline: headline || 'Ringkasan Analisis Nala',
+    headline: headline || 'Ringkasan Analisis Bisnis',
     dataCaveatNotice: safeText(
       obj.dataCaveatNotice,
       'Analisis disusun berdasarkan ringkasan angka yang tersedia pada periode aktif.'
@@ -563,6 +569,7 @@ function formatTimeWib(iso: string): string {
 interface OwnerNalaErrorBoundaryProps {
   isOpen: boolean;
   onClose: () => void;
+  analystTitle?: string;
   children?: React.ReactNode;
 }
 
@@ -621,9 +628,11 @@ export class OwnerNalaErrorBoundary extends React.Component<
                   <ExclamationTriangleIcon className="h-5 w-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Panel Nala Sementara Terganggu</h3>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Panel {this.props.analystTitle || 'Analistic Inteligent'} Sementara Terganggu
+                  </h3>
                   <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    Terjadi kendala saat menyiapkan tampilan Nala AI Analyst. Seluruh data keuangan dan laporan Anda tetap aman dan tidak berubah.
+                    Terjadi kendala saat menyiapkan tampilan {this.props.analystTitle || 'Analistic Inteligent'}. Seluruh data keuangan dan laporan Anda tetap aman dan tidak berubah.
                   </p>
                 </div>
               </div>
@@ -631,7 +640,7 @@ export class OwnerNalaErrorBoundary extends React.Component<
                 type="button"
                 onClick={this.props.onClose}
                 className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
-                aria-label="Tutup panel Nala"
+                aria-label={`Tutup panel ${this.props.analystTitle || 'Analistic Inteligent'}`}
               >
                 <XMarkIcon className="h-5 w-5" />
               </button>
@@ -688,7 +697,12 @@ const OwnerNalaAnalystModalInner = ({
   isHppLimitedTo30Days,
   onLoadFullHistory,
   getAccessToken,
+  aiBaseName,
 }: OwnerNalaAnalystModalProps) => {
+  const aiLabels = useMemo(
+    () => deriveTenantAiLabels(aiBaseName || getCachedTenantAiSettings(isDemoMode).baseName),
+    [aiBaseName, isDemoMode]
+  );
   const safeTodayYmd = useMemo(() => {
     const raw = typeof summary?.todayYmd === 'string' ? summary.todayYmd.trim() : '';
     if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
@@ -1270,8 +1284,7 @@ const OwnerNalaAnalystModalInner = ({
         digest: null as OwnerNalaDigestPayload | null,
         clientCacheKey: '',
         isBreakdownLimitedTo30Days: false,
-        digestBuildError:
-          'Ringkasan angka periode ini belum siap dibaca oleh Nala. Coba segarkan rekap lalu buka lagi.',
+        digestBuildError: `Ringkasan angka periode ini belum siap dibaca oleh ${aiLabels.baseName}. Coba segarkan rekap lalu buka lagi.`,
         rangeCoverageBanner: '',
         hasActiveDataInSelectedRange: false,
       };
@@ -1513,6 +1526,7 @@ const OwnerNalaAnalystModalInner = ({
             body,
             isJson,
             context: 'initial',
+            assistantName: aiLabels.ownerAnalystTitle,
           })
         );
         return;
@@ -1555,7 +1569,9 @@ const OwnerNalaAnalystModalInner = ({
       if (isAbort && !didTimeout) {
         return;
       }
-      setAnalyzeError(formatNetworkOrTimeoutError(err, didTimeout, 'initial'));
+      setAnalyzeError(
+        formatNetworkOrTimeoutError(err, didTimeout, 'initial', aiLabels.ownerAnalystTitle)
+      );
     } finally {
       if (analyzeTimeoutRef.current !== null) {
         window.clearTimeout(analyzeTimeoutRef.current);
@@ -1644,6 +1660,7 @@ const OwnerNalaAnalystModalInner = ({
             body,
             isJson,
             context: 'follow_up',
+            assistantName: aiLabels.ownerAnalystTitle,
           })
         );
         return;
@@ -1679,7 +1696,9 @@ const OwnerNalaAnalystModalInner = ({
       if (isAbort && !didTimeout) {
         return;
       }
-      setFollowUpError(formatNetworkOrTimeoutError(err, didTimeout, 'follow_up'));
+      setFollowUpError(
+        formatNetworkOrTimeoutError(err, didTimeout, 'follow_up', aiLabels.ownerAnalystTitle)
+      );
     } finally {
       if (followUpTimeoutRef.current !== null) {
         window.clearTimeout(followUpTimeoutRef.current);
@@ -1737,7 +1756,7 @@ const OwnerNalaAnalystModalInner = ({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 id="nala-owner-analyst-title" className="text-base font-bold text-slate-900">
-                  Nala · AI Analyst untuk Owner
+                  {aiLabels.ownerAnalystTitle}
                 </h3>
                 <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 text-[11px] font-semibold">
                   Sesuai Permintaan · Hanya Baca
@@ -1754,7 +1773,7 @@ const OwnerNalaAnalystModalInner = ({
             type="button"
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
-            aria-label="Tutup panel Nala AI Analyst"
+            aria-label={`Tutup panel ${aiLabels.ownerAnalystTitle}`}
           >
             <XMarkIcon className="h-5 w-5" />
           </button>
@@ -1769,7 +1788,7 @@ const OwnerNalaAnalystModalInner = ({
               <div className="text-xs text-amber-900 space-y-1">
                 <p className="font-bold text-sm">Mode Demo Terisolasi</p>
                 <p className="leading-relaxed">
-                  Nala AI Analyst dinonaktifkan pada Mode Demo agar sesi simulasi tetap terisolasi penuh dan tidak memakai kuota layanan produksi.
+                  {aiLabels.ownerAnalystTitle} dinonaktifkan pada Mode Demo agar sesi simulasi tetap terisolasi penuh dan tidak memakai kuota layanan produksi.
                 </p>
               </div>
             </div>
@@ -1779,7 +1798,7 @@ const OwnerNalaAnalystModalInner = ({
               <div className="text-xs text-rose-900 space-y-1">
                 <p className="font-bold text-sm">Khusus Akun Owner Utama</p>
                 <p className="leading-relaxed">
-                  Fitur Nala AI Analyst hanya dapat dijalankan oleh akun Owner utama toko karena membaca ringkasan laba bersih, kas likuid, dan strategi keuangan menyeluruh.
+                  Fitur {aiLabels.ownerAnalystTitle} hanya dapat dijalankan oleh akun Owner utama toko karena membaca ringkasan laba bersih, kas likuid, dan strategi keuangan menyeluruh.
                 </p>
               </div>
             </div>
@@ -1865,7 +1884,9 @@ const OwnerNalaAnalystModalInner = ({
                         className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm disabled:opacity-50 transition-colors"
                       >
                         <SparklesIcon className="h-3.5 w-3.5" />
-                        <span>{isAnalyzing ? 'Nala sedang menganalisis...' : 'Analisis Sekarang'}</span>
+                        <span>
+                          {isAnalyzing ? `${aiLabels.baseName} sedang menganalisis...` : 'Analisis Sekarang'}
+                        </span>
                       </button>
                     )}
                   </div>
@@ -1913,7 +1934,9 @@ const OwnerNalaAnalystModalInner = ({
 
               {/* Status Akses Terkunci (Kill-Switch / Entitlement) */}
               {isLoadingStatus && !statusInfo && (
-                <div className="text-xs text-slate-500 px-1">Memeriksa akses &amp; kuota layanan Nala...</div>
+                <div className="text-xs text-slate-500 px-1">
+                  Memeriksa akses &amp; kuota layanan {aiLabels.ownerAnalystTitle}...
+                </div>
               )}
 
               {statusError && (
@@ -1927,7 +1950,7 @@ const OwnerNalaAnalystModalInner = ({
                 <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex items-start gap-3">
                   <LockClosedIcon className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
                   <div className="text-xs text-amber-900 space-y-1">
-                    <p className="font-bold text-sm">Akses Nala AI Analyst Belum Aktif</p>
+                    <p className="font-bold text-sm">Akses {aiLabels.ownerAnalystTitle} Belum Aktif</p>
                     <p className="leading-relaxed">{statusInfo.lockMessage}</p>
                   </div>
                 </div>
@@ -1964,8 +1987,8 @@ const OwnerNalaAnalystModalInner = ({
                   </h4>
                   <p className="text-xs text-slate-600 max-w-lg mx-auto leading-relaxed">
                     {hasActiveDataInSelectedRange
-                      ? 'Nala hanya bekerja saat Anda klik Analisis Sekarang. Hanya ringkasan angka aktual yang tersedia yang dibaca (tanpa mengarang bulan kosong, hemat kuota, otomatis tersimpan selama sesi ini), dan Nala tidak pernah mengubah data atau transaksi secara otomatis.'
-                      : 'Pilih jenis tren atau tahun yang memiliki rekap transaksi agar Nala dapat menyusun analisis berbasis fakta data.'}
+                      ? `${aiLabels.baseName} hanya bekerja saat Anda klik Analisis Sekarang. Hanya ringkasan angka aktual yang tersedia yang dibaca (tanpa mengarang bulan kosong, hemat kuota, otomatis tersimpan selama sesi ini), dan ${aiLabels.baseName} tidak pernah mengubah data atau transaksi secara otomatis.`
+                      : `Pilih jenis tren atau tahun yang memiliki rekap transaksi agar ${aiLabels.baseName} dapat menyusun analisis berbasis fakta data.`}
                   </p>
                   <div className="pt-1">
                     <button
@@ -1986,7 +2009,9 @@ const OwnerNalaAnalystModalInner = ({
                 <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl p-5 space-y-3 animate-pulse">
                   <div className="flex items-center gap-2 text-xs font-semibold text-indigo-800">
                     <SparklesIcon className="h-4 w-4" />
-                    <span>Nala sedang menyusun evaluasi {selectedTrendConfig.shortRangeLabel}, prioritas aksi, dan catatan mentor...</span>
+                    <span>
+                      {aiLabels.baseName} sedang menyusun evaluasi {selectedTrendConfig.shortRangeLabel}, prioritas aksi, dan catatan mentor...
+                    </span>
                   </div>
                   <div className="h-3 bg-indigo-200/70 rounded w-3/4" />
                   <div className="h-3 bg-indigo-200/60 rounded w-full" />
@@ -1994,14 +2019,14 @@ const OwnerNalaAnalystModalInner = ({
                 </div>
               )}
 
-              {/* Hasil 3 Blok Terstruktur Nala */}
+              {/* Hasil 3 Blok Terstruktur */}
               {report && !isAnalyzing && (
                 <div className="space-y-4">
                   {/* Headline & Status Cache */}
                   <div className="bg-slate-900 text-white rounded-xl p-4 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                       <span className="font-semibold text-indigo-300 uppercase tracking-wide">
-                        Ringkasan Utama Nala · {selectedTrendConfig.shortRangeLabel}
+                        Ringkasan Utama {aiLabels.baseName} · {selectedTrendConfig.shortRangeLabel}
                       </span>
                       <div className="flex items-center gap-2">
                         {isFromCache && (
@@ -2229,7 +2254,9 @@ const OwnerNalaAnalystModalInner = ({
 
         {/* Footer */}
         <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-          <span>Nala hanya memberikan rekomendasi berbasis ringkasan angka — tidak mengubah data toko.</span>
+          <span>
+            {aiLabels.ownerAnalystTitle} hanya memberikan rekomendasi berbasis ringkasan angka — tidak mengubah data toko.
+          </span>
           <button
             type="button"
             onClick={onClose}
@@ -2245,8 +2272,15 @@ const OwnerNalaAnalystModalInner = ({
 
 const OwnerNalaAnalystModal = (props: OwnerNalaAnalystModalProps) => {
   if (!props.isOpen) return null;
+  const labels = deriveTenantAiLabels(
+    props.aiBaseName || getCachedTenantAiSettings(props.isDemoMode).baseName
+  );
   return (
-    <OwnerNalaErrorBoundary isOpen={props.isOpen} onClose={props.onClose}>
+    <OwnerNalaErrorBoundary
+      isOpen={props.isOpen}
+      onClose={props.onClose}
+      analystTitle={labels.ownerAnalystTitle}
+    >
       <OwnerNalaAnalystModalInner {...props} />
     </OwnerNalaErrorBoundary>
   );

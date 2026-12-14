@@ -1,5 +1,14 @@
 import { isSupabaseConfigured, supabase as prodSupabase } from '../../supabaseClient';
 import {
+  DEFAULT_TENANT_AI_SETTINGS,
+  deriveTenantAiLabels,
+  isDefaultBranchBotHandle,
+  isDefaultBranchBotName,
+  normalizeTenantAiSettings,
+  type TenantAiDerivedLabels,
+  type TenantAiSettings,
+} from '../../shared/tenantAiTypes';
+import {
   getCurrentUtcDateYmd,
   mapDbRowToBranchChatMessage,
   type BranchDailyChatMessage,
@@ -141,6 +150,16 @@ export interface BranchChatAiConfigResponse {
   ok: boolean;
   schemaNotReady?: boolean;
   settings: BranchChatAiSettings;
+  tenantAiSettings?: TenantAiSettings;
+  access: EffectiveAiAccessStatus;
+  canEdit: boolean;
+  error?: string;
+}
+
+export interface TenantAiSettingsResponse {
+  ok: boolean;
+  settings: TenantAiSettings;
+  labels: TenantAiDerivedLabels;
   access: EffectiveAiAccessStatus;
   canEdit: boolean;
   error?: string;
@@ -178,6 +197,7 @@ export interface BranchScheduleTestSendResult {
 }
 
 export const BRANCH_CHAT_AI_CONFIG_EVENT = 'nala:branch-chat-ai-config-changed';
+export const TENANT_AI_SETTINGS_EVENT = 'nala:tenant-ai-settings-changed';
 
 export const BRANCH_TIMEZONE_OPTIONS: Array<{ value: BranchTimezone; label: string; short: string }> = [
   { value: 'Asia/Jakarta', label: 'WIB (Waktu Indonesia Barat)', short: 'WIB' },
@@ -729,6 +749,7 @@ export const buildMentionLimitReplyPreview = (params: {
 };
 
 const DEMO_AI_SETTINGS_STORAGE_KEY = 'nala_demo_branch_chat_ai_settings_v1';
+const DEMO_TENANT_AI_SETTINGS_STORAGE_KEY = 'nala_demo_tenant_ai_settings_v1';
 const DEMO_AI_DISPATCH_LOG_KEY = 'nala_demo_branch_chat_ai_dispatch_v1';
 const DEMO_AI_MENTION_HISTORY_KEY = 'nala_demo_branch_chat_ai_mentions_v1';
 const DEMO_CHAT_STORAGE_KEY = 'nala_demo_branch_daily_chats_v2';
@@ -830,7 +851,7 @@ export const buildLockedAccessFallback = (): EffectiveAiAccessStatus => ({
   accessSource: 'locked',
   lockReason: 'ENTERPRISE_REQUIRED',
   lockMessage:
-    'Asisten AI pintar (@nala.bot) eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang. Mode Pengingat Otomatis tetap dapat digunakan sesuai paket aktif.',
+    'Asisten AI pintar eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang. Mode Pengingat Otomatis tetap dapat digunakan sesuai paket aktif.',
   isForceDisabled: false,
   customExpiresAt: null,
   dailyLimit: 150,
@@ -887,6 +908,72 @@ export const dispatchBranchChatAiConfigChanged = (
   } catch {
     // Ignore event error
   }
+};
+
+export const readDemoTenantAiSettings = (): TenantAiSettings => {
+  if (typeof window === 'undefined') return { ...DEFAULT_TENANT_AI_SETTINGS };
+  try {
+    const raw = window.localStorage.getItem(DEMO_TENANT_AI_SETTINGS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_TENANT_AI_SETTINGS };
+    return normalizeTenantAiSettings(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_TENANT_AI_SETTINGS };
+  }
+};
+
+export const writeDemoTenantAiSettings = (settings: TenantAiSettings): void => {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(DEMO_TENANT_AI_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage error
+  }
+};
+
+let cachedTenantAiSettings: TenantAiSettings = normalizeTenantAiSettings(DEFAULT_TENANT_AI_SETTINGS);
+
+export const getCachedTenantAiSettings = (isDemoMode = false): TenantAiSettings => {
+  if (isDemoMode) {
+    return readDemoTenantAiSettings();
+  }
+  return cachedTenantAiSettings;
+};
+
+export const setCachedTenantAiSettings = (settings: TenantAiSettings): void => {
+  cachedTenantAiSettings = normalizeTenantAiSettings(settings);
+};
+
+export const dispatchTenantAiSettingsChanged = (
+  settings: TenantAiSettings,
+  access?: EffectiveAiAccessStatus
+): void => {
+  cachedTenantAiSettings = normalizeTenantAiSettings(settings);
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent(TENANT_AI_SETTINGS_EVENT, {
+        detail: { settings: cachedTenantAiSettings, access },
+      })
+    );
+  } catch {
+    // Ignore event error
+  }
+};
+
+export const applyTenantAiDefaultsToClientBranchSettings = (
+  branchSettings: BranchChatAiSettings,
+  tenantAiSettings: TenantAiSettings
+): BranchChatAiSettings => {
+  const labels = deriveTenantAiLabels(tenantAiSettings.baseName);
+  return {
+    ...branchSettings,
+    botName: isDefaultBranchBotName(branchSettings.botName)
+      ? labels.assistantDisplayName
+      : branchSettings.botName,
+    botHandle: isDefaultBranchBotHandle(branchSettings.botHandle)
+      ? labels.mentionHandle
+      : branchSettings.botHandle,
+  };
 };
 
 async function resolveBearerToken(explicitGetter?: () => Promise<string | null>): Promise<string | null> {
@@ -1163,6 +1250,151 @@ const simulateDemoAiReplyText = (
 // PUBLIC CLIENT OPERATIONS
 // ============================================================================
 
+export const fetchTenantAiSettings = async (params: {
+  isDemoMode: boolean;
+  getAccessToken?: () => Promise<string | null>;
+}): Promise<TenantAiSettingsResponse> => {
+  if (params.isDemoMode) {
+    const demoSettings = readDemoTenantAiSettings();
+    return {
+      ok: true,
+      settings: demoSettings,
+      labels: deriveTenantAiLabels(demoSettings.baseName),
+      access: buildDemoAccessStatus(),
+      canEdit: true,
+    };
+  }
+
+  const fallback = normalizeTenantAiSettings(DEFAULT_TENANT_AI_SETTINGS);
+  const token = await resolveBearerToken(params.getAccessToken);
+  if (!token) {
+    return {
+      ok: false,
+      settings: fallback,
+      labels: deriveTenantAiLabels(fallback.baseName),
+      access: buildLockedAccessFallback(),
+      canEdit: false,
+    };
+  }
+
+  try {
+    const res = await fetch('/api/tenant-ai/settings', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        settings: fallback,
+        labels: deriveTenantAiLabels(fallback.baseName),
+        access: buildLockedAccessFallback(),
+        canEdit: false,
+        error: json?.error || 'Gagal memuat pengaturan Tenant Artificial Intelligence Assistant.',
+      };
+    }
+
+    const normalized = normalizeTenantAiSettings(json.settings);
+    return {
+      ok: true,
+      settings: normalized,
+      labels: deriveTenantAiLabels(normalized.baseName),
+      access: json.access || buildLockedAccessFallback(),
+      canEdit: Boolean(json.canEdit),
+    };
+  } catch {
+    return {
+      ok: false,
+      settings: fallback,
+      labels: deriveTenantAiLabels(fallback.baseName),
+      access: buildLockedAccessFallback(),
+      canEdit: false,
+      error: 'Gagal menghubungi layanan pengaturan Tenant Artificial Intelligence Assistant.',
+    };
+  }
+};
+
+export const saveTenantAiSettingsClient = async (params: {
+  settings: Pick<TenantAiSettings, 'baseName' | 'modules'>;
+  isDemoMode: boolean;
+  getAccessToken?: () => Promise<string | null>;
+}): Promise<TenantAiSettingsResponse> => {
+  const normalizedInput = normalizeTenantAiSettings(params.settings);
+  if (params.isDemoMode) {
+    const savedDemo: TenantAiSettings = {
+      ...normalizedInput,
+      updatedAt: new Date().toISOString(),
+      updatedByName: 'Owner Demo',
+    };
+    const demoAccess = buildDemoAccessStatus();
+    writeDemoTenantAiSettings(savedDemo);
+    dispatchTenantAiSettingsChanged(savedDemo, demoAccess);
+    return {
+      ok: true,
+      settings: savedDemo,
+      labels: deriveTenantAiLabels(savedDemo.baseName),
+      access: demoAccess,
+      canEdit: true,
+    };
+  }
+
+  const token = await resolveBearerToken(params.getAccessToken);
+  if (!token) {
+    return {
+      ok: false,
+      settings: normalizedInput,
+      labels: deriveTenantAiLabels(normalizedInput.baseName),
+      access: buildLockedAccessFallback(),
+      canEdit: false,
+      error: 'Sesi login tidak ditemukan. Silakan masuk ulang.',
+    };
+  }
+
+  try {
+    const res = await fetch('/api/tenant-ai/settings', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ settings: normalizedInput }),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        settings: normalizedInput,
+        labels: deriveTenantAiLabels(normalizedInput.baseName),
+        access: buildLockedAccessFallback(),
+        canEdit: false,
+        error: json?.error || 'Gagal menyimpan pengaturan Tenant Artificial Intelligence Assistant.',
+      };
+    }
+
+    const saved = normalizeTenantAiSettings(json.settings);
+    const access = json.access || buildLockedAccessFallback();
+    dispatchTenantAiSettingsChanged(saved, access);
+    return {
+      ok: true,
+      settings: saved,
+      labels: deriveTenantAiLabels(saved.baseName),
+      access,
+      canEdit: true,
+    };
+  } catch {
+    return {
+      ok: false,
+      settings: normalizedInput,
+      labels: deriveTenantAiLabels(normalizedInput.baseName),
+      access: buildLockedAccessFallback(),
+      canEdit: false,
+      error: 'Gagal menghubungi layanan saat menyimpan pengaturan Tenant Artificial Intelligence Assistant.',
+    };
+  }
+};
+
 export const fetchBranchChatAiConfig = async (params: {
   tenantId: string;
   branchId: string;
@@ -1170,9 +1402,15 @@ export const fetchBranchChatAiConfig = async (params: {
   getAccessToken?: () => Promise<string | null>;
 }): Promise<BranchChatAiConfigResponse> => {
   if (params.isDemoMode) {
+    const demoTenantAi = readDemoTenantAiSettings();
+    const demoBranchSettings = applyTenantAiDefaultsToClientBranchSettings(
+      readDemoAiSettings(),
+      demoTenantAi
+    );
     return {
       ok: true,
-      settings: readDemoAiSettings(),
+      settings: demoBranchSettings,
+      tenantAiSettings: demoTenantAi,
       access: buildDemoAccessStatus(),
       canEdit: true,
     };
@@ -1210,10 +1448,15 @@ export const fetchBranchChatAiConfig = async (params: {
       };
     }
 
+    const parsedTenantAi = json.tenantAiSettings
+      ? normalizeTenantAiSettings(json.tenantAiSettings)
+      : undefined;
+
     return {
       ok: true,
       schemaNotReady: Boolean(json.schemaNotReady),
       settings: mergeClientSettingsWithDefaults(params.tenantId, params.branchId, json.settings),
+      ...(parsedTenantAi ? { tenantAiSettings: parsedTenantAi } : {}),
       access: json.access || buildLockedAccessFallback(),
       canEdit: Boolean(json.canEdit),
     };
@@ -1316,12 +1559,24 @@ export const requestBranchChatAiReply = async (params: {
   getAccessToken?: () => Promise<string | null>;
 }): Promise<BranchChatAiReplyResult> => {
   if (params.isDemoMode) {
-    const settings = readDemoAiSettings();
+    const demoTenantAi = readDemoTenantAiSettings();
+    if (!demoTenantAi.modules.chatAndReminder) {
+      return {
+        ok: false,
+        code: 'MODULE_DISABLED_BY_OWNER',
+        error: 'Fitur Pengingat Otomatis & Asisten AI Chat Tim sedang dinonaktifkan oleh Owner.',
+      };
+    }
+    const settings = applyTenantAiDefaultsToClientBranchSettings(
+      readDemoAiSettings(),
+      demoTenantAi
+    );
+    const demoLabels = deriveTenantAiLabels(demoTenantAi.baseName);
     if (!settings.aiEnabled) {
       return {
         ok: false,
         code: 'AI_DISABLED_IN_BRANCH',
-        error: `Maaf, fitur ${settings.botName || 'Nala Bot'} belum diaktifkan.`,
+        error: `Maaf, fitur ${settings.botName || demoLabels.assistantDisplayName} belum diaktifkan.`,
       };
     }
 
@@ -1333,6 +1588,7 @@ export const requestBranchChatAiReply = async (params: {
 
     const strippedForLen = params.message
       .replace(new RegExp(`@${escapeRegExp(sanitizeClientBotHandle(settings.botHandle))}`, 'gi'), '')
+      .replace(new RegExp(`@${escapeRegExp(demoLabels.mentionHandle)}`, 'gi'), '')
       .replace(/@nala\.bot/gi, '')
       .trim();
 

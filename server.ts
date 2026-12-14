@@ -60,19 +60,31 @@ import {
   loadBranchChatAiSettings,
   loadPlatformAiConfig,
   loadTenantAiEntitlement,
+  loadTenantAiSettings,
   matchValidChatRoomTag,
   previewBranchScheduleSlot,
   processBranchScheduledDispatches,
   saveBranchChatAiSettings,
+  saveTenantAiSettings,
   sendTestBranchScheduleSlot,
   updateSuperAdminPlatformAiConfig,
   upsertSuperAdminTenantAiEntitlement,
 } from './server/services/branchChatAiService.js';
+import { deriveTenantAiLabels } from './shared/tenantAiTypes.js';
 import {
   getOwnerNalaAnalystStatus,
   runOwnerNalaAnalyst,
 } from './server/services/ownerAnalystAiService.js';
 import type { OwnerNalaAnalyzeRequest } from './shared/ownerNalaAnalystTypes.js';
+import {
+  getPriceAssistantCustomerIntel,
+  getPriceAssistantStatus,
+  runPriceAssistantAnalysis,
+} from './server/services/priceAssistantAiService.js';
+import type {
+  PriceAssistantAnalyzeRequest,
+  PriceAssistantCustomerIntelRequest,
+} from './shared/priceAssistantTypes.js';
 import {
   ACTIVITY_LOG_RETENTION_SETTINGS_KEY,
   getActivityLogRetentionOverview,
@@ -528,17 +540,34 @@ async function authenticateTenantAdmin(
     auto_renew?: boolean;
     cancelled_at?: string | null;
     cancel_at_period_end?: boolean;
+    menu_permissions_override?: unknown;
   } | null = null;
 
   if (effectiveTenantId) {
-    const { data: tenantRow } = await adminClient
+    const tenantWithOverridesRes = await adminClient
       .from('tenants')
       .select(
-        'id, name, owner_user_id, plan, status, max_users, max_branches, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, auto_renew, cancelled_at, cancel_at_period_end'
+        'id, name, owner_user_id, plan, status, max_users, max_branches, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, auto_renew, cancelled_at, cancel_at_period_end, menu_permissions_override'
       )
       .eq('id', effectiveTenantId)
       .maybeSingle();
-    tenant = tenantRow;
+    if (
+      tenantWithOverridesRes.error &&
+      String(tenantWithOverridesRes.error.message || '')
+        .toLowerCase()
+        .includes('menu_permissions_override')
+    ) {
+      const { data: fallbackTenantRow } = await adminClient
+        .from('tenants')
+        .select(
+          'id, name, owner_user_id, plan, status, max_users, max_branches, trial_ends_at, current_period_end, past_due_since, grace_period_ends_at, auto_renew, cancelled_at, cancel_at_period_end'
+        )
+        .eq('id', effectiveTenantId)
+        .maybeSingle();
+      tenant = fallbackTenantRow;
+    } else {
+      tenant = tenantWithOverridesRes.data;
+    }
   }
 
   // Self-heal jika admin lama belum memiliki baris tenant
@@ -617,7 +646,10 @@ async function authenticateTenantAdmin(
     adminClient,
     callerUser: userData.user,
     callerProfile: { ...callerProfile, tenant_id: effectiveTenantId! },
-    tenant,
+    tenant: {
+      ...tenant,
+      menuOverrides: sanitizeTenantMenuOverrides(tenant.menu_permissions_override),
+    },
     isOwner,
   };
 }
@@ -7518,7 +7550,99 @@ export function createApiApp(): express.Express {
   });
 
   // ============================================================================
-  // NALA ON-DEMAND AI ANALYST (KHUSUS OWNER UTAMA, HUMAN-IN-THE-LOOP, READ-ONLY)
+  // TENANT ARTIFICIAL INTELLIGENCE ASSISTANT SETTINGS (NAMA & SAKLAR MODUL OWNER)
+  // ============================================================================
+  app.get('/api/tenant-ai/settings', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const [platformConfig, entitlement, settings] = await Promise.all([
+        loadPlatformAiConfig(ctx.adminClient),
+        loadTenantAiEntitlement(ctx.adminClient, ctx.tenant.id),
+        loadTenantAiSettings(ctx.adminClient, ctx.tenant.id),
+      ]);
+
+      const access = evaluateEffectiveAiAccess({
+        tenantPlan: ctx.tenant.plan,
+        platformConfig,
+        entitlement,
+        menuOverrides: ctx.tenant.menuOverrides,
+      });
+
+      return res.json({
+        ok: true,
+        settings,
+        labels: deriveTenantAiLabels(settings.baseName),
+        access,
+        canEdit: ctx.isOwner,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat pengaturan Tenant Artificial Intelligence Assistant.',
+      });
+    }
+  });
+
+  app.put('/api/tenant-ai/settings', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, {
+        allowSuspended: false,
+        requireOwner: true,
+      });
+      if (!ctx) return;
+
+      const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const input =
+        body.settings && typeof body.settings === 'object'
+          ? (body.settings as Record<string, unknown>)
+          : body;
+
+      const saveRes = await saveTenantAiSettings({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        input,
+        actorName: ctx.callerProfile.name || 'Owner',
+      });
+
+      if (saveRes.ok === false) {
+        return res.status(saveRes.status).json({ error: saveRes.error });
+      }
+
+      const [platformConfig, entitlement] = await Promise.all([
+        loadPlatformAiConfig(ctx.adminClient),
+        loadTenantAiEntitlement(ctx.adminClient, ctx.tenant.id),
+      ]);
+
+      const access = evaluateEffectiveAiAccess({
+        tenantPlan: ctx.tenant.plan,
+        platformConfig,
+        entitlement,
+        menuOverrides: ctx.tenant.menuOverrides,
+      });
+
+      return res.json({
+        ok: true,
+        settings: saveRes.settings,
+        labels: deriveTenantAiLabels(saveRes.settings.baseName),
+        access,
+        canEdit: true,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan pengaturan Tenant Artificial Intelligence Assistant.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // OWNER ON-DEMAND AI ANALYST (KHUSUS OWNER UTAMA, HUMAN-IN-THE-LOOP, READ-ONLY)
   // ============================================================================
   app.get('/api/owner/ai-analyst/status', async (req: Request, res: Response) => {
     try {
@@ -7542,6 +7666,7 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        menuOverrides: ctx.tenant.menuOverrides,
         branch: {
           id: branchRes.branch.id,
           name: branchRes.branch.name,
@@ -7550,7 +7675,7 @@ export function createApiApp(): express.Express {
       return res.json(statusPayload);
     } catch (err: unknown) {
       return res.status(500).json({
-        error: err instanceof Error ? err.message : 'Gagal memeriksa status Nala AI Analyst.',
+        error: err instanceof Error ? err.message : 'Gagal memeriksa status AI Analyst.',
       });
     }
   });
@@ -7583,6 +7708,7 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        menuOverrides: ctx.tenant.menuOverrides,
         branch: {
           id: branchRes.branch.id,
           name: branchRes.branch.name,
@@ -7608,6 +7734,161 @@ export function createApiApp(): express.Express {
   });
 
   // ============================================================================
+  // NALA AI CENTER — SIMULASI HARGA (KHUSUS OWNER & ADMIN, ON-DEMAND, READ-ONLY)
+  // ============================================================================
+  app.get('/api/sales/price-assistant/status', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, {
+        allowSuspended: false,
+        requireAdminOrOwner: true,
+      });
+      if (!ctx) return;
+
+      const requestedBranchId =
+        typeof req.query?.branchId === 'string' ? req.query.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const statusPayload = await getPriceAssistantStatus({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        tenantPlan: ctx.tenant.plan || 'starter',
+        menuOverrides: ctx.tenant.menuOverrides,
+        branch: {
+          id: branchRes.branch.id,
+          name: branchRes.branch.name,
+        },
+      });
+      return res.json(statusPayload);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memeriksa status NALA AI Price Assistant.',
+      });
+    }
+  });
+
+  app.post('/api/sales/price-assistant/customer-intel', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, {
+        allowSuspended: false,
+        requireAdminOrOwner: true,
+      });
+      if (!ctx) return;
+
+      const body = (
+        req.body && typeof req.body === 'object' ? req.body : {}
+      ) as PriceAssistantCustomerIntelRequest;
+      const requestedBranchId =
+        typeof body.branchId === 'string' ? body.branchId.trim() : '';
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const result = await getPriceAssistantCustomerIntel({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        branch: {
+          id: branchRes.branch.id,
+          name: branchRes.branch.name,
+        },
+        customerName: typeof body.customerName === 'string' ? body.customerName : '',
+      });
+
+      if (result.ok === false) {
+        return res.status(result.status).json({
+          ok: false,
+          code: result.code,
+          error: result.error,
+        });
+      }
+
+      return res.json(result);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat ringkasan riwayat pelanggan.',
+      });
+    }
+  });
+
+  app.post('/api/sales/price-assistant/analyze', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, {
+        allowSuspended: false,
+        requireAdminOrOwner: true,
+      });
+      if (!ctx) return;
+
+      const body = (
+        req.body && typeof req.body === 'object' ? req.body : {}
+      ) as PriceAssistantAnalyzeRequest;
+      const requestedBranchId =
+        typeof body.branchId === 'string' ? body.branchId.trim() : '';
+
+      const branchRes = await resolveBranchForRequest(
+        ctx.adminClient,
+        ctx.tenant.id,
+        ctx.callerProfile.branch_id,
+        ctx.isOwner,
+        requestedBranchId
+      );
+      if (branchRes.ok === false) {
+        return res.status(branchRes.status).json({ error: branchRes.error });
+      }
+
+      const result = await runPriceAssistantAnalysis({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        tenantPlan: ctx.tenant.plan || 'starter',
+        menuOverrides: ctx.tenant.menuOverrides,
+        branch: {
+          id: branchRes.branch.id,
+          name: branchRes.branch.name,
+        },
+        requestBody: body,
+      });
+
+      if (result.ok === false) {
+        return res.status(result.status).json({
+          ok: false,
+          code: result.code,
+          error: result.error,
+          ...(result.quota ? { quota: result.quota } : {}),
+        });
+      }
+
+      return res.json(result);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memproses analisa NALA AI Price Assistant.',
+      });
+    }
+  });
+
+  // ============================================================================
   // ASISTEN AI CHAT TIM & PENGINGAT OTOMATIS PER CABANG (TENANT ENDPOINTS)
   // ============================================================================
   app.get('/api/branch-chat/ai-config', async (req: Request, res: Response) => {
@@ -7628,11 +7909,18 @@ export function createApiApp(): express.Express {
         return res.status(branchRes.status).json({ error: branchRes.error });
       }
 
-      const [platformConfig, entitlement, settingsRes] = await Promise.all([
+      const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
         loadPlatformAiConfig(ctx.adminClient),
         loadTenantAiEntitlement(ctx.adminClient, ctx.tenant.id),
-        loadBranchChatAiSettings(ctx.adminClient, ctx.tenant.id, branchRes.branch.id),
+        loadTenantAiSettings(ctx.adminClient, ctx.tenant.id),
       ]);
+
+      const settingsRes = await loadBranchChatAiSettings(
+        ctx.adminClient,
+        ctx.tenant.id,
+        branchRes.branch.id,
+        tenantAiSettings
+      );
 
       const access = evaluateEffectiveAiAccess({
         tenantPlan: ctx.tenant.plan,
@@ -7646,6 +7934,7 @@ export function createApiApp(): express.Express {
         schemaNotReady: settingsRes.schemaNotReady,
         branch: branchRes.branch,
         settings: settingsRes.settings,
+        tenantAiSettings,
         access,
         canEdit: ctx.isOwner || ctx.callerProfile.level === 'Admin',
       });
@@ -7757,6 +8046,7 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        menuOverrides: ctx.tenant.menuOverrides,
         branchId: branchRes.branch.id,
         branchName: branchRes.branch.name,
         callerUserId: ctx.callerUser.id,
@@ -7785,7 +8075,7 @@ export function createApiApp(): express.Express {
       return res.status(500).json({
         ok: false,
         code: 'AI_REPLY_INTERNAL_ERROR',
-        error: 'Maaf, fitur Nala Bot belum diaktifkan.',
+        error: 'Maaf, layanan Asisten AI sedang terkendala.',
       });
     }
   });

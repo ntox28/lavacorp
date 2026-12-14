@@ -1,5 +1,13 @@
 import { GoogleGenAI } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  TENANT_AI_SETTINGS_APP_KEY,
+  deriveTenantAiLabels,
+  isDefaultBranchBotHandle,
+  isDefaultBranchBotName,
+  normalizeTenantAiSettings,
+  type TenantAiSettings,
+} from '../../shared/tenantAiTypes.js';
 
 export const PLATFORM_AI_CONFIG_KEY = 'branch_chat_ai_platform_config';
 export const DEFAULT_AI_MODEL = 'gemini-3.5-flash-lite';
@@ -654,7 +662,7 @@ export function evaluateEffectiveAiAccess(params: {
     accessSource: 'locked',
     lockReason: 'ENTERPRISE_REQUIRED',
     lockMessage:
-      'Asisten AI pintar (@nala.bot) eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang. Mode Pengingat Otomatis tetap dapat digunakan sesuai paket aktif.',
+      'Asisten AI pintar eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang. Mode Pengingat Otomatis tetap dapat digunakan sesuai paket aktif.',
     isForceDisabled: false,
     customExpiresAt: null,
     dailyLimit,
@@ -964,10 +972,134 @@ export async function loadTenantAiEntitlement(
   return normalizeTenantAiEntitlement(tenantId, data as Record<string, unknown>);
 }
 
+export async function loadTenantAiSettings(
+  adminClient: SupabaseClient,
+  tenantId: string
+): Promise<TenantAiSettings> {
+  const { data, error } = await adminClient
+    .from('app_settings')
+    .select('value, branch_id')
+    .eq('tenant_id', tenantId)
+    .eq('key', TENANT_AI_SETTINGS_APP_KEY);
+
+  if (error) {
+    // Fallback for legacy schemas without branch_id column
+    const fallbackRes = await adminClient
+      .from('app_settings')
+      .select('value')
+      .eq('tenant_id', tenantId)
+      .eq('key', TENANT_AI_SETTINGS_APP_KEY)
+      .maybeSingle();
+    return normalizeTenantAiSettings(fallbackRes.data?.value);
+  }
+
+  const rows = Array.isArray(data) ? data : [];
+  const globalRow = rows.find((row) => !row.branch_id) || rows[0];
+  return normalizeTenantAiSettings(globalRow?.value);
+}
+
+export async function saveTenantAiSettings(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  input: unknown;
+  actorName: string;
+}): Promise<{ ok: true; settings: TenantAiSettings } | { ok: false; status: number; error: string }> {
+  const normalized = normalizeTenantAiSettings(params.input);
+  const nextSettings: TenantAiSettings = {
+    baseName: normalized.baseName,
+    modules: {
+      chatAndReminder: normalized.modules.chatAndReminder,
+      ownerAnalyst: normalized.modules.ownerAnalyst,
+      priceAssistant: normalized.modules.priceAssistant,
+    },
+    updatedAt: new Date().toISOString(),
+    updatedByName: String(params.actorName || 'Owner').trim().slice(0, 80) || 'Owner',
+  };
+
+  let existingId: string | number | null = null;
+  let supportsBranchIdColumn = true;
+
+  const findRes = await params.adminClient
+    .from('app_settings')
+    .select('id, key')
+    .eq('tenant_id', params.tenantId)
+    .eq('key', TENANT_AI_SETTINGS_APP_KEY)
+    .is('branch_id', null)
+    .maybeSingle();
+
+  if (findRes.error && String(findRes.error.message || '').toLowerCase().includes('branch_id')) {
+    supportsBranchIdColumn = false;
+    const legacyRes = await params.adminClient
+      .from('app_settings')
+      .select('id, key')
+      .eq('tenant_id', params.tenantId)
+      .eq('key', TENANT_AI_SETTINGS_APP_KEY)
+      .maybeSingle();
+    existingId = (legacyRes.data as { id?: string | number } | null)?.id ?? null;
+  } else {
+    existingId = (findRes.data as { id?: string | number } | null)?.id ?? null;
+  }
+
+  if (existingId !== null && existingId !== undefined) {
+    const updateRes = await params.adminClient
+      .from('app_settings')
+      .update({ value: nextSettings })
+      .eq('id', existingId)
+      .eq('tenant_id', params.tenantId);
+
+    if (updateRes.error) {
+      return {
+        ok: false,
+        status: 500,
+        error: updateRes.error.message || 'Gagal memperbarui pengaturan Tenant Artificial Intelligence Assistant.',
+      };
+    }
+    return { ok: true, settings: nextSettings };
+  }
+
+  const insertPayload: Record<string, unknown> = {
+    tenant_id: params.tenantId,
+    key: TENANT_AI_SETTINGS_APP_KEY,
+    value: nextSettings,
+    ...(supportsBranchIdColumn ? { branch_id: null } : {}),
+  };
+
+  const insertRes = await params.adminClient.from('app_settings').insert(insertPayload);
+  if (insertRes.error) {
+    return {
+      ok: false,
+      status: 500,
+      error: insertRes.error.message || 'Gagal menyimpan pengaturan Tenant Artificial Intelligence Assistant.',
+    };
+  }
+
+  return { ok: true, settings: nextSettings };
+}
+
+export function applyTenantAiDefaultsToBranchSettings(
+  branchSettings: BranchChatAiSettingsRecord,
+  tenantAiSettings: TenantAiSettings
+): BranchChatAiSettingsRecord {
+  const labels = deriveTenantAiLabels(tenantAiSettings.baseName);
+  const effectiveBotName = isDefaultBranchBotName(branchSettings.botName)
+    ? labels.assistantDisplayName
+    : branchSettings.botName;
+  const effectiveBotHandle = isDefaultBranchBotHandle(branchSettings.botHandle)
+    ? labels.mentionHandle
+    : branchSettings.botHandle;
+
+  return {
+    ...branchSettings,
+    botName: effectiveBotName,
+    botHandle: effectiveBotHandle,
+  };
+}
+
 export async function loadBranchChatAiSettings(
   adminClient: SupabaseClient,
   tenantId: string,
-  branchId: string
+  branchId: string,
+  tenantAiSettings?: TenantAiSettings
 ): Promise<{ settings: BranchChatAiSettingsRecord; schemaNotReady: boolean }> {
   const { data, error } = await adminClient
     .from('branch_chat_ai_settings')
@@ -977,24 +1109,32 @@ export async function loadBranchChatAiSettings(
     .maybeSingle();
 
   if (error) {
+    const baseDefault = buildDefaultBranchChatAiSettings(tenantId, branchId);
+    const resolvedDefault = tenantAiSettings
+      ? applyTenantAiDefaultsToBranchSettings(baseDefault, tenantAiSettings)
+      : baseDefault;
     if (isMissingAiSchemaError(error)) {
       return {
-        settings: buildDefaultBranchChatAiSettings(tenantId, branchId),
+        settings: resolvedDefault,
         schemaNotReady: true,
       };
     }
     return {
-      settings: buildDefaultBranchChatAiSettings(tenantId, branchId),
+      settings: resolvedDefault,
       schemaNotReady: false,
     };
   }
 
+  const normalized = normalizeBranchChatAiSettings(
+    tenantId,
+    branchId,
+    (data as Record<string, unknown> | null) ?? null
+  );
+
   return {
-    settings: normalizeBranchChatAiSettings(
-      tenantId,
-      branchId,
-      (data as Record<string, unknown> | null) ?? null
-    ),
+    settings: tenantAiSettings
+      ? applyTenantAiDefaultsToBranchSettings(normalized, tenantAiSettings)
+      : normalized,
     schemaNotReady: false,
   };
 }
@@ -1012,10 +1152,19 @@ export async function saveBranchChatAiSettings(params: {
   | { ok: true; settings: BranchChatAiSettingsRecord; access: EffectiveAiAccessStatus }
   | { ok: false; status: number; error: string }
 > {
-  const [platformConfig, entitlement] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
+    loadTenantAiSettings(params.adminClient, params.tenantId),
   ]);
+
+  if (!tenantAiSettings.modules.chatAndReminder) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Fitur Pengingat Otomatis & Asisten AI Chat Tim sedang dinonaktifkan oleh Owner.',
+    };
+  }
 
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
@@ -1034,10 +1183,9 @@ export async function saveBranchChatAiSettings(params: {
     };
   }
 
-  const normalized = normalizeBranchChatAiSettings(
-    params.tenantId,
-    params.branchId,
-    params.input
+  const normalized = applyTenantAiDefaultsToBranchSettings(
+    normalizeBranchChatAiSettings(params.tenantId, params.branchId, params.input),
+    tenantAiSettings
   );
 
   // Enforce server-side lock: tenants without effective AI access cannot enable interactive AI
@@ -1389,8 +1537,18 @@ async function generateContentWithTransientRetry(params: {
   return { ok: false, kind: 'transient' };
 }
 
-function normalizeUserQuestion(rawMessage: string, botHandle: string): string {
-  const handles = Array.from(new Set([sanitizeBotHandle(botHandle), 'nala.bot']));
+function normalizeUserQuestion(
+  rawMessage: string,
+  botHandle: string,
+  extraHandles: string[] = []
+): string {
+  const handles = Array.from(
+    new Set([
+      sanitizeBotHandle(botHandle),
+      ...extraHandles.map((h) => sanitizeBotHandle(h)),
+      'nala.bot',
+    ])
+  );
   let text = String(rawMessage || '')
     .replace(/\r\n/g, ' ')
     .replace(/\n+/g, ' ');
@@ -2949,6 +3107,7 @@ export async function handleBranchChatAiReply(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  menuOverrides?: Record<string, unknown> | null;
   branchId: string;
   branchName: string;
   callerUserId: string;
@@ -2987,11 +3146,18 @@ export async function handleBranchChatAiReply(params: {
     };
   }
 
-  const [platformConfig, entitlement, settingsRes] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
-    loadBranchChatAiSettings(params.adminClient, params.tenantId, params.branchId),
+    loadTenantAiSettings(params.adminClient, params.tenantId),
   ]);
+
+  const settingsRes = await loadBranchChatAiSettings(
+    params.adminClient,
+    params.tenantId,
+    params.branchId,
+    tenantAiSettings
+  );
 
   if (settingsRes.schemaNotReady) {
     return {
@@ -3006,6 +3172,7 @@ export async function handleBranchChatAiReply(params: {
     tenantPlan: params.tenantPlan,
     platformConfig,
     entitlement,
+    menuOverrides: params.menuOverrides,
   });
 
   if (!access.canUseInteractiveAi) {
@@ -3014,6 +3181,15 @@ export async function handleBranchChatAiReply(params: {
       status: 403,
       code: access.lockReason || 'AI_LOCKED',
       error: access.lockMessage,
+    };
+  }
+
+  if (!tenantAiSettings.modules.chatAndReminder) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'MODULE_DISABLED_BY_OWNER',
+      error: 'Fitur Pengingat Otomatis & Asisten AI Chat Tim sedang dinonaktifkan oleh Owner.',
     };
   }
 
@@ -3027,10 +3203,13 @@ export async function handleBranchChatAiReply(params: {
     };
   }
 
+  const tenantLabels = deriveTenantAiLabels(tenantAiSettings.baseName);
   const chatPrefs = normalizeBranchAiChatPreferences(settings.chatPreferences);
   const mentionLimits = chatPrefs.mentionLimits;
   const safeRoomTag: ValidChatRoomTag = resolvedRoomTag;
-  const normalizedQuestion = normalizeUserQuestion(cleanedMessage, settings.botHandle);
+  const normalizedQuestion = normalizeUserQuestion(cleanedMessage, settings.botHandle, [
+    tenantLabels.mentionHandle,
+  ]);
   const unavailableFallbackMessage = buildAiUnavailableFallbackMessage(settings.botName);
   const connectionFallbackMessage = buildAiConnectionIssueMessage(settings.botName);
 
@@ -3940,11 +4119,26 @@ export async function previewBranchScheduleSlot(params: {
     }
   | { ok: false; status: number; error: string }
 > {
-  const [platformConfig, entitlement, settingsRes] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
-    loadBranchChatAiSettings(params.adminClient, params.tenantId, params.branchId),
+    loadTenantAiSettings(params.adminClient, params.tenantId),
   ]);
+
+  if (!tenantAiSettings.modules.chatAndReminder) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Fitur Pengingat Otomatis & Asisten AI Chat Tim sedang dinonaktifkan oleh Owner.',
+    };
+  }
+
+  const settingsRes = await loadBranchChatAiSettings(
+    params.adminClient,
+    params.tenantId,
+    params.branchId,
+    tenantAiSettings
+  );
 
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
@@ -4029,11 +4223,26 @@ export async function sendTestBranchScheduleSlot(params: {
     }
   | { ok: false; status: number; error: string }
 > {
-  const [platformConfig, entitlement, settingsRes] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
-    loadBranchChatAiSettings(params.adminClient, params.tenantId, params.branchId),
+    loadTenantAiSettings(params.adminClient, params.tenantId),
   ]);
+
+  if (!tenantAiSettings.modules.chatAndReminder) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Fitur Pengingat Otomatis & Asisten AI Chat Tim sedang dinonaktifkan oleh Owner.',
+    };
+  }
+
+  const settingsRes = await loadBranchChatAiSettings(
+    params.adminClient,
+    params.tenantId,
+    params.branchId,
+    tenantAiSettings
+  );
 
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
@@ -4164,11 +4373,22 @@ export async function processBranchScheduledDispatches(params: {
   dispatched: Array<{ slotId: string; chatMessage: Record<string, unknown> }>;
   skipped: number;
 }> {
-  const [platformConfig, entitlement, settingsRes] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
-    loadBranchChatAiSettings(params.adminClient, params.tenantId, params.branchId),
+    loadTenantAiSettings(params.adminClient, params.tenantId),
   ]);
+
+  if (!tenantAiSettings.modules.chatAndReminder) {
+    return { ok: true, dispatched: [], skipped: 0 };
+  }
+
+  const settingsRes = await loadBranchChatAiSettings(
+    params.adminClient,
+    params.tenantId,
+    params.branchId,
+    tenantAiSettings
+  );
 
   if (settingsRes.schemaNotReady) {
     return { ok: true, dispatched: [], skipped: 0 };

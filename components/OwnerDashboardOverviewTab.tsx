@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -30,6 +30,17 @@ import {
 } from './Icons';
 import type { WasteRecord } from '../types';
 import OwnerNalaAnalystModal from './OwnerNalaAnalystModal';
+import {
+  TENANT_AI_SETTINGS_EVENT,
+  fetchTenantAiSettings,
+  getCachedTenantAiSettings,
+  type EffectiveAiAccessStatus,
+} from '../src/utils/branchChatAi';
+import {
+  deriveTenantAiLabels,
+  normalizeTenantAiSettings,
+  type TenantAiSettings,
+} from '../shared/tenantAiTypes';
 
 export type OwnerDashboardTabNavigateKey =
   | 'overview'
@@ -155,6 +166,59 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
   const [customEndDate, setCustomEndDate] = useState<string>(todayYmd);
   const [compareMode, setCompareMode] = useState<ComparisonMode>('mom');
   const [isNalaModalOpen, setIsNalaModalOpen] = useState(false);
+  const [tenantAiSettings, setTenantAiSettings] = useState<TenantAiSettings>(() =>
+    getCachedTenantAiSettings(isDemoMode)
+  );
+  const [tenantAiAccess, setTenantAiAccess] = useState<EffectiveAiAccessStatus | null>(null);
+
+  useEffect(() => {
+    setTenantAiSettings(getCachedTenantAiSettings(isDemoMode));
+    let cancelled = false;
+
+    if (isTenantOwner && !isDemoMode) {
+      void fetchTenantAiSettings({ isDemoMode: false, getAccessToken }).then((res) => {
+        if (cancelled) return;
+        setTenantAiSettings(res.settings);
+        setTenantAiAccess(res.access);
+      });
+    } else {
+      setTenantAiAccess(null);
+    }
+
+    const handleTenantAiEvent = (event: Event) => {
+      const detail = (event as CustomEvent)?.detail;
+      if (detail?.settings) {
+        setTenantAiSettings(normalizeTenantAiSettings(detail.settings));
+      }
+      if (detail?.access) {
+        setTenantAiAccess(detail.access);
+      }
+    };
+
+    window.addEventListener(TENANT_AI_SETTINGS_EVENT, handleTenantAiEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(TENANT_AI_SETTINGS_EVENT, handleTenantAiEvent);
+    };
+  }, [isTenantOwner, isDemoMode, getAccessToken]);
+
+  const tenantAiLabels = useMemo(
+    () => deriveTenantAiLabels(tenantAiSettings.baseName),
+    [tenantAiSettings.baseName]
+  );
+
+  const canShowOwnerAnalyst = Boolean(
+    isTenantOwner &&
+      !isDemoMode &&
+      tenantAiSettings.modules.ownerAnalyst &&
+      !tenantAiAccess?.isForceDisabled
+  );
+
+  useEffect(() => {
+    if (!canShowOwnerAnalyst && isNalaModalOpen) {
+      setIsNalaModalOpen(false);
+    }
+  }, [canShowOwnerAnalyst, isNalaModalOpen]);
 
   const availableYears = useMemo(() => {
     const yrs = new Set<string>([todayYmd.slice(0, 4)]);
@@ -256,15 +320,15 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {isTenantOwner && !isDemoMode && (
+            {canShowOwnerAnalyst && (
               <button
                 type="button"
                 onClick={() => setIsNalaModalOpen(true)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-semibold shadow-sm whitespace-nowrap transition-colors"
-                title="Buka Nala (AI Analyst On-Demand) untuk membaca ringkasan strategi, prioritas aksi & mentor bisnis"
+                title={`Buka ${tenantAiLabels.ownerAnalystTitle} untuk membaca ringkasan strategi, prioritas aksi & mentor bisnis`}
               >
                 <SparklesIcon className="h-3.5 w-3.5" />
-                <span>Tanya Nala</span>
+                <span>{tenantAiLabels.ownerAnalystTitle}</span>
               </button>
             )}
             {onRefreshServerSummary && (
@@ -841,8 +905,8 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
         </div>
       </div>
 
-      {/* Modal Nala On-Demand AI Analyst (100% hanya aktif saat tombol diklik & terisolasi Error Boundary lokal) */}
-      {isNalaModalOpen && (
+      {/* Modal On-Demand AI Analyst (100% hanya aktif saat tombol diklik & terisolasi Error Boundary lokal) */}
+      {isNalaModalOpen && canShowOwnerAnalyst && (
         <OwnerNalaAnalystModal
           isOpen={isNalaModalOpen}
           onClose={() => setIsNalaModalOpen(false)}
@@ -870,6 +934,7 @@ const OwnerDashboardOverviewTab: React.FC<OwnerDashboardOverviewTabProps> = ({
           isHppLimitedTo30Days={isHppLimitedTo30Days}
           onLoadFullHistory={onLoadFullHistory}
           getAccessToken={getAccessToken}
+          aiBaseName={tenantAiSettings.baseName}
         />
       )}
     </div>
