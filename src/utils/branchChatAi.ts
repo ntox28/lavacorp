@@ -156,11 +156,28 @@ export interface BranchChatAiConfigResponse {
   error?: string;
 }
 
+export type OnlineOrderLockReason =
+  | 'ENTERPRISE_REQUIRED'
+  | 'FORCE_DISABLED'
+  | 'NOT_ENABLED'
+  | 'DEMO_MODE'
+  | null;
+
+export interface EffectiveOnlineOrderAccess {
+  canUseOnlineOrder: boolean;
+  enabled: boolean;
+  isForceDisabled: boolean;
+  forceDisabledReason: string;
+  lockReason: OnlineOrderLockReason;
+  lockMessage: string;
+}
+
 export interface TenantAiSettingsResponse {
   ok: boolean;
   settings: TenantAiSettings;
   labels: TenantAiDerivedLabels;
   access: EffectiveAiAccessStatus;
+  onlineOrderAccess?: EffectiveOnlineOrderAccess;
   canEdit: boolean;
   error?: string;
 }
@@ -943,16 +960,29 @@ export const setCachedTenantAiSettings = (settings: TenantAiSettings): void => {
   cachedTenantAiSettings = normalizeTenantAiSettings(settings);
 };
 
+export const buildLockedOnlineOrderAccessFallback = (
+  lockReason: OnlineOrderLockReason = 'NOT_ENABLED',
+  lockMessage = 'Fitur Online Order belum aktif untuk toko ini.'
+): EffectiveOnlineOrderAccess => ({
+  canUseOnlineOrder: false,
+  enabled: false,
+  isForceDisabled: lockReason === 'FORCE_DISABLED',
+  forceDisabledReason: '',
+  lockReason,
+  lockMessage,
+});
+
 export const dispatchTenantAiSettingsChanged = (
   settings: TenantAiSettings,
-  access?: EffectiveAiAccessStatus
+  access?: EffectiveAiAccessStatus,
+  onlineOrderAccess?: EffectiveOnlineOrderAccess
 ): void => {
   cachedTenantAiSettings = normalizeTenantAiSettings(settings);
   if (typeof window === 'undefined') return;
   try {
     window.dispatchEvent(
       new CustomEvent(TENANT_AI_SETTINGS_EVENT, {
-        detail: { settings: cachedTenantAiSettings, access },
+        detail: { settings: cachedTenantAiSettings, access, onlineOrderAccess },
       })
     );
   } catch {
@@ -1261,11 +1291,16 @@ export const fetchTenantAiSettings = async (params: {
       settings: demoSettings,
       labels: deriveTenantAiLabels(demoSettings.baseName),
       access: buildDemoAccessStatus(),
+      onlineOrderAccess: buildLockedOnlineOrderAccessFallback(
+        'DEMO_MODE',
+        'Fitur Online Order dinonaktifkan pada Mode Demo.'
+      ),
       canEdit: true,
     };
   }
 
   const fallback = normalizeTenantAiSettings(DEFAULT_TENANT_AI_SETTINGS);
+  const lockedOnlineOrder = buildLockedOnlineOrderAccessFallback();
   const token = await resolveBearerToken(params.getAccessToken);
   if (!token) {
     return {
@@ -1273,6 +1308,7 @@ export const fetchTenantAiSettings = async (params: {
       settings: fallback,
       labels: deriveTenantAiLabels(fallback.baseName),
       access: buildLockedAccessFallback(),
+      onlineOrderAccess: lockedOnlineOrder,
       canEdit: false,
     };
   }
@@ -1291,17 +1327,30 @@ export const fetchTenantAiSettings = async (params: {
         settings: fallback,
         labels: deriveTenantAiLabels(fallback.baseName),
         access: buildLockedAccessFallback(),
+        onlineOrderAccess: lockedOnlineOrder,
         canEdit: false,
         error: json?.error || 'Gagal memuat pengaturan Tenant Artificial Intelligence Assistant.',
       };
     }
 
     const normalized = normalizeTenantAiSettings(json.settings);
+    const onlineOrderAccess: EffectiveOnlineOrderAccess =
+      json.onlineOrderAccess && typeof json.onlineOrderAccess === 'object'
+        ? {
+            canUseOnlineOrder: Boolean(json.onlineOrderAccess.canUseOnlineOrder),
+            enabled: Boolean(json.onlineOrderAccess.enabled),
+            isForceDisabled: Boolean(json.onlineOrderAccess.isForceDisabled),
+            forceDisabledReason: String(json.onlineOrderAccess.forceDisabledReason || ''),
+            lockReason: json.onlineOrderAccess.lockReason ?? null,
+            lockMessage: String(json.onlineOrderAccess.lockMessage || ''),
+          }
+        : lockedOnlineOrder;
     return {
       ok: true,
       settings: normalized,
       labels: deriveTenantAiLabels(normalized.baseName),
       access: json.access || buildLockedAccessFallback(),
+      onlineOrderAccess,
       canEdit: Boolean(json.canEdit),
     };
   } catch {
@@ -1310,6 +1359,7 @@ export const fetchTenantAiSettings = async (params: {
       settings: fallback,
       labels: deriveTenantAiLabels(fallback.baseName),
       access: buildLockedAccessFallback(),
+      onlineOrderAccess: lockedOnlineOrder,
       canEdit: false,
       error: 'Gagal menghubungi layanan pengaturan Tenant Artificial Intelligence Assistant.',
     };
@@ -1329,17 +1379,23 @@ export const saveTenantAiSettingsClient = async (params: {
       updatedByName: 'Owner Demo',
     };
     const demoAccess = buildDemoAccessStatus();
+    const demoOnlineOrder = buildLockedOnlineOrderAccessFallback(
+      'DEMO_MODE',
+      'Fitur Online Order dinonaktifkan pada Mode Demo.'
+    );
     writeDemoTenantAiSettings(savedDemo);
-    dispatchTenantAiSettingsChanged(savedDemo, demoAccess);
+    dispatchTenantAiSettingsChanged(savedDemo, demoAccess, demoOnlineOrder);
     return {
       ok: true,
       settings: savedDemo,
       labels: deriveTenantAiLabels(savedDemo.baseName),
       access: demoAccess,
+      onlineOrderAccess: demoOnlineOrder,
       canEdit: true,
     };
   }
 
+  const lockedOnlineOrder = buildLockedOnlineOrderAccessFallback();
   const token = await resolveBearerToken(params.getAccessToken);
   if (!token) {
     return {
@@ -1347,6 +1403,7 @@ export const saveTenantAiSettingsClient = async (params: {
       settings: normalizedInput,
       labels: deriveTenantAiLabels(normalizedInput.baseName),
       access: buildLockedAccessFallback(),
+      onlineOrderAccess: lockedOnlineOrder,
       canEdit: false,
       error: 'Sesi login tidak ditemukan. Silakan masuk ulang.',
     };
@@ -1368,6 +1425,7 @@ export const saveTenantAiSettingsClient = async (params: {
         settings: normalizedInput,
         labels: deriveTenantAiLabels(normalizedInput.baseName),
         access: buildLockedAccessFallback(),
+        onlineOrderAccess: lockedOnlineOrder,
         canEdit: false,
         error: json?.error || 'Gagal menyimpan pengaturan Tenant Artificial Intelligence Assistant.',
       };
@@ -1375,12 +1433,24 @@ export const saveTenantAiSettingsClient = async (params: {
 
     const saved = normalizeTenantAiSettings(json.settings);
     const access = json.access || buildLockedAccessFallback();
-    dispatchTenantAiSettingsChanged(saved, access);
+    const onlineOrderAccess: EffectiveOnlineOrderAccess =
+      json.onlineOrderAccess && typeof json.onlineOrderAccess === 'object'
+        ? {
+            canUseOnlineOrder: Boolean(json.onlineOrderAccess.canUseOnlineOrder),
+            enabled: Boolean(json.onlineOrderAccess.enabled),
+            isForceDisabled: Boolean(json.onlineOrderAccess.isForceDisabled),
+            forceDisabledReason: String(json.onlineOrderAccess.forceDisabledReason || ''),
+            lockReason: json.onlineOrderAccess.lockReason ?? null,
+            lockMessage: String(json.onlineOrderAccess.lockMessage || ''),
+          }
+        : lockedOnlineOrder;
+    dispatchTenantAiSettingsChanged(saved, access, onlineOrderAccess);
     return {
       ok: true,
       settings: saved,
       labels: deriveTenantAiLabels(saved.baseName),
       access,
+      onlineOrderAccess,
       canEdit: true,
     };
   } catch {
@@ -1389,6 +1459,7 @@ export const saveTenantAiSettingsClient = async (params: {
       settings: normalizedInput,
       labels: deriveTenantAiLabels(normalizedInput.baseName),
       access: buildLockedAccessFallback(),
+      onlineOrderAccess: lockedOnlineOrder,
       canEdit: false,
       error: 'Gagal menghubungi layanan saat menyimpan pengaturan Tenant Artificial Intelligence Assistant.',
     };

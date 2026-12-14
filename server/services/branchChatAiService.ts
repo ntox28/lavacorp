@@ -10,6 +10,7 @@ import {
 } from '../../shared/tenantAiTypes.js';
 
 export const PLATFORM_AI_CONFIG_KEY = 'branch_chat_ai_platform_config';
+export const PLATFORM_ONLINE_ORDER_CONTROLS_KEY = 'online_order_tenant_controls';
 export const DEFAULT_AI_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_DAILY_AI_LIMIT_PER_BRANCH = 150;
 export const BRANCH_AI_BOT_USER_ID = '00000000-0000-4000-a000-000000000001';
@@ -51,6 +52,31 @@ export interface TenantAiEntitlement {
   customExpiresAt: string | null;
   updatedByEmail: string | null;
   updatedAt: string | null;
+}
+
+export type OnlineOrderLockReason =
+  | 'ENTERPRISE_REQUIRED'
+  | 'FORCE_DISABLED'
+  | 'NOT_ENABLED'
+  | 'DEMO_MODE'
+  | null;
+
+export interface TenantOnlineOrderControl {
+  tenantId: string;
+  enabled: boolean;
+  forceDisabled: boolean;
+  forceDisabledReason: string;
+  updatedByEmail: string | null;
+  updatedAt: string | null;
+}
+
+export interface EffectiveOnlineOrderAccess {
+  canUseOnlineOrder: boolean;
+  enabled: boolean;
+  isForceDisabled: boolean;
+  forceDisabledReason: string;
+  lockReason: OnlineOrderLockReason;
+  lockMessage: string;
 }
 
 export interface BranchWorkHours {
@@ -954,6 +980,123 @@ export async function loadPlatformAiConfig(
     .maybeSingle();
 
   return normalizePlatformAiConfig(data?.value);
+}
+
+export function normalizeTenantOnlineOrderControl(
+  tenantId: string,
+  raw: Record<string, unknown> | null | undefined
+): TenantOnlineOrderControl {
+  return {
+    tenantId,
+    enabled: Boolean(raw?.enabled),
+    forceDisabled: Boolean(raw?.forceDisabled ?? raw?.force_disabled),
+    forceDisabledReason:
+      typeof (raw?.forceDisabledReason ?? raw?.force_disabled_reason) === 'string'
+        ? String(raw?.forceDisabledReason ?? raw?.force_disabled_reason)
+            .trim()
+            .slice(0, 240)
+        : '',
+    updatedByEmail:
+      typeof (raw?.updatedByEmail ?? raw?.updated_by_email) === 'string' &&
+      String(raw?.updatedByEmail ?? raw?.updated_by_email).trim()
+        ? String(raw?.updatedByEmail ?? raw?.updated_by_email).trim()
+        : null,
+    updatedAt:
+      typeof (raw?.updatedAt ?? raw?.updated_at) === 'string' &&
+      String(raw?.updatedAt ?? raw?.updated_at).trim()
+        ? String(raw?.updatedAt ?? raw?.updated_at).trim()
+        : null,
+  };
+}
+
+export function evaluateEffectiveOnlineOrderAccess(params: {
+  tenantPlan: string | null | undefined;
+  control: TenantOnlineOrderControl;
+}): EffectiveOnlineOrderAccess {
+  const planNormalized = String(params.tenantPlan || 'trial').trim().toLowerCase();
+  const isEnterprise = planNormalized === 'enterprise';
+  const enabled = Boolean(params.control.enabled);
+  const isForceDisabled = Boolean(params.control.forceDisabled);
+  const forceDisabledReason = params.control.forceDisabledReason || '';
+
+  if (!isEnterprise) {
+    return {
+      canUseOnlineOrder: false,
+      enabled,
+      isForceDisabled,
+      forceDisabledReason,
+      lockReason: 'ENTERPRISE_REQUIRED',
+      lockMessage: 'Fitur Online Order hanya tersedia untuk toko dengan paket Enterprise.',
+    };
+  }
+
+  if (isForceDisabled) {
+    return {
+      canUseOnlineOrder: false,
+      enabled,
+      isForceDisabled: true,
+      forceDisabledReason,
+      lockReason: 'FORCE_DISABLED',
+      lockMessage:
+        forceDisabledReason ||
+        'Fitur Online Order untuk toko ini sedang dinonaktifkan paksa (Force-Off) oleh pengembang.',
+    };
+  }
+
+  if (!enabled) {
+    return {
+      canUseOnlineOrder: false,
+      enabled: false,
+      isForceDisabled: false,
+      forceDisabledReason: '',
+      lockReason: 'NOT_ENABLED',
+      lockMessage: 'Fitur Online Order belum diaktifkan oleh pengembang untuk toko ini.',
+    };
+  }
+
+  return {
+    canUseOnlineOrder: true,
+    enabled: true,
+    isForceDisabled: false,
+    forceDisabledReason: '',
+    lockReason: null,
+    lockMessage: '',
+  };
+}
+
+export async function loadAllTenantOnlineOrderControls(
+  adminClient: SupabaseClient
+): Promise<Record<string, TenantOnlineOrderControl>> {
+  const { data } = await adminClient
+    .from('platform_settings')
+    .select('value')
+    .eq('key', PLATFORM_ONLINE_ORDER_CONTROLS_KEY)
+    .maybeSingle();
+
+  const rawMap =
+    data?.value && typeof data.value === 'object' && !Array.isArray(data.value)
+      ? (data.value as Record<string, unknown>)
+      : {};
+
+  const result: Record<string, TenantOnlineOrderControl> = {};
+  for (const [tenantId, rawEntry] of Object.entries(rawMap)) {
+    if (!tenantId || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      continue;
+    }
+    result[tenantId] = normalizeTenantOnlineOrderControl(
+      tenantId,
+      rawEntry as Record<string, unknown>
+    );
+  }
+  return result;
+}
+
+export async function loadTenantOnlineOrderControl(
+  adminClient: SupabaseClient,
+  tenantId: string
+): Promise<TenantOnlineOrderControl> {
+  const allControls = await loadAllTenantOnlineOrderControls(adminClient);
+  return allControls[tenantId] || normalizeTenantOnlineOrderControl(tenantId, null);
 }
 
 export async function loadTenantAiEntitlement(
@@ -4517,8 +4660,9 @@ export async function processBranchScheduledDispatches(params: {
 
 export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClient) {
   const utcYmd = new Date().toISOString().slice(0, 10);
-  const [platformConfig, tenantsRes, entRes, usageRes, branchSettingsRes] = await Promise.all([
+  const [platformConfig, onlineOrderControlsMap, tenantsRes, entRes, usageRes, branchSettingsRes] = await Promise.all([
     loadPlatformAiConfig(adminClient),
+    loadAllTenantOnlineOrderControls(adminClient),
     adminClient
       .from('tenants')
       .select('id, name, plan, status, created_at')
@@ -4582,6 +4726,12 @@ export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClien
       platformConfig,
       entitlement,
     });
+    const onlineOrderControl =
+      onlineOrderControlsMap[tenantId] || normalizeTenantOnlineOrderControl(tenantId, null);
+    const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
+      tenantPlan: t.plan,
+      control: onlineOrderControl,
+    });
     const effectiveModel = resolveEffectiveAiModel({ platformConfig, entitlement });
     const usage = todayUsageMap.get(tenantId) || { aiCalls: 0, reminderCalls: 0 };
     const branchSummary = branchSummaryMap.get(tenantId) || {
@@ -4596,6 +4746,8 @@ export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClien
       status: String(t.status || 'trial'),
       entitlement,
       effectiveAccess,
+      onlineOrderControl,
+      onlineOrderAccess,
       effectiveModel,
       todayAiCalls: usage.aiCalls,
       todayReminderCalls: usage.reminderCalls,
@@ -4828,3 +4980,88 @@ export async function upsertSuperAdminTenantAiEntitlement(params: {
     effectiveModel,
   };
 }
+
+export async function upsertSuperAdminTenantOnlineOrderControl(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  patch: Record<string, unknown>;
+  actorEmail: string;
+}): Promise<
+  | {
+      ok: true;
+      onlineOrderControl: TenantOnlineOrderControl;
+      onlineOrderAccess: EffectiveOnlineOrderAccess;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const { data: tenantRow, error: tenantErr } = await params.adminClient
+    .from('tenants')
+    .select('id, name, plan, status')
+    .eq('id', params.tenantId)
+    .maybeSingle();
+
+  if (tenantErr || !tenantRow) {
+    return { ok: false, status: 404, error: 'Tenant tidak ditemukan.' };
+  }
+
+  const allControls = await loadAllTenantOnlineOrderControls(params.adminClient);
+  const current =
+    allControls[params.tenantId] || normalizeTenantOnlineOrderControl(params.tenantId, null);
+
+  const nextEnabled =
+    typeof params.patch.enabled === 'boolean' ? params.patch.enabled : current.enabled;
+  const nextForceDisabled =
+    typeof params.patch.forceDisabled === 'boolean'
+      ? params.patch.forceDisabled
+      : current.forceDisabled;
+  const nextForceDisabledReason =
+    typeof params.patch.forceDisabledReason === 'string'
+      ? params.patch.forceDisabledReason.trim().slice(0, 240)
+      : nextForceDisabled
+        ? current.forceDisabledReason
+        : '';
+
+  const nextControl: TenantOnlineOrderControl = {
+    tenantId: params.tenantId,
+    enabled: nextEnabled,
+    forceDisabled: nextForceDisabled,
+    forceDisabledReason: nextForceDisabled ? nextForceDisabledReason : '',
+    updatedByEmail: params.actorEmail,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const nextMap: Record<string, TenantOnlineOrderControl> = {
+    ...allControls,
+    [params.tenantId]: nextControl,
+  };
+
+  const { error: upsertErr } = await params.adminClient
+    .from('platform_settings')
+    .upsert(
+      {
+        key: PLATFORM_ONLINE_ORDER_CONTROLS_KEY,
+        value: nextMap,
+      },
+      { onConflict: 'key' }
+    );
+
+  if (upsertErr) {
+    return {
+      ok: false,
+      status: 500,
+      error: upsertErr.message || 'Gagal menyimpan pengaturan Online Order tenant.',
+    };
+  }
+
+  const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
+    tenantPlan: tenantRow.plan,
+    control: nextControl,
+  });
+
+  return {
+    ok: true,
+    onlineOrderControl: nextControl,
+    onlineOrderAccess,
+  };
+}
+

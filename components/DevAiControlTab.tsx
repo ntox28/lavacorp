@@ -114,6 +114,24 @@ interface EffectiveAiAccessStatus {
   dailyLimit: number;
 }
 
+interface TenantOnlineOrderControl {
+  tenantId: string;
+  enabled: boolean;
+  forceDisabled: boolean;
+  forceDisabledReason: string;
+  updatedByEmail: string | null;
+  updatedAt: string | null;
+}
+
+interface EffectiveOnlineOrderAccess {
+  canUseOnlineOrder: boolean;
+  enabled: boolean;
+  isForceDisabled: boolean;
+  forceDisabledReason: string;
+  lockReason: 'ENTERPRISE_REQUIRED' | 'FORCE_DISABLED' | 'NOT_ENABLED' | 'DEMO_MODE' | null;
+  lockMessage: string;
+}
+
 interface TenantAiControlItem {
   tenantId: string;
   tenantName: string;
@@ -121,6 +139,8 @@ interface TenantAiControlItem {
   status: string;
   entitlement: TenantAiEntitlement;
   effectiveAccess: EffectiveAiAccessStatus;
+  onlineOrderControl: TenantOnlineOrderControl;
+  onlineOrderAccess: EffectiveOnlineOrderAccess;
   effectiveModel: string;
   todayAiCalls: number;
   todayReminderCalls: number;
@@ -245,6 +265,96 @@ const getEffectiveStatusBadge = (
   }
 };
 
+const normalizeClientOnlineOrderControl = (
+  tenantId: string,
+  raw?: Partial<TenantOnlineOrderControl> | null
+): TenantOnlineOrderControl => ({
+  tenantId,
+  enabled: Boolean(raw?.enabled),
+  forceDisabled: Boolean(raw?.forceDisabled),
+  forceDisabledReason: String(raw?.forceDisabledReason || ''),
+  updatedByEmail: raw?.updatedByEmail ?? null,
+  updatedAt: raw?.updatedAt ?? null,
+});
+
+const normalizeClientOnlineOrderAccess = (
+  plan: string,
+  control: TenantOnlineOrderControl,
+  raw?: Partial<EffectiveOnlineOrderAccess> | null
+): EffectiveOnlineOrderAccess => {
+  if (raw && typeof raw === 'object' && typeof raw.canUseOnlineOrder === 'boolean') {
+    return {
+      canUseOnlineOrder: Boolean(raw.canUseOnlineOrder),
+      enabled: Boolean(raw.enabled),
+      isForceDisabled: Boolean(raw.isForceDisabled),
+      forceDisabledReason: String(raw.forceDisabledReason || ''),
+      lockReason: raw.lockReason ?? null,
+      lockMessage: String(raw.lockMessage || ''),
+    };
+  }
+  const isEnterprise = (plan || '').toLowerCase() === 'enterprise';
+  if (!isEnterprise) {
+    return {
+      canUseOnlineOrder: false,
+      enabled: control.enabled,
+      isForceDisabled: control.forceDisabled,
+      forceDisabledReason: control.forceDisabledReason,
+      lockReason: 'ENTERPRISE_REQUIRED',
+      lockMessage: 'Khusus paket Enterprise.',
+    };
+  }
+  if (control.forceDisabled) {
+    return {
+      canUseOnlineOrder: false,
+      enabled: control.enabled,
+      isForceDisabled: true,
+      forceDisabledReason: control.forceDisabledReason,
+      lockReason: 'FORCE_DISABLED',
+      lockMessage: control.forceDisabledReason || 'Force-Off pengembang.',
+    };
+  }
+  if (!control.enabled) {
+    return {
+      canUseOnlineOrder: false,
+      enabled: false,
+      isForceDisabled: false,
+      forceDisabledReason: '',
+      lockReason: 'NOT_ENABLED',
+      lockMessage: 'Belum diaktifkan.',
+    };
+  }
+  return {
+    canUseOnlineOrder: true,
+    enabled: true,
+    isForceDisabled: false,
+    forceDisabledReason: '',
+    lockReason: null,
+    lockMessage: '',
+  };
+};
+
+const getOnlineOrderStatusBadge = (
+  item: TenantAiControlItem
+): { label: string; className: string } | null => {
+  if ((item.plan || '').toLowerCase() !== 'enterprise') return null;
+  if (item.onlineOrderAccess.canUseOnlineOrder) {
+    return {
+      label: 'Online Order: Aktif',
+      className: 'bg-teal-50 text-teal-700 border-teal-200',
+    };
+  }
+  if (item.onlineOrderControl.forceDisabled) {
+    return {
+      label: 'Online Order: Force-Off',
+      className: 'bg-rose-50 text-rose-700 border-rose-200',
+    };
+  }
+  return {
+    label: 'Online Order: Nonaktif',
+    className: 'bg-slate-100 text-slate-600 border-slate-200',
+  };
+};
+
 const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
   getAccessToken,
   isActive = true,
@@ -291,6 +401,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
     dailyAiLimitOverride: '',
     customAgreementNote: '',
     customExpiresAt: '',
+    onlineOrderEnabled: false,
+    onlineOrderForceDisabled: false,
+    onlineOrderForceDisabledReason: '',
   });
   const [isSavingTenant, setIsSavingTenant] = useState(false);
   const [quickBusyTenantId, setQuickBusyTenantId] = useState<string | null>(null);
@@ -354,14 +467,27 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
           syncPlatformForm(json.platformConfig as BranchChatAiPlatformConfig);
         }
         const normalizedTenants = Array.isArray(json.tenants)
-          ? (json.tenants as TenantAiControlItem[]).map((row) => ({
-              ...row,
-              effectiveModel: normalizeAiModelId(row.effectiveModel),
-              entitlement: {
-                ...row.entitlement,
-                modelOverride: normalizeAiModelOverride(row.entitlement?.modelOverride),
-              },
-            }))
+          ? (json.tenants as TenantAiControlItem[]).map((row) => {
+              const onlineOrderControl = normalizeClientOnlineOrderControl(
+                row.tenantId,
+                row.onlineOrderControl
+              );
+              const onlineOrderAccess = normalizeClientOnlineOrderAccess(
+                row.plan,
+                onlineOrderControl,
+                row.onlineOrderAccess
+              );
+              return {
+                ...row,
+                effectiveModel: normalizeAiModelId(row.effectiveModel),
+                entitlement: {
+                  ...row.entitlement,
+                  modelOverride: normalizeAiModelOverride(row.entitlement?.modelOverride),
+                },
+                onlineOrderControl,
+                onlineOrderAccess,
+              };
+            })
           : [];
         setTenants(normalizedTenants);
         lastFetchedAtRef.current = Date.now();
@@ -570,6 +696,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
           : '',
       customAgreementNote: item.entitlement.customAgreementNote || '',
       customExpiresAt: toDateInputValue(item.entitlement.customExpiresAt),
+      onlineOrderEnabled: Boolean(item.onlineOrderControl?.enabled),
+      onlineOrderForceDisabled: Boolean(item.onlineOrderControl?.forceDisabled),
+      onlineOrderForceDisabledReason: item.onlineOrderControl?.forceDisabledReason || '',
     });
   };
 
@@ -654,6 +783,134 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
     });
   };
 
+  const executeQuickToggleOnlineOrder = async (
+    item: TenantAiControlItem,
+    nextPatch: { enabled: boolean; forceDisabled: boolean; forceDisabledReason: string },
+    successLabel: string
+  ) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setQuickBusyTenantId(item.tenantId);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch(
+        `/api/super-admin/ai-controls/tenants/${encodeURIComponent(item.tenantId)}/online-order`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(nextPatch),
+        }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal memperbarui kontrol Online Order (HTTP ${res.status}).`);
+      }
+
+      setTenants((prev) =>
+        prev.map((row) =>
+          row.tenantId === item.tenantId
+            ? {
+                ...row,
+                onlineOrderControl: normalizeClientOnlineOrderControl(
+                  row.tenantId,
+                  json.onlineOrderControl
+                ),
+                onlineOrderAccess: normalizeClientOnlineOrderAccess(
+                  row.plan,
+                  normalizeClientOnlineOrderControl(row.tenantId, json.onlineOrderControl),
+                  json.onlineOrderAccess
+                ),
+              }
+            : row
+        )
+      );
+      setSuccessMsg(successLabel);
+      onControlsChanged?.();
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal mengubah kontrol Online Order tenant.');
+    } finally {
+      setQuickBusyTenantId(null);
+    }
+  };
+
+  const handleQuickToggleOnlineOrder = (item: TenantAiControlItem) => {
+    if ((item.plan || '').toLowerCase() !== 'enterprise') return;
+
+    if (item.onlineOrderControl.forceDisabled) {
+      setConfirmState({
+        title: 'Cabut Force-Off Online Order?',
+        description:
+          'Force-Off fitur Online Order akan dicabut. Opsi Online Order di Simulasi Harga akan kembali mengikuti status aktif toko ini tanpa memengaruhi pengaturan AI.',
+        details: [
+          { label: 'Toko', value: item.tenantName || item.tenantId },
+          { label: 'Fitur', value: 'Online Order (Simulasi Harga)' },
+          { label: 'Tindakan', value: 'Cabut Force-Off & Aktifkan' },
+        ],
+        tone: 'warning',
+        confirmLabel: 'Ya, Cabut Force-Off Online',
+        onConfirm: () =>
+          executeQuickToggleOnlineOrder(
+            item,
+            { enabled: true, forceDisabled: false, forceDisabledReason: '' },
+            `Force-Off Online Order untuk "${item.tenantName}" berhasil dicabut dan fitur diaktifkan.`
+          ),
+      });
+      return;
+    }
+
+    if (item.onlineOrderAccess.canUseOnlineOrder) {
+      setConfirmState({
+        title: 'Aktifkan Force-Off Online Order?',
+        description:
+          'Opsi Online Order pada tab Simulasi Harga toko ini akan langsung disembunyikan/nonaktif. Fitur Chat AI, Analistic, dan Price Inteligent tetap berjalan normal.',
+        details: [
+          { label: 'Toko', value: item.tenantName || item.tenantId },
+          { label: 'Fitur', value: 'Online Order (Simulasi Harga)' },
+          { label: 'Tindakan', value: 'Force-Off Online Order' },
+        ],
+        tone: 'danger',
+        confirmLabel: 'Ya, Force-Off Online Order',
+        onConfirm: () =>
+          executeQuickToggleOnlineOrder(
+            item,
+            {
+              enabled: item.onlineOrderControl.enabled,
+              forceDisabled: true,
+              forceDisabledReason:
+                item.onlineOrderControl.forceDisabledReason ||
+                'Dimatikan paksa (Force-Off) oleh Super Admin',
+            },
+            `Fitur Online Order untuk "${item.tenantName}" berhasil dimatikan paksa (Force-Off).`
+          ),
+      });
+      return;
+    }
+
+    setConfirmState({
+      title: 'Aktifkan Fitur Online Order?',
+      description:
+        'Opsi Online Order akan muncul pada menu Order -> Simulasi Harga -> Tipe Pelanggan untuk Owner, Admin, dan Kasir toko Enterprise ini.',
+      details: [
+        { label: 'Toko', value: item.tenantName || item.tenantId },
+        { label: 'Paket', value: (item.plan || 'enterprise').toUpperCase() },
+        { label: 'Tindakan', value: 'Aktifkan Online Order' },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Aktifkan Online Order',
+      onConfirm: () =>
+        executeQuickToggleOnlineOrder(
+          item,
+          { enabled: true, forceDisabled: false, forceDisabledReason: '' },
+          `Fitur Online Order untuk "${item.tenantName}" berhasil diaktifkan.`
+        ),
+    });
+  };
+
   const executeSaveTenantEntitlement = async (
     targetTenant: TenantAiControlItem,
     parsedLimit: number | null,
@@ -664,28 +921,99 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
       const token = await getAccessToken();
       if (!token) throw new Error('Sesi login tidak ditemukan.');
 
-      const res = await fetch(
-        `/api/super-admin/ai-controls/tenants/${encodeURIComponent(targetTenant.tenantId)}`,
-        {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            accessMode: tenantForm.accessMode,
-            forceDisabled: tenantForm.forceDisabled,
-            forceDisabledReason: tenantForm.forceDisabled ? tenantForm.forceDisabledReason.trim() : '',
-            modelOverride: normalizedOverride,
-            dailyAiLimitOverride: parsedLimit,
-            customAgreementNote: tenantForm.customAgreementNote.trim(),
-            customExpiresAt: tenantForm.customExpiresAt.trim() || null,
-          }),
+      const isEnterprise = (targetTenant.plan || '').toLowerCase() === 'enterprise';
+      const aiChanged =
+        tenantForm.accessMode !== targetTenant.entitlement.accessMode ||
+        tenantForm.forceDisabled !== Boolean(targetTenant.entitlement.forceDisabled) ||
+        (tenantForm.forceDisabled ? tenantForm.forceDisabledReason.trim() : '') !==
+          (targetTenant.entitlement.forceDisabledReason || '').trim() ||
+        (normalizedOverride || null) !== (normalizeAiModelOverride(targetTenant.entitlement.modelOverride) || null) ||
+        parsedLimit !== (targetTenant.entitlement.dailyAiLimitOverride ?? null) ||
+        tenantForm.customAgreementNote.trim() !== (targetTenant.entitlement.customAgreementNote || '').trim() ||
+        (tenantForm.customExpiresAt.trim() || '') !== toDateInputValue(targetTenant.entitlement.customExpiresAt);
+
+      const onlineOrderChanged =
+        isEnterprise &&
+        (tenantForm.onlineOrderEnabled !== Boolean(targetTenant.onlineOrderControl.enabled) ||
+          tenantForm.onlineOrderForceDisabled !==
+            Boolean(targetTenant.onlineOrderControl.forceDisabled) ||
+          (tenantForm.onlineOrderForceDisabled
+            ? tenantForm.onlineOrderForceDisabledReason.trim()
+            : '') !== (targetTenant.onlineOrderControl.forceDisabledReason || '').trim());
+
+      let nextEntitlement = targetTenant.entitlement;
+      let nextEffectiveAccess = targetTenant.effectiveAccess;
+      let nextEffectiveModel = targetTenant.effectiveModel;
+      let nextOnlineOrderControl = targetTenant.onlineOrderControl;
+      let nextOnlineOrderAccess = targetTenant.onlineOrderAccess;
+
+      if (aiChanged || !onlineOrderChanged) {
+        const res = await fetch(
+          `/api/super-admin/ai-controls/tenants/${encodeURIComponent(targetTenant.tenantId)}`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              accessMode: tenantForm.accessMode,
+              forceDisabled: tenantForm.forceDisabled,
+              forceDisabledReason: tenantForm.forceDisabled ? tenantForm.forceDisabledReason.trim() : '',
+              modelOverride: normalizedOverride,
+              dailyAiLimitOverride: parsedLimit,
+              customAgreementNote: tenantForm.customAgreementNote.trim(),
+              customExpiresAt: tenantForm.customExpiresAt.trim() || null,
+            }),
+          }
+        );
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json?.error || `Gagal menyimpan izin AI tenant (HTTP ${res.status}).`);
         }
-      );
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(json?.error || `Gagal menyimpan izin AI tenant (HTTP ${res.status}).`);
+        if (json.entitlement) {
+          nextEntitlement = {
+            ...json.entitlement,
+            modelOverride: normalizeAiModelOverride(json.entitlement.modelOverride),
+          };
+        }
+        if (json.effectiveAccess) nextEffectiveAccess = json.effectiveAccess;
+        if (json.effectiveModel) nextEffectiveModel = normalizeAiModelId(json.effectiveModel);
+      }
+
+      if (onlineOrderChanged) {
+        const ooRes = await fetch(
+          `/api/super-admin/ai-controls/tenants/${encodeURIComponent(targetTenant.tenantId)}/online-order`,
+          {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              enabled: tenantForm.onlineOrderEnabled,
+              forceDisabled: tenantForm.onlineOrderForceDisabled,
+              forceDisabledReason: tenantForm.onlineOrderForceDisabled
+                ? tenantForm.onlineOrderForceDisabledReason.trim()
+                : '',
+            }),
+          }
+        );
+        const ooJson = await ooRes.json().catch(() => ({}));
+        if (!ooRes.ok) {
+          throw new Error(
+            ooJson?.error || `Gagal menyimpan kontrol Online Order tenant (HTTP ${ooRes.status}).`
+          );
+        }
+        nextOnlineOrderControl = normalizeClientOnlineOrderControl(
+          targetTenant.tenantId,
+          ooJson.onlineOrderControl
+        );
+        nextOnlineOrderAccess = normalizeClientOnlineOrderAccess(
+          targetTenant.plan,
+          nextOnlineOrderControl,
+          ooJson.onlineOrderAccess
+        );
       }
 
       setTenants((prev) =>
@@ -693,23 +1021,20 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
           row.tenantId === targetTenant.tenantId
             ? {
                 ...row,
-                entitlement: json.entitlement
-                  ? {
-                      ...json.entitlement,
-                      modelOverride: normalizeAiModelOverride(json.entitlement.modelOverride),
-                    }
-                  : row.entitlement,
-                effectiveAccess: json.effectiveAccess || row.effectiveAccess,
-                effectiveModel: normalizeAiModelId(json.effectiveModel || row.effectiveModel),
+                entitlement: nextEntitlement,
+                effectiveAccess: nextEffectiveAccess,
+                effectiveModel: nextEffectiveModel,
+                onlineOrderControl: nextOnlineOrderControl,
+                onlineOrderAccess: nextOnlineOrderAccess,
               }
             : row
         )
       );
-      setSuccessMsg(`Izin & kontrol AI untuk "${targetTenant.tenantName}" berhasil diperbarui.`);
+      setSuccessMsg(`Kontrol AI & fitur untuk "${targetTenant.tenantName}" berhasil diperbarui.`);
       setEditingTenant(null);
       onControlsChanged?.();
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan AI tenant.');
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan tenant.');
     } finally {
       setIsSavingTenant(false);
     }
@@ -735,32 +1060,50 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
 
     const normalizedOverride = normalizeAiModelOverride(tenantForm.modelOverride);
     const targetTenant = editingTenant;
-    const isRestrictive = tenantForm.forceDisabled || tenantForm.accessMode === 'revoked';
+    const isEnterprise = (targetTenant.plan || '').toLowerCase() === 'enterprise';
+    const isRestrictive =
+      tenantForm.forceDisabled ||
+      tenantForm.accessMode === 'revoked' ||
+      (isEnterprise && tenantForm.onlineOrderForceDisabled);
+
+    const details: DevConfirmDetailItem[] = [
+      { label: 'Toko', value: targetTenant.tenantName || targetTenant.tenantId },
+      { label: 'Mode Akses AI', value: ACCESS_MODE_LABELS[tenantForm.accessMode] },
+      { label: 'Force-Off AI', value: tenantForm.forceDisabled ? 'AKTIF (Dikunci)' : 'Normal' },
+      ...(isEnterprise
+        ? [
+            {
+              label: 'Online Order',
+              value: tenantForm.onlineOrderForceDisabled
+                ? 'Force-Off (Dikunci)'
+                : tenantForm.onlineOrderEnabled
+                  ? 'Aktif'
+                  : 'Nonaktif',
+            },
+          ]
+        : []),
+      {
+        label: 'Model AI',
+        value: normalizedOverride
+          ? `${normalizedOverride} (Override)`
+          : `${platformConfig.defaultModel} (Default)`,
+      },
+      {
+        label: 'Kuota Harian',
+        value:
+          parsedLimit === null
+            ? `${platformConfig.defaultDailyLimitPerBranch} / cabang / hari (Default)`
+            : parsedLimit === 0
+              ? 'Tanpa batas harian (Custom)'
+              : `${parsedLimit} / cabang / hari (Custom)`,
+      },
+    ];
 
     setConfirmState({
-      title: 'Simpan Perubahan Izin AI Tenant?',
+      title: 'Simpan Perubahan Kontrol Tenant?',
       description:
-        'Pastikan mode akses, status Force-Off, serta model dan kuota harian untuk toko ini sudah sesuai sebelum disimpan.',
-      details: [
-        { label: 'Toko', value: targetTenant.tenantName || targetTenant.tenantId },
-        { label: 'Mode Akses', value: ACCESS_MODE_LABELS[tenantForm.accessMode] },
-        { label: 'Force-Off', value: tenantForm.forceDisabled ? 'AKTIF (Dikunci)' : 'Normal' },
-        {
-          label: 'Model AI',
-          value: normalizedOverride
-            ? `${normalizedOverride} (Override)`
-            : `${platformConfig.defaultModel} (Default)`,
-        },
-        {
-          label: 'Kuota Harian',
-          value:
-            parsedLimit === null
-              ? `${platformConfig.defaultDailyLimitPerBranch} / cabang / hari (Default)`
-              : parsedLimit === 0
-                ? 'Tanpa batas harian (Custom)'
-                : `${parsedLimit} / cabang / hari (Custom)`,
-        },
-      ],
+        'Pastikan status AI, kontrol Online Order, model, serta kuota harian untuk toko ini sudah sesuai sebelum disimpan.',
+      details,
       tone: isRestrictive ? 'danger' : 'primary',
       confirmLabel: 'Ya, Simpan Izin Tenant',
       onConfirm: () => executeSaveTenantEntitlement(targetTenant, parsedLimit, normalizedOverride),
@@ -1176,6 +1519,8 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                   className: 'bg-gray-100 text-gray-700 border-gray-200',
                 };
                 const effBadge = getEffectiveStatusBadge(item);
+                const onlineOrderBadge = getOnlineOrderStatusBadge(item);
+                const isEnterpriseTenant = (item.plan || '').toLowerCase() === 'enterprise';
                 const isBusy = quickBusyTenantId === item.tenantId;
                 const canQuickGrant =
                   !item.effectiveAccess.canUseInteractiveAi &&
@@ -1205,6 +1550,13 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                       >
                         {effBadge.label}
                       </span>
+                      {onlineOrderBadge && (
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${onlineOrderBadge.className}`}
+                        >
+                          {onlineOrderBadge.label}
+                        </span>
+                      )}
                       <span className="text-xs text-gray-500">{effBadge.detail}</span>
                     </div>
 
@@ -1245,8 +1597,29 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                         className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-gray-100 text-gray-800 border border-gray-200 hover:bg-gray-200 disabled:opacity-50"
                       >
                         <PencilIcon className="h-3.5 w-3.5" />
-                        <span>Atur Izin AI</span>
+                        <span>Atur Izin</span>
                       </button>
+
+                      {isEnterpriseTenant && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleQuickToggleOnlineOrder(item)}
+                          className={`min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 ${
+                            item.onlineOrderControl.forceDisabled
+                              ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                              : item.onlineOrderAccess.canUseOnlineOrder
+                                ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                                : 'bg-teal-50 text-teal-700 border-teal-200 hover:bg-teal-100'
+                          }`}
+                        >
+                          {item.onlineOrderControl.forceDisabled
+                            ? 'Cabut Force-Off Online'
+                            : item.onlineOrderAccess.canUseOnlineOrder
+                              ? 'Force-Off Online'
+                              : 'Aktifkan Online Order'}
+                        </button>
+                      )}
 
                       {canQuickGrant && (
                         <button
@@ -1269,7 +1642,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                             : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
                         }`}
                       >
-                        {item.entitlement.forceDisabled ? 'Cabut Force-Off' : 'Force-Off'}
+                        {item.entitlement.forceDisabled ? 'Cabut Force-Off AI' : 'Force-Off AI'}
                       </button>
                     </div>
                   </div>
@@ -1296,6 +1669,8 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                       className: 'bg-gray-100 text-gray-700 border-gray-200',
                     };
                     const effBadge = getEffectiveStatusBadge(item);
+                    const onlineOrderBadge = getOnlineOrderStatusBadge(item);
+                    const isEnterpriseTenant = (item.plan || '').toLowerCase() === 'enterprise';
                     const isBusy = quickBusyTenantId === item.tenantId;
                     const canQuickGrant =
                       !item.effectiveAccess.canUseInteractiveAi &&
@@ -1320,11 +1695,20 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                         </td>
 
                         <td className="px-4 py-3 align-top text-xs">
-                          <span
-                            className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${effBadge.className}`}
-                          >
-                            {effBadge.label}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${effBadge.className}`}
+                            >
+                              {effBadge.label}
+                            </span>
+                            {onlineOrderBadge && (
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${onlineOrderBadge.className}`}
+                              >
+                                {onlineOrderBadge.label}
+                              </span>
+                            )}
+                          </div>
                           <p className="text-gray-600 mt-1">{effBadge.detail}</p>
                           {item.entitlement.customAgreementNote && (
                             <p className="text-[11px] text-indigo-700 mt-0.5 max-w-xs truncate" title={item.entitlement.customAgreementNote}>
@@ -1364,6 +1748,26 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
 
                         <td className="px-4 py-3 align-top text-right">
                           <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                            {isEnterpriseTenant && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => handleQuickToggleOnlineOrder(item)}
+                                className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 whitespace-nowrap ${
+                                  item.onlineOrderControl.forceDisabled
+                                    ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                                    : item.onlineOrderAccess.canUseOnlineOrder
+                                      ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                                      : 'bg-teal-50 text-teal-700 border-teal-200 hover:bg-teal-100'
+                                }`}
+                              >
+                                {item.onlineOrderControl.forceDisabled
+                                  ? 'Cabut Force-Off Online'
+                                  : item.onlineOrderAccess.canUseOnlineOrder
+                                    ? 'Force-Off Online'
+                                    : 'Aktifkan Online'}
+                              </button>
+                            )}
                             {canQuickGrant && (
                               <button
                                 type="button"
@@ -1393,7 +1797,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                                   : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
                               }`}
                             >
-                              {item.entitlement.forceDisabled ? 'Cabut Force-Off' : 'Force-Off'}
+                              {item.entitlement.forceDisabled ? 'Cabut Force-Off AI' : 'Force-Off AI'}
                             </button>
                           </div>
                         </td>
@@ -1555,6 +1959,114 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Kontrol Fitur Online Order (Terpisah dari Global Kill-Switch & AI Force-Off) */}
+              {(editingTenant.plan || '').toLowerCase() === 'enterprise' ? (
+                <div
+                  className={`rounded-xl border p-4 space-y-3 ${
+                    tenantForm.onlineOrderForceDisabled
+                      ? 'bg-rose-50/70 border-rose-200'
+                      : tenantForm.onlineOrderEnabled
+                        ? 'bg-teal-50/60 border-teal-200'
+                        : 'bg-slate-50 border-gray-200'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-bold text-gray-900">
+                        Kontrol Fitur Online Order (Simulasi Harga · Enterprise)
+                      </p>
+                      <p className="text-[11px] text-gray-600 mt-0.5">
+                        Terpisah dari Global Kill-Switch &amp; Force-Off AI. Mengaktifkan Force-Off langsung
+                        menyembunyikan opsi Online Order di menu Order -&gt; Simulasi Harga tanpa mematikan fitur AI.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="flex items-center justify-between gap-2 bg-white rounded-lg border border-gray-200 px-3 py-2.5">
+                      <div>
+                        <p className="text-xs font-semibold text-gray-800">Status Fitur</p>
+                        <p className="text-[11px] text-gray-500">
+                          {tenantForm.onlineOrderEnabled ? 'Aktif untuk Enterprise' : 'Nonaktif'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={tenantForm.onlineOrderEnabled}
+                        onClick={() =>
+                          setTenantForm((prev) => ({
+                            ...prev,
+                            onlineOrderEnabled: !prev.onlineOrderEnabled,
+                          }))
+                        }
+                        className={`min-h-[34px] px-3 py-1 rounded-lg border text-xs font-bold shrink-0 transition-colors ${
+                          tenantForm.onlineOrderEnabled
+                            ? 'bg-teal-600 text-white border-teal-700'
+                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                        }`}
+                      >
+                        {tenantForm.onlineOrderEnabled ? 'Aktif' : 'Nonaktif'}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 bg-white rounded-lg border border-gray-200 px-3 py-2.5">
+                      <div>
+                        <p className="text-xs font-semibold text-gray-800">Force-Off Online Order</p>
+                        <p className="text-[11px] text-gray-500">
+                          {tenantForm.onlineOrderForceDisabled ? 'Dikunci paksa' : 'Normal'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={tenantForm.onlineOrderForceDisabled}
+                        onClick={() =>
+                          setTenantForm((prev) => ({
+                            ...prev,
+                            onlineOrderForceDisabled: !prev.onlineOrderForceDisabled,
+                          }))
+                        }
+                        className={`min-h-[34px] px-3 py-1 rounded-lg border text-xs font-bold shrink-0 transition-colors ${
+                          tenantForm.onlineOrderForceDisabled
+                            ? 'bg-rose-600 text-white border-rose-700'
+                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                        }`}
+                      >
+                        {tenantForm.onlineOrderForceDisabled ? 'Force-Off AKTIF' : 'Normal'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {tenantForm.onlineOrderForceDisabled && (
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Alasan Force-Off Online Order (opsional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={tenantForm.onlineOrderForceDisabledReason}
+                        onChange={(e) =>
+                          setTenantForm((prev) => ({
+                            ...prev,
+                            onlineOrderForceDisabledReason: e.target.value,
+                          }))
+                        }
+                        placeholder="Contoh: Pemeliharaan format Online Order sementara."
+                        className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-rose-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500"
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-xs text-gray-600">
+                  <span className="font-semibold text-gray-800">Online Order (Simulasi Harga):</span> Fitur ini
+                  khusus untuk tenant paket <span className="font-semibold">Enterprise</span> dan otomatis nonaktif
+                  pada paket selain Enterprise.
+                </div>
+              )}
 
               {/* Catatan Perjanjian & Masa Berlaku */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

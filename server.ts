@@ -55,12 +55,14 @@ import {
 import {
   canRoleAccessChatRoom,
   evaluateEffectiveAiAccess,
+  evaluateEffectiveOnlineOrderAccess,
   getSuperAdminAiControlsOverview,
   handleBranchChatAiReply,
   loadBranchChatAiSettings,
   loadPlatformAiConfig,
   loadTenantAiEntitlement,
   loadTenantAiSettings,
+  loadTenantOnlineOrderControl,
   matchValidChatRoomTag,
   previewBranchScheduleSlot,
   processBranchScheduledDispatches,
@@ -69,6 +71,7 @@ import {
   sendTestBranchScheduleSlot,
   updateSuperAdminPlatformAiConfig,
   upsertSuperAdminTenantAiEntitlement,
+  upsertSuperAdminTenantOnlineOrderControl,
 } from './server/services/branchChatAiService.js';
 import { deriveTenantAiLabels } from './shared/tenantAiTypes.js';
 import {
@@ -7557,10 +7560,11 @@ export function createApiApp(): express.Express {
       const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
       if (!ctx) return;
 
-      const [platformConfig, entitlement, settings] = await Promise.all([
+      const [platformConfig, entitlement, settings, onlineOrderControl] = await Promise.all([
         loadPlatformAiConfig(ctx.adminClient),
         loadTenantAiEntitlement(ctx.adminClient, ctx.tenant.id),
         loadTenantAiSettings(ctx.adminClient, ctx.tenant.id),
+        loadTenantOnlineOrderControl(ctx.adminClient, ctx.tenant.id),
       ]);
 
       const access = evaluateEffectiveAiAccess({
@@ -7570,11 +7574,17 @@ export function createApiApp(): express.Express {
         menuOverrides: ctx.tenant.menuOverrides,
       });
 
+      const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
+        tenantPlan: ctx.tenant.plan,
+        control: onlineOrderControl,
+      });
+
       return res.json({
         ok: true,
         settings,
         labels: deriveTenantAiLabels(settings.baseName),
         access,
+        onlineOrderAccess,
         canEdit: ctx.isOwner,
       });
     } catch (err: unknown) {
@@ -7612,9 +7622,10 @@ export function createApiApp(): express.Express {
         return res.status(saveRes.status).json({ error: saveRes.error });
       }
 
-      const [platformConfig, entitlement] = await Promise.all([
+      const [platformConfig, entitlement, onlineOrderControl] = await Promise.all([
         loadPlatformAiConfig(ctx.adminClient),
         loadTenantAiEntitlement(ctx.adminClient, ctx.tenant.id),
+        loadTenantOnlineOrderControl(ctx.adminClient, ctx.tenant.id),
       ]);
 
       const access = evaluateEffectiveAiAccess({
@@ -7624,11 +7635,17 @@ export function createApiApp(): express.Express {
         menuOverrides: ctx.tenant.menuOverrides,
       });
 
+      const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
+        tenantPlan: ctx.tenant.plan,
+        control: onlineOrderControl,
+      });
+
       return res.json({
         ok: true,
         settings: saveRes.settings,
         labels: deriveTenantAiLabels(saveRes.settings.baseName),
         access,
+        onlineOrderAccess,
         canEdit: true,
       });
     } catch (err: unknown) {
@@ -8431,6 +8448,64 @@ export function createApiApp(): express.Express {
       });
     }
   });
+
+  app.patch(
+    '/api/super-admin/ai-controls/tenants/:tenantId/online-order',
+    async (req: Request, res: Response) => {
+      try {
+        const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+        if (!ctx) return;
+
+        const tenantId = String(req.params?.tenantId || '').trim();
+        if (!UUID_REGEX.test(tenantId)) {
+          return res.status(400).json({ error: 'ID tenant tidak valid.' });
+        }
+
+        const rawPatch =
+          req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+
+        const upsertRes = await upsertSuperAdminTenantOnlineOrderControl({
+          adminClient: ctx.adminClient,
+          tenantId,
+          patch: rawPatch,
+          actorEmail: ctx.callerEmail,
+        });
+
+        if (upsertRes.ok === false) {
+          return res.status(upsertRes.status).json({ error: upsertRes.error });
+        }
+
+        await writeAdminAuditLog(ctx.adminClient, {
+          actorUserId: ctx.callerUser.id,
+          actorEmail: ctx.callerEmail,
+          actorRole: ctx.callerRole,
+          action: 'tenant_online_order_control_updated',
+          targetType: 'tenant',
+          targetId: tenantId,
+          afterData: {
+            enabled: upsertRes.onlineOrderControl.enabled,
+            forceDisabled: upsertRes.onlineOrderControl.forceDisabled,
+            forceDisabledReason: upsertRes.onlineOrderControl.forceDisabledReason,
+            canUseOnlineOrder: upsertRes.onlineOrderAccess.canUseOnlineOrder,
+          },
+          ipAddress: req.ip || null,
+        });
+
+        return res.json({
+          ok: true,
+          onlineOrderControl: upsertRes.onlineOrderControl,
+          onlineOrderAccess: upsertRes.onlineOrderAccess,
+        });
+      } catch (err: unknown) {
+        return res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Gagal memperbarui kontrol Online Order tenant.',
+        });
+      }
+    }
+  );
 
   // --- Web Push Subscriptions & Operational Push Dispatch (Fase D2-A) ---
   app.get('/api/push/config', async (req: Request, res: Response) => {

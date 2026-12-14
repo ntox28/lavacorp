@@ -52,9 +52,21 @@ import {
 } from '../shared/tenantAiTypes';
 import {
   TENANT_AI_SETTINGS_EVENT,
+  buildLockedOnlineOrderAccessFallback,
   fetchTenantAiSettings,
   getCachedTenantAiSettings,
+  type EffectiveOnlineOrderAccess,
 } from '../src/utils/branchChatAi';
+import SalesOnlineOrderPanel from './SalesOnlineOrderPanel';
+import {
+  ONLINE_ORDER_SIM_VALUE,
+  convertOnlineOrderDraftToOrderItems,
+  createEmptyOnlineOrderDraft,
+  matchOnlineOrderCustomer,
+  parseOnlineOrderText,
+  sanitizeSafeExternalUrl,
+  type ParsedOnlineOrderDraft,
+} from '../src/utils/onlineOrderParser';
 
 const getInitialState = () => ({
   orderItems: [{ 
@@ -420,6 +432,7 @@ interface SalesProps {
   categories: CategoryData[];
   finishings: FinishingData[];
   customers: CustomerData[];
+  onAddCustomer?: (customer: Omit<CustomerData, 'id' | 'joinDate'>) => Promise<void> | void;
   allOrders: SavedOrder[];
   boardData: KanbanData;
   noteCounter: number;
@@ -452,10 +465,10 @@ const NALA_CUSTOMER_LEVELS: PriceAssistantCustomerLevel[] = [
 
 const Sales: React.FC<SalesProps> = ({ 
   unprocessedOrders, onSaveOrder, onUpdateOrder, onProcessOrder, onDeleteOrder, 
-  products, categories, finishings, customers,
+  products, categories, finishings, customers, onAddCustomer,
   allOrders, boardData, noteCounter, notePrefix, onUpdateNoteSettings,
   receivables, profile, onSaveLegacyOrder, productCostMetadata, productCostGroups, finishingCostMetadata, storeInfo, paymentMethods,
-  isTenantOwner = false, isDemoMode = false, activeBranchId = null, getAccessToken, isFullHistoryLoaded = false, tenantAiSettings
+  isTenantOwner = false, isDemoMode = false, tenantPlan, activeBranchId = null, getAccessToken, isFullHistoryLoaded = false, tenantAiSettings
 }) => {
   const [orderItems, setOrderItems] = useState<OrderItemData[]>(getInitialState().orderItems);
   const [customer, setCustomer] = useState(getInitialState().customer);
@@ -515,6 +528,42 @@ const Sales: React.FC<SalesProps> = ({
   );
   const [devAiForceDisabled, setDevAiForceDisabled] = useState<boolean>(false);
 
+  // --- ONLINE ORDER (Simulasi Harga -> Tipe Pelanggan -> Online Order, khusus Enterprise aktif & non-Force-Off) ---
+  const [onlineOrderAccess, setOnlineOrderAccess] = useState<EffectiveOnlineOrderAccess>(() =>
+    buildLockedOnlineOrderAccessFallback(
+      isDemoMode ? 'DEMO_MODE' : 'NOT_ENABLED',
+      isDemoMode
+        ? 'Fitur Online Order dinonaktifkan pada Mode Demo.'
+        : 'Fitur Online Order belum aktif untuk toko ini.'
+    )
+  );
+  const [onlineOrderSimSelected, setOnlineOrderSimSelected] = useState<boolean>(false);
+  const [onlineOrderRawText, setOnlineOrderRawText] = useState<string>('');
+  const [onlineOrderDraft, setOnlineOrderDraft] = useState<ParsedOnlineOrderDraft>(() =>
+    createEmptyOnlineOrderDraft()
+  );
+  const [onlineOrderHasParsed, setOnlineOrderHasParsed] = useState<boolean>(false);
+  const [onlineOrderSelectedCustomerName, setOnlineOrderSelectedCustomerName] = useState<string>('');
+  const [onlineOrderNewCustomerLevel, setOnlineOrderNewCustomerLevel] =
+    useState<CustomerData['level']>('End Customer');
+  const [transferredOnlineOrderBanner, setTransferredOnlineOrderBanner] = useState<{
+    refCode: string;
+    customerName: string;
+    whatsapp: string;
+    pickupMethod: string;
+    designLink: string;
+    itemCount: number;
+    isRegisteredCustomer: boolean;
+  } | null>(null);
+
+  const resetOnlineOrderWorkspace = useCallback(() => {
+    setOnlineOrderRawText('');
+    setOnlineOrderDraft(createEmptyOnlineOrderDraft());
+    setOnlineOrderHasParsed(false);
+    setOnlineOrderSelectedCustomerName('');
+    setOnlineOrderNewCustomerLevel('End Customer');
+  }, []);
+
   useEffect(() => {
     if (tenantAiSettings) {
       setActiveTenantAi(normalizeTenantAiSettings(tenantAiSettings));
@@ -531,26 +580,52 @@ const Sales: React.FC<SalesProps> = ({
       if (detail?.access) {
         setDevAiForceDisabled(Boolean(detail.access.isForceDisabled));
       }
+      if (detail?.onlineOrderAccess) {
+        setOnlineOrderAccess(
+          isDemoMode
+            ? buildLockedOnlineOrderAccessFallback('DEMO_MODE', 'Fitur Online Order dinonaktifkan pada Mode Demo.')
+            : (detail.onlineOrderAccess as EffectiveOnlineOrderAccess)
+        );
+      }
     };
     window.addEventListener(TENANT_AI_SETTINGS_EVENT, handleTenantAiEvent);
     return () => window.removeEventListener(TENANT_AI_SETTINGS_EVENT, handleTenantAiEvent);
-  }, []);
+  }, [isDemoMode]);
 
   useEffect(() => {
-    if (mode !== 'simulation' || !canUseAiPriceAssistantRole || isDemoMode) {
-      if (isDemoMode) setDevAiForceDisabled(false);
+    if (isDemoMode) {
+      setDevAiForceDisabled(false);
+      setOnlineOrderAccess(
+        buildLockedOnlineOrderAccessFallback('DEMO_MODE', 'Fitur Online Order dinonaktifkan pada Mode Demo.')
+      );
+      return;
+    }
+    if (mode !== 'simulation' || !getAccessToken) {
       return;
     }
     let cancelled = false;
-    void fetchTenantAiSettings({ isDemoMode: false, getAccessToken }).then((res) => {
-      if (cancelled) return;
-      setActiveTenantAi(res.settings);
-      setDevAiForceDisabled(Boolean(res.access?.isForceDisabled));
-    });
+
+    const syncSettingsAndAccess = () => {
+      void fetchTenantAiSettings({ isDemoMode: false, getAccessToken }).then((res) => {
+        if (cancelled) return;
+        setActiveTenantAi(res.settings);
+        setDevAiForceDisabled(Boolean(res.access?.isForceDisabled));
+        setOnlineOrderAccess(
+          res.onlineOrderAccess || buildLockedOnlineOrderAccessFallback()
+        );
+      });
+    };
+
+    syncSettingsAndAccess();
+    const handleFocus = () => {
+      syncSettingsAndAccess();
+    };
+    window.addEventListener('focus', handleFocus);
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', handleFocus);
     };
-  }, [mode, canUseAiPriceAssistantRole, isDemoMode, getAccessToken]);
+  }, [mode, isDemoMode, getAccessToken, tenantPlan]);
 
   const priceAssistantLabels = useMemo(
     () => deriveTenantAiLabels(activeTenantAi.baseName),
@@ -561,8 +636,19 @@ const Sales: React.FC<SalesProps> = ({
     canUseAiPriceAssistantRole && activeTenantAi.modules.priceAssistant && !devAiForceDisabled
   );
 
+  const isEnterprisePlan =
+    !tenantPlan || String(tenantPlan).trim().toLowerCase() === 'enterprise';
+
+  const canShowOnlineOrder = Boolean(
+    !isDemoMode && isEnterprisePlan && onlineOrderAccess.canUseOnlineOrder
+  );
+
   const isNalaSimActive = Boolean(
-    mode === 'simulation' && canShowPriceAssistant && nalaSimSelection !== null
+    mode === 'simulation' && canShowPriceAssistant && nalaSimSelection !== null && !onlineOrderSimSelected
+  );
+
+  const isOnlineOrderSimActive = Boolean(
+    mode === 'simulation' && canShowOnlineOrder && onlineOrderSimSelected
   );
 
   useEffect(() => {
@@ -572,11 +658,21 @@ const Sales: React.FC<SalesProps> = ({
       setNalaAiReport(null);
       setNalaAiMeta(null);
       setNalaAiError(null);
+      if (mode === 'simulation' && !onlineOrderSimSelected && !SIMULATION_CUSTOMERS.includes(customer)) {
+        setCustomer(SIMULATION_CUSTOMERS[0]);
+      }
+    }
+  }, [canShowPriceAssistant, nalaSimSelection, onlineOrderSimSelected, mode, customer]);
+
+  useEffect(() => {
+    if (!canShowOnlineOrder && onlineOrderSimSelected) {
+      setOnlineOrderSimSelected(false);
+      resetOnlineOrderWorkspace();
       if (mode === 'simulation' && !SIMULATION_CUSTOMERS.includes(customer)) {
         setCustomer(SIMULATION_CUSTOMERS[0]);
       }
     }
-  }, [canShowPriceAssistant, nalaSimSelection, mode, customer]);
+  }, [canShowOnlineOrder, onlineOrderSimSelected, mode, customer, resetOnlineOrderWorkspace]);
 
   const productsMap = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
   const categoriesMap = useMemo(() => new Map(categories.map(c => [c.name, c])), [categories]);
@@ -908,6 +1004,7 @@ const Sales: React.FC<SalesProps> = ({
     setHasPricingChanges(false);
     setTouchedCostItemIds([]);
     setTransferredQuoteBanner(null);
+    setTransferredOnlineOrderBanner(null);
   }, []);
 
   const handleModeChange = (newMode: 'order' | 'simulation' | 'markup' | 'legacy') => {
@@ -923,6 +1020,8 @@ const Sales: React.FC<SalesProps> = ({
     setNalaAiReport(null);
     setNalaAiMeta(null);
     setNalaAiError(null);
+    setOnlineOrderSimSelected(false);
+    resetOnlineOrderWorkspace();
     
     if (newMode === 'simulation') {
         if (!SIMULATION_CUSTOMERS.includes(customer)) {
@@ -1216,17 +1315,159 @@ const Sales: React.FC<SalesProps> = ({
     fetchNalaServerCustomerIntel,
   ]);
 
+  const onlineOrderCustomerMatch = useMemo(
+    () =>
+      matchOnlineOrderCustomer(
+        onlineOrderDraft.customerName,
+        onlineOrderDraft.whatsapp,
+        customers
+      ),
+    [onlineOrderDraft.customerName, onlineOrderDraft.whatsapp, customers]
+  );
+
+  const handleParseAndApplyOnlineOrder = (textOverride?: string) => {
+    const sourceText = textOverride !== undefined ? textOverride : onlineOrderRawText;
+    const parsed = parseOnlineOrderText(sourceText);
+    setOnlineOrderDraft(parsed);
+    setOnlineOrderHasParsed(true);
+
+    const match = matchOnlineOrderCustomer(parsed.customerName, parsed.whatsapp, customers);
+    if (match.matchedCustomer) {
+      setOnlineOrderSelectedCustomerName(match.matchedCustomer.name);
+      setCustomer(match.matchedCustomer.name);
+    } else {
+      setOnlineOrderSelectedCustomerName('');
+      setCustomer(`Pelanggan (${onlineOrderNewCustomerLevel})`);
+    }
+
+    const converted = convertOnlineOrderDraftToOrderItems(
+      parsed,
+      products,
+      categories,
+      finishings
+    );
+    if (converted.length > 0) {
+      setOrderItems(converted.map((entry) => entry.orderItem));
+    }
+  };
+
+  const handleOnlineOrderDraftFieldChange = <K extends keyof ParsedOnlineOrderDraft>(
+    field: K,
+    value: ParsedOnlineOrderDraft[K]
+  ) => {
+    setOnlineOrderDraft((prev) => {
+      const next = { ...prev, [field]: value };
+      if (field === 'customerName' || field === 'whatsapp') {
+        const match = matchOnlineOrderCustomer(next.customerName, next.whatsapp, customers);
+        if (match.matchedCustomer) {
+          setOnlineOrderSelectedCustomerName(match.matchedCustomer.name);
+          if (isOnlineOrderSimActive) setCustomer(match.matchedCustomer.name);
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleSelectOnlineOrderCustomerName = (nextName: string) => {
+    setOnlineOrderSelectedCustomerName(nextName);
+    if (isOnlineOrderSimActive) {
+      setCustomer(nextName || `Pelanggan (${onlineOrderNewCustomerLevel})`);
+    }
+  };
+
+  const handleChangeOnlineOrderNewLevel = (lvl: CustomerData['level']) => {
+    setOnlineOrderNewCustomerLevel(lvl);
+    if (isOnlineOrderSimActive && !onlineOrderSelectedCustomerName) {
+      setCustomer(`Pelanggan (${lvl})`);
+    }
+  };
+
+  const handleResetOnlineOrderAndItems = () => {
+    resetOnlineOrderWorkspace();
+    setOrderItems(getInitialState().orderItems);
+    if (isOnlineOrderSimActive) {
+      setCustomer(`Pelanggan (${onlineOrderNewCustomerLevel})`);
+    }
+  };
+
+  const handleProceedFromOnlineOrderToOrder = () => {
+    const validItems = orderItems.filter((it) => Boolean(it.productId));
+    if (validItems.length === 0) return;
+
+    const safeDesignLink = sanitizeSafeExternalUrl(onlineOrderDraft.designLink);
+    const transferredItems = validItems.map((it, idx) => {
+      const clean = { ...it };
+      delete clean.customPrice;
+      delete clean.priceLockedAt;
+      if (idx === 0 && safeDesignLink && !clean.description.includes(safeDesignLink)) {
+        const baseDesc = clean.description.trim();
+        clean.description = baseDesc
+          ? `${baseDesc} | Desain: ${safeDesignLink}`
+          : `[Online Order] Desain: ${safeDesignLink}`;
+      }
+      return clean;
+    });
+
+    const explicitMaster = onlineOrderSelectedCustomerName
+      ? customers.find((c) => c.name === onlineOrderSelectedCustomerName)
+      : undefined;
+    const fallbackMatch = !explicitMaster
+      ? matchOnlineOrderCustomer(onlineOrderDraft.customerName, onlineOrderDraft.whatsapp, customers)
+          .matchedCustomer
+      : undefined;
+    const resolvedMaster = explicitMaster || fallbackMatch;
+
+    const cleanDraftName = onlineOrderDraft.customerName.trim();
+    const targetCustomerName = resolvedMaster
+      ? resolvedMaster.name
+      : cleanDraftName
+        ? `${cleanDraftName} (${onlineOrderNewCustomerLevel})`
+        : `Pelanggan (${onlineOrderNewCustomerLevel})`;
+
+    setOrderItems(transferredItems);
+    setCustomer(targetCustomerName);
+    setCustomerInputValue(targetCustomerName);
+    setEditingOrderId(null);
+    setEditingOriginalOrder(null);
+    setHasPricingChanges(false);
+    setTransferredQuoteBanner(null);
+    setTransferredOnlineOrderBanner({
+      refCode: onlineOrderDraft.refCode.trim(),
+      customerName: resolvedMaster?.name || cleanDraftName || targetCustomerName,
+      whatsapp: onlineOrderDraft.whatsapp.trim(),
+      pickupMethod: onlineOrderDraft.pickupMethod.trim(),
+      designLink: sanitizeSafeExternalUrl(onlineOrderDraft.designLink),
+      itemCount: transferredItems.length,
+      isRegisteredCustomer: Boolean(resolvedMaster),
+    });
+    setNalaSimSelection(null);
+    setOnlineOrderSimSelected(false);
+    resetOnlineOrderWorkspace();
+    setMode('order');
+  };
+
   const handleSimCustomerDropdownChange = (nextVal: string) => {
+    if (canShowOnlineOrder && nextVal === ONLINE_ORDER_SIM_VALUE) {
+      setNalaSimSelection(null);
+      setOnlineOrderSimSelected(true);
+      setCustomer(
+        onlineOrderSelectedCustomerName || `Pelanggan (${onlineOrderNewCustomerLevel})`
+      );
+      return;
+    }
     if (canShowPriceAssistant && nextVal === NALA_SIM_REGISTERED_VALUE) {
+      setOnlineOrderSimSelected(false);
       setNalaSimSelection('registered');
       setCustomer(nalaRegisteredCustomerName || SIMULATION_CUSTOMERS[0]);
       return;
     }
     if (canShowPriceAssistant && nextVal === NALA_SIM_NEW_CUSTOMER_VALUE) {
+      setOnlineOrderSimSelected(false);
       setNalaSimSelection('new');
       setCustomer(`Pelanggan (${nalaNewCustomerLevel})`);
       return;
     }
+    setOnlineOrderSimSelected(false);
     setNalaSimSelection(null);
     setCustomer(nextVal);
   };
@@ -2015,7 +2256,9 @@ const Sales: React.FC<SalesProps> = ({
                     <select
                         id="sim-customer"
                         value={
-                          nalaSimSelection === 'registered'
+                          isOnlineOrderSimActive
+                            ? ONLINE_ORDER_SIM_VALUE
+                            : nalaSimSelection === 'registered'
                             ? NALA_SIM_REGISTERED_VALUE
                             : nalaSimSelection === 'new'
                             ? NALA_SIM_NEW_CUSTOMER_VALUE
@@ -2025,19 +2268,26 @@ const Sales: React.FC<SalesProps> = ({
                         className="mt-1 w-full p-2 border bg-white rounded-md"
                         required
                     >
-                        {canShowPriceAssistant ? (
+                        {canShowPriceAssistant || canShowOnlineOrder ? (
                           <>
                             <optgroup label="Simulasi Reguler (Tanpa AI)">
                               {SIMULATION_CUSTOMERS.map(c => <option key={c} value={c}>{c}</option>)}
                             </optgroup>
-                            <optgroup label={`${priceAssistantLabels.priceAssistantTitle} (On-Demand)`}>
-                              <option value={NALA_SIM_REGISTERED_VALUE}>
-                                {priceAssistantLabels.priceAssistantTitle} — Pelanggan Terdaftar
-                              </option>
-                              <option value={NALA_SIM_NEW_CUSTOMER_VALUE}>
-                                {priceAssistantLabels.priceAssistantTitle} — Pelanggan Baru
-                              </option>
-                            </optgroup>
+                            {canShowOnlineOrder && (
+                              <optgroup label="Penerimaan Pesanan Online">
+                                <option value={ONLINE_ORDER_SIM_VALUE}>Online Order</option>
+                              </optgroup>
+                            )}
+                            {canShowPriceAssistant && (
+                              <optgroup label={`${priceAssistantLabels.priceAssistantTitle} (On-Demand)`}>
+                                <option value={NALA_SIM_REGISTERED_VALUE}>
+                                  {priceAssistantLabels.priceAssistantTitle} — Pelanggan Terdaftar
+                                </option>
+                                <option value={NALA_SIM_NEW_CUSTOMER_VALUE}>
+                                  {priceAssistantLabels.priceAssistantTitle} — Pelanggan Baru
+                                </option>
+                              </optgroup>
+                            )}
                           </>
                         ) : (
                           SIMULATION_CUSTOMERS.map(c => <option key={c} value={c}>{c}</option>)
@@ -2077,6 +2327,47 @@ const Sales: React.FC<SalesProps> = ({
                 </div>
               )}
             </div>
+
+            {mode === 'order' && transferredOnlineOrderBanner && (
+              <div className="p-3 rounded-lg bg-teal-50 border border-teal-200 text-xs text-teal-950 flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <p>
+                    <span className="font-bold">
+                      Draf Online Order{transferredOnlineOrderBanner.refCode ? ` (${transferredOnlineOrderBanner.refCode})` : ''}:
+                    </span>{' '}
+                    {transferredOnlineOrderBanner.customerName}
+                    {transferredOnlineOrderBanner.whatsapp ? ` · WA ${transferredOnlineOrderBanner.whatsapp}` : ''}
+                    {transferredOnlineOrderBanner.pickupMethod ? ` · ${transferredOnlineOrderBanner.pickupMethod}` : ''}
+                    {' '}({transferredOnlineOrderBanner.itemCount} item). Tinjau rincian lalu klik <strong>Simpan Order</strong>.
+                  </p>
+                  {!transferredOnlineOrderBanner.isRegisteredCustomer && (
+                    <p className="text-[11px] text-amber-800 font-medium">
+                      Catatan: Pelanggan belum terikat ke Master Data — Anda tetap dapat memilih pelanggan terdaftar di kolom Pelanggan di atas.
+                    </p>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {transferredOnlineOrderBanner.designLink && (
+                    <a
+                      href={transferredOnlineOrderBanner.designLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1 rounded-md border border-teal-300 bg-white text-teal-800 font-semibold hover:bg-teal-100 whitespace-nowrap"
+                    >
+                      Buka Link Desain ↗
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setTransferredOnlineOrderBanner(null)}
+                    className="text-teal-600 hover:text-teal-900 font-bold px-1"
+                    title="Tutup info"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
 
             {mode === 'order' && transferredQuoteBanner && (
               <div className="p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
@@ -2567,7 +2858,28 @@ const Sales: React.FC<SalesProps> = ({
                 </div>
               </div>
           ) : mode === 'simulation' ? (
-              isNalaSimActive ? (
+              isOnlineOrderSimActive ? (
+                <SalesOnlineOrderPanel
+                  rawText={onlineOrderRawText}
+                  onRawTextChange={setOnlineOrderRawText}
+                  onParseAndApply={handleParseAndApplyOnlineOrder}
+                  onResetOnlineOrder={handleResetOnlineOrderAndItems}
+                  draft={onlineOrderDraft}
+                  onDraftFieldChange={handleOnlineOrderDraftFieldChange}
+                  customerMatch={onlineOrderCustomerMatch}
+                  customers={customers}
+                  selectedCustomerName={onlineOrderSelectedCustomerName}
+                  onSelectCustomerName={handleSelectOnlineOrderCustomerName}
+                  selectedNewCustomerLevel={onlineOrderNewCustomerLevel}
+                  onChangeNewCustomerLevel={handleChangeOnlineOrderNewLevel}
+                  onQuickSaveCustomer={onAddCustomer}
+                  orderItems={orderItems}
+                  products={products}
+                  totalPrice={totalPrice}
+                  hasParsedOnce={onlineOrderHasParsed}
+                  onProceedToOrder={handleProceedFromOnlineOrderToOrder}
+                />
+              ) : isNalaSimActive ? (
                 <SalesPriceAssistantPanel
                   isDemoMode={isDemoMode}
                   customerMode={nalaSimSelection || 'new'}
