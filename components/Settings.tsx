@@ -22,6 +22,7 @@ import BackupImportPanel from './BackupImportPanel';
 import ActivityLogPanel from './ActivityLogPanel';
 import DeviceNotificationPanel from './DeviceNotificationPanel';
 import LinkedDevicesPanel from './LinkedDevicesPanel';
+import OwnerMidtransSettingsPanel from './OwnerMidtransSettingsPanel';
 import { getCurrentDeviceSessionHeader } from '../src/utils/linkedDevicesClient';
 import { ALL_MENU_ITEMS } from '../constants';
 import { isTabAllowed, isMenuHiddenByDeveloper, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
@@ -1431,18 +1432,52 @@ const NotificationSettingsManager: React.FC<{
         if (aiAccess.canUseInteractiveAi) {
             return aiAccess.accessSource === 'custom_granted'
                 ? {
-                      label: 'Akses Khusus Aktif',
+                      label: 'Add-on AI Aktif',
                       className: 'bg-violet-50 text-violet-700 border-violet-200',
                   }
                 : {
-                      label: isDemoMode ? 'Simulasi Enterprise' : 'Enterprise Aktif',
+                      label: isDemoMode ? 'Simulasi Enterprise' : 'Add-on AI Aktif',
                       className: 'bg-violet-50 text-violet-700 border-violet-200',
                   };
         }
-        return {
-            label: 'Eksklusif Enterprise',
-            className: 'bg-amber-50 text-amber-800 border-amber-200',
-        };
+        switch (aiAccess.lockReason) {
+            case 'TENANT_PAST_DUE':
+            case 'TENANT_SUSPENDED':
+            case 'TENANT_EXPIRED':
+            case 'TENANT_INACTIVE':
+                return {
+                    label: 'Langganan Tidak Aktif',
+                    className: 'bg-red-50 text-red-700 border-red-200',
+                };
+            case 'ADDON_EXPIRED':
+            case 'CUSTOM_EXPIRED':
+                return {
+                    label: 'Add-on Kedaluwarsa',
+                    className: 'bg-amber-50 text-amber-800 border-amber-200',
+                };
+            case 'ADDON_NOT_STARTED':
+                return {
+                    label: 'Add-on Terjadwal',
+                    className: 'bg-sky-50 text-sky-700 border-sky-200',
+                };
+            case 'ACCESS_REVOKED':
+            case 'REVOKED_BY_DEVELOPER':
+                return {
+                    label: 'Akses Dicabut',
+                    className: 'bg-rose-50 text-rose-700 border-rose-200',
+                };
+            case 'ADDON_DISABLED':
+            case 'DISABLED_BY_OWNER':
+                return {
+                    label: 'Add-on Nonaktif',
+                    className: 'bg-gray-100 text-gray-700 border-gray-200',
+                };
+            default:
+                return {
+                    label: 'Add-on Belum Aktif',
+                    className: 'bg-amber-50 text-amber-800 border-amber-200',
+                };
+        }
     })();
 
     const canUseAiNaturalMode = aiAccess.canUseInteractiveAi && !aiAccess.isForceDisabled && aiSettings.aiEnabled;
@@ -3152,6 +3187,7 @@ interface SettingsProps {
 const TABS_ADMIN = [
     { key: 'storeInfo', label: 'Toko & Tema Warna' },
     { key: 'paymentMethods', label: 'Metode Pembayaran' },
+    { key: 'midtransGateway', label: 'Integrasi Midtrans' },
     { key: 'userManagement', label: 'Manajemen Tim & Akses' },
     { key: 'linkedDevices', label: 'Perangkat Tertaut' },
     { key: 'branches', label: 'Manajemen Cabang' },
@@ -4654,6 +4690,18 @@ const Settings: React.FC<SettingsProps> = ({
                             getAccessToken={getAccessToken}
                             onBranchesChanged={onBranchesChanged}
                             isDemoMode={isDemoMode}
+                        />
+                    )}
+
+                    {activeTab === 'midtransGateway' && effectiveIsOwner && currentUserLevel === 'Admin' && isTabAllowed('settings/midtransGateway', accessCtx) && (
+                        <OwnerMidtransSettingsPanel
+                            getAccessToken={getAccessToken}
+                            isDemoMode={isDemoMode}
+                            supportContact={
+                                platformBranding?.visibility?.showSupportContact !== false
+                                    ? platformBranding?.supportContact
+                                    : ''
+                            }
                         />
                     )}
 

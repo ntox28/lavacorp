@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   evaluateEffectiveAiAccess,
   loadPlatformAiConfig,
+  loadTenantAiAddonRecord,
   loadTenantAiEntitlement,
   loadTenantAiSettings,
   resolveEffectiveAiModel,
@@ -822,20 +823,28 @@ export async function getOwnerNalaAnalystStatus(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, unknown> | null;
   branch: { id: string; name: string };
 }): Promise<OwnerNalaStatusResponse> {
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   const labels = deriveTenantAiLabels(tenantAiSettings.baseName);
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 
@@ -885,6 +894,9 @@ export async function runOwnerNalaAnalyst(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, unknown> | null;
   branch: { id: string; name: string };
   requestBody: OwnerNalaAnalyzeRequest;
@@ -892,17 +904,22 @@ export async function runOwnerNalaAnalyst(params: {
   | OwnerNalaAnalyzeResponse
   | { ok: false; status: number; code: string; error: string; quota?: OwnerNalaQuotaSnapshot }
 > {
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   const labels = deriveTenantAiLabels(tenantAiSettings.baseName);
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 

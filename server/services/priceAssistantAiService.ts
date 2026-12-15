@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   evaluateEffectiveAiAccess,
   loadPlatformAiConfig,
+  loadTenantAiAddonRecord,
   loadTenantAiEntitlement,
   loadTenantAiSettings,
   resolveEffectiveAiModel,
@@ -584,20 +585,28 @@ export async function getPriceAssistantStatus(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, boolean> | null;
   branch: { id: string; name: string };
 }): Promise<PriceAssistantStatusResponse> {
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   const labels = deriveTenantAiLabels(tenantAiSettings.baseName);
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 
@@ -931,6 +940,9 @@ export async function runPriceAssistantAnalysis(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, boolean> | null;
   branch: { id: string; name: string };
   requestBody: PriceAssistantAnalyzeRequest;
@@ -944,17 +956,22 @@ export async function runPriceAssistantAnalysis(params: {
       quota?: PriceAssistantQuotaSnapshot;
     }
 > {
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   const labels = deriveTenantAiLabels(tenantAiSettings.baseName);
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 

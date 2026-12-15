@@ -1,5 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ADDON_METADATA,
+  ALL_ADDON_CODES,
+  type AddonCode,
+  type AddonLockReason,
+  type EffectiveAddonAccess,
+  type TenantAddonRecord,
+} from '../shared/tenantAiTypes';
+import {
   ArrowPathIcon,
   CheckCircleIcon,
   ExclamationTriangleIcon,
@@ -9,7 +17,6 @@ import {
   ShieldCheckIcon,
   SparklesIcon,
 } from './Icons';
-
 import DevConfirmDialog, {
   type DevConfirmDetailItem,
   type DevConfirmTone,
@@ -19,54 +26,6 @@ const AI_CONTROLS_SWR_TTL_MS = 30_000;
 const FALLBACK_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const LEGACY_DEFAULT_MODEL = 'gemini-3.1-flash-lite';
 
-const normalizeAiModelId = (raw?: string | null): string => {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed || trimmed.toLowerCase() === LEGACY_DEFAULT_MODEL) {
-    return FALLBACK_DEFAULT_MODEL;
-  }
-  return trimmed;
-};
-
-const normalizeAiModelOverride = (raw?: string | null): string | null => {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return null;
-  if (trimmed.toLowerCase() === LEGACY_DEFAULT_MODEL) {
-    return FALLBACK_DEFAULT_MODEL;
-  }
-  return trimmed;
-};
-
-const normalizeAvailableModelsList = (
-  models?: AvailableAiModelOption[] | null
-): AvailableAiModelOption[] => {
-  const map = new Map<string, AvailableAiModelOption>();
-  for (const preset of DEFAULT_MODEL_PRESETS) {
-    map.set(preset.id, preset);
-  }
-  for (const item of models || []) {
-    if (!item?.id) continue;
-    const id = normalizeAiModelId(item.id);
-    if (id === FALLBACK_DEFAULT_MODEL) continue;
-    const cleanLabel = String(item.label || id)
-      .trim()
-      .replace(/gemini\s*3\.1\s*flash\s*lite/gi, 'Gemini 3.5 Flash Lite');
-    if (!map.has(id)) {
-      map.set(id, {
-        id,
-        label: cleanLabel,
-        tier: item.tier || 'custom',
-      });
-    }
-  }
-  return Array.from(map.values());
-};
-
-const ACCESS_MODE_LABELS: Record<TenantAiAccessMode, string> = {
-  plan_default: 'Ikuti Paket',
-  custom_granted: 'Persetujuan Khusus (Custom)',
-  revoked: 'Cabut Akses (Revoked)',
-};
-
 type TenantAiAccessMode = 'plan_default' | 'custom_granted' | 'revoked';
 
 type EffectiveAiLockReason =
@@ -75,7 +34,7 @@ type EffectiveAiLockReason =
   | 'ACCESS_REVOKED'
   | 'CUSTOM_EXPIRED'
   | 'ENTERPRISE_REQUIRED'
-  | null;
+  | AddonLockReason;
 
 interface AvailableAiModelOption {
   id: string;
@@ -128,15 +87,26 @@ interface EffectiveOnlineOrderAccess {
   enabled: boolean;
   isForceDisabled: boolean;
   forceDisabledReason: string;
-  lockReason: 'ENTERPRISE_REQUIRED' | 'FORCE_DISABLED' | 'NOT_ENABLED' | 'DEMO_MODE' | null;
+  lockReason: string | null;
   lockMessage: string;
 }
 
-interface TenantAiControlItem {
+interface TenantAddonOverviewEntry {
+  record: TenantAddonRecord;
+  effective: EffectiveAddonAccess;
+}
+
+interface TenantAddonManagementItem {
   tenantId: string;
   tenantName: string;
   plan: string;
   status: string;
+  trialEndsAt: string | null;
+  currentPeriodEnd: string | null;
+  tenantExpiry: string | null;
+  tenantActive: boolean;
+  tenantRemainingDays: number | null;
+  addons: Record<AddonCode, TenantAddonOverviewEntry>;
   entitlement: TenantAiEntitlement;
   effectiveAccess: EffectiveAiAccessStatus;
   onlineOrderControl: TenantOnlineOrderControl;
@@ -155,6 +125,24 @@ interface DevAiControlTabProps {
   onControlsChanged?: () => void;
 }
 
+interface AddonEditorFormState {
+  isEnabled: boolean;
+  revokedByDeveloper: boolean;
+  startsAt: string;
+  expiresAt: string;
+  activationReason: string;
+  deactivationReason: string;
+  agreementNote: string;
+  modelOverride: string;
+  dailyAiLimitOverride: string;
+}
+
+const DEFAULT_MODEL_PRESETS: AvailableAiModelOption[] = [
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Default Hemat)', tier: 'free_default' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Flash (Standar Cepat)', tier: 'standard' },
+  { id: 'gemini-4-neon', label: 'Gemini 4 Pro (Pintar / Berbayar)', tier: 'premium' },
+];
+
 const PLAN_BADGE_META: Record<string, { label: string; className: string }> = {
   trial: { label: 'Trial', className: 'bg-blue-50 text-blue-700 border-blue-200' },
   basic: { label: 'Basic', className: 'bg-slate-100 text-slate-700 border-slate-200' },
@@ -162,18 +150,54 @@ const PLAN_BADGE_META: Record<string, { label: string; className: string }> = {
   enterprise: { label: 'Enterprise', className: 'bg-pink-50 text-pink-700 border-pink-200' },
 };
 
-const TENANT_STATUS_LABELS: Record<string, string> = {
-  trial: 'Uji Coba',
-  active: 'Aktif',
-  past_due: 'Lewat Tempo',
-  suspended: 'Disuspend',
+const TENANT_STATUS_META: Record<string, { label: string; className: string }> = {
+  trial: { label: 'Uji Coba', className: 'bg-blue-50 text-blue-700 border-blue-200' },
+  active: { label: 'Aktif', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  past_due: { label: 'Lewat Tempo', className: 'bg-red-50 text-red-700 border-red-200' },
+  suspended: { label: 'Disuspend', className: 'bg-rose-50 text-rose-700 border-rose-200' },
 };
 
-const DEFAULT_MODEL_PRESETS: AvailableAiModelOption[] = [
-  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Default Hemat)', tier: 'free_default' },
-  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Flash (Standar Cepat)', tier: 'standard' },
-  { id: 'gemini-4-neon', label: 'Gemini 4 Pro (Pintar / Berbayar)', tier: 'premium' },
-];
+const normalizeAiModelId = (raw?: string | null): string => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || trimmed.toLowerCase() === LEGACY_DEFAULT_MODEL) {
+    return FALLBACK_DEFAULT_MODEL;
+  }
+  return trimmed;
+};
+
+const normalizeAiModelOverride = (raw?: string | null): string | null => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+  if (trimmed.toLowerCase() === LEGACY_DEFAULT_MODEL) {
+    return FALLBACK_DEFAULT_MODEL;
+  }
+  return trimmed;
+};
+
+const normalizeAvailableModelsList = (
+  models?: AvailableAiModelOption[] | null
+): AvailableAiModelOption[] => {
+  const map = new Map<string, AvailableAiModelOption>();
+  for (const preset of DEFAULT_MODEL_PRESETS) {
+    map.set(preset.id, preset);
+  }
+  for (const item of models || []) {
+    if (!item?.id) continue;
+    const id = normalizeAiModelId(item.id);
+    if (id === FALLBACK_DEFAULT_MODEL) continue;
+    const cleanLabel = String(item.label || id)
+      .trim()
+      .replace(/gemini\s*3\.1\s*flash\s*lite/gi, 'Gemini 3.5 Flash Lite');
+    if (!map.has(id)) {
+      map.set(id, {
+        id,
+        label: cleanLabel,
+        tier: item.tier || 'custom',
+      });
+    }
+  }
+  return Array.from(map.values());
+};
 
 const formatDateId = (iso?: string | null): string => {
   if (!iso) return '-';
@@ -208,150 +232,135 @@ const toDateInputValue = (iso?: string | null): string => {
   return d.toISOString().slice(0, 10);
 };
 
-const getEffectiveStatusBadge = (
-  item: TenantAiControlItem
-): { label: string; className: string; detail: string } => {
-  const { effectiveAccess, entitlement } = item;
-  if (effectiveAccess.canUseInteractiveAi) {
-    if (effectiveAccess.accessSource === 'custom_granted') {
-      return {
-        label: 'Aktif · Custom Disetujui',
-        className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-        detail: entitlement.customExpiresAt
-          ? `Berlaku s.d. ${formatDateId(entitlement.customExpiresAt)}`
-          : 'Izin khusus tanpa batas waktu',
-      };
-    }
+const buildFallbackAddonEntry = (
+  tenantId: string,
+  addonCode: AddonCode,
+  tenantStatus: string,
+  tenantExpiry: string | null,
+  tenantActive: boolean
+): TenantAddonOverviewEntry => ({
+  record: {
+    tenantId,
+    addonCode,
+    isEnabled: false,
+    revokedByDeveloper: false,
+    disabledByOwner: false,
+    startsAt: null,
+    expiresAt: null,
+    activationReason: '',
+    deactivationReason: '',
+    agreementNote: '',
+    activatedByEmail: null,
+    updatedByEmail: null,
+    createdAt: null,
+    updatedAt: null,
+  },
+  effective: {
+    addonCode,
+    canAccess: false,
+    isEnabled: false,
+    revokedByDeveloper: false,
+    disabledByOwner: false,
+    tenantActive,
+    tenantStatus,
+    tenantExpiry,
+    startsAt: null,
+    expiresAt: null,
+    effectiveExpiry: null,
+    lockReason: tenantActive ? 'ADDON_DISABLED' : 'TENANT_INACTIVE',
+    lockMessage: tenantActive
+      ? `${ADDON_METADATA[addonCode].label} belum diaktifkan.`
+      : 'Langganan toko sedang tidak aktif.',
+    deactivationReason: '',
+    agreementNote: '',
+  },
+});
+
+const getAddonPillMeta = (
+  entry: TenantAddonOverviewEntry
+): { stateLabel: string; className: string; detail: string } => {
+  const { effective, record } = entry;
+  if (effective.canAccess) {
     return {
-      label: 'Aktif · Paket Enterprise',
-      className: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-      detail: 'Aktif otomatis dari paket Enterprise',
+      stateLabel: 'Aktif',
+      className: 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100',
+      detail: effective.effectiveExpiry
+        ? `s.d. ${formatDateId(effective.effectiveExpiry)}`
+        : 'Mengikuti masa aktif tenant',
     };
   }
 
-  switch (effectiveAccess.lockReason) {
+  switch (effective.lockReason) {
     case 'GLOBAL_KILL_SWITCH':
       return {
-        label: 'Terkunci · Global Kill-Switch',
-        className: 'bg-red-50 text-red-700 border-red-200',
-        detail: 'Seluruh AI dimatikan sementara di tingkat platform',
+        stateLabel: 'Kill-Switch',
+        className: 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100',
+        detail: 'Global Kill-Switch AI aktif',
       };
-    case 'TENANT_FORCE_DISABLED':
+    case 'REVOKED_BY_DEVELOPER':
       return {
-        label: 'Force-Off Pengembang',
-        className: 'bg-red-50 text-red-700 border-red-200',
-        detail: entitlement.forceDisabledReason || 'Dimatikan paksa oleh Super Admin',
+        stateLabel: 'Dicabut',
+        className: 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100',
+        detail: record.deactivationReason || 'Dicabut oleh Developer',
       };
-    case 'ACCESS_REVOKED':
+    case 'TENANT_PAST_DUE':
+    case 'TENANT_SUSPENDED':
+    case 'TENANT_EXPIRED':
+    case 'TENANT_INACTIVE':
       return {
-        label: 'Akses Dicabut',
-        className: 'bg-rose-50 text-rose-700 border-rose-200',
-        detail: 'Mode akses dicabut manual (revoked)',
+        stateLabel: record.isEnabled ? 'Terkunci (Tenant)' : 'Nonaktif',
+        className: record.isEnabled
+          ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+          : 'bg-gray-100 text-gray-500 border-gray-200 hover:bg-gray-200',
+        detail: effective.lockMessage || 'Langganan toko tidak aktif',
       };
-    case 'CUSTOM_EXPIRED':
+    case 'ADDON_EXPIRED':
       return {
-        label: 'Custom Kedaluwarsa',
-        className: 'bg-amber-50 text-amber-800 border-amber-200',
-        detail: entitlement.customExpiresAt
-          ? `Berakhir ${formatDateId(entitlement.customExpiresAt)}`
-          : 'Masa berlaku izin khusus habis',
+        stateLabel: 'Kedaluwarsa',
+        className: 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100',
+        detail: record.expiresAt ? `Berakhir ${formatDateId(record.expiresAt)}` : 'Masa berlaku habis',
+      };
+    case 'ADDON_NOT_STARTED':
+      return {
+        stateLabel: 'Terjadwal',
+        className: 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100',
+        detail: record.startsAt ? `Mulai ${formatDateId(record.startsAt)}` : 'Belum mulai',
+      };
+    case 'DISABLED_BY_OWNER':
+      return {
+        stateLabel: 'Off (Owner)',
+        className: 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-slate-200',
+        detail: 'Dinonaktifkan sementara oleh Owner',
       };
     default:
       return {
-        label: 'Terkunci · Butuh Enterprise',
-        className: 'bg-gray-100 text-gray-600 border-gray-200',
-        detail: 'Hanya Pengingat Otomatis aktif (tanpa AI interaktif)',
+        stateLabel: 'Nonaktif',
+        className: 'bg-gray-100 text-gray-600 border-gray-200 hover:bg-gray-200',
+        detail: 'Belum diaktifkan',
       };
   }
 };
 
-const normalizeClientOnlineOrderControl = (
-  tenantId: string,
-  raw?: Partial<TenantOnlineOrderControl> | null
-): TenantOnlineOrderControl => ({
-  tenantId,
-  enabled: Boolean(raw?.enabled),
-  forceDisabled: Boolean(raw?.forceDisabled),
-  forceDisabledReason: String(raw?.forceDisabledReason || ''),
-  updatedByEmail: raw?.updatedByEmail ?? null,
-  updatedAt: raw?.updatedAt ?? null,
-});
-
-const normalizeClientOnlineOrderAccess = (
-  plan: string,
-  control: TenantOnlineOrderControl,
-  raw?: Partial<EffectiveOnlineOrderAccess> | null
-): EffectiveOnlineOrderAccess => {
-  if (raw && typeof raw === 'object' && typeof raw.canUseOnlineOrder === 'boolean') {
-    return {
-      canUseOnlineOrder: Boolean(raw.canUseOnlineOrder),
-      enabled: Boolean(raw.enabled),
-      isForceDisabled: Boolean(raw.isForceDisabled),
-      forceDisabledReason: String(raw.forceDisabledReason || ''),
-      lockReason: raw.lockReason ?? null,
-      lockMessage: String(raw.lockMessage || ''),
-    };
-  }
-  const isEnterprise = (plan || '').toLowerCase() === 'enterprise';
-  if (!isEnterprise) {
-    return {
-      canUseOnlineOrder: false,
-      enabled: control.enabled,
-      isForceDisabled: control.forceDisabled,
-      forceDisabledReason: control.forceDisabledReason,
-      lockReason: 'ENTERPRISE_REQUIRED',
-      lockMessage: 'Khusus paket Enterprise.',
-    };
-  }
-  if (control.forceDisabled) {
-    return {
-      canUseOnlineOrder: false,
-      enabled: control.enabled,
-      isForceDisabled: true,
-      forceDisabledReason: control.forceDisabledReason,
-      lockReason: 'FORCE_DISABLED',
-      lockMessage: control.forceDisabledReason || 'Force-Off pengembang.',
-    };
-  }
-  if (!control.enabled) {
-    return {
-      canUseOnlineOrder: false,
-      enabled: false,
-      isForceDisabled: false,
-      forceDisabledReason: '',
-      lockReason: 'NOT_ENABLED',
-      lockMessage: 'Belum diaktifkan.',
-    };
-  }
+const buildFormFromTenantAddon = (
+  item: TenantAddonManagementItem,
+  addonCode: AddonCode
+): AddonEditorFormState => {
+  const entry = item.addons[addonCode];
+  const rec = entry.record;
   return {
-    canUseOnlineOrder: true,
-    enabled: true,
-    isForceDisabled: false,
-    forceDisabledReason: '',
-    lockReason: null,
-    lockMessage: '',
-  };
-};
-
-const getOnlineOrderStatusBadge = (
-  item: TenantAiControlItem
-): { label: string; className: string } | null => {
-  if ((item.plan || '').toLowerCase() !== 'enterprise') return null;
-  if (item.onlineOrderAccess.canUseOnlineOrder) {
-    return {
-      label: 'Online Order: Aktif',
-      className: 'bg-teal-50 text-teal-700 border-teal-200',
-    };
-  }
-  if (item.onlineOrderControl.forceDisabled) {
-    return {
-      label: 'Online Order: Force-Off',
-      className: 'bg-rose-50 text-rose-700 border-rose-200',
-    };
-  }
-  return {
-    label: 'Online Order: Nonaktif',
-    className: 'bg-slate-100 text-slate-600 border-slate-200',
+    isEnabled: Boolean(rec.isEnabled),
+    revokedByDeveloper: Boolean(rec.revokedByDeveloper),
+    startsAt: toDateInputValue(rec.startsAt),
+    expiresAt: toDateInputValue(rec.expiresAt),
+    activationReason: rec.activationReason || '',
+    deactivationReason: rec.deactivationReason || '',
+    agreementNote: rec.agreementNote || '',
+    modelOverride: normalizeAiModelOverride(item.entitlement?.modelOverride) || '',
+    dailyAiLimitOverride:
+      item.entitlement?.dailyAiLimitOverride !== null &&
+      item.entitlement?.dailyAiLimitOverride !== undefined
+        ? String(item.entitlement.dailyAiLimitOverride)
+        : '',
   };
 };
 
@@ -364,6 +373,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [schemaNotReady, setSchemaNotReady] = useState(false);
+  const [addonsSchemaNotReady, setAddonsSchemaNotReady] = useState(false);
   const [geminiKeyConfigured, setGeminiKeyConfigured] = useState(false);
   const [envDefaultModel, setEnvDefaultModel] = useState(FALLBACK_DEFAULT_MODEL);
   const [availableModels, setAvailableModels] = useState<AvailableAiModelOption[]>(DEFAULT_MODEL_PRESETS);
@@ -376,7 +386,6 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
     availableModels: DEFAULT_MODEL_PRESETS,
   });
 
-  // Editable form state for Global Platform panel
   const [platformForm, setPlatformForm] = useState({
     globalKillSwitch: false,
     globalKillSwitchReason: '',
@@ -385,28 +394,27 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
   });
   const [isSavingPlatform, setIsSavingPlatform] = useState(false);
 
-  // Tenant list + filters
-  const [tenants, setTenants] = useState<TenantAiControlItem[]>([]);
+  const [tenants, setTenants] = useState<TenantAddonManagementItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [accessFilter, setAccessFilter] = useState<'all' | 'active' | 'custom_granted' | 'locked' | 'force_off'>('all');
+  const [addonFilter, setAddonFilter] = useState<
+    'all' | 'ai_active' | 'online_order_active' | 'midtrans_active' | 'revoked' | 'tenant_inactive'
+  >('all');
   const [planFilter, setPlanFilter] = useState<'all' | 'enterprise' | 'pro' | 'basic' | 'trial'>('all');
 
-  // Edit tenant modal state
-  const [editingTenant, setEditingTenant] = useState<TenantAiControlItem | null>(null);
-  const [tenantForm, setTenantForm] = useState({
-    accessMode: 'plan_default' as TenantAiAccessMode,
-    forceDisabled: false,
-    forceDisabledReason: '',
+  const [editingTenantId, setEditingTenantId] = useState<string | null>(null);
+  const [selectedAddon, setSelectedAddon] = useState<AddonCode>('ai_assistant');
+  const [addonForm, setAddonForm] = useState<AddonEditorFormState>({
+    isEnabled: false,
+    revokedByDeveloper: false,
+    startsAt: '',
+    expiresAt: '',
+    activationReason: '',
+    deactivationReason: '',
+    agreementNote: '',
     modelOverride: '',
     dailyAiLimitOverride: '',
-    customAgreementNote: '',
-    customExpiresAt: '',
-    onlineOrderEnabled: false,
-    onlineOrderForceDisabled: false,
-    onlineOrderForceDisabledReason: '',
   });
-  const [isSavingTenant, setIsSavingTenant] = useState(false);
-  const [quickBusyTenantId, setQuickBusyTenantId] = useState<string | null>(null);
+  const [isSavingAddon, setIsSavingAddon] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
@@ -424,6 +432,11 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
   const hasLoadedOnceRef = useRef(false);
   const prevActiveRef = useRef(isActive);
   const prevRefreshTriggerRef = useRef(refreshTrigger);
+
+  const editingTenant = useMemo(
+    () => (editingTenantId ? tenants.find((t) => t.tenantId === editingTenantId) || null : null),
+    [editingTenantId, tenants]
+  );
 
   const syncPlatformForm = useCallback((cfg: BranchChatAiPlatformConfig) => {
     const normalizedDefaultModel = normalizeAiModelId(cfg.defaultModel);
@@ -443,7 +456,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
     });
   }, []);
 
-  const loadAiControls = useCallback(
+  const loadAddonsOverview = useCallback(
     async (silent = false) => {
       if (silent) setIsRefreshing(true);
       else setIsLoading(true);
@@ -452,48 +465,109 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         const token = await getAccessToken();
         if (!token) throw new Error('Sesi login tidak ditemukan.');
 
-        const res = await fetch('/api/super-admin/ai-controls', {
+        const res = await fetch('/api/super-admin/addons', {
           headers: { Authorization: `Bearer ${token}` },
         });
         const json = await res.json().catch(() => ({}));
         if (!res.ok) {
-          throw new Error(json?.error || `Gagal memuat kontrol AI (HTTP ${res.status}).`);
+          throw new Error(json?.error || `Gagal memuat Add-on Management (HTTP ${res.status}).`);
         }
 
         setSchemaNotReady(Boolean(json.schemaNotReady));
+        setAddonsSchemaNotReady(Boolean(json.addonsSchemaNotReady));
         setGeminiKeyConfigured(Boolean(json.geminiKeyConfigured));
         setEnvDefaultModel(normalizeAiModelId(json.envDefaultModel));
         if (json.platformConfig) {
           syncPlatformForm(json.platformConfig as BranchChatAiPlatformConfig);
         }
-        const normalizedTenants = Array.isArray(json.tenants)
-          ? (json.tenants as TenantAiControlItem[]).map((row) => {
-              const onlineOrderControl = normalizeClientOnlineOrderControl(
-                row.tenantId,
-                row.onlineOrderControl
-              );
-              const onlineOrderAccess = normalizeClientOnlineOrderAccess(
-                row.plan,
-                onlineOrderControl,
-                row.onlineOrderAccess
-              );
+
+        const normalizedTenants: TenantAddonManagementItem[] = Array.isArray(json.tenants)
+          ? (json.tenants as Partial<TenantAddonManagementItem>[]).map((row) => {
+              const tenantId = String(row.tenantId || '');
+              const tenantStatus = String(row.status || 'trial');
+              const tenantExpiry = row.tenantExpiry ?? null;
+              const tenantActive = Boolean(row.tenantActive);
+              const rawAddons = (row.addons || {}) as Partial<
+                Record<AddonCode, TenantAddonOverviewEntry>
+              >;
+
+              const addons: Record<AddonCode, TenantAddonOverviewEntry> = {
+                ai_assistant:
+                  rawAddons.ai_assistant ||
+                  buildFallbackAddonEntry(tenantId, 'ai_assistant', tenantStatus, tenantExpiry, tenantActive),
+                online_order:
+                  rawAddons.online_order ||
+                  buildFallbackAddonEntry(tenantId, 'online_order', tenantStatus, tenantExpiry, tenantActive),
+                midtrans_gateway:
+                  rawAddons.midtrans_gateway ||
+                  buildFallbackAddonEntry(tenantId, 'midtrans_gateway', tenantStatus, tenantExpiry, tenantActive),
+              };
+
               return {
-                ...row,
-                effectiveModel: normalizeAiModelId(row.effectiveModel),
+                tenantId,
+                tenantName: String(row.tenantName || 'Tanpa Nama'),
+                plan: String(row.plan || 'trial'),
+                status: String(row.status || 'trial'),
+                trialEndsAt: row.trialEndsAt ?? null,
+                currentPeriodEnd: row.currentPeriodEnd ?? null,
+                tenantExpiry,
+                tenantActive,
+                tenantRemainingDays:
+                  typeof row.tenantRemainingDays === 'number' ? row.tenantRemainingDays : null,
+                addons,
                 entitlement: {
-                  ...row.entitlement,
+                  tenantId,
+                  accessMode: row.entitlement?.accessMode || 'plan_default',
+                  forceDisabled: Boolean(row.entitlement?.forceDisabled),
+                  forceDisabledReason: String(row.entitlement?.forceDisabledReason || ''),
                   modelOverride: normalizeAiModelOverride(row.entitlement?.modelOverride),
+                  dailyAiLimitOverride: row.entitlement?.dailyAiLimitOverride ?? null,
+                  customAgreementNote: String(row.entitlement?.customAgreementNote || ''),
+                  customExpiresAt: row.entitlement?.customExpiresAt ?? null,
+                  updatedByEmail: row.entitlement?.updatedByEmail ?? null,
+                  updatedAt: row.entitlement?.updatedAt ?? null,
                 },
-                onlineOrderControl,
-                onlineOrderAccess,
+                effectiveAccess: row.effectiveAccess || {
+                  canUseInteractiveAi: false,
+                  accessSource: 'locked',
+                  lockReason: 'ADDON_DISABLED',
+                  lockMessage: '',
+                  isForceDisabled: false,
+                  customExpiresAt: null,
+                  dailyLimit: 150,
+                },
+                onlineOrderControl: row.onlineOrderControl || {
+                  tenantId,
+                  enabled: false,
+                  forceDisabled: false,
+                  forceDisabledReason: '',
+                  updatedByEmail: null,
+                  updatedAt: null,
+                },
+                onlineOrderAccess: row.onlineOrderAccess || {
+                  canUseOnlineOrder: false,
+                  enabled: false,
+                  isForceDisabled: false,
+                  forceDisabledReason: '',
+                  lockReason: 'NOT_ENABLED',
+                  lockMessage: '',
+                },
+                effectiveModel: normalizeAiModelId(row.effectiveModel),
+                todayAiCalls: Number(row.todayAiCalls || 0),
+                todayReminderCalls: Number(row.todayReminderCalls || 0),
+                aiEnabledBranches: Number(row.aiEnabledBranches || 0),
+                reminderEnabledBranches: Number(row.reminderEnabledBranches || 0),
               };
             })
           : [];
+
         setTenants(normalizedTenants);
         lastFetchedAtRef.current = Date.now();
         hasLoadedOnceRef.current = true;
       } catch (err: unknown) {
-        setErrorMsg(err instanceof Error ? err.message : 'Gagal memuat kontrol AI pengembang.');
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Gagal memuat Add-on Management pengembang.'
+        );
       } finally {
         setIsLoading(false);
         setIsRefreshing(false);
@@ -503,41 +577,38 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
   );
 
   useEffect(() => {
-    void loadAiControls(false);
-  }, [loadAiControls]);
+    void loadAddonsOverview(false);
+  }, [loadAddonsOverview]);
 
-  // SWR: refresh diam-diam saat kembali ke tab jika cache > 30 detik
   useEffect(() => {
     const wasActive = prevActiveRef.current;
     prevActiveRef.current = isActive;
     if (!wasActive && isActive && hasLoadedOnceRef.current) {
       if (Date.now() - lastFetchedAtRef.current >= AI_CONTROLS_SWR_TTL_MS) {
-        void loadAiControls(true);
+        void loadAddonsOverview(true);
       }
     }
-  }, [isActive, loadAiControls]);
+  }, [isActive, loadAddonsOverview]);
 
-  // Refresh saat tombol "Segarkan" di header ditekan
   useEffect(() => {
     if (prevRefreshTriggerRef.current !== refreshTrigger) {
       prevRefreshTriggerRef.current = refreshTrigger;
       if (isActive && hasLoadedOnceRef.current) {
-        void loadAiControls(true);
+        void loadAddonsOverview(true);
       }
     }
-  }, [refreshTrigger, isActive, loadAiControls]);
+  }, [refreshTrigger, isActive, loadAddonsOverview]);
 
-  // Tutup modal dengan Escape (hanya jika dialog konfirmasi tidak terbuka)
   useEffect(() => {
-    if (!editingTenant || confirmState) return;
+    if (!editingTenantId || confirmState) return;
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isSavingTenant) {
-        setEditingTenant(null);
+      if (e.key === 'Escape' && !isSavingAddon) {
+        setEditingTenantId(null);
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [editingTenant, isSavingTenant, confirmState]);
+  }, [editingTenantId, isSavingAddon, confirmState]);
 
   const modelPresetList = useMemo(
     () => normalizeAvailableModelsList(availableModels),
@@ -545,21 +616,23 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
   );
 
   const summaryStats = useMemo(() => {
-    let activeCount = 0;
-    let customGrantedCount = 0;
-    let forceOffCount = 0;
+    let aiActiveCount = 0;
+    let onlineOrderActiveCount = 0;
+    let midtransActiveCount = 0;
     let totalCallsToday = 0;
+
     for (const t of tenants) {
-      if (t.effectiveAccess.canUseInteractiveAi) activeCount += 1;
-      if (t.entitlement.accessMode === 'custom_granted') customGrantedCount += 1;
-      if (t.entitlement.forceDisabled) forceOffCount += 1;
+      if (t.addons.ai_assistant.effective.canAccess) aiActiveCount += 1;
+      if (t.addons.online_order.effective.canAccess) onlineOrderActiveCount += 1;
+      if (t.addons.midtrans_gateway.effective.canAccess) midtransActiveCount += 1;
       totalCallsToday += Number(t.todayAiCalls || 0);
     }
+
     return {
       totalTenants: tenants.length,
-      activeCount,
-      customGrantedCount,
-      forceOffCount,
+      aiActiveCount,
+      onlineOrderActiveCount,
+      midtransActiveCount,
       totalCallsToday,
     };
   }, [tenants]);
@@ -570,19 +643,33 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
       if (planFilter !== 'all' && (item.plan || '').toLowerCase() !== planFilter) {
         return false;
       }
-      if (accessFilter === 'active' && !item.effectiveAccess.canUseInteractiveAi) return false;
-      if (accessFilter === 'custom_granted' && item.entitlement.accessMode !== 'custom_granted') return false;
-      if (accessFilter === 'locked' && item.effectiveAccess.canUseInteractiveAi) return false;
-      if (accessFilter === 'force_off' && !item.entitlement.forceDisabled) return false;
+      if (addonFilter === 'ai_active' && !item.addons.ai_assistant.effective.canAccess) return false;
+      if (addonFilter === 'online_order_active' && !item.addons.online_order.effective.canAccess) {
+        return false;
+      }
+      if (addonFilter === 'midtrans_active' && !item.addons.midtrans_gateway.effective.canAccess) {
+        return false;
+      }
+      if (
+        addonFilter === 'revoked' &&
+        !ALL_ADDON_CODES.some((code) => item.addons[code].record.revokedByDeveloper)
+      ) {
+        return false;
+      }
+      if (addonFilter === 'tenant_inactive' && item.tenantActive) return false;
 
       if (q) {
         const hay = [
           item.tenantName,
           item.tenantId,
           item.plan,
-          item.entitlement.customAgreementNote,
-          item.entitlement.forceDisabledReason,
+          item.status,
           item.effectiveModel,
+          ...ALL_ADDON_CODES.flatMap((code) => [
+            item.addons[code].record.agreementNote,
+            item.addons[code].record.activationReason,
+            item.addons[code].record.deactivationReason,
+          ]),
         ]
           .join(' ')
           .toLowerCase();
@@ -590,7 +677,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
       }
       return true;
     });
-  }, [tenants, searchQuery, accessFilter, planFilter]);
+  }, [tenants, searchQuery, addonFilter, planFilter]);
 
   const executeSavePlatformConfig = async (modelId: string, parsedLimit: number) => {
     setIsSavingPlatform(true);
@@ -598,7 +685,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
       const token = await getAccessToken();
       if (!token) throw new Error('Sesi login tidak ditemukan.');
 
-      const res = await fetch('/api/super-admin/ai-controls/platform', {
+      const res = await fetch('/api/super-admin/addons/ai-platform', {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
@@ -621,10 +708,10 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
       }
       setSuccessMsg(
         platformForm.globalKillSwitch
-          ? 'Global Kill-Switch diaktifkan. Seluruh Asisten AI tenant sementara dikunci.'
+          ? 'Global Kill-Switch AI diaktifkan. Seluruh Add-on AI Assistant sementara dikunci.'
           : 'Pengaturan platform AI global berhasil disimpan.'
       );
-      await loadAiControls(true);
+      await loadAddonsOverview(true);
       onControlsChanged?.();
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan platform AI.');
@@ -655,14 +742,14 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
 
     setConfirmState({
       title: killSwitchActive
-        ? 'Aktifkan Global Kill-Switch & Simpan Pengaturan AI?'
+        ? 'Aktifkan Global Kill-Switch AI?'
         : 'Simpan Pengaturan Platform AI Global?',
       description: killSwitchActive
-        ? 'Global Kill-Switch akan segera mengunci seluruh Asisten AI interaktif pada semua toko hingga dinonaktifkan kembali.'
-        : 'Perubahan konfigurasi global ini akan langsung berlaku untuk seluruh toko yang mengikuti pengaturan default platform.',
+        ? 'Global Kill-Switch akan mengunci Add-on AI Assistant di seluruh tenant tanpa memengaruhi Online Order maupun Midtrans.'
+        : 'Perubahan konfigurasi global AI akan langsung berlaku untuk tenant yang mengikuti pengaturan default platform.',
       details: [
         {
-          label: 'Global Kill-Switch',
+          label: 'Global Kill-Switch AI',
           value: killSwitchActive ? 'AKTIF (Semua AI Dikunci)' : 'Nonaktif (Normal)',
         },
         { label: 'Model AI Default', value: modelId },
@@ -677,436 +764,238 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
     });
   };
 
-  const openTenantModal = (
-    item: TenantAiControlItem,
-    presetMode?: TenantAiAccessMode
-  ) => {
+  const openTenantAddonModal = (item: TenantAddonManagementItem, initialAddon: AddonCode = 'ai_assistant') => {
     setErrorMsg('');
     setSuccessMsg('');
-    setEditingTenant(item);
-    setTenantForm({
-      accessMode: presetMode ?? item.entitlement.accessMode,
-      forceDisabled: presetMode === 'custom_granted' ? false : Boolean(item.entitlement.forceDisabled),
-      forceDisabledReason: item.entitlement.forceDisabledReason || '',
-      modelOverride: normalizeAiModelOverride(item.entitlement.modelOverride) || '',
-      dailyAiLimitOverride:
-        item.entitlement.dailyAiLimitOverride !== null &&
-        item.entitlement.dailyAiLimitOverride !== undefined
-          ? String(item.entitlement.dailyAiLimitOverride)
-          : '',
-      customAgreementNote: item.entitlement.customAgreementNote || '',
-      customExpiresAt: toDateInputValue(item.entitlement.customExpiresAt),
-      onlineOrderEnabled: Boolean(item.onlineOrderControl?.enabled),
-      onlineOrderForceDisabled: Boolean(item.onlineOrderControl?.forceDisabled),
-      onlineOrderForceDisabledReason: item.onlineOrderControl?.forceDisabledReason || '',
-    });
+    setEditingTenantId(item.tenantId);
+    setSelectedAddon(initialAddon);
+    setAddonForm(buildFormFromTenantAddon(item, initialAddon));
   };
 
-  const executeQuickToggleForceOff = async (item: TenantAiControlItem) => {
+  const handleSelectModalAddonTab = (addonCode: AddonCode) => {
+    if (!editingTenant || isSavingAddon) return;
     setErrorMsg('');
-    setSuccessMsg('');
-    const nextForce = !item.entitlement.forceDisabled;
-    setQuickBusyTenantId(item.tenantId);
+    setSelectedAddon(addonCode);
+    setAddonForm(buildFormFromTenantAddon(editingTenant, addonCode));
+  };
+
+  const tenantExpiryDateInput = editingTenant ? toDateInputValue(editingTenant.tenantExpiry) : '';
+
+  const dateValidationError = useMemo(() => {
+    if (!editingTenant) return '';
+    if (addonForm.startsAt && addonForm.expiresAt && addonForm.startsAt > addonForm.expiresAt) {
+      return 'Tanggal mulai Add-on tidak boleh melewati tanggal kedaluwarsa.';
+    }
+    if (addonForm.expiresAt && tenantExpiryDateInput && addonForm.expiresAt > tenantExpiryDateInput) {
+      return `Masa berlaku Add-on (${formatDateId(addonForm.expiresAt)}) tidak boleh melebihi sisa masa aktif tenant (${formatDateId(editingTenant.tenantExpiry)}).`;
+    }
+    return '';
+  }, [editingTenant, addonForm.startsAt, addonForm.expiresAt, tenantExpiryDateInput]);
+
+  const executeSaveTenantAddon = async (
+    targetTenant: TenantAddonManagementItem,
+    addonCode: AddonCode,
+    payload: Record<string, unknown>
+  ) => {
+    setIsSavingAddon(true);
+    setErrorMsg('');
     try {
       const token = await getAccessToken();
       if (!token) throw new Error('Sesi login tidak ditemukan.');
 
       const res = await fetch(
-        `/api/super-admin/ai-controls/tenants/${encodeURIComponent(item.tenantId)}`,
+        `/api/super-admin/addons/tenants/${encodeURIComponent(targetTenant.tenantId)}/${encodeURIComponent(addonCode)}`,
         {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({
-            forceDisabled: nextForce,
-            forceDisabledReason: nextForce
-              ? item.entitlement.forceDisabledReason || 'Dimatikan sementara oleh Super Admin'
-              : '',
-          }),
+          body: JSON.stringify(payload),
         }
       );
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(json?.error || `Gagal memperbarui status Force-Off (HTTP ${res.status}).`);
-      }
-
-      setTenants((prev) =>
-        prev.map((row) =>
-          row.tenantId === item.tenantId
-            ? {
-                ...row,
-                entitlement: json.entitlement
-                  ? {
-                      ...json.entitlement,
-                      modelOverride: normalizeAiModelOverride(json.entitlement.modelOverride),
-                    }
-                  : row.entitlement,
-                effectiveAccess: json.effectiveAccess || row.effectiveAccess,
-                effectiveModel: normalizeAiModelId(json.effectiveModel || row.effectiveModel),
-              }
-            : row
-        )
-      );
-      setSuccessMsg(
-        nextForce
-          ? `Asisten AI untuk "${item.tenantName}" berhasil dimatikan paksa (Force-Off).`
-          : `Force-Off untuk "${item.tenantName}" berhasil dicabut.`
-      );
-      onControlsChanged?.();
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal mengubah Force-Off tenant.');
-    } finally {
-      setQuickBusyTenantId(null);
-    }
-  };
-
-  const handleQuickToggleForceOff = (item: TenantAiControlItem) => {
-    const nextForce = !item.entitlement.forceDisabled;
-    setConfirmState({
-      title: nextForce ? 'Aktifkan Force-Off AI untuk Toko Ini?' : 'Cabut Force-Off AI untuk Toko Ini?',
-      description: nextForce
-        ? 'Asisten AI interaktif pada seluruh cabang toko ini akan langsung dikunci oleh pengembang.'
-        : 'Penguncian paksa akan dicabut dan akses AI toko kembali mengikuti paket/izin khusus yang berlaku.',
-      details: [
-        { label: 'Toko', value: item.tenantName || item.tenantId },
-        { label: 'Paket', value: (item.plan || 'trial').toUpperCase() },
-        {
-          label: 'Tindakan',
-          value: nextForce ? 'Aktifkan Force-Off (Kunci AI)' : 'Cabut Force-Off (Pulihkan AI)',
-        },
-      ],
-      tone: nextForce ? 'danger' : 'warning',
-      confirmLabel: nextForce ? 'Ya, Aktifkan Force-Off' : 'Ya, Cabut Force-Off',
-      onConfirm: () => executeQuickToggleForceOff(item),
-    });
-  };
-
-  const executeQuickToggleOnlineOrder = async (
-    item: TenantAiControlItem,
-    nextPatch: { enabled: boolean; forceDisabled: boolean; forceDisabledReason: string },
-    successLabel: string
-  ) => {
-    setErrorMsg('');
-    setSuccessMsg('');
-    setQuickBusyTenantId(item.tenantId);
-    try {
-      const token = await getAccessToken();
-      if (!token) throw new Error('Sesi login tidak ditemukan.');
-
-      const res = await fetch(
-        `/api/super-admin/ai-controls/tenants/${encodeURIComponent(item.tenantId)}/online-order`,
-        {
-          method: 'PATCH',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(nextPatch),
-        }
-      );
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(json?.error || `Gagal memperbarui kontrol Online Order (HTTP ${res.status}).`);
-      }
-
-      setTenants((prev) =>
-        prev.map((row) =>
-          row.tenantId === item.tenantId
-            ? {
-                ...row,
-                onlineOrderControl: normalizeClientOnlineOrderControl(
-                  row.tenantId,
-                  json.onlineOrderControl
-                ),
-                onlineOrderAccess: normalizeClientOnlineOrderAccess(
-                  row.plan,
-                  normalizeClientOnlineOrderControl(row.tenantId, json.onlineOrderControl),
-                  json.onlineOrderAccess
-                ),
-              }
-            : row
-        )
-      );
-      setSuccessMsg(successLabel);
-      onControlsChanged?.();
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal mengubah kontrol Online Order tenant.');
-    } finally {
-      setQuickBusyTenantId(null);
-    }
-  };
-
-  const handleQuickToggleOnlineOrder = (item: TenantAiControlItem) => {
-    if ((item.plan || '').toLowerCase() !== 'enterprise') return;
-
-    if (item.onlineOrderControl.forceDisabled) {
-      setConfirmState({
-        title: 'Cabut Force-Off Online Order?',
-        description:
-          'Force-Off fitur Online Order akan dicabut. Opsi Online Order di Simulasi Harga akan kembali mengikuti status aktif toko ini tanpa memengaruhi pengaturan AI.',
-        details: [
-          { label: 'Toko', value: item.tenantName || item.tenantId },
-          { label: 'Fitur', value: 'Online Order (Simulasi Harga)' },
-          { label: 'Tindakan', value: 'Cabut Force-Off & Aktifkan' },
-        ],
-        tone: 'warning',
-        confirmLabel: 'Ya, Cabut Force-Off Online',
-        onConfirm: () =>
-          executeQuickToggleOnlineOrder(
-            item,
-            { enabled: true, forceDisabled: false, forceDisabledReason: '' },
-            `Force-Off Online Order untuk "${item.tenantName}" berhasil dicabut dan fitur diaktifkan.`
-          ),
-      });
-      return;
-    }
-
-    if (item.onlineOrderAccess.canUseOnlineOrder) {
-      setConfirmState({
-        title: 'Aktifkan Force-Off Online Order?',
-        description:
-          'Opsi Online Order pada tab Simulasi Harga toko ini akan langsung disembunyikan/nonaktif. Fitur Chat AI, Analistic, dan Price Inteligent tetap berjalan normal.',
-        details: [
-          { label: 'Toko', value: item.tenantName || item.tenantId },
-          { label: 'Fitur', value: 'Online Order (Simulasi Harga)' },
-          { label: 'Tindakan', value: 'Force-Off Online Order' },
-        ],
-        tone: 'danger',
-        confirmLabel: 'Ya, Force-Off Online Order',
-        onConfirm: () =>
-          executeQuickToggleOnlineOrder(
-            item,
-            {
-              enabled: item.onlineOrderControl.enabled,
-              forceDisabled: true,
-              forceDisabledReason:
-                item.onlineOrderControl.forceDisabledReason ||
-                'Dimatikan paksa (Force-Off) oleh Super Admin',
-            },
-            `Fitur Online Order untuk "${item.tenantName}" berhasil dimatikan paksa (Force-Off).`
-          ),
-      });
-      return;
-    }
-
-    setConfirmState({
-      title: 'Aktifkan Fitur Online Order?',
-      description:
-        'Opsi Online Order akan muncul pada menu Order -> Simulasi Harga -> Tipe Pelanggan untuk Owner, Admin, dan Kasir toko Enterprise ini.',
-      details: [
-        { label: 'Toko', value: item.tenantName || item.tenantId },
-        { label: 'Paket', value: (item.plan || 'enterprise').toUpperCase() },
-        { label: 'Tindakan', value: 'Aktifkan Online Order' },
-      ],
-      tone: 'primary',
-      confirmLabel: 'Ya, Aktifkan Online Order',
-      onConfirm: () =>
-        executeQuickToggleOnlineOrder(
-          item,
-          { enabled: true, forceDisabled: false, forceDisabledReason: '' },
-          `Fitur Online Order untuk "${item.tenantName}" berhasil diaktifkan.`
-        ),
-    });
-  };
-
-  const executeSaveTenantEntitlement = async (
-    targetTenant: TenantAiControlItem,
-    parsedLimit: number | null,
-    normalizedOverride: string | null
-  ) => {
-    setIsSavingTenant(true);
-    try {
-      const token = await getAccessToken();
-      if (!token) throw new Error('Sesi login tidak ditemukan.');
-
-      const isEnterprise = (targetTenant.plan || '').toLowerCase() === 'enterprise';
-      const aiChanged =
-        tenantForm.accessMode !== targetTenant.entitlement.accessMode ||
-        tenantForm.forceDisabled !== Boolean(targetTenant.entitlement.forceDisabled) ||
-        (tenantForm.forceDisabled ? tenantForm.forceDisabledReason.trim() : '') !==
-          (targetTenant.entitlement.forceDisabledReason || '').trim() ||
-        (normalizedOverride || null) !== (normalizeAiModelOverride(targetTenant.entitlement.modelOverride) || null) ||
-        parsedLimit !== (targetTenant.entitlement.dailyAiLimitOverride ?? null) ||
-        tenantForm.customAgreementNote.trim() !== (targetTenant.entitlement.customAgreementNote || '').trim() ||
-        (tenantForm.customExpiresAt.trim() || '') !== toDateInputValue(targetTenant.entitlement.customExpiresAt);
-
-      const onlineOrderChanged =
-        isEnterprise &&
-        (tenantForm.onlineOrderEnabled !== Boolean(targetTenant.onlineOrderControl.enabled) ||
-          tenantForm.onlineOrderForceDisabled !==
-            Boolean(targetTenant.onlineOrderControl.forceDisabled) ||
-          (tenantForm.onlineOrderForceDisabled
-            ? tenantForm.onlineOrderForceDisabledReason.trim()
-            : '') !== (targetTenant.onlineOrderControl.forceDisabledReason || '').trim());
-
-      let nextEntitlement = targetTenant.entitlement;
-      let nextEffectiveAccess = targetTenant.effectiveAccess;
-      let nextEffectiveModel = targetTenant.effectiveModel;
-      let nextOnlineOrderControl = targetTenant.onlineOrderControl;
-      let nextOnlineOrderAccess = targetTenant.onlineOrderAccess;
-
-      if (aiChanged || !onlineOrderChanged) {
-        const res = await fetch(
-          `/api/super-admin/ai-controls/tenants/${encodeURIComponent(targetTenant.tenantId)}`,
-          {
-            method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              accessMode: tenantForm.accessMode,
-              forceDisabled: tenantForm.forceDisabled,
-              forceDisabledReason: tenantForm.forceDisabled ? tenantForm.forceDisabledReason.trim() : '',
-              modelOverride: normalizedOverride,
-              dailyAiLimitOverride: parsedLimit,
-              customAgreementNote: tenantForm.customAgreementNote.trim(),
-              customExpiresAt: tenantForm.customExpiresAt.trim() || null,
-            }),
-          }
+        throw new Error(
+          json?.error || `Gagal menyimpan pengaturan ${ADDON_METADATA[addonCode].label} (HTTP ${res.status}).`
         );
-        const json = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(json?.error || `Gagal menyimpan izin AI tenant (HTTP ${res.status}).`);
-        }
-        if (json.entitlement) {
-          nextEntitlement = {
-            ...json.entitlement,
-            modelOverride: normalizeAiModelOverride(json.entitlement.modelOverride),
+      }
+
+      setTenants((prev) =>
+        prev.map((row) => {
+          if (row.tenantId !== targetTenant.tenantId) return row;
+          const updatedAddons: Record<AddonCode, TenantAddonOverviewEntry> = {
+            ...row.addons,
+            [addonCode]: {
+              record: json.record || row.addons[addonCode].record,
+              effective: json.effective || row.addons[addonCode].effective,
+            },
           };
-        }
-        if (json.effectiveAccess) nextEffectiveAccess = json.effectiveAccess;
-        if (json.effectiveModel) nextEffectiveModel = normalizeAiModelId(json.effectiveModel);
-      }
-
-      if (onlineOrderChanged) {
-        const ooRes = await fetch(
-          `/api/super-admin/ai-controls/tenants/${encodeURIComponent(targetTenant.tenantId)}/online-order`,
-          {
-            method: 'PATCH',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              enabled: tenantForm.onlineOrderEnabled,
-              forceDisabled: tenantForm.onlineOrderForceDisabled,
-              forceDisabledReason: tenantForm.onlineOrderForceDisabled
-                ? tenantForm.onlineOrderForceDisabledReason.trim()
-                : '',
-            }),
-          }
-        );
-        const ooJson = await ooRes.json().catch(() => ({}));
-        if (!ooRes.ok) {
-          throw new Error(
-            ooJson?.error || `Gagal menyimpan kontrol Online Order tenant (HTTP ${ooRes.status}).`
-          );
-        }
-        nextOnlineOrderControl = normalizeClientOnlineOrderControl(
-          targetTenant.tenantId,
-          ooJson.onlineOrderControl
-        );
-        nextOnlineOrderAccess = normalizeClientOnlineOrderAccess(
-          targetTenant.plan,
-          nextOnlineOrderControl,
-          ooJson.onlineOrderAccess
-        );
-      }
-
-      setTenants((prev) =>
-        prev.map((row) =>
-          row.tenantId === targetTenant.tenantId
-            ? {
-                ...row,
-                entitlement: nextEntitlement,
-                effectiveAccess: nextEffectiveAccess,
-                effectiveModel: nextEffectiveModel,
-                onlineOrderControl: nextOnlineOrderControl,
-                onlineOrderAccess: nextOnlineOrderAccess,
-              }
-            : row
-        )
+          return {
+            ...row,
+            addons: updatedAddons,
+            entitlement: json.entitlement
+              ? {
+                  ...json.entitlement,
+                  modelOverride: normalizeAiModelOverride(json.entitlement.modelOverride),
+                }
+              : row.entitlement,
+            effectiveAccess: json.effectiveAccess || row.effectiveAccess,
+            effectiveModel: json.effectiveModel
+              ? normalizeAiModelId(json.effectiveModel)
+              : row.effectiveModel,
+            onlineOrderControl: json.onlineOrderControl || row.onlineOrderControl,
+            onlineOrderAccess: json.onlineOrderAccess || row.onlineOrderAccess,
+          };
+        })
       );
-      setSuccessMsg(`Kontrol AI & fitur untuk "${targetTenant.tenantName}" berhasil diperbarui.`);
-      setEditingTenant(null);
+
+      if (json.record) {
+        setAddonForm((prev) => ({
+          ...prev,
+          isEnabled: Boolean(json.record.isEnabled),
+          revokedByDeveloper: Boolean(json.record.revokedByDeveloper),
+          startsAt: toDateInputValue(json.record.startsAt),
+          expiresAt: toDateInputValue(json.record.expiresAt),
+          activationReason: String(json.record.activationReason || ''),
+          deactivationReason: String(json.record.deactivationReason || ''),
+          agreementNote: String(json.record.agreementNote || ''),
+          modelOverride: json.entitlement
+            ? normalizeAiModelOverride(json.entitlement.modelOverride) || ''
+            : prev.modelOverride,
+          dailyAiLimitOverride:
+            json.entitlement &&
+            json.entitlement.dailyAiLimitOverride !== null &&
+            json.entitlement.dailyAiLimitOverride !== undefined
+              ? String(json.entitlement.dailyAiLimitOverride)
+              : json.entitlement
+                ? ''
+                : prev.dailyAiLimitOverride,
+        }));
+      }
+
+      setSuccessMsg(
+        `${ADDON_METADATA[addonCode].label} untuk "${targetTenant.tenantName}" berhasil diperbarui.`
+      );
       onControlsChanged?.();
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan tenant.');
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan Add-on.');
     } finally {
-      setIsSavingTenant(false);
+      setIsSavingAddon(false);
     }
   };
 
-  const handleSaveTenantEntitlement = (e: React.FormEvent) => {
+  const handleSubmitAddonForm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingTenant) return;
 
     setErrorMsg('');
     setSuccessMsg('');
 
-    const rawLimit = tenantForm.dailyAiLimitOverride.trim();
-    let parsedLimit: number | null = null;
-    if (rawLimit !== '') {
-      const n = Number(rawLimit);
-      if (!Number.isFinite(n) || n < 0 || n > 5000) {
-        setErrorMsg('Override batas harian harus kosong (ikuti default) atau angka 0–5000.');
-        return;
-      }
-      parsedLimit = Math.trunc(n);
+    if (addonsSchemaNotReady) {
+      setErrorMsg(
+        'Migrasi SQL Tahap 16 (supabase_stage3_16_addon_management_phase_a.sql) harus dijalankan terlebih dahulu.'
+      );
+      return;
     }
 
-    const normalizedOverride = normalizeAiModelOverride(tenantForm.modelOverride);
+    if (dateValidationError) {
+      setErrorMsg(dateValidationError);
+      return;
+    }
+
+    if (addonForm.isEnabled && !addonForm.revokedByDeveloper && !editingTenant.tenantActive) {
+      setErrorMsg(
+        'Tidak dapat mengaktifkan Add-on karena langganan tenant sedang tidak aktif (past_due, suspended, atau kedaluwarsa).'
+      );
+      return;
+    }
+
+    let parsedLimit: number | null = null;
+    let normalizedOverride: string | null = null;
+    if (selectedAddon === 'ai_assistant') {
+      const rawLimit = addonForm.dailyAiLimitOverride.trim();
+      if (rawLimit !== '') {
+        const n = Number(rawLimit);
+        if (!Number.isFinite(n) || n < 0 || n > 5000) {
+          setErrorMsg('Override batas harian AI harus kosong (ikuti default) atau angka 0–5000.');
+          return;
+        }
+        parsedLimit = Math.trunc(n);
+      }
+      normalizedOverride = normalizeAiModelOverride(addonForm.modelOverride);
+    }
+
+    const payload: Record<string, unknown> = {
+      isEnabled: addonForm.isEnabled,
+      revokedByDeveloper: addonForm.revokedByDeveloper,
+      startsAt: addonForm.startsAt.trim() || null,
+      expiresAt: addonForm.expiresAt.trim() || null,
+      activationReason: addonForm.activationReason.trim(),
+      deactivationReason: addonForm.deactivationReason.trim(),
+      agreementNote: addonForm.agreementNote.trim(),
+      ...(selectedAddon === 'ai_assistant'
+        ? {
+            modelOverride: normalizedOverride,
+            dailyAiLimitOverride: parsedLimit,
+          }
+        : {}),
+    };
+
+    const meta = ADDON_METADATA[selectedAddon];
+    const isRestrictive = addonForm.revokedByDeveloper || !addonForm.isEnabled;
     const targetTenant = editingTenant;
-    const isEnterprise = (targetTenant.plan || '').toLowerCase() === 'enterprise';
-    const isRestrictive =
-      tenantForm.forceDisabled ||
-      tenantForm.accessMode === 'revoked' ||
-      (isEnterprise && tenantForm.onlineOrderForceDisabled);
+    const addonCode = selectedAddon;
 
     const details: DevConfirmDetailItem[] = [
       { label: 'Toko', value: targetTenant.tenantName || targetTenant.tenantId },
-      { label: 'Mode Akses AI', value: ACCESS_MODE_LABELS[tenantForm.accessMode] },
-      { label: 'Force-Off AI', value: tenantForm.forceDisabled ? 'AKTIF (Dikunci)' : 'Normal' },
-      ...(isEnterprise
+      { label: 'Add-on', value: meta.label },
+      {
+        label: 'Status Aktivasi',
+        value: addonForm.revokedByDeveloper
+          ? 'Dicabut Paksa (Revoked)'
+          : addonForm.isEnabled
+            ? 'Aktif'
+            : 'Nonaktif',
+      },
+      {
+        label: 'Masa Berlaku Add-on',
+        value: addonForm.expiresAt
+          ? `s.d. ${formatDateId(addonForm.expiresAt)}`
+          : targetTenant.tenantExpiry
+            ? `Mengikuti Tenant (maks ${formatDateId(targetTenant.tenantExpiry)})`
+            : 'Tanpa batas tanggal eksplisit',
+      },
+      ...(addonCode === 'ai_assistant'
         ? [
             {
-              label: 'Online Order',
-              value: tenantForm.onlineOrderForceDisabled
-                ? 'Force-Off (Dikunci)'
-                : tenantForm.onlineOrderEnabled
-                  ? 'Aktif'
-                  : 'Nonaktif',
+              label: 'Model AI',
+              value: normalizedOverride
+                ? `${normalizedOverride} (Override)`
+                : `${platformConfig.defaultModel} (Default)`,
+            },
+            {
+              label: 'Kuota Harian AI',
+              value:
+                parsedLimit === null
+                  ? `${platformConfig.defaultDailyLimitPerBranch} / cabang / hari (Default)`
+                  : parsedLimit === 0
+                    ? 'Tanpa batas harian (Custom)'
+                    : `${parsedLimit} / cabang / hari (Custom)`,
             },
           ]
         : []),
-      {
-        label: 'Model AI',
-        value: normalizedOverride
-          ? `${normalizedOverride} (Override)`
-          : `${platformConfig.defaultModel} (Default)`,
-      },
-      {
-        label: 'Kuota Harian',
-        value:
-          parsedLimit === null
-            ? `${platformConfig.defaultDailyLimitPerBranch} / cabang / hari (Default)`
-            : parsedLimit === 0
-              ? 'Tanpa batas harian (Custom)'
-              : `${parsedLimit} / cabang / hari (Custom)`,
-      },
     ];
 
     setConfirmState({
-      title: 'Simpan Perubahan Kontrol Tenant?',
-      description:
-        'Pastikan status AI, kontrol Online Order, model, serta kuota harian untuk toko ini sudah sesuai sebelum disimpan.',
+      title: `Simpan Pengaturan ${meta.label}?`,
+      description: addonForm.revokedByDeveloper
+        ? `Akses ${meta.label} untuk toko ini akan dicabut tanpa menghapus konfigurasi atau riwayat sebelumnya.`
+        : `Perubahan status dan masa berlaku ${meta.label} akan langsung diterapkan ke toko ini.`,
       details,
       tone: isRestrictive ? 'danger' : 'primary',
-      confirmLabel: 'Ya, Simpan Izin Tenant',
-      onConfirm: () => executeSaveTenantEntitlement(targetTenant, parsedLimit, normalizedOverride),
+      confirmLabel: `Ya, Simpan ${meta.shortLabel}`,
+      onConfirm: () => executeSaveTenantAddon(targetTenant, addonCode, payload),
     });
   };
 
@@ -1122,15 +1011,32 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
     : '__custom__';
 
   const selectedTenantModelPreset =
-    tenantForm.modelOverride.trim() === ''
+    addonForm.modelOverride.trim() === ''
       ? ''
-      : modelPresetList.some((m) => m.id === tenantForm.modelOverride.trim())
-        ? tenantForm.modelOverride.trim()
+      : modelPresetList.some((m) => m.id === addonForm.modelOverride.trim())
+        ? addonForm.modelOverride.trim()
         : '__custom__';
 
   return (
     <div className="space-y-6">
-      {/* Alerts */}
+      {/* Migration Alerts */}
+      {addonsSchemaNotReady && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 flex items-start gap-3">
+          <ExclamationTriangleIcon className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
+          <div className="text-sm text-amber-900">
+            <p className="font-semibold">Migrasi SQL Add-on Management (Tahap 16) belum dijalankan</p>
+            <p className="text-xs text-amber-800 mt-1">
+              Jalankan file{' '}
+              <span className="font-mono font-semibold">
+                supabase_stage3_16_addon_management_phase_a.sql
+              </span>{' '}
+              di Supabase SQL Editor agar tabel terpusat <span className="font-mono">tenant_addons</span> aktif
+              dan dapat menyimpan aktivasi serta masa berlaku seluruh Add-on (AI Assistant, Online Order, Midtrans).
+            </p>
+          </div>
+        </div>
+      )}
+
       {schemaNotReady && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 flex items-start gap-3">
           <ExclamationTriangleIcon className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
@@ -1138,7 +1044,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
             <p className="font-semibold">Migrasi SQL Asisten AI (Tahap 15) belum dijalankan</p>
             <p className="text-xs text-amber-800 mt-1">
               Jalankan file <span className="font-mono font-semibold">supabase_stage3_15_branch_chat_ai.sql</span> di
-              Supabase SQL Editor agar izin khusus per tenant dan riwayat pemakaian AI tersimpan penuh.
+              Supabase SQL Editor agar konfigurasi model AI dan riwayat pemakaian harian tersimpan penuh.
             </p>
           </div>
         </div>
@@ -1176,7 +1082,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         </div>
       )}
 
-      {/* Ringkasan Operasional AI */}
+      {/* KPI Strip: Ringkasan Add-on Management */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
         <div className="bg-white rounded-xl border border-gray-200 p-4">
           <p className="text-xs font-medium text-gray-500">Status Global AI</p>
@@ -1196,32 +1102,30 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         </div>
 
         <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-gray-500">Tenant AI Aktif</p>
+          <p className="text-xs font-medium text-gray-500">AI Assistant Aktif</p>
           <p className="text-2xl font-bold text-gray-900 mt-1 tabular-nums">
-            {summaryStats.activeCount}
+            {summaryStats.aiActiveCount}
             <span className="text-xs font-normal text-gray-400"> / {summaryStats.totalTenants}</span>
           </p>
-          <p className="text-[11px] text-gray-500 mt-1">Enterprise &amp; izin khusus</p>
+          <p className="text-[11px] text-gray-500 mt-1">Tenant aktif &amp; berlaku</p>
         </div>
 
         <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-gray-500">Izin Khusus (Custom)</p>
+          <p className="text-xs font-medium text-gray-500">Online Order Aktif</p>
+          <p className="text-2xl font-bold text-teal-700 mt-1 tabular-nums">
+            {summaryStats.onlineOrderActiveCount}
+            <span className="text-xs font-normal text-gray-400"> / {summaryStats.totalTenants}</span>
+          </p>
+          <p className="text-[11px] text-gray-500 mt-1">Lintas paket (manual)</p>
+        </div>
+
+        <div className="bg-white rounded-xl border border-gray-200 p-4">
+          <p className="text-xs font-medium text-gray-500">Midtrans Gateway Aktif</p>
           <p className="text-2xl font-bold text-indigo-700 mt-1 tabular-nums">
-            {summaryStats.customGrantedCount}
+            {summaryStats.midtransActiveCount}
+            <span className="text-xs font-normal text-gray-400"> / {summaryStats.totalTenants}</span>
           </p>
-          <p className="text-[11px] text-gray-500 mt-1">Disetujui via perjanjian</p>
-        </div>
-
-        <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-gray-500">Force-Off Tenant</p>
-          <p
-            className={`text-2xl font-bold mt-1 tabular-nums ${
-              summaryStats.forceOffCount > 0 ? 'text-red-600' : 'text-gray-900'
-            }`}
-          >
-            {summaryStats.forceOffCount}
-          </p>
-          <p className="text-[11px] text-gray-500 mt-1">Dikunci paksa pengembang</p>
+          <p className="text-[11px] text-gray-500 mt-1">Entitlement Fase A</p>
         </div>
 
         <div className="bg-white rounded-xl border border-gray-200 p-4 col-span-2 lg:col-span-1">
@@ -1235,7 +1139,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         </div>
       </div>
 
-      {/* PANEL 1: PLATFORM GLOBAL */}
+      {/* PANEL 1: KONTROL PLATFORM AI GLOBAL */}
       <form
         onSubmit={handleSavePlatformConfig}
         className="bg-white rounded-xl border border-gray-200 overflow-hidden"
@@ -1247,13 +1151,13 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
               <span>Kontrol Platform AI Global</span>
             </h2>
             <p className="text-xs text-gray-500 mt-0.5">
-              Mengatur sakelar darurat global, model AI default, dan kuota panggilan harian default per cabang.
+              Mengatur sakelar darurat global khusus AI Assistant, model AI default, dan kuota panggilan harian default per cabang.
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => void loadAiControls(true)}
+              onClick={() => void loadAddonsOverview(true)}
               disabled={isLoading || isRefreshing}
               className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50 whitespace-nowrap"
             >
@@ -1271,7 +1175,6 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         </div>
 
         <div className="p-4 sm:p-5 space-y-5">
-          {/* Global Kill-Switch */}
           <div
             className={`rounded-xl border p-4 transition-colors ${
               platformForm.globalKillSwitch
@@ -1283,9 +1186,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
               <div className="min-w-0">
                 <p className="text-sm font-bold text-gray-900">Global Kill-Switch (Matikan Paksa Seluruh AI)</p>
                 <p className="text-xs text-gray-600 mt-0.5">
-                  Gerbang utama: jika aktif, seluruh fitur AI pada semua toko (balasan chat AI, jadwal mode AI natural,
-                  Analistic Inteligent, &amp; Price Inteligent) langsung terkunci. Pengingat template non-AI tetap
-                  mengikuti paket &amp; saklar Owner.
+                  Hanya memengaruhi Add-on AI Assistant di seluruh tenant. Add-on Online Order dan Midtrans Gateway tetap berjalan independen.
                 </p>
               </div>
               <button
@@ -1339,7 +1240,6 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
             </div>
           </div>
 
-          {/* Model Default & Kuota Default */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
               <label className="block text-xs font-semibold text-gray-700 mb-1">
@@ -1413,24 +1313,23 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
 
           {platformIsDirty && (
             <p className="text-xs font-medium text-amber-700">
-              Ada perubahan pada konfigurasi global yang belum disimpan.
+              Ada perubahan pada konfigurasi global AI yang belum disimpan.
             </p>
           )}
         </div>
       </form>
 
-      {/* PANEL 2: PERSETUJUAN & KONTROL PER TENANT */}
+      {/* PANEL 2: ADD-ON MANAGEMENT PER TENANT */}
       <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
         <div className="px-4 sm:px-5 py-4 border-b border-gray-200 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-bold text-gray-900 flex items-center gap-2">
                 <SparklesIcon className="h-5 w-5 text-pink-600 shrink-0" />
-                <span>Persetujuan &amp; Kontrol AI per Tenant</span>
+                <span>Add-on Management per Tenant</span>
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Kontrol satu pintu untuk seluruh modul AI tenant (Chat AI, jadwal mode AI natural, Analistic
-                Inteligent, &amp; Price Inteligent), override model, serta kuota harian.
+                Aktivasi manual &amp; masa berlaku Add-on (AI Assistant, Online Order, Midtrans Gateway). Masa aktif Add-on wajib &le; masa aktif tenant dan terkunci otomatis saat tenant past_due/suspended/expired.
               </p>
             </div>
             <p className="text-xs text-gray-500 tabular-nums">
@@ -1439,7 +1338,6 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
             </p>
           </div>
 
-          {/* Search & Filter Controls */}
           <div className="flex flex-col md:flex-row gap-2.5">
             <div className="relative flex-1 min-w-0">
               <MagnifyingGlassIcon className="h-4 w-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1447,35 +1345,40 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Cari nama toko, ID tenant, model, atau catatan perjanjian..."
+                placeholder="Cari nama toko, ID tenant, model AI, atau catatan perjanjian..."
                 className="w-full min-h-[40px] pl-9 pr-3 py-2 text-sm bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-pink-500"
               />
             </div>
 
             <div className="flex flex-wrap gap-2 shrink-0">
               <select
-                value={accessFilter}
+                value={addonFilter}
                 onChange={(e) =>
-                  setAccessFilter(
-                    e.target.value as 'all' | 'active' | 'custom_granted' | 'locked' | 'force_off'
+                  setAddonFilter(
+                    e.target.value as
+                      | 'all'
+                      | 'ai_active'
+                      | 'online_order_active'
+                      | 'midtrans_active'
+                      | 'revoked'
+                      | 'tenant_inactive'
                   )
                 }
-                aria-label="Filter status izin AI"
+                aria-label="Filter status Add-on"
                 className="min-h-[40px] px-3 py-2 text-xs font-semibold bg-white border border-gray-300 rounded-lg text-gray-700 focus:outline-none focus:ring-2 focus:ring-pink-500"
               >
-                <option value="all">Semua Status AI</option>
-                <option value="active">AI Aktif</option>
-                <option value="custom_granted">Custom Disetujui</option>
-                <option value="locked">Terkunci</option>
-                <option value="force_off">Force-Off</option>
+                <option value="all">Semua Status Add-on</option>
+                <option value="ai_active">AI Assistant Aktif</option>
+                <option value="online_order_active">Online Order Aktif</option>
+                <option value="midtrans_active">Midtrans Aktif</option>
+                <option value="revoked">Ada Add-on Dicabut</option>
+                <option value="tenant_inactive">Langganan Tidak Aktif</option>
               </select>
 
               <select
                 value={planFilter}
                 onChange={(e) =>
-                  setPlanFilter(
-                    e.target.value as 'all' | 'enterprise' | 'pro' | 'basic' | 'trial'
-                  )
+                  setPlanFilter(e.target.value as 'all' | 'enterprise' | 'pro' | 'basic' | 'trial')
                 }
                 aria-label="Filter paket tenant"
                 className="min-h-[40px] px-3 py-2 text-xs font-semibold bg-white border border-gray-300 rounded-lg text-gray-700 focus:outline-none focus:ring-2 focus:ring-pink-500"
@@ -1491,16 +1394,16 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         </div>
 
         {isLoading ? (
-          <div className="p-10 text-center text-sm text-gray-500">Memuat daftar kontrol AI tenant...</div>
+          <div className="p-10 text-center text-sm text-gray-500">Memuat daftar Add-on tenant...</div>
         ) : filteredTenants.length === 0 ? (
           <div className="p-10 text-center space-y-2">
             <p className="text-sm font-medium text-gray-700">Tidak ada tenant yang cocok dengan filter.</p>
-            {(searchQuery || accessFilter !== 'all' || planFilter !== 'all') && (
+            {(searchQuery || addonFilter !== 'all' || planFilter !== 'all') && (
               <button
                 type="button"
                 onClick={() => {
                   setSearchQuery('');
-                  setAccessFilter('all');
+                  setAddonFilter('all');
                   setPlanFilter('all');
                 }}
                 className="text-xs font-semibold text-pink-600 hover:underline"
@@ -1518,131 +1421,78 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                   label: item.plan || 'Trial',
                   className: 'bg-gray-100 text-gray-700 border-gray-200',
                 };
-                const effBadge = getEffectiveStatusBadge(item);
-                const onlineOrderBadge = getOnlineOrderStatusBadge(item);
-                const isEnterpriseTenant = (item.plan || '').toLowerCase() === 'enterprise';
-                const isBusy = quickBusyTenantId === item.tenantId;
-                const canQuickGrant =
-                  !item.effectiveAccess.canUseInteractiveAi &&
-                  item.entitlement.accessMode !== 'custom_granted' &&
-                  !item.entitlement.forceDisabled;
+                const statusMeta = TENANT_STATUS_META[(item.status || '').toLowerCase()] || {
+                  label: item.status || '-',
+                  className: 'bg-gray-100 text-gray-700 border-gray-200',
+                };
 
                 return (
                   <div key={item.tenantId} className="p-4 space-y-3">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="font-bold text-gray-900 truncate">{item.tenantName || 'Tanpa Nama'}</p>
-                        <p className="text-[11px] text-gray-500 font-mono mt-0.5">
-                          {item.tenantId.slice(0, 8)}... ·{' '}
-                          {TENANT_STATUS_LABELS[(item.status || '').toLowerCase()] || item.status}
+                        <p className="font-bold text-gray-900 truncate">{item.tenantName}</p>
+                        <p className="text-[11px] text-gray-500 mt-0.5">
+                          <span className="font-mono">{item.tenantId.slice(0, 8)}...</span> · Masa aktif:{' '}
+                          <span className={item.tenantActive ? 'text-gray-700 font-medium' : 'text-red-600 font-semibold'}>
+                            {item.tenantExpiry ? formatDateId(item.tenantExpiry) : 'Belum diatur'}
+                          </span>
+                          {item.tenantRemainingDays !== null && (
+                            <span className="ml-1">
+                              ({item.tenantRemainingDays > 0 ? `${item.tenantRemainingDays} hr` : 'Habis'})
+                            </span>
+                          )}
                         </p>
                       </div>
-                      <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold shrink-0 ${planBadge.className}`}
-                      >
-                        {planBadge.label}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${effBadge.className}`}
-                      >
-                        {effBadge.label}
-                      </span>
-                      {onlineOrderBadge && (
+                      <div className="flex items-center gap-1 shrink-0">
                         <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${onlineOrderBadge.className}`}
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${planBadge.className}`}
                         >
-                          {onlineOrderBadge.label}
+                          {planBadge.label}
                         </span>
-                      )}
-                      <span className="text-xs text-gray-500">{effBadge.detail}</span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 text-xs bg-gray-50 rounded-lg p-3 border border-gray-100 tabular-nums">
-                      <div className="min-w-0">
-                        <p className="text-gray-500">Model &amp; Kuota</p>
-                        <p className="font-mono font-semibold text-gray-900 truncate mt-0.5">
-                          {item.effectiveModel}
-                        </p>
-                        <p className="text-[11px] text-gray-500">
-                          {item.effectiveAccess.dailyLimit > 0
-                            ? `${item.effectiveAccess.dailyLimit} / cabang / hari`
-                            : 'Tanpa batas harian'}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-gray-500">Aktivitas Hari Ini</p>
-                        <p className="font-semibold text-gray-900 mt-0.5">
-                          {item.todayAiCalls} AI · {item.todayReminderCalls} pengingat
-                        </p>
-                        <p className="text-[11px] text-gray-500">
-                          {item.aiEnabledBranches} cabang AI aktif
-                        </p>
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${statusMeta.className}`}
+                        >
+                          {statusMeta.label}
+                        </span>
                       </div>
                     </div>
 
-                    {item.entitlement.customAgreementNote && (
-                      <p className="text-xs text-gray-600 bg-indigo-50/50 border border-indigo-100 rounded-lg px-3 py-2">
-                        Catatan: {item.entitlement.customAgreementNote}
-                      </p>
-                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      {ALL_ADDON_CODES.map((code) => {
+                        const entry = item.addons[code];
+                        const pill = getAddonPillMeta(entry);
+                        return (
+                          <button
+                            key={code}
+                            type="button"
+                            onClick={() => openTenantAddonModal(item, code)}
+                            className={`text-left rounded-lg border px-2.5 py-2 transition-colors ${pill.className}`}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[11px] font-bold">{ADDON_METADATA[code].shortLabel}</span>
+                              <span className="text-[10px] font-semibold">{pill.stateLabel}</span>
+                            </div>
+                            <p className="text-[10px] opacity-85 truncate mt-0.5">{pill.detail}</p>
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                    <div className="flex flex-wrap gap-2 pt-1">
+                    <div className="flex items-center justify-between gap-2 text-xs text-gray-600 bg-gray-50 rounded-lg px-3 py-2 border border-gray-100 tabular-nums">
+                      <span className="truncate font-mono">{item.effectiveModel}</span>
+                      <span className="shrink-0">
+                        {item.todayAiCalls} AI · {item.todayReminderCalls} pengingat
+                      </span>
+                    </div>
+
+                    <div className="flex justify-end">
                       <button
                         type="button"
-                        disabled={isBusy}
-                        onClick={() => openTenantModal(item)}
-                        className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-gray-100 text-gray-800 border border-gray-200 hover:bg-gray-200 disabled:opacity-50"
+                        onClick={() => openTenantAddonModal(item, 'ai_assistant')}
+                        className="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-pink-600 text-white hover:bg-pink-700"
                       >
                         <PencilIcon className="h-3.5 w-3.5" />
-                        <span>Atur Izin</span>
-                      </button>
-
-                      {isEnterpriseTenant && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => handleQuickToggleOnlineOrder(item)}
-                          className={`min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 ${
-                            item.onlineOrderControl.forceDisabled
-                              ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
-                              : item.onlineOrderAccess.canUseOnlineOrder
-                                ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
-                                : 'bg-teal-50 text-teal-700 border-teal-200 hover:bg-teal-100'
-                          }`}
-                        >
-                          {item.onlineOrderControl.forceDisabled
-                            ? 'Cabut Force-Off Online'
-                            : item.onlineOrderAccess.canUseOnlineOrder
-                              ? 'Force-Off Online'
-                              : 'Aktifkan Online Order'}
-                        </button>
-                      )}
-
-                      {canQuickGrant && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => openTenantModal(item, 'custom_granted')}
-                          className="min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50"
-                        >
-                          Setujui Custom
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleQuickToggleForceOff(item)}
-                        className={`min-h-[38px] px-3 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 ${
-                          item.entitlement.forceDisabled
-                            ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
-                            : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
-                        }`}
-                      >
-                        {item.entitlement.forceDisabled ? 'Cabut Force-Off AI' : 'Force-Off AI'}
+                        <span>Kelola Add-on</span>
                       </button>
                     </div>
                   </div>
@@ -1655,9 +1505,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
               <table className="min-w-full divide-y divide-gray-200 text-sm">
                 <thead className="bg-gray-50 text-xs font-semibold text-gray-600 uppercase">
                   <tr>
-                    <th className="px-4 py-3 text-left">Toko &amp; Paket</th>
-                    <th className="px-4 py-3 text-left">Izin AI Efektif &amp; Perjanjian</th>
-                    <th className="px-4 py-3 text-left">Model &amp; Kuota</th>
+                    <th className="px-4 py-3 text-left">Toko &amp; Masa Aktif</th>
+                    <th className="px-4 py-3 text-left">Status Add-on (Klik untuk Atur)</th>
+                    <th className="px-4 py-3 text-left">Model &amp; Kuota AI</th>
                     <th className="px-4 py-3 text-left">Pemakaian Hari Ini</th>
                     <th className="px-4 py-3 text-right">Aksi</th>
                   </tr>
@@ -1668,53 +1518,67 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                       label: item.plan || 'Trial',
                       className: 'bg-gray-100 text-gray-700 border-gray-200',
                     };
-                    const effBadge = getEffectiveStatusBadge(item);
-                    const onlineOrderBadge = getOnlineOrderStatusBadge(item);
-                    const isEnterpriseTenant = (item.plan || '').toLowerCase() === 'enterprise';
-                    const isBusy = quickBusyTenantId === item.tenantId;
-                    const canQuickGrant =
-                      !item.effectiveAccess.canUseInteractiveAi &&
-                      item.entitlement.accessMode !== 'custom_granted' &&
-                      !item.entitlement.forceDisabled;
+                    const statusMeta = TENANT_STATUS_META[(item.status || '').toLowerCase()] || {
+                      label: item.status || '-',
+                      className: 'bg-gray-100 text-gray-700 border-gray-200',
+                    };
 
                     return (
                       <tr key={item.tenantId} className="hover:bg-gray-50">
                         <td className="px-4 py-3 align-top">
-                          <div className="flex items-center gap-2">
-                            <p className="font-semibold text-gray-900">{item.tenantName || 'Tanpa Nama'}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-semibold text-gray-900">{item.tenantName}</p>
                             <span
                               className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${planBadge.className}`}
                             >
                               {planBadge.label}
                             </span>
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${statusMeta.className}`}
+                            >
+                              {statusMeta.label}
+                            </span>
                           </div>
-                          <p className="text-[11px] text-gray-500 mt-0.5">
-                            <span className="font-mono">{item.tenantId.slice(0, 8)}...</span> · Status Toko:{' '}
-                            {TENANT_STATUS_LABELS[(item.status || '').toLowerCase()] || item.status}
+                          <p className="text-[11px] text-gray-500 mt-1 tabular-nums">
+                            <span className="font-mono">{item.tenantId.slice(0, 8)}...</span> · Berlaku s.d.{' '}
+                            <span className={item.tenantActive ? 'font-medium text-gray-700' : 'font-semibold text-red-600'}>
+                              {item.tenantExpiry ? formatDateId(item.tenantExpiry) : 'Belum diatur'}
+                            </span>
+                            {item.tenantRemainingDays !== null && (
+                              <span
+                                className={`ml-1 ${
+                                  item.tenantRemainingDays <= 3 ? 'text-red-600 font-semibold' : 'text-gray-500'
+                                }`}
+                              >
+                                ({item.tenantRemainingDays > 0 ? `sisa ${item.tenantRemainingDays} hr` : 'habis'})
+                              </span>
+                            )}
                           </p>
                         </td>
 
-                        <td className="px-4 py-3 align-top text-xs">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${effBadge.className}`}
-                            >
-                              {effBadge.label}
-                            </span>
-                            {onlineOrderBadge && (
-                              <span
-                                className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[11px] font-semibold ${onlineOrderBadge.className}`}
-                              >
-                                {onlineOrderBadge.label}
-                              </span>
-                            )}
+                        <td className="px-4 py-3 align-top">
+                          <div className="flex flex-wrap gap-1.5">
+                            {ALL_ADDON_CODES.map((code) => {
+                              const entry = item.addons[code];
+                              const pill = getAddonPillMeta(entry);
+                              return (
+                                <button
+                                  key={code}
+                                  type="button"
+                                  onClick={() => openTenantAddonModal(item, code)}
+                                  title={`${ADDON_METADATA[code].label}: ${pill.detail}`}
+                                  className={`inline-flex flex-col items-start px-2.5 py-1 rounded-lg border text-left transition-colors ${pill.className}`}
+                                >
+                                  <span className="text-[11px] font-bold leading-tight whitespace-nowrap">
+                                    {ADDON_METADATA[code].shortLabel}: {pill.stateLabel}
+                                  </span>
+                                  <span className="text-[10px] opacity-80 leading-tight max-w-[155px] truncate">
+                                    {pill.detail}
+                                  </span>
+                                </button>
+                              );
+                            })}
                           </div>
-                          <p className="text-gray-600 mt-1">{effBadge.detail}</p>
-                          {item.entitlement.customAgreementNote && (
-                            <p className="text-[11px] text-indigo-700 mt-0.5 max-w-xs truncate" title={item.entitlement.customAgreementNote}>
-                              Catatan: {item.entitlement.customAgreementNote}
-                            </p>
-                          )}
                         </td>
 
                         <td className="px-4 py-3 align-top text-xs tabular-nums">
@@ -1747,59 +1611,14 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                         </td>
 
                         <td className="px-4 py-3 align-top text-right">
-                          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                            {isEnterpriseTenant && (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleQuickToggleOnlineOrder(item)}
-                                className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 whitespace-nowrap ${
-                                  item.onlineOrderControl.forceDisabled
-                                    ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
-                                    : item.onlineOrderAccess.canUseOnlineOrder
-                                      ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
-                                      : 'bg-teal-50 text-teal-700 border-teal-200 hover:bg-teal-100'
-                                }`}
-                              >
-                                {item.onlineOrderControl.forceDisabled
-                                  ? 'Cabut Force-Off Online'
-                                  : item.onlineOrderAccess.canUseOnlineOrder
-                                    ? 'Force-Off Online'
-                                    : 'Aktifkan Online'}
-                              </button>
-                            )}
-                            {canQuickGrant && (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => openTenantModal(item, 'custom_granted')}
-                                className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
-                              >
-                                Setujui Custom
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => openTenantModal(item)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-gray-100 text-gray-800 border border-gray-200 hover:bg-gray-200 disabled:opacity-50 whitespace-nowrap"
-                            >
-                              <PencilIcon className="h-3.5 w-3.5" />
-                              <span>Atur</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleQuickToggleForceOff(item)}
-                              className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 whitespace-nowrap ${
-                                item.entitlement.forceDisabled
-                                  ? 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
-                                  : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
-                              }`}
-                            >
-                              {item.entitlement.forceDisabled ? 'Cabut Force-Off AI' : 'Force-Off AI'}
-                            </button>
-                          </div>
+                          <button
+                            type="button"
+                            onClick={() => openTenantAddonModal(item, 'ai_assistant')}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-pink-600 text-white hover:bg-pink-700 whitespace-nowrap transition-colors"
+                          >
+                            <PencilIcon className="h-3.5 w-3.5" />
+                            <span>Kelola Add-on</span>
+                          </button>
                         </td>
                       </tr>
                     );
@@ -1811,36 +1630,56 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         )}
       </div>
 
-      {/* MODAL EDITOR IZIN AI PER TENANT */}
+      {/* MODAL ADD-ON MANAGEMENT PER TENANT */}
       {editingTenant && (
         <div
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="dev-ai-tenant-modal-title"
+          aria-labelledby="dev-addon-tenant-modal-title"
           onClick={() => {
-            if (!isSavingTenant) setEditingTenant(null);
+            if (!isSavingAddon) setEditingTenantId(null);
           }}
         >
           <div
-            className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden"
+            className="bg-white rounded-2xl border border-gray-200 shadow-2xl w-full max-w-2xl max-h-[92vh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
+            {/* Modal Header */}
             <div className="px-5 py-4 border-b border-gray-200 flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <h3 id="dev-ai-tenant-modal-title" className="text-base font-bold text-gray-900 truncate">
-                  Kontrol AI · {editingTenant.tenantName}
+                <h3 id="dev-addon-tenant-modal-title" className="text-base font-bold text-gray-900 truncate">
+                  Add-on Management · {editingTenant.tenantName}
                 </h3>
-                <p className="text-xs text-gray-500 mt-0.5">
+                <p className="text-xs text-gray-500 mt-0.5 tabular-nums">
                   Paket:{' '}
-                  <span className="font-semibold text-gray-800 uppercase">{editingTenant.plan}</span> · ID:{' '}
-                  <span className="font-mono">{editingTenant.tenantId.slice(0, 8)}...</span>
+                  <span className="font-semibold text-gray-800 uppercase">{editingTenant.plan}</span> · Status:{' '}
+                  <span
+                    className={`font-semibold ${
+                      editingTenant.tenantActive ? 'text-emerald-700' : 'text-red-600'
+                    }`}
+                  >
+                    {TENANT_STATUS_META[(editingTenant.status || '').toLowerCase()]?.label ||
+                      editingTenant.status}
+                  </span>{' '}
+                  · Masa Aktif Tenant:{' '}
+                  <span className="font-semibold text-gray-800">
+                    {editingTenant.tenantExpiry ? formatDateId(editingTenant.tenantExpiry) : 'Belum diatur'}
+                  </span>
+                  {editingTenant.tenantRemainingDays !== null && (
+                    <span>
+                      {' '}
+                      ({editingTenant.tenantRemainingDays > 0
+                        ? `sisa ${editingTenant.tenantRemainingDays} hari`
+                        : 'sudah berakhir'})
+                    </span>
+                  )}
                 </p>
               </div>
               <button
                 type="button"
-                disabled={isSavingTenant}
-                onClick={() => setEditingTenant(null)}
+                disabled={isSavingAddon}
+                onClick={() => setEditingTenantId(null)}
                 className="min-h-[36px] min-w-[36px] rounded-lg text-gray-500 hover:bg-gray-100 hover:text-gray-800 flex items-center justify-center"
                 aria-label="Tutup modal"
               >
@@ -1850,342 +1689,358 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSaveTenantEntitlement} className="flex-1 overflow-y-auto p-5 space-y-5">
-              {/* Mode Akses AI */}
-              <div className="space-y-2">
-                <label className="block text-xs font-bold text-gray-800">Mode Akses Asisten AI</label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  {(
-                    [
-                      {
-                        value: 'plan_default',
-                        title: 'Ikuti Paket',
-                        desc: 'Aktif otomatis di Enterprise; terkunci di paket bawah.',
-                      },
-                      {
-                        value: 'custom_granted',
-                        title: 'Persetujuan Khusus',
-                        desc: 'Aktifkan AI untuk tenant non-Enterprise sesuai perjanjian.',
-                      },
-                      {
-                        value: 'revoked',
-                        title: 'Cabut Akses',
-                        desc: 'Matikan seluruh fitur AI tenant (Chat AI, jadwal AI, Analistic & Price Inteligent).',
-                      },
-                    ] as const
-                  ).map((opt) => {
-                    const selected = tenantForm.accessMode === opt.value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() =>
-                          setTenantForm((prev) => ({ ...prev, accessMode: opt.value }))
-                        }
-                        className={`p-3 rounded-xl border text-left transition-colors ${
-                          selected
-                            ? opt.value === 'revoked'
-                              ? 'bg-rose-50 border-rose-400 text-rose-900'
-                              : opt.value === 'custom_granted'
-                                ? 'bg-emerald-50 border-emerald-400 text-emerald-900'
-                                : 'bg-pink-50 border-pink-400 text-pink-900'
-                            : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                        }`}
-                      >
-                        <p className="text-xs font-bold">{opt.title}</p>
-                        <p className="text-[11px] opacity-80 mt-0.5 leading-snug">{opt.desc}</p>
-                      </button>
-                    );
-                  })}
+            <form onSubmit={handleSubmitAddonForm} className="flex-1 overflow-y-auto p-5 space-y-5">
+              {/* Tenant Inactive Lock Banner */}
+              {!editingTenant.tenantActive && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-800 flex items-start gap-2.5">
+                  <LockClosedIcon className="h-4 w-4 text-red-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">Langganan Tenant Sedang Tidak Aktif</p>
+                    <p className="mt-0.5">
+                      Sesuai aturan ketat masa aktif, seluruh Add-on otomatis terkunci saat tenant berstatus{' '}
+                      <span className="font-mono font-semibold">{editingTenant.status}</span> atau melewati batas
+                      langganan. Aktivasi Add-on baru diblokir hingga langganan tenant kembali aktif.
+                    </p>
+                  </div>
                 </div>
+              )}
+
+              {/* 3-Addon Segmented Selector */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {ALL_ADDON_CODES.map((code) => {
+                  const meta = ADDON_METADATA[code];
+                  const entry = editingTenant.addons[code];
+                  const pill = getAddonPillMeta(entry);
+                  const isSelected = selectedAddon === code;
+
+                  return (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => handleSelectModalAddonTab(code)}
+                      className={`p-3 rounded-xl border text-left transition-all ${
+                        isSelected
+                          ? 'bg-pink-50 border-pink-400 ring-1 ring-pink-300'
+                          : 'bg-white border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-bold text-gray-900">{meta.shortLabel}</p>
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded border text-[10px] font-semibold ${pill.className}`}
+                        >
+                          {pill.stateLabel}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-gray-500 mt-1 line-clamp-2 leading-snug">
+                        {meta.description}
+                      </p>
+                    </button>
+                  );
+                })}
               </div>
 
-              {/* Force-Off per Tenant */}
-              <div
-                className={`rounded-xl border p-4 space-y-3 ${
-                  tenantForm.forceDisabled ? 'bg-red-50/70 border-red-200' : 'bg-gray-50 border-gray-200'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <p className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
-                      <LockClosedIcon className="h-4 w-4 text-red-600" />
-                      <span>Sakelar Force-Off Pengembang</span>
+              {/* Phase B info banner when viewing Midtrans */}
+              {selectedAddon === 'midtrans_gateway' && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-xs text-indigo-900">
+                  <p className="font-semibold">Fase A · Aktivasi &amp; Masa Berlaku Add-on Midtrans</p>
+                  <p className="mt-0.5 text-indigo-800">
+                    Panel ini mengontrol hak akses dan masa berlaku Midtrans Payment Gateway milik toko. Kredensial
+                    Merchant/Client/Server Key per tenant (khusus Owner) akan ditambahkan pada Fase B.
+                  </p>
+                </div>
+              )}
+
+              {/* Current Effective Access Readout */}
+              {(() => {
+                const currentEntry = editingTenant.addons[selectedAddon];
+                const currentEff = currentEntry.effective;
+                return (
+                  <div
+                    className={`rounded-xl border px-4 py-3 text-xs ${
+                      currentEff.canAccess
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                        : 'bg-slate-50 border-gray-200 text-gray-700'
+                    }`}
+                  >
+                    <p className="font-semibold">
+                      Status Efektif Saat Ini:{' '}
+                      {currentEff.canAccess ? 'AKTIF & DAPAT DIGUNAKAN' : 'TERKUNCI / NONAKTIF'}
                     </p>
+                    <p className="mt-0.5">
+                      {currentEff.canAccess
+                        ? currentEff.effectiveExpiry
+                          ? `Berlaku hingga ${formatDateId(currentEff.effectiveExpiry)} (dibatasi masa aktif tenant).`
+                          : 'Aktif selama langganan tenant tetap aktif.'
+                        : currentEff.lockMessage || 'Add-on belum diaktifkan.'}
+                    </p>
+                  </div>
+                );
+              })()}
+
+              {/* Switches: Status Aktivasi & Revoke Developer */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div
+                  className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
+                    addonForm.isEnabled
+                      ? 'bg-emerald-50/60 border-emerald-200'
+                      : 'bg-gray-50 border-gray-200'
+                  }`}
+                >
+                  <div>
+                    <p className="text-xs font-bold text-gray-900">Status Add-on</p>
                     <p className="text-[11px] text-gray-600 mt-0.5">
-                      Gerbang satu pintu: mematikan seluruh fitur AI toko ini (Chat AI, jadwal mode AI natural,
-                      Analistic Inteligent, &amp; Price Inteligent) tanpa mengubah paket langganan. Pengingat template
-                      non-AI tetap mengikuti paket &amp; saklar Owner.
+                      {addonForm.isEnabled ? 'Diaktifkan oleh Developer' : 'Nonaktif (default)'}
                     </p>
                   </div>
                   <button
                     type="button"
                     role="switch"
-                    aria-checked={tenantForm.forceDisabled}
+                    aria-checked={addonForm.isEnabled}
+                    disabled={!addonForm.isEnabled && !editingTenant.tenantActive}
                     onClick={() =>
-                      setTenantForm((prev) => ({
+                      setAddonForm((prev) => ({
                         ...prev,
-                        forceDisabled: !prev.forceDisabled,
+                        isEnabled: !prev.isEnabled,
+                        ...(prev.isEnabled ? {} : { revokedByDeveloper: false }),
                       }))
                     }
-                    className={`min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-bold shrink-0 whitespace-nowrap transition-colors ${
-                      tenantForm.forceDisabled
-                        ? 'bg-red-600 text-white border-red-700'
+                    className={`min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-bold shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                      addonForm.isEnabled
+                        ? 'bg-emerald-600 text-white border-emerald-700'
                         : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
                     }`}
                   >
-                    {tenantForm.forceDisabled ? 'Force-Off AKTIF' : 'Normal'}
+                    {addonForm.isEnabled ? 'Aktif' : 'Nonaktif'}
                   </button>
                 </div>
 
-                {tenantForm.forceDisabled && (
-                  <div>
-                    <label className="block text-xs font-semibold text-gray-700 mb-1">
-                      Alasan Force-Off (tampil di pengaturan tenant)
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={240}
-                      value={tenantForm.forceDisabledReason}
-                      onChange={(e) =>
-                        setTenantForm((prev) => ({
-                          ...prev,
-                          forceDisabledReason: e.target.value,
-                        }))
-                      }
-                      placeholder="Contoh: Penggunaan melebihi batas wajar, hubungi tim pengembang."
-                      className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-red-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-500"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {/* Kontrol Fitur Online Order (Terpisah dari Global Kill-Switch & AI Force-Off) */}
-              {(editingTenant.plan || '').toLowerCase() === 'enterprise' ? (
                 <div
-                  className={`rounded-xl border p-4 space-y-3 ${
-                    tenantForm.onlineOrderForceDisabled
+                  className={`rounded-xl border p-3.5 flex items-center justify-between gap-3 ${
+                    addonForm.revokedByDeveloper
                       ? 'bg-rose-50/70 border-rose-200'
-                      : tenantForm.onlineOrderEnabled
-                        ? 'bg-teal-50/60 border-teal-200'
-                        : 'bg-slate-50 border-gray-200'
+                      : 'bg-gray-50 border-gray-200'
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <p className="text-xs font-bold text-gray-900">
-                        Kontrol Fitur Online Order (Simulasi Harga · Enterprise)
-                      </p>
-                      <p className="text-[11px] text-gray-600 mt-0.5">
-                        Terpisah dari Global Kill-Switch &amp; Force-Off AI. Mengaktifkan Force-Off langsung
-                        menyembunyikan opsi Online Order di menu Order -&gt; Simulasi Harga tanpa mematikan fitur AI.
-                      </p>
-                    </div>
+                  <div>
+                    <p className="text-xs font-bold text-gray-900 flex items-center gap-1">
+                      <LockClosedIcon className="h-3.5 w-3.5 text-rose-600" />
+                      <span>Cabut Akses (Revoke)</span>
+                    </p>
+                    <p className="text-[11px] text-gray-600 mt-0.5">
+                      Kunci paksa tanpa menghapus data/riwayat.
+                    </p>
                   </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="flex items-center justify-between gap-2 bg-white rounded-lg border border-gray-200 px-3 py-2.5">
-                      <div>
-                        <p className="text-xs font-semibold text-gray-800">Status Fitur</p>
-                        <p className="text-[11px] text-gray-500">
-                          {tenantForm.onlineOrderEnabled ? 'Aktif untuk Enterprise' : 'Nonaktif'}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={tenantForm.onlineOrderEnabled}
-                        onClick={() =>
-                          setTenantForm((prev) => ({
-                            ...prev,
-                            onlineOrderEnabled: !prev.onlineOrderEnabled,
-                          }))
-                        }
-                        className={`min-h-[34px] px-3 py-1 rounded-lg border text-xs font-bold shrink-0 transition-colors ${
-                          tenantForm.onlineOrderEnabled
-                            ? 'bg-teal-600 text-white border-teal-700'
-                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
-                        }`}
-                      >
-                        {tenantForm.onlineOrderEnabled ? 'Aktif' : 'Nonaktif'}
-                      </button>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 bg-white rounded-lg border border-gray-200 px-3 py-2.5">
-                      <div>
-                        <p className="text-xs font-semibold text-gray-800">Force-Off Online Order</p>
-                        <p className="text-[11px] text-gray-500">
-                          {tenantForm.onlineOrderForceDisabled ? 'Dikunci paksa' : 'Normal'}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={tenantForm.onlineOrderForceDisabled}
-                        onClick={() =>
-                          setTenantForm((prev) => ({
-                            ...prev,
-                            onlineOrderForceDisabled: !prev.onlineOrderForceDisabled,
-                          }))
-                        }
-                        className={`min-h-[34px] px-3 py-1 rounded-lg border text-xs font-bold shrink-0 transition-colors ${
-                          tenantForm.onlineOrderForceDisabled
-                            ? 'bg-rose-600 text-white border-rose-700'
-                            : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
-                        }`}
-                      >
-                        {tenantForm.onlineOrderForceDisabled ? 'Force-Off AKTIF' : 'Normal'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {tenantForm.onlineOrderForceDisabled && (
-                    <div>
-                      <label className="block text-xs font-semibold text-gray-700 mb-1">
-                        Alasan Force-Off Online Order (opsional)
-                      </label>
-                      <input
-                        type="text"
-                        maxLength={240}
-                        value={tenantForm.onlineOrderForceDisabledReason}
-                        onChange={(e) =>
-                          setTenantForm((prev) => ({
-                            ...prev,
-                            onlineOrderForceDisabledReason: e.target.value,
-                          }))
-                        }
-                        placeholder="Contoh: Pemeliharaan format Online Order sementara."
-                        className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-rose-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500"
-                      />
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-xs text-gray-600">
-                  <span className="font-semibold text-gray-800">Online Order (Simulasi Harga):</span> Fitur ini
-                  khusus untuk tenant paket <span className="font-semibold">Enterprise</span> dan otomatis nonaktif
-                  pada paket selain Enterprise.
-                </div>
-              )}
-
-              {/* Catatan Perjanjian & Masa Berlaku */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Catatan Syarat &amp; Perjanjian (opsional)
-                  </label>
-                  <textarea
-                    rows={2}
-                    maxLength={500}
-                    value={tenantForm.customAgreementNote}
-                    onChange={(e) =>
-                      setTenantForm((prev) => ({
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={addonForm.revokedByDeveloper}
+                    onClick={() =>
+                      setAddonForm((prev) => ({
                         ...prev,
-                        customAgreementNote: e.target.value,
+                        revokedByDeveloper: !prev.revokedByDeveloper,
                       }))
                     }
-                    placeholder="Contoh: Add-on AI disetujui via WA 12 Des, paket Pro + kuota 200/hari."
-                    className="w-full px-3 py-2 text-sm bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
-                  />
+                    className={`min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-bold shrink-0 transition-colors ${
+                      addonForm.revokedByDeveloper
+                        ? 'bg-rose-600 text-white border-rose-700'
+                        : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-100'
+                    }`}
+                  >
+                    {addonForm.revokedByDeveloper ? 'Dicabut' : 'Normal'}
+                  </button>
                 </div>
+              </div>
 
+              {/* Tanggal Mulai & Tanggal Kedaluwarsa (Capped <= TenantExpiry) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    Masa Berlaku Custom (opsional)
+                    Tanggal Mulai Add-on (opsional)
                   </label>
                   <input
                     type="date"
-                    value={tenantForm.customExpiresAt}
+                    value={addonForm.startsAt}
+                    max={tenantExpiryDateInput || undefined}
                     onChange={(e) =>
-                      setTenantForm((prev) => ({
-                        ...prev,
-                        customExpiresAt: e.target.value,
-                      }))
+                      setAddonForm((prev) => ({ ...prev, startsAt: e.target.value }))
                     }
                     className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
                   />
-                  {tenantForm.customExpiresAt ? (
-                    <button
-                      type="button"
-                      onClick={() => setTenantForm((prev) => ({ ...prev, customExpiresAt: '' }))}
-                      className="text-[11px] font-semibold text-gray-500 hover:text-red-600 mt-1"
-                    >
-                      Hapus tanggal (tanpa batas)
-                    </button>
-                  ) : (
-                    <p className="text-[11px] text-gray-500 mt-1">Kosong = tanpa batas waktu</p>
-                  )}
-                </div>
-              </div>
-
-              {/* Override Model & Batas Harian */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-gray-100">
-                <div className="space-y-2">
-                  <label className="block text-xs font-semibold text-gray-700">
-                    Override Model AI per Tenant (opsional)
-                  </label>
-                  <select
-                    value={selectedTenantModelPreset}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      if (val === '') {
-                        setTenantForm((prev) => ({ ...prev, modelOverride: '' }));
-                      } else if (val !== '__custom__') {
-                        setTenantForm((prev) => ({ ...prev, modelOverride: val }));
-                      }
-                    }}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
-                  >
-                    <option value="">Ikuti Default Platform ({platformConfig.defaultModel})</option>
-                    {modelPresetList.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.label}
-                      </option>
-                    ))}
-                    <option value="__custom__">Model Kustom (Ketik ID di Bawah)</option>
-                  </select>
-                  <input
-                    type="text"
-                    value={tenantForm.modelOverride}
-                    onChange={(e) =>
-                      setTenantForm((prev) => ({ ...prev, modelOverride: e.target.value }))
-                    }
-                    placeholder={`Kosong = ${platformConfig.defaultModel}`}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-xs font-mono bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
-                  />
+                  <p className="text-[11px] text-gray-500 mt-1">
+                    Kosongkan agar langsung berlaku saat disimpan.
+                  </p>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-gray-700 mb-2">
-                    Override Batas Harian / Cabang (opsional)
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-semibold text-gray-700">
+                      Tanggal Kedaluwarsa Add-on
+                    </label>
+                    {tenantExpiryDateInput && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAddonForm((prev) => ({ ...prev, expiresAt: tenantExpiryDateInput }))
+                        }
+                        className="text-[11px] font-semibold text-pink-600 hover:underline"
+                      >
+                        Ikuti Masa Aktif Tenant
+                      </button>
+                    )}
+                  </div>
                   <input
-                    type="number"
-                    min={0}
-                    max={5000}
-                    step={1}
-                    value={tenantForm.dailyAiLimitOverride}
+                    type="date"
+                    value={addonForm.expiresAt}
+                    max={tenantExpiryDateInput || undefined}
                     onChange={(e) =>
-                      setTenantForm((prev) => ({
-                        ...prev,
-                        dailyAiLimitOverride: e.target.value,
-                      }))
+                      setAddonForm((prev) => ({ ...prev, expiresAt: e.target.value }))
                     }
-                    placeholder={`Kosong = default (${platformConfig.defaultDailyLimitPerBranch})`}
-                    className="w-full min-h-[38px] px-3 py-1.5 text-sm tabular-nums bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                    className={`w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border rounded-lg focus:outline-none focus:ring-2 ${
+                      dateValidationError
+                        ? 'border-red-400 focus:ring-red-500'
+                        : 'border-gray-300 focus:ring-pink-500'
+                    }`}
                   />
-                  <p className="text-[11px] text-gray-500 mt-1.5">
-                    Kosongkan untuk mengikuti default platform ({platformConfig.defaultDailyLimitPerBranch}/cabang/hari).
-                    Isi <span className="font-mono">0</span> untuk tanpa batas.
+                  <p className="text-[11px] text-gray-500 mt-1">
+                    {tenantExpiryDateInput
+                      ? `Batas maksimal: ${formatDateId(editingTenant.tenantExpiry)}. Tidak diperpanjang otomatis saat tenant renew.`
+                      : 'Kosong = mengikuti batas langganan tenant yang aktif.'}
                   </p>
                 </div>
               </div>
 
-              {editingTenant.entitlement.updatedAt && (
+              {dateValidationError && (
+                <p className="text-xs font-semibold text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                  {dateValidationError}
+                </p>
+              )}
+
+              {/* Alasan Aktivasi, Alasan Nonaktif/Cabut, Catatan Perjanjian */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Alasan Aktivasi (opsional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={addonForm.activationReason}
+                    onChange={(e) =>
+                      setAddonForm((prev) => ({ ...prev, activationReason: e.target.value }))
+                    }
+                    placeholder="Contoh: Pembayaran Add-on terverifikasi via WA"
+                    className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    Alasan Penonaktifan / Pencabutan (opsional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={addonForm.deactivationReason}
+                    onChange={(e) =>
+                      setAddonForm((prev) => ({ ...prev, deactivationReason: e.target.value }))
+                    }
+                    placeholder="Contoh: Masa add-on selesai atau pelanggaran kuota"
+                    className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  Catatan Perjanjian (opsional)
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={500}
+                  value={addonForm.agreementNote}
+                  onChange={(e) =>
+                    setAddonForm((prev) => ({ ...prev, agreementNote: e.target.value }))
+                  }
+                  placeholder="Contoh: Disetujui via WA 15 Des, aktif 30 hari mengikuti periode paket Pro."
+                  className="w-full px-3 py-2 text-sm bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                />
+              </div>
+
+              {/* Konfigurasi Khusus AI Assistant (Model Override & Batas Harian) */}
+              {selectedAddon === 'ai_assistant' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-gray-100">
+                  <div className="space-y-2">
+                    <label className="block text-xs font-semibold text-gray-700">
+                      Override Model AI per Tenant (opsional)
+                    </label>
+                    <select
+                      value={selectedTenantModelPreset}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === '') {
+                          setAddonForm((prev) => ({ ...prev, modelOverride: '' }));
+                        } else if (val !== '__custom__') {
+                          setAddonForm((prev) => ({ ...prev, modelOverride: val }));
+                        }
+                      }}
+                      className="w-full min-h-[38px] px-3 py-1.5 text-sm bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                    >
+                      <option value="">Ikuti Default Platform ({platformConfig.defaultModel})</option>
+                      {modelPresetList.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.label}
+                        </option>
+                      ))}
+                      <option value="__custom__">Model Kustom (Ketik ID di Bawah)</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={addonForm.modelOverride}
+                      onChange={(e) =>
+                        setAddonForm((prev) => ({ ...prev, modelOverride: e.target.value }))
+                      }
+                      placeholder={`Kosong = ${platformConfig.defaultModel}`}
+                      className="w-full min-h-[38px] px-3 py-1.5 text-xs font-mono bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-2">
+                      Override Batas Harian AI / Cabang (opsional)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5000}
+                      step={1}
+                      value={addonForm.dailyAiLimitOverride}
+                      onChange={(e) =>
+                        setAddonForm((prev) => ({
+                          ...prev,
+                          dailyAiLimitOverride: e.target.value,
+                        }))
+                      }
+                      placeholder={`Kosong = default (${platformConfig.defaultDailyLimitPerBranch})`}
+                      className="w-full min-h-[38px] px-3 py-1.5 text-sm tabular-nums bg-white border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-pink-500"
+                    />
+                    <p className="text-[11px] text-gray-500 mt-1.5">
+                      Kosongkan untuk mengikuti default platform ({platformConfig.defaultDailyLimitPerBranch}
+                      /cabang/hari). Isi <span className="font-mono">0</span> untuk tanpa batas.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Audit metadata */}
+              {editingTenant.addons[selectedAddon].record.updatedAt && (
                 <p className="text-[11px] text-gray-500 pt-1">
-                  Terakhir diubah: {formatDateTimeId(editingTenant.entitlement.updatedAt)}
-                  {editingTenant.entitlement.updatedByEmail
-                    ? ` oleh ${editingTenant.entitlement.updatedByEmail}`
+                  Terakhir diubah: {formatDateTimeId(editingTenant.addons[selectedAddon].record.updatedAt)}
+                  {editingTenant.addons[selectedAddon].record.updatedByEmail
+                    ? ` oleh ${editingTenant.addons[selectedAddon].record.updatedByEmail}`
+                    : ''}
+                  {editingTenant.addons[selectedAddon].record.activatedByEmail
+                    ? ` · Diaktifkan pertama oleh ${editingTenant.addons[selectedAddon].record.activatedByEmail}`
                     : ''}
                 </p>
               )}
@@ -2193,18 +2048,20 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-gray-200">
                 <button
                   type="button"
-                  disabled={isSavingTenant}
-                  onClick={() => setEditingTenant(null)}
+                  disabled={isSavingAddon}
+                  onClick={() => setEditingTenantId(null)}
                   className="min-h-[40px] px-4 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
                 >
-                  Batal
+                  Tutup
                 </button>
                 <button
                   type="submit"
-                  disabled={isSavingTenant}
+                  disabled={isSavingAddon || Boolean(dateValidationError) || addonsSchemaNotReady}
                   className="min-h-[40px] px-4 py-2 rounded-lg bg-pink-600 text-white text-xs font-semibold hover:bg-pink-700 disabled:opacity-50"
                 >
-                  {isSavingTenant ? 'Menyimpan...' : 'Simpan Izin Tenant'}
+                  {isSavingAddon
+                    ? 'Menyimpan...'
+                    : `Simpan ${ADDON_METADATA[selectedAddon].shortLabel}`}
                 </button>
               </div>
             </form>
@@ -2212,7 +2069,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         </div>
       )}
 
-      {/* Dialog Konfirmasi In-Frame untuk Semua Aksi Sensitif Kontrol AI */}
+      {/* Dialog Konfirmasi In-Frame */}
       <DevConfirmDialog
         isOpen={Boolean(confirmState)}
         title={confirmState?.title || ''}

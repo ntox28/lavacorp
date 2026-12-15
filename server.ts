@@ -60,8 +60,10 @@ import {
   handleBranchChatAiReply,
   loadBranchChatAiSettings,
   loadPlatformAiConfig,
+  loadTenantAiAddonRecord,
   loadTenantAiEntitlement,
   loadTenantAiSettings,
+  loadTenantEffectiveAddonsBundle,
   loadTenantOnlineOrderControl,
   matchValidChatRoomTag,
   previewBranchScheduleSlot,
@@ -70,9 +72,27 @@ import {
   saveTenantAiSettings,
   sendTestBranchScheduleSlot,
   updateSuperAdminPlatformAiConfig,
+  upsertSuperAdminTenantAddon,
   upsertSuperAdminTenantAiEntitlement,
   upsertSuperAdminTenantOnlineOrderControl,
 } from './server/services/branchChatAiService.js';
+import {
+  isValidAddonCode,
+  resolveTenantSubscriptionWindow,
+} from './server/services/addonEntitlementService.js';
+import {
+  getOwnerMidtransGatewayConfig,
+  runOwnerMidtransConnectionTest,
+  saveOwnerMidtransGatewayConfig,
+  toggleOwnerMidtransGateway,
+} from './server/services/tenantMidtransService.js';
+import {
+  createTenantOrderMidtransCheckout,
+  getTenantOrderMidtransAvailability,
+  listTenantOrderPaymentTransactions,
+  processTenantMidtransOrderWebhook,
+  syncTenantOrderPaymentStatus,
+} from './server/services/tenantOrderPaymentService.js';
 import { deriveTenantAiLabels } from './shared/tenantAiTypes.js';
 import {
   getOwnerNalaAnalystStatus,
@@ -483,7 +503,7 @@ async function resolveBranchForRequest(
 async function authenticateTenantAdmin(
   req: Request,
   res: Response,
-  options?: { allowSuspended?: boolean; requireOwner?: boolean }
+  options?: { allowSuspended?: boolean; requireOwner?: boolean; strictOwnerOnly?: boolean }
 ) {
   const { client: adminClient, reason } = getSupabaseAdmin();
   if (!adminClient) {
@@ -573,8 +593,14 @@ async function authenticateTenantAdmin(
     }
   }
 
-  // Self-heal jika admin lama belum memiliki baris tenant
+  // Self-heal jika admin lama belum memiliki baris tenant (dilarang pada mode strictOwnerOnly)
   if (!tenant) {
+    if (options?.strictOwnerOnly) {
+      res.status(403).json({
+        error: 'Workspace toko tidak ditemukan atau kepemilikan Owner belum terverifikasi.',
+      });
+      return null;
+    }
     const fallbackStoreName = String(
       userData.user.user_metadata?.store_name || callerProfile.name || 'Percetakan Anda'
     ).trim() || 'Percetakan Anda';
@@ -634,11 +660,25 @@ async function authenticateTenantAdmin(
     return null;
   }
 
-  const isOwner = Boolean(
-    tenant.owner_user_id
-      ? tenant.owner_user_id === userData.user.id
-      : callerProfile.level === 'Admin'
+  const isStrictOwner = Boolean(
+    tenant.owner_user_id && tenant.owner_user_id === userData.user.id
   );
+
+  if (options?.strictOwnerOnly && !isStrictOwner) {
+    res.status(403).json({
+      error:
+        'Akses ditolak. Pengaturan integrasi Midtrans hanya dapat diakses oleh Owner utama toko yang terdaftar.',
+    });
+    return null;
+  }
+
+  const isOwner = options?.strictOwnerOnly
+    ? isStrictOwner
+    : Boolean(
+        tenant.owner_user_id
+          ? tenant.owner_user_id === userData.user.id
+          : callerProfile.level === 'Admin'
+      );
 
   if (options?.requireOwner && !isOwner) {
     res.status(403).json({ error: 'Fitur ini hanya dapat diakses oleh akun Owner utama toko.' });
@@ -700,13 +740,15 @@ async function authenticateTenantMember(
     owner_user_id: string | null;
     plan: string | null;
     status: string | null;
+    trial_ends_at?: string | null;
+    current_period_end?: string | null;
     menu_permissions_override?: unknown;
   } | null = null;
   let tenantErr: { message?: string } | null = null;
 
   const tenantWithOverridesRes = await adminClient
     .from('tenants')
-    .select('id, name, owner_user_id, plan, status, menu_permissions_override')
+    .select('id, name, owner_user_id, plan, status, trial_ends_at, current_period_end, menu_permissions_override')
     .eq('id', callerProfile.tenant_id)
     .maybeSingle();
 
@@ -718,7 +760,7 @@ async function authenticateTenantMember(
   ) {
     const fallbackTenantRes = await adminClient
       .from('tenants')
-      .select('id, name, owner_user_id, plan, status')
+      .select('id, name, owner_user_id, plan, status, trial_ends_at, current_period_end')
       .eq('id', callerProfile.tenant_id)
       .maybeSingle();
     tenantRow = fallbackTenantRes.data as typeof tenantRow;
@@ -7553,8 +7595,419 @@ export function createApiApp(): express.Express {
   });
 
   // ============================================================================
-  // TENANT ARTIFICIAL INTELLIGENCE ASSISTANT SETTINGS (NAMA & SAKLAR MODUL OWNER)
+  // TENANT ADD-ON STATUS & ARTIFICIAL INTELLIGENCE ASSISTANT SETTINGS
   // ============================================================================
+  app.get('/api/tenant/addons/status', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const tenantSnapshot = {
+        id: ctx.tenant.id,
+        plan: ctx.tenant.plan,
+        status: ctx.tenant.status,
+        trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+        current_period_end: ctx.tenant.current_period_end ?? null,
+      };
+      const tenantWindow = resolveTenantSubscriptionWindow(tenantSnapshot);
+      const addonsBundle = await loadTenantEffectiveAddonsBundle({
+        adminClient: ctx.adminClient,
+        tenant: tenantSnapshot,
+      });
+
+      return res.json({
+        ok: true,
+        addonsSchemaNotReady: addonsBundle.addonsSchemaNotReady,
+        tenantStatus: tenantWindow.statusNormalized,
+        tenantExpiry: tenantWindow.tenantExpiry,
+        tenantActive: tenantWindow.tenantActive,
+        tenantRemainingDays: tenantWindow.remainingDays,
+        addons: addonsBundle.accessMap,
+      });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error ? err.message : 'Gagal memuat status Add-on tenant.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // TENANT MIDTRANS PAYMENT GATEWAY CONFIG (FASE B — STRICT OWNER-ONLY)
+  // Terpisah total dari Midtrans SaaS Billing (MIDTRANS_SERVER_KEY)
+  // ============================================================================
+  app.get('/api/tenant/midtrans/config', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, {
+        allowSuspended: true,
+        requireOwner: true,
+        strictOwnerOnly: true,
+      });
+      if (!ctx) return;
+
+      const payload = await getOwnerMidtransGatewayConfig({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+      });
+      return res.json(payload);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat konfigurasi Midtrans Payment Gateway.',
+      });
+    }
+  });
+
+  app.put('/api/tenant/midtrans/config', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, {
+        allowSuspended: false,
+        requireOwner: true,
+        strictOwnerOnly: true,
+      });
+      if (!ctx) return;
+
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+
+      const saveRes = await saveOwnerMidtransGatewayConfig({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        actorUserId: ctx.callerUser.id,
+        actorEmail: ctx.callerUser.email || ctx.callerProfile.name || 'owner',
+        input: {
+          environment: body.environment,
+          merchantId: body.merchantId,
+          clientKey: body.clientKey,
+          serverKey: body.serverKey,
+          isEnabledByOwner: body.isEnabledByOwner,
+          allowedPaymentMethods: body.allowedPaymentMethods,
+        },
+      });
+
+      if (saveRes.ok === false) {
+        return res.status(saveRes.status).json({ error: saveRes.error });
+      }
+
+      return res.json(saveRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan konfigurasi Midtrans Payment Gateway.',
+      });
+    }
+  });
+
+  app.post('/api/tenant/midtrans/toggle', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, {
+        allowSuspended: false,
+        requireOwner: true,
+        strictOwnerOnly: true,
+      });
+      if (!ctx) return;
+
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      if (typeof body.isEnabledByOwner !== 'boolean') {
+        return res.status(400).json({ error: 'Parameter isEnabledByOwner wajib berupa boolean.' });
+      }
+
+      const toggleRes = await toggleOwnerMidtransGateway({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        actorUserId: ctx.callerUser.id,
+        actorEmail: ctx.callerUser.email || ctx.callerProfile.name || 'owner',
+        isEnabledByOwner: body.isEnabledByOwner,
+      });
+
+      if (toggleRes.ok === false) {
+        return res.status(toggleRes.status).json({ error: toggleRes.error });
+      }
+
+      return res.json(toggleRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memperbarui status aktif Midtrans Payment Gateway.',
+      });
+    }
+  });
+
+  app.post('/api/tenant/midtrans/test-connection', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, {
+        allowSuspended: false,
+        requireOwner: true,
+        strictOwnerOnly: true,
+      });
+      if (!ctx) return;
+
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+
+      const testRes = await runOwnerMidtransConnectionTest({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        actorUserId: ctx.callerUser.id,
+        actorEmail: ctx.callerUser.email || ctx.callerProfile.name || 'owner',
+        input: {
+          environment: body.environment,
+          merchantId: body.merchantId,
+          clientKey: body.clientKey,
+          serverKey: body.serverKey,
+        },
+      });
+
+      if (testRes.ok === false) {
+        return res.status(testRes.status).json({ error: testRes.error });
+      }
+
+      return res.json(testRes);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menguji koneksi Midtrans Payment Gateway.',
+      });
+    }
+  });
+
+  // ============================================================================
+  // TENANT ORDER MIDTRANS PAYMENTS (FASE C — RECEIVABLES & ISOLATED WEBHOOK)
+  // Terpisah total dari SaaS Billing (/api/payments/webhook/:provider)
+  // ============================================================================
+  const canMemberManageOrderPayments = (isOwner: boolean, level: unknown): boolean => {
+    if (isOwner) return true;
+    const norm = String(level || '').trim();
+    return norm === 'Admin' || norm === 'Kasir' || norm === 'Office';
+  };
+
+  app.get('/api/tenant/order-payments/availability', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const payload = await getTenantOrderMidtransAvailability({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+      });
+      return res.json(payload);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memeriksa ketersediaan pembayaran online Midtrans.',
+      });
+    }
+  });
+
+  app.get('/api/tenant/order-payments/order/:orderId', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      if (!canMemberManageOrderPayments(ctx.isOwner, ctx.callerProfile.level)) {
+        return res.status(403).json({
+          error: 'Peran Anda tidak memiliki akses ke transaksi pembayaran nota.',
+        });
+      }
+
+      const orderId = decodeURIComponent(String(req.params.orderId || '').trim());
+      const result = await listTenantOrderPaymentTransactions({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        callerBranchId: ctx.callerProfile.branch_id ?? null,
+        isOwner: ctx.isOwner,
+        orderId,
+      });
+
+      if (result.ok === false) {
+        return res.status(result.status).json({ error: result.error });
+      }
+      return res.json(result);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal memuat riwayat transaksi Midtrans nota.',
+      });
+    }
+  });
+
+  app.post('/api/tenant/order-payments/checkout', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: false });
+      if (!ctx) return;
+
+      if (!canMemberManageOrderPayments(ctx.isOwner, ctx.callerProfile.level)) {
+        return res.status(403).json({
+          error: 'Peran Anda tidak memiliki izin membuat pembayaran online Midtrans.',
+        });
+      }
+
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const headerIdempotency =
+        typeof req.headers['x-idempotency-key'] === 'string'
+          ? req.headers['x-idempotency-key'].trim()
+          : '';
+
+      const result = await createTenantOrderMidtransCheckout({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        callerUserId: ctx.callerUser.id,
+        callerLabel: ctx.callerProfile.name || ctx.callerUser.email || 'Staff',
+        callerBranchId: ctx.callerProfile.branch_id ?? null,
+        isOwner: ctx.isOwner,
+        input: {
+          orderId: body.orderId,
+          amount: body.amount,
+          paymentStage: body.paymentStage,
+          channelSource: body.channelSource || 'receivables',
+          idempotencyKey: body.idempotencyKey || headerIdempotency,
+        },
+      });
+
+      if (result.ok === false) {
+        return res
+          .status(result.status)
+          .json({ error: result.error, schemaNotReady: result.schemaNotReady });
+      }
+      return res.json(result);
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal membuat transaksi pembayaran Midtrans.',
+      });
+    }
+  });
+
+  app.post(
+    '/api/tenant/order-payments/:externalOrderId/sync',
+    async (req: Request, res: Response) => {
+      try {
+        const ctx = await authenticateTenantMember(req, res, { allowSuspended: false });
+        if (!ctx) return;
+
+        if (!canMemberManageOrderPayments(ctx.isOwner, ctx.callerProfile.level)) {
+          return res.status(403).json({
+            error: 'Peran Anda tidak memiliki izin menyinkronkan status pembayaran Midtrans.',
+          });
+        }
+
+        const externalOrderId = decodeURIComponent(
+          String(req.params.externalOrderId || '').trim()
+        );
+        const result = await syncTenantOrderPaymentStatus({
+          adminClient: ctx.adminClient,
+          tenant: {
+            id: ctx.tenant.id,
+            plan: ctx.tenant.plan,
+            status: ctx.tenant.status,
+            trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+            current_period_end: ctx.tenant.current_period_end ?? null,
+          },
+          callerBranchId: ctx.callerProfile.branch_id ?? null,
+          isOwner: ctx.isOwner,
+          externalOrderId,
+        });
+
+        if (result.ok === false) {
+          return res
+            .status(result.status)
+            .json({ error: result.error, schemaNotReady: result.schemaNotReady });
+        }
+        return res.json(result);
+      } catch (err: unknown) {
+        return res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Gagal menyinkronkan status pembayaran Midtrans.',
+        });
+      }
+    }
+  );
+
+  // Webhook khusus pembayaran pesanan pelanggan per-tenant (TERPISAH TOTAL dari SaaS Billing)
+  app.post('/api/tenant-payments/webhook/midtrans', async (req: Request, res: Response) => {
+    try {
+      const { client: adminClient, reason } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({ error: reason || 'Server belum terkonfigurasi.' });
+      }
+
+      const processed = await processTenantMidtransOrderWebhook({
+        adminClient,
+        body: req.body,
+      });
+
+      if (processed.ok === false) {
+        return res.status(processed.statusCode).json({ error: processed.error });
+      }
+
+      return res.json({ ok: true, result: processed.result });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Tenant Midtrans webhook error.',
+      });
+    }
+  });
+
   app.get('/api/tenant-ai/settings', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
@@ -7567,16 +8020,38 @@ export function createApiApp(): express.Express {
         loadTenantOnlineOrderControl(ctx.adminClient, ctx.tenant.id),
       ]);
 
+      const addonsBundle = await loadTenantEffectiveAddonsBundle({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        platformConfig,
+        legacyAiEntitlement: entitlement,
+        legacyOnlineOrderControl: onlineOrderControl,
+      });
+
       const access = evaluateEffectiveAiAccess({
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         platformConfig,
         entitlement,
+        addonRecord: addonsBundle.addonsSchemaNotReady ? null : addonsBundle.records.ai_assistant,
         menuOverrides: ctx.tenant.menuOverrides,
       });
 
       const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         control: onlineOrderControl,
+        addonRecord: addonsBundle.addonsSchemaNotReady ? null : addonsBundle.records.online_order,
       });
 
       return res.json({
@@ -7585,6 +8060,8 @@ export function createApiApp(): express.Express {
         labels: deriveTenantAiLabels(settings.baseName),
         access,
         onlineOrderAccess,
+        addons: addonsBundle.accessMap,
+        addonsSchemaNotReady: addonsBundle.addonsSchemaNotReady,
         canEdit: ctx.isOwner,
       });
     } catch (err: unknown) {
@@ -7628,16 +8105,38 @@ export function createApiApp(): express.Express {
         loadTenantOnlineOrderControl(ctx.adminClient, ctx.tenant.id),
       ]);
 
+      const addonsBundle = await loadTenantEffectiveAddonsBundle({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        platformConfig,
+        legacyAiEntitlement: entitlement,
+        legacyOnlineOrderControl: onlineOrderControl,
+      });
+
       const access = evaluateEffectiveAiAccess({
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         platformConfig,
         entitlement,
+        addonRecord: addonsBundle.addonsSchemaNotReady ? null : addonsBundle.records.ai_assistant,
         menuOverrides: ctx.tenant.menuOverrides,
       });
 
       const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         control: onlineOrderControl,
+        addonRecord: addonsBundle.addonsSchemaNotReady ? null : addonsBundle.records.online_order,
       });
 
       return res.json({
@@ -7646,6 +8145,8 @@ export function createApiApp(): express.Express {
         labels: deriveTenantAiLabels(saveRes.settings.baseName),
         access,
         onlineOrderAccess,
+        addons: addonsBundle.accessMap,
+        addonsSchemaNotReady: addonsBundle.addonsSchemaNotReady,
         canEdit: true,
       });
     } catch (err: unknown) {
@@ -7683,6 +8184,9 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         branch: {
           id: branchRes.branch.id,
@@ -7725,6 +8229,9 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         branch: {
           id: branchRes.branch.id,
@@ -7778,6 +8285,9 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan || 'starter',
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         branch: {
           id: branchRes.branch.id,
@@ -7877,6 +8387,9 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan || 'starter',
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         branch: {
           id: branchRes.branch.id,
@@ -7926,10 +8439,11 @@ export function createApiApp(): express.Express {
         return res.status(branchRes.status).json({ error: branchRes.error });
       }
 
-      const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+      const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
         loadPlatformAiConfig(ctx.adminClient),
         loadTenantAiEntitlement(ctx.adminClient, ctx.tenant.id),
         loadTenantAiSettings(ctx.adminClient, ctx.tenant.id),
+        loadTenantAiAddonRecord(ctx.adminClient, ctx.tenant.id),
       ]);
 
       const settingsRes = await loadBranchChatAiSettings(
@@ -7941,8 +8455,12 @@ export function createApiApp(): express.Express {
 
       const access = evaluateEffectiveAiAccess({
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         platformConfig,
         entitlement,
+        addonRecord: aiAddonRecord,
         menuOverrides: ctx.tenant.menuOverrides,
       });
 
@@ -7990,6 +8508,9 @@ export function createApiApp(): express.Express {
         tenantId: ctx.tenant.id,
         branchId: branchRes.branch.id,
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         input: settingsInput,
         actorUserId: ctx.callerUser.id,
@@ -8063,6 +8584,9 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         branchId: branchRes.branch.id,
         branchName: branchRes.branch.name,
@@ -8119,6 +8643,9 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         branchId: branchRes.branch.id,
         branchName: branchRes.branch.name,
@@ -8173,6 +8700,9 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         branchId: branchRes.branch.id,
         branchName: branchRes.branch.name,
@@ -8219,6 +8749,9 @@ export function createApiApp(): express.Express {
         adminClient: ctx.adminClient,
         tenantId: ctx.tenant.id,
         tenantPlan: ctx.tenant.plan,
+        tenantStatus: ctx.tenant.status,
+        tenantTrialEndsAt: ctx.tenant.trial_ends_at ?? null,
+        tenantCurrentPeriodEnd: ctx.tenant.current_period_end ?? null,
         menuOverrides: ctx.tenant.menuOverrides,
         branchId: branchRes.branch.id,
         branchName: branchRes.branch.name,
@@ -8297,7 +8830,7 @@ export function createApiApp(): express.Express {
     return Array.from(map.values());
   };
 
-  app.get('/api/super-admin/ai-controls', async (req: Request, res: Response) => {
+  const handleGetSuperAdminAddonsOverview = async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
@@ -8325,12 +8858,12 @@ export function createApiApp(): express.Express {
       });
     } catch (err: unknown) {
       return res.status(500).json({
-        error: err instanceof Error ? err.message : 'Gagal memuat kontrol AI pengembang.',
+        error: err instanceof Error ? err.message : 'Gagal memuat Add-on Management pengembang.',
       });
     }
-  });
+  };
 
-  app.patch('/api/super-admin/ai-controls/platform', async (req: Request, res: Response) => {
+  const handlePatchSuperAdminAiPlatformConfig = async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
       if (!ctx) return;
@@ -8381,7 +8914,116 @@ export function createApiApp(): express.Express {
         error: err instanceof Error ? err.message : 'Gagal memperbarui kontrol global AI.',
       });
     }
-  });
+  };
+
+  app.get('/api/super-admin/addons', handleGetSuperAdminAddonsOverview);
+  app.get('/api/super-admin/ai-controls', handleGetSuperAdminAddonsOverview);
+
+  app.patch('/api/super-admin/addons/ai-platform', handlePatchSuperAdminAiPlatformConfig);
+  app.patch('/api/super-admin/ai-controls/platform', handlePatchSuperAdminAiPlatformConfig);
+
+  app.patch(
+    '/api/super-admin/addons/tenants/:tenantId/:addonCode',
+    async (req: Request, res: Response) => {
+      try {
+        const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+        if (!ctx) return;
+
+        const tenantId = String(req.params?.tenantId || '').trim();
+        if (!UUID_REGEX.test(tenantId)) {
+          return res.status(400).json({ error: 'ID tenant tidak valid.' });
+        }
+
+        const rawAddonCode = String(req.params?.addonCode || '').trim().toLowerCase();
+        if (!isValidAddonCode(rawAddonCode)) {
+          return res.status(400).json({
+            error: 'Kode add-on tidak valid. Gunakan ai_assistant, online_order, atau midtrans_gateway.',
+          });
+        }
+
+        const rawPatch =
+          req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+        const patch: Record<string, unknown> = { ...rawPatch };
+        if (rawAddonCode === 'ai_assistant' && typeof patch.modelOverride === 'string') {
+          patch.modelOverride = normalizePortalAiModelOverride(patch.modelOverride);
+        }
+
+        const upsertRes = await upsertSuperAdminTenantAddon({
+          adminClient: ctx.adminClient,
+          tenantId,
+          addonCode: rawAddonCode,
+          patch,
+          actorEmail: ctx.callerEmail,
+        });
+
+        if (upsertRes.ok === false) {
+          return res.status(upsertRes.status).json({ error: upsertRes.error });
+        }
+
+        const normalizedEntitlement = upsertRes.entitlement
+          ? {
+              ...upsertRes.entitlement,
+              modelOverride: normalizePortalAiModelOverride(upsertRes.entitlement.modelOverride),
+            }
+          : undefined;
+        const normalizedEffectiveModel = upsertRes.effectiveModel
+          ? normalizePortalAiModelId(upsertRes.effectiveModel)
+          : undefined;
+
+        await writeAdminAuditLog(ctx.adminClient, {
+          actorUserId: ctx.callerUser.id,
+          actorEmail: ctx.callerEmail,
+          actorRole: ctx.callerRole,
+          action: 'tenant_addon_updated',
+          targetType: 'tenant',
+          targetId: tenantId,
+          afterData: {
+            addonCode: rawAddonCode,
+            isEnabled: upsertRes.record.isEnabled,
+            revokedByDeveloper: upsertRes.record.revokedByDeveloper,
+            startsAt: upsertRes.record.startsAt,
+            expiresAt: upsertRes.record.expiresAt,
+            activationReason: upsertRes.record.activationReason,
+            deactivationReason: upsertRes.record.deactivationReason,
+            agreementNote: upsertRes.record.agreementNote,
+            canAccess: upsertRes.effective.canAccess,
+            lockReason: upsertRes.effective.lockReason,
+            ...(normalizedEntitlement
+              ? {
+                  modelOverride: normalizedEntitlement.modelOverride,
+                  dailyAiLimitOverride: normalizedEntitlement.dailyAiLimitOverride,
+                  effectiveModel: normalizedEffectiveModel,
+                }
+              : {}),
+          },
+          ipAddress: req.ip || null,
+        });
+
+        return res.json({
+          ok: true,
+          addonCode: rawAddonCode,
+          record: upsertRes.record,
+          effective: upsertRes.effective,
+          ...(normalizedEntitlement ? { entitlement: normalizedEntitlement } : {}),
+          ...(upsertRes.effectiveAccess ? { effectiveAccess: upsertRes.effectiveAccess } : {}),
+          ...(normalizedEffectiveModel ? { effectiveModel: normalizedEffectiveModel } : {}),
+          ...(upsertRes.onlineOrderControl
+            ? { onlineOrderControl: upsertRes.onlineOrderControl }
+            : {}),
+          ...(upsertRes.onlineOrderAccess
+            ? { onlineOrderAccess: upsertRes.onlineOrderAccess }
+            : {}),
+        });
+      } catch (err: unknown) {
+        return res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Gagal memperbarui pengaturan Add-on tenant.',
+        });
+      }
+    }
+  );
 
   app.patch('/api/super-admin/ai-controls/tenants/:tenantId', async (req: Request, res: Response) => {
     try {

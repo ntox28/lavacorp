@@ -184,3 +184,294 @@ export function isDefaultBranchBotHandle(rawHandle: unknown): boolean {
     .replace(/^@+/, '');
   return !cleaned || cleaned === 'nala.bot';
 }
+
+// ============================================================================
+// ADD-ON MANAGEMENT SHARED TYPES (FASE A)
+// ============================================================================
+
+export type AddonCode = 'ai_assistant' | 'online_order' | 'midtrans_gateway';
+
+export const ALL_ADDON_CODES: readonly AddonCode[] = [
+  'ai_assistant',
+  'online_order',
+  'midtrans_gateway',
+] as const;
+
+export const ADDON_METADATA: Record<
+  AddonCode,
+  {
+    code: AddonCode;
+    label: string;
+    shortLabel: string;
+    description: string;
+  }
+> = {
+  ai_assistant: {
+    code: 'ai_assistant',
+    label: 'AI Assistant',
+    shortLabel: 'AI Assistant',
+    description: 'Asisten AI Chat Tim, jadwal mode AI natural, Analistic Inteligent, & Price Inteligent.',
+  },
+  online_order: {
+    code: 'online_order',
+    label: 'Online Order',
+    shortLabel: 'Online Order',
+    description: 'Konversi pesan teks pesanan online ke draf order di menu Simulasi Harga.',
+  },
+  midtrans_gateway: {
+    code: 'midtrans_gateway',
+    label: 'Midtrans Payment Gateway',
+    shortLabel: 'Midtrans',
+    description: 'Integrasi pembayaran pesanan pelanggan per tenant via akun Midtrans toko (konfigurasi kredensial di Fase B).',
+  },
+};
+
+export type AddonLockReason =
+  | 'TENANT_SUSPENDED'
+  | 'TENANT_PAST_DUE'
+  | 'TENANT_INACTIVE'
+  | 'TENANT_EXPIRED'
+  | 'GLOBAL_KILL_SWITCH'
+  | 'REVOKED_BY_DEVELOPER'
+  | 'DISABLED_BY_OWNER'
+  | 'ADDON_DISABLED'
+  | 'ADDON_NOT_STARTED'
+  | 'ADDON_EXPIRED'
+  | 'DEMO_MODE'
+  | null;
+
+export interface TenantAddonRecord {
+  tenantId: string;
+  addonCode: AddonCode;
+  isEnabled: boolean;
+  revokedByDeveloper: boolean;
+  disabledByOwner: boolean;
+  startsAt: string | null;
+  expiresAt: string | null;
+  activationReason: string;
+  deactivationReason: string;
+  agreementNote: string;
+  activatedByEmail: string | null;
+  updatedByEmail: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface EffectiveAddonAccess {
+  addonCode: AddonCode;
+  canAccess: boolean;
+  isEnabled: boolean;
+  revokedByDeveloper: boolean;
+  disabledByOwner: boolean;
+  tenantActive: boolean;
+  tenantStatus: string;
+  tenantExpiry: string | null;
+  startsAt: string | null;
+  expiresAt: string | null;
+  effectiveExpiry: string | null;
+  lockReason: AddonLockReason;
+  lockMessage: string;
+  deactivationReason: string;
+  agreementNote: string;
+}
+
+export type TenantAddonsAccessMap = Record<AddonCode, EffectiveAddonAccess>;
+
+// ============================================================================
+// TENANT MIDTRANS PAYMENT GATEWAY SHARED TYPES (FASE B — OWNER-ONLY CONFIG)
+// ============================================================================
+
+export type TenantMidtransEnvironment = 'sandbox' | 'production';
+
+export type TenantMidtransConnectionStatus = 'untested' | 'connected' | 'failed';
+
+export type TenantMidtransPaymentMethodCode =
+  | 'qris'
+  | 'bank_transfer'
+  | 'gopay'
+  | 'shopeepay'
+  | 'credit_card'
+  | 'cstore';
+
+export const TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS: ReadonlyArray<{
+  code: TenantMidtransPaymentMethodCode;
+  label: string;
+  description: string;
+}> = [
+  {
+    code: 'qris',
+    label: 'QRIS',
+    description: 'Pembayaran instan semua e-wallet & m-banking melalui kode QRIS.',
+  },
+  {
+    code: 'bank_transfer',
+    label: 'Virtual Account (Transfer Bank)',
+    description: 'BCA, BNI, BRI, Mandiri, Permata, dan bank virtual account lainnya.',
+  },
+  {
+    code: 'gopay',
+    label: 'GoPay',
+    description: 'Pembayaran langsung via aplikasi GoPay / Gojek.',
+  },
+  {
+    code: 'shopeepay',
+    label: 'ShopeePay',
+    description: 'Pembayaran langsung via aplikasi ShopeePay.',
+  },
+  {
+    code: 'credit_card',
+    label: 'Kartu Kredit / Debit Online',
+    description: 'Visa, Mastercard, dan JCB (membutuhkan aktivasi di akun Midtrans toko).',
+  },
+  {
+    code: 'cstore',
+    label: 'Minimarket (Alfamart / Indomaret)',
+    description: 'Pembayaran tunai di gerai minimarket terdekat.',
+  },
+] as const;
+
+export const DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS: readonly TenantMidtransPaymentMethodCode[] = [
+  'qris',
+  'bank_transfer',
+  'gopay',
+  'shopeepay',
+] as const;
+
+export interface TenantMidtransConfigPublic {
+  tenantId: string;
+  provider: 'midtrans';
+  environment: TenantMidtransEnvironment;
+  merchantId: string;
+  clientKey: string;
+  hasServerKey: boolean;
+  serverKeyMasked: string;
+  isEnabledByOwner: boolean;
+  allowedPaymentMethods: TenantMidtransPaymentMethodCode[];
+  connectionStatus: TenantMidtransConnectionStatus;
+  connectionMessage: string;
+  lastTestedAt: string | null;
+  updatedByEmail: string | null;
+  updatedAt: string | null;
+}
+
+export interface TenantMidtransConfigResponse {
+  ok: boolean;
+  schemaNotReady?: boolean;
+  masterKeyConfigured: boolean;
+  addonAccess: EffectiveAddonAccess;
+  canConfigure: boolean;
+  config: TenantMidtransConfigPublic;
+  error?: string;
+}
+
+export interface TenantMidtransTestResult {
+  ok: boolean;
+  connected: boolean;
+  environment: TenantMidtransEnvironment;
+  status: TenantMidtransConnectionStatus;
+  message: string;
+  testedAt: string;
+  httpStatus?: number | null;
+  midtransStatusCode?: string | null;
+}
+
+// ============================================================================
+// TENANT ORDER MIDTRANS PAYMENTS SHARED TYPES (FASE C — CUSTOMER ORDERS)
+// ============================================================================
+
+export type TenantOrderPaymentStage = 'dp' | 'installment' | 'settlement' | 'full';
+
+export type TenantOrderPaymentChannel = 'receivables' | 'pos' | 'public_cek_order';
+
+export type TenantOrderPaymentStatus =
+  | 'initiated'
+  | 'pending'
+  | 'settled'
+  | 'failed'
+  | 'expired'
+  | 'cancelled'
+  | 'refunded';
+
+export interface TenantOrderMidtransAvailabilityResponse {
+  ok: boolean;
+  available: boolean;
+  schemaNotReady?: boolean;
+  reason?: string;
+  environment: TenantMidtransEnvironment;
+  clientKey: string;
+  allowedPaymentMethods: TenantMidtransPaymentMethodCode[];
+  addonAccess: EffectiveAddonAccess;
+}
+
+export interface TenantOrderPaymentTransactionPublic {
+  id: string;
+  tenantId: string;
+  branchId: string | null;
+  orderId: string;
+  provider: 'midtrans';
+  environment: TenantMidtransEnvironment;
+  paymentStage: TenantOrderPaymentStage;
+  channelSource: TenantOrderPaymentChannel;
+  externalOrderId: string;
+  externalTransactionId: string | null;
+  amount: number;
+  currency: string;
+  paymentType: string | null;
+  status: TenantOrderPaymentStatus;
+  snapToken: string | null;
+  redirectUrl: string | null;
+  clientKey: string;
+  customerName: string;
+  createdByLabel: string;
+  verifiedAt: string | null;
+  appliedToReceivableAt: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TenantOrderPaymentListResponse {
+  ok: boolean;
+  schemaNotReady?: boolean;
+  orderId: string;
+  totalAmount: number;
+  discount: number;
+  totalPaid: number;
+  remainingAmount: number;
+  paymentStatus: 'Belum Lunas' | 'Lunas';
+  transactions: TenantOrderPaymentTransactionPublic[];
+  error?: string;
+}
+
+export interface TenantOrderPaymentCheckoutResponse {
+  ok: boolean;
+  reused?: boolean;
+  transaction: TenantOrderPaymentTransactionPublic;
+  environment: TenantMidtransEnvironment;
+  clientKey: string;
+  orderSummary: {
+    orderId: string;
+    totalAmount: number;
+    discount: number;
+    totalPaid: number;
+    remainingAmount: number;
+    paymentStatus: 'Belum Lunas' | 'Lunas';
+  };
+  error?: string;
+}
+
+export interface TenantOrderPaymentSyncResponse {
+  ok: boolean;
+  settled: boolean;
+  idempotent?: boolean;
+  transaction: TenantOrderPaymentTransactionPublic;
+  orderSummary?: {
+    orderId: string;
+    totalPaid: number;
+    remainingAmount: number;
+    paymentStatus: 'Belum Lunas' | 'Lunas';
+  };
+  message: string;
+  error?: string;
+}
+

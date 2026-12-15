@@ -637,11 +637,8 @@ const Sales: React.FC<SalesProps> = ({
     canUseAiPriceAssistantRole && activeTenantAi.modules.priceAssistant && !devAiForceDisabled
   );
 
-  const isEnterprisePlan =
-    !tenantPlan || String(tenantPlan).trim().toLowerCase() === 'enterprise';
-
   const canShowOnlineOrder = Boolean(
-    !isDemoMode && isEnterprisePlan && onlineOrderAccess.canUseOnlineOrder
+    !isDemoMode && onlineOrderAccess.canUseOnlineOrder
   );
 
   const isNalaSimActive = Boolean(

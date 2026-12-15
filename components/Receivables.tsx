@@ -22,6 +22,8 @@ import {
   printHtmlViaIframe,
   printViaRawBT,
 } from '../src/utils/pdfAndThermalPrint';
+import TenantOrderMidtransPanel from './TenantOrderMidtransPanel';
+import type { TenantOrderMidtransAvailabilityResponse } from '../shared/tenantAiTypes';
 
 const ITEMS_PER_PAGE = 20;
 
@@ -116,15 +118,43 @@ const PaymentModal: React.FC<{
   customers: CustomerData[];
   categories: CategoryData[];
   paymentMethods: PaymentMethod[];
+  midtransAvailability?: TenantOrderMidtransAvailabilityResponse | null;
+  isDemoMode?: boolean;
+  getAccessToken?: () => Promise<string | null>;
+  onPaymentSettled?: (orderId: string) => Promise<void> | void;
   onClose: () => void;
   onConfirmPayment: (orderId: string, paymentDetails: Payment, discountAmount: number, updatedItems?: OrderItemData[], newTotalAmount?: number) => Promise<void> | void;
-}> = ({ order, fullOrder, products, finishings, customers, categories, paymentMethods, onClose, onConfirmPayment }) => {
+}> = ({
+  order,
+  fullOrder,
+  products,
+  finishings,
+  customers,
+  categories,
+  paymentMethods,
+  midtransAvailability = null,
+  isDemoMode = false,
+  getAccessToken,
+  onPaymentSettled,
+  onClose,
+  onConfirmPayment,
+}) => {
   const [paymentAmount, setPaymentAmount] = useState<string>('');
   const [paymentDate, setPaymentDate] = useState(getLocalDateString());
   const [paymentMethodId, setPaymentMethodId] = useState(paymentMethods[0]?.id || '');
   const [editedItems, setEditedItems] = useState<OrderItemData[] | null>(fullOrder?.orderItems || null);
   const [hasModifiedItems, setHasModifiedItems] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const canUseMidtransOnline = Boolean(
+    !isDemoMode &&
+    !order.isLegacy &&
+    midtransAvailability?.available &&
+    midtransAvailability?.clientKey &&
+    getAccessToken &&
+    onPaymentSettled
+  );
+  const [paymentMode, setPaymentMode] = useState<'manual' | 'midtrans'>('manual');
 
   const productsMap = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
   const categoriesMap = useMemo(() => new Map(categories.map(c => [c.name, c])), [categories]);
@@ -134,7 +164,14 @@ const PaymentModal: React.FC<{
   useEffect(() => {
     setEditedItems(fullOrder?.orderItems || null);
     setHasModifiedItems(false);
+    setPaymentMode('manual');
   }, [order.id, fullOrder]);
+
+  useEffect(() => {
+    if (!canUseMidtransOnline && paymentMode === 'midtrans') {
+      setPaymentMode('manual');
+    }
+  }, [canUseMidtransOnline, paymentMode]);
 
   const lockedBreakdown = useMemo(() => {
     if (!editedItems || editedItems.length === 0) {
@@ -401,44 +438,98 @@ const PaymentModal: React.FC<{
                 </div>
                 
                 <div className="border-t pt-4">
-                    <h4 className="font-semibold text-gray-700 mb-3">Form Input Pembayaran</h4>
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
-                        <div className="md:col-span-1">
-                            <label className="block text-sm font-medium text-gray-700">Jumlah Pembayaran</label>
-                            <div className="flex items-center space-x-2 mt-1">
-                                <input 
-                                    type="number" 
-                                    value={paymentAmount}
-                                    onChange={e => setPaymentAmount(e.target.value)}
-                                    className="w-full p-2 border rounded-md" 
-                                    placeholder="0"
-                                />
-                                <button 
+                    {canUseMidtransOnline && (
+                        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                            <div className="inline-flex rounded-lg border border-gray-200 bg-gray-100 p-1">
+                                <button
                                     type="button"
-                                    onClick={() => setPaymentAmount(sisaTagihan > 0 ? sisaTagihan.toString() : '0')}
-                                    className="whitespace-nowrap bg-cyan-500 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-cyan-600 disabled:bg-cyan-300"
-                                    disabled={sisaTagihan <= 0}
+                                    onClick={() => setPaymentMode('manual')}
+                                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition ${
+                                        paymentMode === 'manual'
+                                            ? 'bg-white text-gray-900 shadow-sm'
+                                            : 'text-gray-600 hover:text-gray-900'
+                                    }`}
                                 >
-                                    LUNAS
+                                    Pembayaran Manual (Kasir)
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setPaymentMode('midtrans')}
+                                    className={`px-3 py-1.5 text-xs font-semibold rounded-md transition inline-flex items-center gap-1.5 ${
+                                        paymentMode === 'midtrans'
+                                            ? 'bg-indigo-600 text-white shadow-sm'
+                                            : 'text-gray-600 hover:text-indigo-700'
+                                    }`}
+                                >
+                                    <span>Bayar Online (Midtrans)</span>
+                                    {midtransAvailability?.environment === 'sandbox' && (
+                                        <span className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                                            paymentMode === 'midtrans'
+                                                ? 'bg-amber-300 text-amber-950'
+                                                : 'bg-amber-100 text-amber-800'
+                                        }`}>
+                                            SANDBOX
+                                        </span>
+                                    )}
                                 </button>
                             </div>
                         </div>
-                         <div className="md:col-span-1">
-                            <label className="block text-sm font-medium text-gray-700">Tanggal Pembayaran</label>
-                            <input type="date" value={paymentDate} onChange={e => setPaymentDate(e.target.value)} className="mt-1 w-full p-2 border rounded-md" />
-                        </div>
-                        <div className="md:col-span-1">
-                            <label className="block text-sm font-medium text-gray-700">Metode Pembayaran</label>
-                            <select value={paymentMethodId} onChange={e => setPaymentMethodId(e.target.value)} className="mt-1 w-full p-2 border bg-white rounded-md">
-                                {paymentMethods.map(method => (
-                                    <option key={method.id} value={method.id}>{method.name}</option>
-                                ))}
-                            </select>
-                        </div>
-                    </div>
+                    )}
+
+                    {paymentMode === 'midtrans' && canUseMidtransOnline && midtransAvailability?.clientKey && getAccessToken && onPaymentSettled ? (
+                        <TenantOrderMidtransPanel
+                            orderId={order.id}
+                            customerName={order.customer}
+                            sisaTagihan={sisaTagihan}
+                            totalPaid={totalPaid}
+                            environment={midtransAvailability.environment}
+                            clientKey={midtransAvailability.clientKey}
+                            hasUnsavedPriceEdits={hasModifiedItems}
+                            getAccessToken={getAccessToken}
+                            onPaymentSettled={onPaymentSettled}
+                        />
+                    ) : (
+                        <>
+                            <h4 className="font-semibold text-gray-700 mb-3">Form Input Pembayaran</h4>
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-start">
+                                <div className="md:col-span-1">
+                                    <label className="block text-sm font-medium text-gray-700">Jumlah Pembayaran</label>
+                                    <div className="flex items-center space-x-2 mt-1">
+                                        <input 
+                                            type="number" 
+                                            value={paymentAmount}
+                                            onChange={e => setPaymentAmount(e.target.value)}
+                                            className="w-full p-2 border rounded-md" 
+                                            placeholder="0"
+                                        />
+                                        <button 
+                                            type="button"
+                                            onClick={() => setPaymentAmount(sisaTagihan > 0 ? sisaTagihan.toString() : '0')}
+                                            className="whitespace-nowrap bg-cyan-500 text-white px-4 py-2 rounded-lg font-semibold text-sm hover:bg-cyan-600 disabled:bg-cyan-300"
+                                            disabled={sisaTagihan <= 0}
+                                        >
+                                            LUNAS
+                                        </button>
+                                    </div>
+                                </div>
+                                 <div className="md:col-span-1">
+                                    <label className="block text-sm font-medium text-gray-700">Tanggal Pembayaran</label>
+                                    <input type="date" value={paymentDate} onChange={e => setPaymentDate(e.target.value)} className="mt-1 w-full p-2 border rounded-md" />
+                                </div>
+                                <div className="md:col-span-1">
+                                    <label className="block text-sm font-medium text-gray-700">Metode Pembayaran</label>
+                                    <select value={paymentMethodId} onChange={e => setPaymentMethodId(e.target.value)} className="mt-1 w-full p-2 border bg-white rounded-md">
+                                        {paymentMethods.map(method => (
+                                            <option key={method.id} value={method.id}>{method.name}</option>
+                                        ))}
+                                    </select>
+                                </div>
+                            </div>
+                        </>
+                    )}
                 </div>
 
-                {kembalian > 0 && (
+                {paymentMode === 'manual' && kembalian > 0 && (
                     <div className="text-right bg-green-50 p-3 rounded-lg">
                         <p className="text-gray-500">Kembalian</p>
                         <p className="font-bold text-2xl text-green-600">{new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(kembalian)}</p>
@@ -447,22 +538,34 @@ const PaymentModal: React.FC<{
             </div>
 
             <div className="border-t pt-4 mt-4 flex justify-end space-x-3">
-                <button
-                    type="button"
-                    onClick={onClose}
-                    disabled={isSubmitting}
-                    className="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-semibold hover:bg-gray-300 disabled:opacity-60"
-                >
-                    Batal
-                </button>
-                <button 
-                    type="button"
-                    onClick={handleProcessPayment} 
-                    className="bg-pink-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300"
-                    disabled={isSubmitting || (numPaymentAmount <= 0 && sisaTagihan > 0)}
-                >
-                    {isSubmitting ? 'Memproses Pembayaran...' : 'Proses Pembayaran'}
-                </button>
+                {paymentMode === 'midtrans' ? (
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        className="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-semibold hover:bg-gray-300"
+                    >
+                        Tutup
+                    </button>
+                ) : (
+                    <>
+                        <button
+                            type="button"
+                            onClick={onClose}
+                            disabled={isSubmitting}
+                            className="bg-gray-200 text-gray-700 px-6 py-2 rounded-lg font-semibold hover:bg-gray-300 disabled:opacity-60"
+                        >
+                            Batal
+                        </button>
+                        <button 
+                            type="button"
+                            onClick={handleProcessPayment} 
+                            className="bg-pink-600 text-white px-6 py-2 rounded-lg font-bold hover:bg-pink-700 disabled:bg-pink-300"
+                            disabled={isSubmitting || (numPaymentAmount <= 0 && sisaTagihan > 0)}
+                        >
+                            {isSubmitting ? 'Memproses Pembayaran...' : 'Proses Pembayaran'}
+                        </button>
+                    </>
+                )}
             </div>
         </div>
     </div>
@@ -3318,6 +3421,8 @@ interface ReceivablesProps {
     limit?: number;
   }) => Promise<HistorySearchSummary>;
   onOpenQRScanner?: () => void;
+  getAccessToken?: () => Promise<string | null>;
+  onRefreshReceivable?: (orderId: string) => Promise<void>;
 }
 
 const normalizeReceivablesSearchQuery = (raw: string): string => {
@@ -3351,9 +3456,38 @@ const Receivables: React.FC<ReceivablesProps> = ({
     receivables, unprocessedOrders, allOrders, boardData, products, finishings, customers, categories, expenses, expenseMetadata = {}, supplierBills = [], bankInstallments = [], privateExpenses = [], initialCash, cashDrawerState, cashDrawerLogs, cashTransfers = [], accountBalancesMeta = {}, ownerMonthlyClosings = [], storeCashSnapshot, currentUserName, userLevel, isTenantOwner = false, paymentMethods, storeInfo, platformBranding,
     onProcessPayment, onPayUnprocessedOrder, onBulkProcessPayment, onUpdatePaidPayments, onUpdateInitialCash, onUpdateCashDrawerInitial, onSetorCash, onUpdateCashDrawerLog, onDeleteCashDrawerLog, onUpdateDueDate, onBulkUpdateDueDate, notificationSettings,
     legacyReceivables, onPayLegacyReceivable,
-    isDemoMode = false, tenantPublicSlug = null, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory, onOpenQRScanner
+    isDemoMode = false, tenantPublicSlug = null, isFullHistoryLoaded = false, externalSearchPreset = null, onSearchHistory, onOpenQRScanner, getAccessToken, onRefreshReceivable
 }) => {
   const canViewBillingInfo = Boolean(isTenantOwner || userLevel === 'Admin' || userLevel === 'Kasir');
+  const [midtransAvailability, setMidtransAvailability] = useState<TenantOrderMidtransAvailabilityResponse | null>(null);
+
+  useEffect(() => {
+    if (isDemoMode || !getAccessToken || !canViewBillingInfo) {
+      setMidtransAvailability(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await getAccessToken();
+        if (!token || cancelled) return;
+        const resp = await fetch('/api/tenant/order-payments/availability', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!resp.ok || cancelled) return;
+        const data = (await resp.json()) as TenantOrderMidtransAvailabilityResponse;
+        if (!cancelled) {
+          setMidtransAvailability(data);
+        }
+      } catch {
+        // Non-fatal: keep manual payment flow active
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemoMode, getAccessToken, canViewBillingInfo]);
   const storeBrand = resolveStoreBranding(storeInfo);
   const storeName = storeBrand.displayName;
 
@@ -3519,6 +3653,11 @@ const Receivables: React.FC<ReceivablesProps> = ({
       a.name.localeCompare(b.name, 'id', { sensitivity: 'base' })
     );
   }, [allDisplayItems]);
+
+  const liveSelectedOrder = useMemo(() => {
+    if (!selectedOrder) return null;
+    return allDisplayItems.find(item => item.id === selectedOrder.id) || selectedOrder;
+  }, [selectedOrder, allDisplayItems]);
 
   const filteredCustomerOptions = useMemo(() => {
     if (!hasTypedCustomerFilter) return customerFilterOptions;
@@ -6286,15 +6425,19 @@ const Receivables: React.FC<ReceivablesProps> = ({
           onPageChange={setCurrentPage}
         />
       </div>
-      {selectedOrder && (
+      {liveSelectedOrder && (
         <PaymentModal 
-          order={selectedOrder}
-          fullOrder={ordersMap.get(selectedOrder.id)}
+          order={liveSelectedOrder}
+          fullOrder={ordersMap.get(liveSelectedOrder.id)}
           products={products}
           finishings={finishings}
           customers={customers}
           categories={categories}
           paymentMethods={paymentMethods}
+          midtransAvailability={midtransAvailability}
+          isDemoMode={isDemoMode}
+          getAccessToken={getAccessToken}
+          onPaymentSettled={onRefreshReceivable}
           onClose={handleClosePaymentModal}
           onConfirmPayment={handleConfirmPayment}
         />

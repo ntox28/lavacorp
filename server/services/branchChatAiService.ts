@@ -1,13 +1,30 @@
 import { GoogleGenAI } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  ALL_ADDON_CODES,
   TENANT_AI_SETTINGS_APP_KEY,
   deriveTenantAiLabels,
   isDefaultBranchBotHandle,
   isDefaultBranchBotName,
   normalizeTenantAiSettings,
+  type AddonCode,
+  type EffectiveAddonAccess,
+  type TenantAddonRecord,
+  type TenantAddonsAccessMap,
   type TenantAiSettings,
 } from '../../shared/tenantAiTypes.js';
+import {
+  buildLegacyFallbackAddonRecord,
+  evaluateAddonAccess,
+  evaluateAllTenantAddons,
+  loadAllTenantsAddonsMap,
+  loadTenantAddonsRows,
+  normalizeTenantAddonRecord,
+  resolveTenantSubscriptionWindow,
+  upsertTenantAddonRow,
+  validateAddonMutationRules,
+  type TenantSubscriptionSnapshot,
+} from './addonEntitlementService.js';
 
 export const PLATFORM_AI_CONFIG_KEY = 'branch_chat_ai_platform_config';
 export const PLATFORM_ONLINE_ORDER_CONTROLS_KEY = 'online_order_tenant_controls';
@@ -59,6 +76,15 @@ export type OnlineOrderLockReason =
   | 'FORCE_DISABLED'
   | 'NOT_ENABLED'
   | 'DEMO_MODE'
+  | 'TENANT_SUSPENDED'
+  | 'TENANT_PAST_DUE'
+  | 'TENANT_INACTIVE'
+  | 'TENANT_EXPIRED'
+  | 'REVOKED_BY_DEVELOPER'
+  | 'DISABLED_BY_OWNER'
+  | 'ADDON_DISABLED'
+  | 'ADDON_NOT_STARTED'
+  | 'ADDON_EXPIRED'
   | null;
 
 export interface TenantOnlineOrderControl {
@@ -187,6 +213,15 @@ export type EffectiveAiLockReason =
   | 'ACCESS_REVOKED'
   | 'CUSTOM_EXPIRED'
   | 'ENTERPRISE_REQUIRED'
+  | 'TENANT_SUSPENDED'
+  | 'TENANT_PAST_DUE'
+  | 'TENANT_INACTIVE'
+  | 'TENANT_EXPIRED'
+  | 'REVOKED_BY_DEVELOPER'
+  | 'DISABLED_BY_OWNER'
+  | 'ADDON_DISABLED'
+  | 'ADDON_NOT_STARTED'
+  | 'ADDON_EXPIRED'
   | null;
 
 export interface EffectiveAiAccessStatus {
@@ -552,10 +587,77 @@ export function normalizeTenantAiEntitlement(
   };
 }
 
+export async function loadTenantAiAddonRecord(
+  adminClient: SupabaseClient,
+  tenantId: string
+): Promise<TenantAddonRecord | null> {
+  const res = await loadTenantAddonsRows(adminClient, tenantId);
+  if (res.schemaNotReady) return null;
+  return res.records.ai_assistant;
+}
+
+export async function loadTenantEffectiveAddonsBundle(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+  platformConfig?: BranchChatAiPlatformConfig;
+  legacyAiEntitlement?: TenantAiEntitlement;
+  legacyOnlineOrderControl?: TenantOnlineOrderControl;
+}): Promise<{
+  addonsSchemaNotReady: boolean;
+  records: Record<AddonCode, TenantAddonRecord>;
+  accessMap: TenantAddonsAccessMap;
+}> {
+  const [platformConfig, addonsRes, legacyAi, legacyOnlineOrder] = await Promise.all([
+    params.platformConfig ? Promise.resolve(params.platformConfig) : loadPlatformAiConfig(params.adminClient),
+    loadTenantAddonsRows(params.adminClient, params.tenant.id),
+    params.legacyAiEntitlement
+      ? Promise.resolve(params.legacyAiEntitlement)
+      : loadTenantAiEntitlement(params.adminClient, params.tenant.id),
+    params.legacyOnlineOrderControl
+      ? Promise.resolve(params.legacyOnlineOrderControl)
+      : loadTenantOnlineOrderControl(params.adminClient, params.tenant.id),
+  ]);
+
+  const records: Record<AddonCode, TenantAddonRecord> = {
+    ai_assistant: addonsRes.schemaNotReady
+      ? buildLegacyFallbackAddonRecord({
+          tenant: params.tenant,
+          addonCode: 'ai_assistant',
+          legacyAiEntitlement: legacyAi,
+        })
+      : addonsRes.records.ai_assistant,
+    online_order: addonsRes.schemaNotReady
+      ? buildLegacyFallbackAddonRecord({
+          tenant: params.tenant,
+          addonCode: 'online_order',
+          legacyOnlineOrderControl: legacyOnlineOrder,
+        })
+      : addonsRes.records.online_order,
+    midtrans_gateway: addonsRes.records.midtrans_gateway,
+  };
+
+  const accessMap = evaluateAllTenantAddons({
+    tenant: params.tenant,
+    records,
+    globalAiKillSwitch: platformConfig.globalKillSwitch,
+    globalAiKillSwitchReason: platformConfig.globalKillSwitchReason,
+  });
+
+  return {
+    addonsSchemaNotReady: addonsRes.schemaNotReady,
+    records,
+    accessMap,
+  };
+}
+
 export function evaluateEffectiveAiAccess(params: {
   tenantPlan: string | null | undefined;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   platformConfig: BranchChatAiPlatformConfig;
   entitlement: TenantAiEntitlement;
+  addonRecord?: TenantAddonRecord | null;
   menuOverrides?: Record<string, unknown> | null;
   now?: Date;
 }): EffectiveAiAccessStatus {
@@ -579,14 +681,38 @@ export function evaluateEffectiveAiAccess(params: {
   const reminderLockFallbackMsg =
     'Pengingat & Sapaan Otomatis tersedia mulai Paket Basic / Pro ke atas. Upgrade paket langganan untuk mengaktifkannya.';
 
+  // Strict TenantActive AND Now < TenantExpiry evaluation whenever tenant lifecycle context is available
+  const hasTenantWindowContext =
+    params.tenantStatus !== undefined ||
+    params.tenantTrialEndsAt !== undefined ||
+    params.tenantCurrentPeriodEnd !== undefined;
+
+  const tenantWindow = hasTenantWindowContext
+    ? resolveTenantSubscriptionWindow(
+        {
+          id: params.entitlement.tenantId,
+          plan: params.tenantPlan,
+          status: params.tenantStatus,
+          trialEndsAt: params.tenantTrialEndsAt,
+          currentPeriodEnd: params.tenantCurrentPeriodEnd,
+        },
+        now
+      )
+    : null;
+
   const finalize = (
     base: Omit<EffectiveAiAccessStatus, 'canUseReminders' | 'reminderLockMessage'>
   ): EffectiveAiAccessStatus => {
-    const canUseReminders = planAllowsReminders || base.canUseInteractiveAi;
+    const tenantLocked = Boolean(tenantWindow && !tenantWindow.tenantActive);
+    const canUseReminders = !tenantLocked && (planAllowsReminders || base.canUseInteractiveAi);
     return {
       ...base,
       canUseReminders,
-      reminderLockMessage: canUseReminders ? '' : reminderLockFallbackMsg,
+      reminderLockMessage: canUseReminders
+        ? ''
+        : tenantLocked
+          ? tenantWindow?.inactiveLockMessage || reminderLockFallbackMsg
+          : reminderLockFallbackMsg,
     };
   };
 
@@ -599,11 +725,74 @@ export function evaluateEffectiveAiAccess(params: {
         params.platformConfig.globalKillSwitchReason ||
         'Layanan Asisten AI sedang dinonaktifkan sementara oleh pengembang.',
       isForceDisabled: true,
-      customExpiresAt: params.entitlement.customExpiresAt,
+      customExpiresAt: params.addonRecord?.expiresAt ?? params.entitlement.customExpiresAt,
       dailyLimit,
     });
   }
 
+  // Strict TenantActive AND Now < TenantExpiry gate
+  if (tenantWindow && !tenantWindow.tenantActive) {
+    return finalize({
+      canUseInteractiveAi: false,
+      accessSource: 'locked',
+      lockReason: tenantWindow.inactiveLockReason || 'TENANT_INACTIVE',
+      lockMessage:
+        tenantWindow.inactiveLockMessage ||
+        'Akses AI Assistant terkunci karena masa aktif langganan toko tidak aktif.',
+      isForceDisabled: false,
+      customExpiresAt: params.addonRecord?.expiresAt ?? params.entitlement.customExpiresAt,
+      dailyLimit,
+    });
+  }
+
+  // Single Source of Truth path: when `tenant_addons` row is supplied
+  if (params.addonRecord) {
+    const addonEval = evaluateAddonAccess({
+      addonCode: 'ai_assistant',
+      tenant: {
+        id: params.entitlement.tenantId,
+        plan: params.tenantPlan,
+        status: params.tenantStatus ?? 'active',
+        trialEndsAt: params.tenantTrialEndsAt,
+        currentPeriodEnd: params.tenantCurrentPeriodEnd,
+      },
+      record: params.addonRecord,
+      globalKillSwitch: params.platformConfig.globalKillSwitch,
+      globalKillSwitchReason: params.platformConfig.globalKillSwitchReason,
+      now,
+    });
+
+    if (addonEval.canAccess) {
+      return finalize({
+        canUseInteractiveAi: true,
+        accessSource: planNormalized === 'enterprise' ? 'enterprise_plan' : 'custom_granted',
+        lockReason: null,
+        lockMessage: '',
+        isForceDisabled: false,
+        customExpiresAt: addonEval.effectiveExpiry,
+        dailyLimit,
+      });
+    }
+
+    const mappedReason: EffectiveAiLockReason =
+      addonEval.lockReason === 'REVOKED_BY_DEVELOPER'
+        ? 'ACCESS_REVOKED'
+        : addonEval.lockReason === 'ADDON_EXPIRED'
+          ? 'CUSTOM_EXPIRED'
+          : (addonEval.lockReason as EffectiveAiLockReason) || 'ADDON_DISABLED';
+
+    return finalize({
+      canUseInteractiveAi: false,
+      accessSource: 'locked',
+      lockReason: mappedReason,
+      lockMessage: addonEval.lockMessage,
+      isForceDisabled: addonEval.revokedByDeveloper,
+      customExpiresAt: addonEval.expiresAt,
+      dailyLimit,
+    });
+  }
+
+  // Legacy compatibility path (used only before SQL 16 migration is applied)
   if (params.entitlement.forceDisabled) {
     return finalize({
       canUseInteractiveAi: false,
@@ -635,24 +824,13 @@ export function evaluateEffectiveAiAccess(params: {
   if (params.entitlement.accessMode === 'custom_granted') {
     if (params.entitlement.customExpiresAt) {
       const expMs = new Date(params.entitlement.customExpiresAt).getTime();
-      if (Number.isFinite(expMs) && expMs < now.getTime()) {
-        if (planNormalized === 'enterprise') {
-          return finalize({
-            canUseInteractiveAi: true,
-            accessSource: 'enterprise_plan',
-            lockReason: null,
-            lockMessage: '',
-            isForceDisabled: false,
-            customExpiresAt: params.entitlement.customExpiresAt,
-            dailyLimit,
-          });
-        }
+      if (Number.isFinite(expMs) && expMs <= now.getTime()) {
         return finalize({
           canUseInteractiveAi: false,
           accessSource: 'locked',
           lockReason: 'CUSTOM_EXPIRED',
           lockMessage:
-            'Masa berlaku izin akses khusus Asisten AI telah berakhir. Upgrade ke Paket Enterprise atau perpanjang perjanjian dengan pengembang.',
+            'Masa berlaku Add-on Asisten AI telah berakhir. Hubungi pengembang untuk memperpanjang add-on.',
           isForceDisabled: false,
           customExpiresAt: params.entitlement.customExpiresAt,
           dailyLimit,
@@ -686,9 +864,9 @@ export function evaluateEffectiveAiAccess(params: {
   return finalize({
     canUseInteractiveAi: false,
     accessSource: 'locked',
-    lockReason: 'ENTERPRISE_REQUIRED',
+    lockReason: 'ADDON_DISABLED',
     lockMessage:
-      'Asisten AI pintar eksklusif Paket Enterprise atau dapat diajukan melalui request khusus & perjanjian ke pengembang. Mode Pengingat Otomatis tetap dapat digunakan sesuai paket aktif.',
+      'Add-on Asisten AI belum diaktifkan oleh pengembang untuk toko ini. Mode Pengingat Otomatis tetap dapat digunakan sesuai paket aktif.',
     isForceDisabled: false,
     customExpiresAt: null,
     dailyLimit,
@@ -1011,56 +1189,63 @@ export function normalizeTenantOnlineOrderControl(
 
 export function evaluateEffectiveOnlineOrderAccess(params: {
   tenantPlan: string | null | undefined;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   control: TenantOnlineOrderControl;
+  addonRecord?: TenantAddonRecord | null;
+  now?: Date;
 }): EffectiveOnlineOrderAccess {
-  const planNormalized = String(params.tenantPlan || 'trial').trim().toLowerCase();
-  const isEnterprise = planNormalized === 'enterprise';
-  const enabled = Boolean(params.control.enabled);
-  const isForceDisabled = Boolean(params.control.forceDisabled);
-  const forceDisabledReason = params.control.forceDisabledReason || '';
+  const now = params.now || new Date();
+  const effectiveRecord: TenantAddonRecord =
+    params.addonRecord ||
+    normalizeTenantAddonRecord(params.control.tenantId, 'online_order', {
+      is_enabled: Boolean(params.control.enabled && !params.control.forceDisabled),
+      revoked_by_developer: Boolean(params.control.forceDisabled),
+      deactivation_reason: params.control.forceDisabledReason || '',
+      updated_by_email: params.control.updatedByEmail,
+      updated_at: params.control.updatedAt,
+    });
 
-  if (!isEnterprise) {
-    return {
-      canUseOnlineOrder: false,
-      enabled,
-      isForceDisabled,
-      forceDisabledReason,
-      lockReason: 'ENTERPRISE_REQUIRED',
-      lockMessage: 'Fitur Online Order hanya tersedia untuk toko dengan paket Enterprise.',
-    };
-  }
+  // No Enterprise plan hardcode: Online Order access is strictly governed by AddonAccess formula
+  const addonEval = evaluateAddonAccess({
+    addonCode: 'online_order',
+    tenant: {
+      id: params.control.tenantId,
+      plan: params.tenantPlan,
+      status: params.tenantStatus ?? 'active',
+      trialEndsAt: params.tenantTrialEndsAt,
+      currentPeriodEnd: params.tenantCurrentPeriodEnd,
+    },
+    record: effectiveRecord,
+    now,
+  });
 
-  if (isForceDisabled) {
+  if (addonEval.canAccess) {
     return {
-      canUseOnlineOrder: false,
-      enabled,
-      isForceDisabled: true,
-      forceDisabledReason,
-      lockReason: 'FORCE_DISABLED',
-      lockMessage:
-        forceDisabledReason ||
-        'Fitur Online Order untuk toko ini sedang dinonaktifkan paksa (Force-Off) oleh pengembang.',
-    };
-  }
-
-  if (!enabled) {
-    return {
-      canUseOnlineOrder: false,
-      enabled: false,
+      canUseOnlineOrder: true,
+      enabled: true,
       isForceDisabled: false,
       forceDisabledReason: '',
-      lockReason: 'NOT_ENABLED',
-      lockMessage: 'Fitur Online Order belum diaktifkan oleh pengembang untuk toko ini.',
+      lockReason: null,
+      lockMessage: '',
     };
   }
 
+  const mappedReason: OnlineOrderLockReason =
+    addonEval.lockReason === 'REVOKED_BY_DEVELOPER'
+      ? 'FORCE_DISABLED'
+      : addonEval.lockReason === 'ADDON_DISABLED'
+        ? 'NOT_ENABLED'
+        : (addonEval.lockReason as OnlineOrderLockReason) || 'NOT_ENABLED';
+
   return {
-    canUseOnlineOrder: true,
-    enabled: true,
-    isForceDisabled: false,
-    forceDisabledReason: '',
-    lockReason: null,
-    lockMessage: '',
+    canUseOnlineOrder: false,
+    enabled: addonEval.isEnabled,
+    isForceDisabled: addonEval.revokedByDeveloper,
+    forceDisabledReason: addonEval.deactivationReason || '',
+    lockReason: mappedReason,
+    lockMessage: addonEval.lockMessage,
   };
 }
 
@@ -1287,6 +1472,9 @@ export async function saveBranchChatAiSettings(params: {
   tenantId: string;
   branchId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, unknown> | null;
   input: Record<string, unknown>;
   actorUserId: string;
@@ -1295,10 +1483,11 @@ export async function saveBranchChatAiSettings(params: {
   | { ok: true; settings: BranchChatAiSettingsRecord; access: EffectiveAiAccessStatus }
   | { ok: false; status: number; error: string }
 > {
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   if (!tenantAiSettings.modules.chatAndReminder) {
@@ -1311,8 +1500,12 @@ export async function saveBranchChatAiSettings(params: {
 
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 
@@ -3250,6 +3443,9 @@ export async function handleBranchChatAiReply(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, unknown> | null;
   branchId: string;
   branchName: string;
@@ -3289,10 +3485,11 @@ export async function handleBranchChatAiReply(params: {
     };
   }
 
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   const settingsRes = await loadBranchChatAiSettings(
@@ -3313,8 +3510,12 @@ export async function handleBranchChatAiReply(params: {
 
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 
@@ -4244,6 +4445,9 @@ export async function previewBranchScheduleSlot(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, unknown> | null;
   branchId: string;
   branchName: string;
@@ -4262,10 +4466,11 @@ export async function previewBranchScheduleSlot(params: {
     }
   | { ok: false; status: number; error: string }
 > {
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   if (!tenantAiSettings.modules.chatAndReminder) {
@@ -4285,8 +4490,12 @@ export async function previewBranchScheduleSlot(params: {
 
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 
@@ -4347,6 +4556,9 @@ export async function sendTestBranchScheduleSlot(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, unknown> | null;
   branchId: string;
   branchName: string;
@@ -4366,10 +4578,11 @@ export async function sendTestBranchScheduleSlot(params: {
     }
   | { ok: false; status: number; error: string }
 > {
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   if (!tenantAiSettings.modules.chatAndReminder) {
@@ -4389,8 +4602,12 @@ export async function sendTestBranchScheduleSlot(params: {
 
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 
@@ -4507,6 +4724,9 @@ export async function processBranchScheduledDispatches(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   tenantPlan: string;
+  tenantStatus?: string | null;
+  tenantTrialEndsAt?: string | null;
+  tenantCurrentPeriodEnd?: string | null;
   menuOverrides?: Record<string, unknown> | null;
   branchId: string;
   branchName: string;
@@ -4516,10 +4736,11 @@ export async function processBranchScheduledDispatches(params: {
   dispatched: Array<{ slotId: string; chatMessage: Record<string, unknown> }>;
   skipped: number;
 }> {
-  const [platformConfig, entitlement, tenantAiSettings] = await Promise.all([
+  const [platformConfig, entitlement, tenantAiSettings, aiAddonRecord] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
     loadTenantAiEntitlement(params.adminClient, params.tenantId),
     loadTenantAiSettings(params.adminClient, params.tenantId),
+    loadTenantAiAddonRecord(params.adminClient, params.tenantId),
   ]);
 
   if (!tenantAiSettings.modules.chatAndReminder) {
@@ -4544,8 +4765,12 @@ export async function processBranchScheduledDispatches(params: {
 
   const access = evaluateEffectiveAiAccess({
     tenantPlan: params.tenantPlan,
+    tenantStatus: params.tenantStatus,
+    tenantTrialEndsAt: params.tenantTrialEndsAt,
+    tenantCurrentPeriodEnd: params.tenantCurrentPeriodEnd,
     platformConfig,
     entitlement,
+    addonRecord: aiAddonRecord,
     menuOverrides: params.menuOverrides,
   });
 
@@ -4660,12 +4885,21 @@ export async function processBranchScheduledDispatches(params: {
 
 export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClient) {
   const utcYmd = new Date().toISOString().slice(0, 10);
-  const [platformConfig, onlineOrderControlsMap, tenantsRes, entRes, usageRes, branchSettingsRes] = await Promise.all([
+  const [
+    platformConfig,
+    onlineOrderControlsMap,
+    addonsMapRes,
+    tenantsRes,
+    entRes,
+    usageRes,
+    branchSettingsRes,
+  ] = await Promise.all([
     loadPlatformAiConfig(adminClient),
     loadAllTenantOnlineOrderControls(adminClient),
+    loadAllTenantsAddonsMap(adminClient),
     adminClient
       .from('tenants')
-      .select('id, name, plan, status, created_at')
+      .select('id, name, plan, status, trial_ends_at, current_period_end, created_at')
       .order('created_at', { ascending: false })
       .limit(500),
     adminClient.from('tenant_ai_entitlements').select('*'),
@@ -4681,6 +4915,7 @@ export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClien
   const schemaNotReady =
     Boolean(entRes.error && isMissingAiSchemaError(entRes.error)) ||
     Boolean(branchSettingsRes.error && isMissingAiSchemaError(branchSettingsRes.error));
+  const addonsSchemaNotReady = addonsMapRes.schemaNotReady;
 
   const entMap = new Map<string, TenantAiEntitlement>();
   for (const row of entRes.data || []) {
@@ -4718,20 +4953,78 @@ export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClien
     branchSummaryMap.set(tId, prev);
   }
 
+  const now = new Date();
   const tenants = (tenantsRes.data || []).map((t) => {
     const tenantId = String(t.id);
+    const tenantSnapshot: TenantSubscriptionSnapshot = {
+      id: tenantId,
+      plan: t.plan,
+      status: t.status,
+      trial_ends_at: (t as Record<string, unknown>).trial_ends_at as string | null | undefined,
+      current_period_end: (t as Record<string, unknown>).current_period_end as string | null | undefined,
+    };
+    const subWin = resolveTenantSubscriptionWindow(tenantSnapshot, now);
     const entitlement = entMap.get(tenantId) || normalizeTenantAiEntitlement(tenantId, null);
+    const legacyOnlineOrder =
+      onlineOrderControlsMap[tenantId] || normalizeTenantOnlineOrderControl(tenantId, null);
+    const storedAddons = addonsMapRes.byTenant.get(tenantId) || {};
+
+    const addonRecords: Record<AddonCode, TenantAddonRecord> = {
+      ai_assistant: addonsSchemaNotReady
+        ? buildLegacyFallbackAddonRecord({
+            tenant: tenantSnapshot,
+            addonCode: 'ai_assistant',
+            legacyAiEntitlement: entitlement,
+          })
+        : storedAddons.ai_assistant || normalizeTenantAddonRecord(tenantId, 'ai_assistant', null),
+      online_order: addonsSchemaNotReady
+        ? buildLegacyFallbackAddonRecord({
+            tenant: tenantSnapshot,
+            addonCode: 'online_order',
+            legacyOnlineOrderControl: legacyOnlineOrder,
+          })
+        : storedAddons.online_order || normalizeTenantAddonRecord(tenantId, 'online_order', null),
+      midtrans_gateway:
+        storedAddons.midtrans_gateway || normalizeTenantAddonRecord(tenantId, 'midtrans_gateway', null),
+    };
+
+    const addonsAccess = evaluateAllTenantAddons({
+      tenant: tenantSnapshot,
+      records: addonRecords,
+      globalAiKillSwitch: platformConfig.globalKillSwitch,
+      globalAiKillSwitchReason: platformConfig.globalKillSwitchReason,
+      now,
+    });
+
     const effectiveAccess = evaluateEffectiveAiAccess({
       tenantPlan: t.plan,
+      tenantStatus: t.status,
+      tenantTrialEndsAt: tenantSnapshot.trial_ends_at,
+      tenantCurrentPeriodEnd: tenantSnapshot.current_period_end,
       platformConfig,
       entitlement,
+      addonRecord: addonsSchemaNotReady ? null : addonRecords.ai_assistant,
+      now,
     });
-    const onlineOrderControl =
-      onlineOrderControlsMap[tenantId] || normalizeTenantOnlineOrderControl(tenantId, null);
+
+    const onlineOrderControl: TenantOnlineOrderControl = {
+      tenantId,
+      enabled: addonRecords.online_order.isEnabled,
+      forceDisabled: addonRecords.online_order.revokedByDeveloper,
+      forceDisabledReason: addonRecords.online_order.deactivationReason,
+      updatedByEmail: addonRecords.online_order.updatedByEmail,
+      updatedAt: addonRecords.online_order.updatedAt,
+    };
     const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
       tenantPlan: t.plan,
+      tenantStatus: t.status,
+      tenantTrialEndsAt: tenantSnapshot.trial_ends_at,
+      tenantCurrentPeriodEnd: tenantSnapshot.current_period_end,
       control: onlineOrderControl,
+      addonRecord: addonsSchemaNotReady ? null : addonRecords.online_order,
+      now,
     });
+
     const effectiveModel = resolveEffectiveAiModel({ platformConfig, entitlement });
     const usage = todayUsageMap.get(tenantId) || { aiCalls: 0, reminderCalls: 0 };
     const branchSummary = branchSummaryMap.get(tenantId) || {
@@ -4739,11 +5032,23 @@ export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClien
       reminderEnabledBranches: 0,
     };
 
+    const addons: Record<AddonCode, { record: TenantAddonRecord; effective: EffectiveAddonAccess }> = {
+      ai_assistant: { record: addonRecords.ai_assistant, effective: addonsAccess.ai_assistant },
+      online_order: { record: addonRecords.online_order, effective: addonsAccess.online_order },
+      midtrans_gateway: { record: addonRecords.midtrans_gateway, effective: addonsAccess.midtrans_gateway },
+    };
+
     return {
       tenantId,
       tenantName: String(t.name || ''),
       plan: String(t.plan || 'trial'),
       status: String(t.status || 'trial'),
+      trialEndsAt: tenantSnapshot.trial_ends_at || null,
+      currentPeriodEnd: tenantSnapshot.current_period_end || null,
+      tenantExpiry: subWin.tenantExpiry,
+      tenantActive: subWin.tenantActive,
+      tenantRemainingDays: subWin.remainingDays,
+      addons,
       entitlement,
       effectiveAccess,
       onlineOrderControl,
@@ -4759,6 +5064,8 @@ export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClien
   return {
     ok: true,
     schemaNotReady,
+    addonsSchemaNotReady,
+    addonCodes: ALL_ADDON_CODES,
     geminiKeyConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
     envDefaultModel: getEnvDefaultAiModel(),
     platformConfig,
@@ -4838,18 +5145,28 @@ export async function upsertSuperAdminTenantAiEntitlement(params: {
       entitlement: TenantAiEntitlement;
       effectiveAccess: EffectiveAiAccessStatus;
       effectiveModel: string;
+      addonRecord?: TenantAddonRecord;
+      addonEffective?: EffectiveAddonAccess;
     }
   | { ok: false; status: number; error: string }
 > {
   const { data: tenantRow, error: tenantErr } = await params.adminClient
     .from('tenants')
-    .select('id, name, plan, status')
+    .select('id, name, plan, status, trial_ends_at, current_period_end')
     .eq('id', params.tenantId)
     .maybeSingle();
 
   if (tenantErr || !tenantRow) {
     return { ok: false, status: 404, error: 'Tenant tidak ditemukan.' };
   }
+
+  const tenantSnapshot: TenantSubscriptionSnapshot = {
+    id: String(tenantRow.id),
+    plan: tenantRow.plan,
+    status: tenantRow.status,
+    trial_ends_at: (tenantRow as Record<string, unknown>).trial_ends_at as string | null | undefined,
+    current_period_end: (tenantRow as Record<string, unknown>).current_period_end as string | null | undefined,
+  };
 
   const [platformConfig, current] = await Promise.all([
     loadPlatformAiConfig(params.adminClient),
@@ -4927,6 +5244,24 @@ export async function upsertSuperAdminTenantAiEntitlement(params: {
       ? params.patch.customAgreementNote.trim().slice(0, 500)
       : current.customAgreementNote;
 
+  const isRevoked = nextForceDisabled || nextAccessMode === 'revoked';
+  const isEnabling =
+    !isRevoked &&
+    (nextAccessMode === 'custom_granted' ||
+      (nextAccessMode === 'plan_default' && String(tenantRow.plan || '').toLowerCase() === 'enterprise'));
+
+  const validation = validateAddonMutationRules({
+    tenant: tenantSnapshot,
+    isEnabling,
+    revokedByDeveloper: isRevoked,
+    startsAt: null,
+    expiresAt: nextExpiresAt,
+  });
+  if (validation.ok === false) {
+    return { ok: false, status: validation.status, error: validation.error };
+  }
+  nextExpiresAt = validation.effectiveExpiresAt;
+
   const { data: savedRow, error: upsertErr } = await params.adminClient
     .from('tenant_ai_entitlements')
     .upsert(
@@ -4962,14 +5297,35 @@ export async function upsertSuperAdminTenantAiEntitlement(params: {
     };
   }
 
+  // Dual-sync into centralized `tenant_addons` when schema is ready
+  const addonSync = await upsertTenantAddonRow({
+    adminClient: params.adminClient,
+    tenant: tenantSnapshot,
+    addonCode: 'ai_assistant',
+    patch: {
+      isEnabled: isEnabling,
+      revokedByDeveloper: isRevoked,
+      expiresAt: nextExpiresAt,
+      deactivationReason: nextForceReason,
+      agreementNote: nextAgreementNote,
+    },
+    actorEmail: params.actorEmail,
+    globalAiKillSwitch: platformConfig.globalKillSwitch,
+    globalAiKillSwitchReason: platformConfig.globalKillSwitchReason,
+  });
+
   const entitlement = normalizeTenantAiEntitlement(
     params.tenantId,
     savedRow as Record<string, unknown>
   );
   const effectiveAccess = evaluateEffectiveAiAccess({
     tenantPlan: tenantRow.plan,
+    tenantStatus: tenantRow.status,
+    tenantTrialEndsAt: tenantSnapshot.trial_ends_at,
+    tenantCurrentPeriodEnd: tenantSnapshot.current_period_end,
     platformConfig,
     entitlement,
+    addonRecord: addonSync.ok ? addonSync.record : null,
   });
   const effectiveModel = resolveEffectiveAiModel({ platformConfig, entitlement });
 
@@ -4978,7 +5334,29 @@ export async function upsertSuperAdminTenantAiEntitlement(params: {
     entitlement,
     effectiveAccess,
     effectiveModel,
+    ...(addonSync.ok ? { addonRecord: addonSync.record, addonEffective: addonSync.effective } : {}),
   };
+}
+
+async function mirrorOnlineOrderControlToPlatformSettings(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  control: TenantOnlineOrderControl;
+}): Promise<void> {
+  const allControls = await loadAllTenantOnlineOrderControls(params.adminClient);
+  const nextMap: Record<string, TenantOnlineOrderControl> = {
+    ...allControls,
+    [params.tenantId]: params.control,
+  };
+  await params.adminClient
+    .from('platform_settings')
+    .upsert(
+      {
+        key: PLATFORM_ONLINE_ORDER_CONTROLS_KEY,
+        value: nextMap,
+      },
+      { onConflict: 'key' }
+    );
 }
 
 export async function upsertSuperAdminTenantOnlineOrderControl(params: {
@@ -4991,18 +5369,28 @@ export async function upsertSuperAdminTenantOnlineOrderControl(params: {
       ok: true;
       onlineOrderControl: TenantOnlineOrderControl;
       onlineOrderAccess: EffectiveOnlineOrderAccess;
+      addonRecord?: TenantAddonRecord;
+      addonEffective?: EffectiveAddonAccess;
     }
   | { ok: false; status: number; error: string }
 > {
   const { data: tenantRow, error: tenantErr } = await params.adminClient
     .from('tenants')
-    .select('id, name, plan, status')
+    .select('id, name, plan, status, trial_ends_at, current_period_end')
     .eq('id', params.tenantId)
     .maybeSingle();
 
   if (tenantErr || !tenantRow) {
     return { ok: false, status: 404, error: 'Tenant tidak ditemukan.' };
   }
+
+  const tenantSnapshot: TenantSubscriptionSnapshot = {
+    id: String(tenantRow.id),
+    plan: tenantRow.plan,
+    status: tenantRow.status,
+    trial_ends_at: (tenantRow as Record<string, unknown>).trial_ends_at as string | null | undefined,
+    current_period_end: (tenantRow as Record<string, unknown>).current_period_end as string | null | undefined,
+  };
 
   const allControls = await loadAllTenantOnlineOrderControls(params.adminClient);
   const current =
@@ -5021,47 +5409,263 @@ export async function upsertSuperAdminTenantOnlineOrderControl(params: {
         ? current.forceDisabledReason
         : '';
 
+  const validation = validateAddonMutationRules({
+    tenant: tenantSnapshot,
+    isEnabling: nextEnabled && !nextForceDisabled,
+    revokedByDeveloper: nextForceDisabled,
+    startsAt: null,
+    expiresAt: typeof params.patch.expiresAt === 'string' ? params.patch.expiresAt : null,
+  });
+  if (validation.ok === false) {
+    return { ok: false, status: validation.status, error: validation.error };
+  }
+
   const nextControl: TenantOnlineOrderControl = {
     tenantId: params.tenantId,
-    enabled: nextEnabled,
+    enabled: nextForceDisabled ? false : nextEnabled,
     forceDisabled: nextForceDisabled,
     forceDisabledReason: nextForceDisabled ? nextForceDisabledReason : '',
     updatedByEmail: params.actorEmail,
     updatedAt: new Date().toISOString(),
   };
 
-  const nextMap: Record<string, TenantOnlineOrderControl> = {
-    ...allControls,
-    [params.tenantId]: nextControl,
-  };
+  const addonSync = await upsertTenantAddonRow({
+    adminClient: params.adminClient,
+    tenant: tenantSnapshot,
+    addonCode: 'online_order',
+    patch: {
+      isEnabled: nextControl.enabled,
+      revokedByDeveloper: nextControl.forceDisabled,
+      deactivationReason: nextControl.forceDisabledReason,
+      ...(params.patch.startsAt !== undefined ? { startsAt: params.patch.startsAt } : {}),
+      ...(params.patch.expiresAt !== undefined ? { expiresAt: params.patch.expiresAt } : {}),
+      ...(params.patch.activationReason !== undefined ? { activationReason: params.patch.activationReason } : {}),
+      ...(params.patch.agreementNote !== undefined ? { agreementNote: params.patch.agreementNote } : {}),
+    },
+    actorEmail: params.actorEmail,
+  });
 
-  const { error: upsertErr } = await params.adminClient
-    .from('platform_settings')
-    .upsert(
-      {
-        key: PLATFORM_ONLINE_ORDER_CONTROLS_KEY,
-        value: nextMap,
-      },
-      { onConflict: 'key' }
-    );
-
-  if (upsertErr) {
-    return {
-      ok: false,
-      status: 500,
-      error: upsertErr.message || 'Gagal menyimpan pengaturan Online Order tenant.',
-    };
+  if (addonSync.ok === false && addonSync.status !== 503) {
+    return { ok: false, status: addonSync.status, error: addonSync.error };
   }
+
+  // Temporary dual-sync for compatibility during Phase A transition
+  await mirrorOnlineOrderControlToPlatformSettings({
+    adminClient: params.adminClient,
+    tenantId: params.tenantId,
+    control: nextControl,
+  });
 
   const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
     tenantPlan: tenantRow.plan,
+    tenantStatus: tenantRow.status,
+    tenantTrialEndsAt: tenantSnapshot.trial_ends_at,
+    tenantCurrentPeriodEnd: tenantSnapshot.current_period_end,
     control: nextControl,
+    addonRecord: addonSync.ok ? addonSync.record : null,
   });
 
   return {
     ok: true,
     onlineOrderControl: nextControl,
     onlineOrderAccess,
+    ...(addonSync.ok ? { addonRecord: addonSync.record, addonEffective: addonSync.effective } : {}),
   };
 }
+
+/**
+ * Unified Developer Panel Add-on Management upsert (Phase A).
+ * Handles all 3 add-ons (`ai_assistant`, `online_order`, `midtrans_gateway`) with:
+ * - Single source of truth in `public.tenant_addons`
+ * - Strict `AddonExpiry <= TenantExpiry` and `TenantActive` enforcement
+ * - Preservation of AI-specific config (`modelOverride`, `dailyAiLimitOverride`)
+ * - Temporary compatibility mirroring for `ai_assistant` and `online_order`
+ */
+export async function upsertSuperAdminTenantAddon(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  addonCode: AddonCode;
+  patch: Record<string, unknown>;
+  actorEmail: string;
+}): Promise<
+  | {
+      ok: true;
+      addonCode: AddonCode;
+      record: TenantAddonRecord;
+      effective: EffectiveAddonAccess;
+      entitlement?: TenantAiEntitlement;
+      effectiveAccess?: EffectiveAiAccessStatus;
+      effectiveModel?: string;
+      onlineOrderControl?: TenantOnlineOrderControl;
+      onlineOrderAccess?: EffectiveOnlineOrderAccess;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const { data: tenantRow, error: tenantErr } = await params.adminClient
+    .from('tenants')
+    .select('id, name, plan, status, trial_ends_at, current_period_end')
+    .eq('id', params.tenantId)
+    .maybeSingle();
+
+  if (tenantErr || !tenantRow) {
+    return { ok: false, status: 404, error: 'Tenant tidak ditemukan.' };
+  }
+
+  const tenantSnapshot: TenantSubscriptionSnapshot = {
+    id: String(tenantRow.id),
+    plan: tenantRow.plan,
+    status: tenantRow.status,
+    trial_ends_at: (tenantRow as Record<string, unknown>).trial_ends_at as string | null | undefined,
+    current_period_end: (tenantRow as Record<string, unknown>).current_period_end as string | null | undefined,
+  };
+
+  const platformConfig =
+    params.addonCode === 'ai_assistant' ? await loadPlatformAiConfig(params.adminClient) : undefined;
+
+  // Validate AI-specific parameters upfront if provided
+  let nextModelOverride: string | null | undefined = undefined;
+  let nextDailyLimit: number | null | undefined = undefined;
+  if (params.addonCode === 'ai_assistant') {
+    if (params.patch.modelOverride !== undefined) {
+      if (params.patch.modelOverride === null || params.patch.modelOverride === '') {
+        nextModelOverride = null;
+      } else {
+        const m = String(params.patch.modelOverride).trim();
+        if (!MODEL_ID_REGEX.test(m)) {
+          return { ok: false, status: 400, error: 'Format modelOverride tidak valid.' };
+        }
+        nextModelOverride = m;
+      }
+    }
+    if (params.patch.dailyAiLimitOverride !== undefined) {
+      if (params.patch.dailyAiLimitOverride === null || params.patch.dailyAiLimitOverride === '') {
+        nextDailyLimit = null;
+      } else {
+        const n = Number(params.patch.dailyAiLimitOverride);
+        if (!Number.isFinite(n) || n < 0 || n > 5000) {
+          return { ok: false, status: 400, error: 'dailyAiLimitOverride harus angka 0–5000.' };
+        }
+        nextDailyLimit = Math.trunc(n);
+      }
+    }
+  }
+
+  const upsertRes = await upsertTenantAddonRow({
+    adminClient: params.adminClient,
+    tenant: tenantSnapshot,
+    addonCode: params.addonCode,
+    patch: params.patch,
+    actorEmail: params.actorEmail,
+    globalAiKillSwitch: platformConfig?.globalKillSwitch,
+    globalAiKillSwitchReason: platformConfig?.globalKillSwitchReason,
+  });
+
+  if (upsertRes.ok === false) {
+    return upsertRes;
+  }
+
+  if (params.addonCode === 'ai_assistant' && platformConfig) {
+    const currentAi = await loadTenantAiEntitlement(params.adminClient, params.tenantId);
+    const mergedModel =
+      nextModelOverride !== undefined ? nextModelOverride : currentAi.modelOverride;
+    const mergedLimit =
+      nextDailyLimit !== undefined ? nextDailyLimit : currentAi.dailyAiLimitOverride;
+
+    const mirroredMode: TenantAiAccessMode = upsertRes.record.revokedByDeveloper
+      ? 'revoked'
+      : upsertRes.record.isEnabled
+        ? 'custom_granted'
+        : 'plan_default';
+
+    const { data: savedAiRow } = await params.adminClient
+      .from('tenant_ai_entitlements')
+      .upsert(
+        {
+          tenant_id: params.tenantId,
+          access_mode: mirroredMode,
+          force_disabled: upsertRes.record.revokedByDeveloper,
+          force_disabled_reason: upsertRes.record.deactivationReason || null,
+          model_override: mergedModel,
+          daily_ai_limit_override: mergedLimit,
+          custom_agreement_note: upsertRes.record.agreementNote || null,
+          custom_expires_at: upsertRes.record.expiresAt,
+          updated_by_email: params.actorEmail,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'tenant_id' }
+      )
+      .select('*')
+      .maybeSingle();
+
+    const entitlement = normalizeTenantAiEntitlement(
+      params.tenantId,
+      (savedAiRow as Record<string, unknown> | null) || {
+        ...currentAi,
+        model_override: mergedModel,
+        daily_ai_limit_override: mergedLimit,
+      }
+    );
+    const effectiveAccess = evaluateEffectiveAiAccess({
+      tenantPlan: tenantRow.plan,
+      tenantStatus: tenantRow.status,
+      tenantTrialEndsAt: tenantSnapshot.trial_ends_at,
+      tenantCurrentPeriodEnd: tenantSnapshot.current_period_end,
+      platformConfig,
+      entitlement,
+      addonRecord: upsertRes.record,
+    });
+    const effectiveModel = resolveEffectiveAiModel({ platformConfig, entitlement });
+
+    return {
+      ok: true,
+      addonCode: params.addonCode,
+      record: upsertRes.record,
+      effective: upsertRes.effective,
+      entitlement,
+      effectiveAccess,
+      effectiveModel,
+    };
+  }
+
+  if (params.addonCode === 'online_order') {
+    const nextControl: TenantOnlineOrderControl = {
+      tenantId: params.tenantId,
+      enabled: upsertRes.record.isEnabled,
+      forceDisabled: upsertRes.record.revokedByDeveloper,
+      forceDisabledReason: upsertRes.record.deactivationReason,
+      updatedByEmail: params.actorEmail,
+      updatedAt: upsertRes.record.updatedAt || new Date().toISOString(),
+    };
+    await mirrorOnlineOrderControlToPlatformSettings({
+      adminClient: params.adminClient,
+      tenantId: params.tenantId,
+      control: nextControl,
+    });
+    const onlineOrderAccess = evaluateEffectiveOnlineOrderAccess({
+      tenantPlan: tenantRow.plan,
+      tenantStatus: tenantRow.status,
+      tenantTrialEndsAt: tenantSnapshot.trial_ends_at,
+      tenantCurrentPeriodEnd: tenantSnapshot.current_period_end,
+      control: nextControl,
+      addonRecord: upsertRes.record,
+    });
+
+    return {
+      ok: true,
+      addonCode: params.addonCode,
+      record: upsertRes.record,
+      effective: upsertRes.effective,
+      onlineOrderControl: nextControl,
+      onlineOrderAccess,
+    };
+  }
+
+  return {
+    ok: true,
+    addonCode: params.addonCode,
+    record: upsertRes.record,
+    effective: upsertRes.effective,
+  };
+}
+
 

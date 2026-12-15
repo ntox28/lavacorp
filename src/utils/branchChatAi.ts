@@ -5,6 +5,7 @@ import {
   isDefaultBranchBotHandle,
   isDefaultBranchBotName,
   normalizeTenantAiSettings,
+  type TenantAddonsAccessMap,
   type TenantAiDerivedLabels,
   type TenantAiSettings,
 } from '../../shared/tenantAiTypes';
@@ -132,6 +133,15 @@ export type EffectiveAiLockReason =
   | 'ACCESS_REVOKED'
   | 'CUSTOM_EXPIRED'
   | 'ENTERPRISE_REQUIRED'
+  | 'TENANT_SUSPENDED'
+  | 'TENANT_PAST_DUE'
+  | 'TENANT_EXPIRED'
+  | 'TENANT_INACTIVE'
+  | 'ADDON_DISABLED'
+  | 'REVOKED_BY_DEVELOPER'
+  | 'DISABLED_BY_OWNER'
+  | 'ADDON_NOT_STARTED'
+  | 'ADDON_EXPIRED'
   | null;
 
 export interface EffectiveAiAccessStatus {
@@ -161,6 +171,15 @@ export type OnlineOrderLockReason =
   | 'FORCE_DISABLED'
   | 'NOT_ENABLED'
   | 'DEMO_MODE'
+  | 'TENANT_SUSPENDED'
+  | 'TENANT_PAST_DUE'
+  | 'TENANT_EXPIRED'
+  | 'TENANT_INACTIVE'
+  | 'ADDON_DISABLED'
+  | 'REVOKED_BY_DEVELOPER'
+  | 'DISABLED_BY_OWNER'
+  | 'ADDON_NOT_STARTED'
+  | 'ADDON_EXPIRED'
   | null;
 
 export interface EffectiveOnlineOrderAccess {
@@ -178,6 +197,8 @@ export interface TenantAiSettingsResponse {
   labels: TenantAiDerivedLabels;
   access: EffectiveAiAccessStatus;
   onlineOrderAccess?: EffectiveOnlineOrderAccess;
+  addons?: TenantAddonsAccessMap;
+  addonsSchemaNotReady?: boolean;
   canEdit: boolean;
   error?: string;
 }
@@ -1351,6 +1372,8 @@ export const fetchTenantAiSettings = async (params: {
       labels: deriveTenantAiLabels(normalized.baseName),
       access: json.access || buildLockedAccessFallback(),
       onlineOrderAccess,
+      addons: json.addons && typeof json.addons === 'object' ? (json.addons as TenantAddonsAccessMap) : undefined,
+      addonsSchemaNotReady: Boolean(json.addonsSchemaNotReady),
       canEdit: Boolean(json.canEdit),
     };
   } catch {
@@ -1451,6 +1474,8 @@ export const saveTenantAiSettingsClient = async (params: {
       labels: deriveTenantAiLabels(saved.baseName),
       access,
       onlineOrderAccess,
+      addons: json.addons && typeof json.addons === 'object' ? (json.addons as TenantAddonsAccessMap) : undefined,
+      addonsSchemaNotReady: Boolean(json.addonsSchemaNotReady),
       canEdit: true,
     };
   } catch {

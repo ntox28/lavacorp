@@ -168,8 +168,11 @@ export const isTabAllowed = (
 
   const [menuPart, subPart] = normalizedKey.split('/');
 
-  // Fitur keamanan akun "Perangkat Tertaut" tersedia di seluruh paket (non-demo)
-  if (menuPart === 'settings' && subPart === 'linkedDevices') {
+  // Fitur keamanan akun "Perangkat Tertaut" dan Add-on "Integrasi Midtrans" tersedia lintas paket (akses dikontrol Add-on Management)
+  if (
+    menuPart === 'settings' &&
+    (subPart === 'linkedDevices' || subPart === 'midtransGateway')
+  ) {
     return true;
   }
 
