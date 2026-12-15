@@ -33,6 +33,7 @@ import {
   createTenantMidtransSnapTransaction,
   generateGlobalMidtransExternalOrderId,
   normalizeMidtransEnvironment,
+  TenantMidtransApiError,
   verifyTenantMidtransWebhookSignature,
 } from '../payments/tenantMidtransClient.js';
 
@@ -704,20 +705,39 @@ export async function createTenantOrderMidtransCheckout(params: {
     paymentStage: resolvedStage,
   });
 
-  const snapResult = await createTenantMidtransSnapTransaction({
-    environment: runtime.environment,
-    serverKey: runtime.serverKey,
-    externalOrderId,
-    idempotencyKey,
-    amount: requestedAmountRaw,
-    orderId: order.orderId,
-    paymentStage: resolvedStage,
-    customerName: order.customerName || 'Pelanggan',
-    customerPhone: order.customerPhone,
-    allowedPaymentMethods: runtime.allowedPaymentMethods,
-    expiryMinutes: 1440,
-    fetchImpl: params.fetchImpl,
-  });
+  let snapResult;
+  try {
+    snapResult = await createTenantMidtransSnapTransaction({
+      environment: runtime.environment,
+      serverKey: runtime.serverKey,
+      externalOrderId,
+      idempotencyKey,
+      amount: requestedAmountRaw,
+      orderId: order.orderId,
+      paymentStage: resolvedStage,
+      customerName: order.customerName || 'Pelanggan',
+      customerPhone: order.customerPhone,
+      allowedPaymentMethods: runtime.allowedPaymentMethods,
+      expiryMinutes: 1440,
+      fetchImpl: params.fetchImpl,
+    });
+  } catch (err: unknown) {
+    if (err instanceof TenantMidtransApiError) {
+      return {
+        ok: false,
+        status: err.suggestedStatus,
+        error: err.message,
+      };
+    }
+    return {
+      ok: false,
+      status: 502,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Gagal menghubungi server Midtrans saat membuat transaksi.',
+    };
+  }
 
   const expiresAtIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
@@ -906,12 +926,40 @@ export async function syncTenantOrderPaymentStatus(params: {
     return runtime;
   }
 
-  const midtransStatus = await checkTenantMidtransTransactionStatus({
-    environment: txPublicInitial.environment,
-    serverKey: runtime.serverKey,
-    externalOrderId: cleanExtId,
-    fetchImpl: params.fetchImpl,
-  });
+  let midtransStatus;
+  try {
+    midtransStatus = await checkTenantMidtransTransactionStatus({
+      environment: txPublicInitial.environment,
+      serverKey: runtime.serverKey,
+      externalOrderId: cleanExtId,
+      fetchImpl: params.fetchImpl,
+    });
+  } catch (err: unknown) {
+    const credentialAccountChanged = Boolean(
+      txPublicInitial.clientKey &&
+        runtime.clientKey &&
+        txPublicInitial.clientKey !== runtime.clientKey
+    );
+    if (err instanceof TenantMidtransApiError) {
+      const rotatedHint =
+        credentialAccountChanged && (err.httpStatus === 401 || err.httpStatus === 403)
+          ? ' Catatan: kredensial Midtrans toko telah berubah sejak link bayar ini dibuat, sehingga transaksi lama tidak dapat dicek memakai kredensial baru.'
+          : '';
+      return {
+        ok: false,
+        status: err.suggestedStatus,
+        error: `${err.message}${rotatedHint}`,
+      };
+    }
+    return {
+      ok: false,
+      status: 502,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Gagal menghubungi server Midtrans untuk memeriksa status transaksi.',
+    };
+  }
 
   if (midtransStatus.status === 'settled') {
     if (

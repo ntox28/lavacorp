@@ -7927,7 +7927,11 @@ export function createApiApp(): express.Express {
       }
       return res.json(result);
     } catch (err: unknown) {
-      return res.status(500).json({
+      const status =
+        err && typeof err === 'object' && 'suggestedStatus' in err && typeof (err as { suggestedStatus?: unknown }).suggestedStatus === 'number'
+          ? (err as { suggestedStatus: number }).suggestedStatus
+          : 500;
+      return res.status(status).json({
         error:
           err instanceof Error
             ? err.message
@@ -7973,7 +7977,11 @@ export function createApiApp(): express.Express {
         }
         return res.json(result);
       } catch (err: unknown) {
-        return res.status(500).json({
+        const status =
+          err && typeof err === 'object' && 'suggestedStatus' in err && typeof (err as { suggestedStatus?: unknown }).suggestedStatus === 'number'
+            ? (err as { suggestedStatus: number }).suggestedStatus
+            : 500;
+        return res.status(status).json({
           error:
             err instanceof Error
               ? err.message

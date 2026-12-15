@@ -24,6 +24,132 @@ const MIDTRANS_SNAP_BASE_BY_ENV: Record<TenantMidtransEnvironment, string> = {
 
 const MIDTRANS_TEST_TIMEOUT_MS = 10_000;
 const MIDTRANS_TX_TIMEOUT_MS = 15_000;
+const MIDTRANS_USER_AGENT = 'NalaMedia-OrderPayments/1.0 (+https://app.nalamedia.com)';
+
+export class TenantMidtransApiError extends Error {
+  readonly httpStatus: number;
+  readonly midtransStatusCode: string;
+  readonly environment: TenantMidtransEnvironment;
+  readonly isTimeout: boolean;
+  readonly upstreamDetail: string;
+  readonly suggestedStatus: number;
+
+  constructor(params: {
+    message: string;
+    httpStatus: number;
+    midtransStatusCode?: string;
+    environment: TenantMidtransEnvironment;
+    isTimeout?: boolean;
+    upstreamDetail?: string;
+    suggestedStatus?: number;
+  }) {
+    super(params.message);
+    this.name = 'TenantMidtransApiError';
+    this.httpStatus = params.httpStatus;
+    this.midtransStatusCode = params.midtransStatusCode || '';
+    this.environment = params.environment;
+    this.isTimeout = Boolean(params.isTimeout);
+    this.upstreamDetail = params.upstreamDetail || '';
+    this.suggestedStatus =
+      params.suggestedStatus ??
+      (this.isTimeout
+        ? 504
+        : params.httpStatus === 429
+          ? 429
+          : params.httpStatus >= 400 &&
+              params.httpStatus < 500 &&
+              params.httpStatus !== 401 &&
+              params.httpStatus !== 403
+            ? 422
+            : 502);
+  }
+}
+
+function sanitizeUpstreamTextSnippet(rawText: string): string {
+  const withoutScripts = rawText
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!withoutScripts) return '';
+
+  // Defensive redaction: never echo secret keys or Basic auth tokens if an upstream error reflected them
+  const redacted = withoutScripts
+    .replace(/(?:SB-)?Mid-server-[A-Za-z0-9_-]+/gi, '[REDACTED_KEY]')
+    .replace(/Basic\s+[A-Za-z0-9+/=]{8,}/gi, 'Basic [REDACTED]');
+
+  return redacted.length > 180 ? `${redacted.slice(0, 177)}...` : redacted;
+}
+
+interface ParsedMidtransResponse {
+  json: Record<string, unknown>;
+  midtransStatusCode: string;
+  detailMessage: string;
+  isHtmlOrWaf: boolean;
+}
+
+async function parseMidtransResponseBody(res: Response): Promise<ParsedMidtransResponse> {
+  const rawText = await res.text().catch(() => '');
+  const trimmed = rawText.trim();
+  const contentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
+
+  let json: Record<string, unknown> = {};
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        json = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Fall back to sanitized text snippet below
+    }
+  }
+
+  const midtransStatusCode =
+    typeof json.status_code === 'string'
+      ? json.status_code.trim()
+      : typeof json.status_code === 'number'
+        ? String(json.status_code)
+        : '';
+
+  const statusMessage =
+    typeof json.status_message === 'string' ? json.status_message.trim() : '';
+  const errorMessages = Array.isArray(json.error_messages)
+    ? json.error_messages
+        .map((m) => String(m || '').trim())
+        .filter(Boolean)
+        .join(', ')
+    : '';
+  const errorField = typeof json.error === 'string' ? json.error.trim() : '';
+  const messageField = typeof json.message === 'string' ? json.message.trim() : '';
+  const textSnippet = sanitizeUpstreamTextSnippet(trimmed);
+
+  const lowerRaw = trimmed.toLowerCase();
+  const isHtmlOrWaf =
+    contentType.includes('text/html') ||
+    lowerRaw.startsWith('<!doctype html') ||
+    lowerRaw.startsWith('<html') ||
+    lowerRaw.includes('cloudflare') ||
+    lowerRaw.includes('attention required') ||
+    lowerRaw.includes('rbac: access denied');
+
+  const detailMessage =
+    statusMessage ||
+    errorMessages ||
+    errorField ||
+    messageField ||
+    textSnippet ||
+    '';
+
+  return {
+    json,
+    midtransStatusCode,
+    detailMessage,
+    isHtmlOrWaf,
+  };
+}
 
 export interface TenantMidtransKeyValidationResult {
   valid: boolean;
@@ -58,6 +184,14 @@ export function validateMidtransCredentialsFormat(params: {
         error: 'Format Client Key Midtrans tidak valid (tidak boleh mengandung spasi).',
       };
     }
+    const isServerKeyInClientField =
+      clientKey.startsWith('Mid-server-') || clientKey.startsWith('SB-Mid-server-');
+    if (isServerKeyInClientField) {
+      return {
+        valid: false,
+        error: 'Kunci yang dimasukkan ke kolom Client Key adalah Server Key (Mid-server-...). Tukar ke kolom yang benar.',
+      };
+    }
     const isSandboxClientKey = clientKey.startsWith('SB-Mid-client-');
     if (params.environment === 'production' && isSandboxClientKey) {
       return {
@@ -72,6 +206,14 @@ export function validateMidtransCredentialsFormat(params: {
       return {
         valid: false,
         error: 'Format Server Key Midtrans tidak valid (tidak boleh mengandung spasi).',
+      };
+    }
+    const isClientKeyInServerField =
+      serverKey.startsWith('Mid-client-') || serverKey.startsWith('SB-Mid-client-');
+    if (isClientKeyInServerField) {
+      return {
+        valid: false,
+        error: 'Kunci yang dimasukkan ke kolom Server Key adalah Client Key (Mid-client-...). Gunakan Server Key dari Midtrans.',
       };
     }
     const isSandboxServerKey = serverKey.startsWith('SB-Mid-server-');
@@ -148,20 +290,16 @@ export async function testTenantMidtransConnection(params: {
       method: 'GET',
       headers: {
         Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': MIDTRANS_USER_AGENT,
         Authorization: buildBasicAuthHeader(serverKey),
       },
       signal: AbortSignal.timeout(MIDTRANS_TEST_TIMEOUT_MS),
     });
 
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    const midtransStatusCode =
-      typeof json.status_code === 'string'
-        ? json.status_code.trim()
-        : typeof json.status_code === 'number'
-          ? String(json.status_code)
-          : null;
-    const midtransMessage =
-      typeof json.status_message === 'string' ? json.status_message.trim() : '';
+    const parsed = await parseMidtransResponseBody(res);
+    const midtransStatusCode = parsed.midtransStatusCode || null;
+    const midtransMessage = parsed.detailMessage;
 
     // Midtrans returns HTTP 401 or status_code '401' when Server Key is invalid / wrong env
     if (res.status === 401 || midtransStatusCode === '401') {
@@ -540,33 +678,58 @@ export async function createTenantMidtransSnapTransaction(
   }
 
   const doFetch = input.fetchImpl || fetch;
-  const res = await doFetch(snapUrl, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      Authorization: buildBasicAuthHeader(serverKey),
-      'X-Idempotency-Key': input.idempotencyKey,
-    },
-    body: JSON.stringify(requestBody),
-    signal: AbortSignal.timeout(MIDTRANS_TX_TIMEOUT_MS),
-  });
+  let res: Response;
+  try {
+    res = await doFetch(snapUrl, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': MIDTRANS_USER_AGENT,
+        Authorization: buildBasicAuthHeader(serverKey),
+        'X-Idempotency-Key': input.idempotencyKey,
+      },
+      body: JSON.stringify(requestBody),
+      signal: AbortSignal.timeout(MIDTRANS_TX_TIMEOUT_MS),
+    });
+  } catch (err: unknown) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    throw new TenantMidtransApiError({
+      message: isTimeout
+        ? `Koneksi ke Midtrans Snap (${environment}) melebihi batas waktu. Silakan coba lagi.`
+        : `Gagal menghubungi server Midtrans Snap (${environment}). Periksa koneksi jaringan server.`,
+      httpStatus: 0,
+      environment,
+      isTimeout,
+      suggestedStatus: isTimeout ? 504 : 502,
+    });
+  }
 
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const parsed = await parseMidtransResponseBody(res);
+  const json = parsed.json;
   if (!res.ok) {
-    const errorMessages = Array.isArray(json.error_messages)
-      ? json.error_messages.map((m) => String(m)).join(', ')
-      : typeof json.status_message === 'string'
-        ? json.status_message
-        : `HTTP ${res.status}`;
-    throw new Error(`Midtrans menolak pembuatan transaksi (${environment}): ${errorMessages}`);
+    const detail = parsed.detailMessage || `HTTP ${res.status}`;
+    throw new TenantMidtransApiError({
+      message: `Midtrans menolak pembuatan transaksi (${environment}, HTTP ${res.status}): ${detail}`,
+      httpStatus: res.status,
+      midtransStatusCode: parsed.midtransStatusCode,
+      environment,
+      upstreamDetail: detail,
+    });
   }
 
   const snapToken = typeof json.token === 'string' ? json.token.trim() : '';
   const redirectUrl = typeof json.redirect_url === 'string' ? json.redirect_url.trim() : '';
 
   if (!snapToken || !redirectUrl) {
-    throw new Error('Respons Midtrans Snap tidak menyertakan token atau link pembayaran.');
+    throw new TenantMidtransApiError({
+      message: 'Respons Midtrans Snap tidak menyertakan token atau link pembayaran.',
+      httpStatus: res.status,
+      midtransStatusCode: parsed.midtransStatusCode,
+      environment,
+      suggestedStatus: 502,
+    });
   }
 
   return {
@@ -598,38 +761,66 @@ export async function checkTenantMidtransTransactionStatus(params: {
   const externalOrderId = String(params.externalOrderId || '').trim();
 
   if (!serverKey) {
-    throw new Error('Server Key Midtrans toko belum dikonfigurasi.');
+    throw new TenantMidtransApiError({
+      message: 'Server Key Midtrans toko belum dikonfigurasi.',
+      httpStatus: 400,
+      environment,
+      suggestedStatus: 400,
+    });
   }
   if (!externalOrderId) {
-    throw new Error('externalOrderId wajib diisi untuk memeriksa status Midtrans.');
+    throw new TenantMidtransApiError({
+      message: 'externalOrderId wajib diisi untuk memeriksa status Midtrans.',
+      httpStatus: 400,
+      environment,
+      suggestedStatus: 400,
+    });
   }
 
   const apiUrl = `${MIDTRANS_API_BASE_BY_ENV[environment]}/${encodeURIComponent(externalOrderId)}/status`;
   const doFetch = params.fetchImpl || fetch;
 
-  const res = await doFetch(apiUrl, {
-    method: 'GET',
-    headers: {
-      Accept: 'application/json',
-      Authorization: buildBasicAuthHeader(serverKey),
-    },
-    signal: AbortSignal.timeout(MIDTRANS_TX_TIMEOUT_MS),
-  });
+  let res: Response;
+  try {
+    res = await doFetch(apiUrl, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': MIDTRANS_USER_AGENT,
+        Authorization: buildBasicAuthHeader(serverKey),
+      },
+      signal: AbortSignal.timeout(MIDTRANS_TX_TIMEOUT_MS),
+    });
+  } catch (err: unknown) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    throw new TenantMidtransApiError({
+      message: isTimeout
+        ? `Pemeriksaan status Midtrans (${environment}) melebihi batas waktu. Silakan coba lagi.`
+        : `Gagal menghubungi server Midtrans (${environment}) untuk memeriksa status transaksi.`,
+      httpStatus: 0,
+      environment,
+      isTimeout,
+      suggestedStatus: isTimeout ? 504 : 502,
+    });
+  }
 
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  const midtransStatusCode =
-    typeof json.status_code === 'string'
-      ? json.status_code.trim()
-      : typeof json.status_code === 'number'
-        ? String(json.status_code)
-        : '';
-  const statusMessage =
-    typeof json.status_message === 'string' ? json.status_message.trim() : '';
+  const parsed = await parseMidtransResponseBody(res);
+  const json = parsed.json;
+  const midtransStatusCode = parsed.midtransStatusCode;
+  const statusMessage = parsed.detailMessage;
 
   if (res.status === 401 || midtransStatusCode === '401') {
-    throw new Error(
-      `Autentikasi Midtrans ${environment} ditolak (401). Periksa kembali Server Key toko.`
-    );
+    const detailSuffix = statusMessage ? ` (${statusMessage})` : '';
+    throw new TenantMidtransApiError({
+      message: `Autentikasi Midtrans ${environment} ditolak (401)${detailSuffix}. Periksa kembali Server Key toko.`,
+      httpStatus: 401,
+      midtransStatusCode: midtransStatusCode || '401',
+      environment,
+      upstreamDetail: statusMessage,
+      suggestedStatus: 502,
+    });
   }
 
   // Before customer selects a payment method inside Snap popup, Midtrans `/v2/<id>/status` returns 404
@@ -646,10 +837,41 @@ export async function checkTenantMidtransTransactionStatus(params: {
     };
   }
 
+  if (res.status === 403 || midtransStatusCode === '403') {
+    const detailLabel = statusMessage || 'Akses ditolak oleh gateway Midtrans';
+    const hint = parsed.isHtmlOrWaf
+      ? 'Permintaan diblokir oleh firewall/gateway Midtrans. Silakan coba beberapa saat lagi atau cek status melalui webhook/dashboard Midtrans.'
+      : `Pastikan Server Key mode ${environment} memiliki izin API status transaksi dan berasal dari akun Midtrans yang sama saat link bayar dibuat.`;
+    throw new TenantMidtransApiError({
+      message: `Midtrans menolak pemeriksaan status (403): ${detailLabel}. ${hint}`,
+      httpStatus: 403,
+      midtransStatusCode: midtransStatusCode || '403',
+      environment,
+      upstreamDetail: detailLabel,
+      suggestedStatus: 502,
+    });
+  }
+
+  if (res.status === 429) {
+    throw new TenantMidtransApiError({
+      message: `Terlalu banyak permintaan cek status ke Midtrans (429). Tunggu beberapa detik lalu coba lagi.`,
+      httpStatus: 429,
+      midtransStatusCode: midtransStatusCode || '429',
+      environment,
+      upstreamDetail: statusMessage,
+      suggestedStatus: 429,
+    });
+  }
+
   if (!res.ok) {
-    throw new Error(
-      `Gagal memeriksa status transaksi Midtrans (${res.status}): ${statusMessage || 'Error tidak dikenal'}`
-    );
+    const detailLabel = statusMessage || `Respons HTTP ${res.status} tanpa pesan detail`;
+    throw new TenantMidtransApiError({
+      message: `Gagal memeriksa status transaksi Midtrans (${res.status}): ${detailLabel}`,
+      httpStatus: res.status,
+      midtransStatusCode,
+      environment,
+      upstreamDetail: detailLabel,
+    });
   }
 
   const txStatus = typeof json.transaction_status === 'string' ? json.transaction_status : '';
