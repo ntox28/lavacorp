@@ -284,47 +284,58 @@ const SalesOnlineStoreInboxPanel: React.FC<SalesOnlineStoreInboxPanelProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                      {!order.linkedPosOrderId && order.paymentStatus !== 'paid' && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onApplyToPosOrder(order);
-                            if (order.status === 'pending_review') {
-                              void handleUpdateStatus(order.id, 'confirmed');
-                            }
-                          }}
-                          className="px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700"
-                        >
-                          Isi ke Form Order POS
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyText(order)}
-                        className="px-2 py-1 rounded-md border border-gray-300 bg-white text-[11px] font-medium text-gray-700 hover:bg-gray-50"
-                      >
-                        {copiedOrderId === order.id ? 'Tersalin' : 'Salin Teks'}
-                      </button>
-                      {order.status !== 'converted_to_pos' && (
-                        <button
-                          type="button"
-                          disabled={busyOrderId === order.id}
-                          onClick={() => void handleUpdateStatus(order.id, 'converted_to_pos')}
-                          className="px-2 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
-                        >
-                          Tandai Selesai
-                        </button>
-                      )}
-                      {order.status !== 'cancelled' && (
-                        <button
-                          type="button"
-                          disabled={busyOrderId === order.id}
-                          onClick={() => void handleUpdateStatus(order.id, 'cancelled')}
-                          className="px-2 py-1 rounded-md border border-gray-200 bg-white text-[11px] font-medium text-gray-500 hover:text-red-600 disabled:opacity-50"
-                        >
-                          Tolak
-                        </button>
-                      )}
+                      {!order.linkedPosOrderId &&
+                        order.paymentStatus !== 'paid' &&
+                        order.status !== 'converted_to_pos' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onApplyToPosOrder(order);
+                              if (order.status === 'pending_review') {
+                                void handleUpdateStatus(order.id, 'confirmed');
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700"
+                          >
+                            Isi ke Form Order POS
+                          </button>
+                        )}
+                      {!order.linkedPosOrderId &&
+                        order.paymentStatus !== 'paid' &&
+                        order.status !== 'converted_to_pos' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyText(order)}
+                            className="px-2 py-1 rounded-md border border-gray-300 bg-white text-[11px] font-medium text-gray-700 hover:bg-gray-50"
+                          >
+                            {copiedOrderId === order.id ? 'Tersalin' : 'Salin Teks'}
+                          </button>
+                        )}
+                      {order.status !== 'converted_to_pos' &&
+                        !order.linkedPosOrderId &&
+                        order.paymentStatus !== 'paid' && (
+                          <button
+                            type="button"
+                            disabled={busyOrderId === order.id}
+                            onClick={() => void handleUpdateStatus(order.id, 'converted_to_pos')}
+                            className="px-2 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                          >
+                            Tandai Selesai
+                          </button>
+                        )}
+                      {order.status !== 'cancelled' &&
+                        order.status !== 'converted_to_pos' &&
+                        !order.linkedPosOrderId &&
+                        order.paymentStatus !== 'paid' && (
+                          <button
+                            type="button"
+                            disabled={busyOrderId === order.id}
+                            onClick={() => void handleUpdateStatus(order.id, 'cancelled')}
+                            className="px-2 py-1 rounded-md border border-gray-200 bg-white text-[11px] font-medium text-gray-500 hover:text-red-600 disabled:opacity-50"
+                          >
+                            Tolak
+                          </button>
+                        )}
                     </div>
                   </div>
                 );

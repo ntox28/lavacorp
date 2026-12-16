@@ -1,12 +1,25 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   buildOnlineStorePublicUrl,
   formatOnlineStoreOrderForWhatsapp,
   normalizeStorefrontCustomerPhone,
+  type OnlineStoreOrderFilterBucket,
   type OnlineStoreOrderRecord,
+  type OnlineStoreOrdersBucketCounts,
   type OnlineStoreOrderStatus,
   type TenantOnlineStoreConfig,
 } from '../shared/onlineStoreTypes';
+import type {
+  CategoryData,
+  CustomerData,
+  FinishingCostMeta,
+  FinishingData,
+  ProductCostGroup,
+  ProductCostMeta,
+  ProductData,
+  SavedOrder,
+} from '../types';
+import OnlineStoreProcessModal from './OnlineStoreProcessModal';
 
 interface OnlineStoreWorkspaceProps {
   activeBranchId?: string | null;
@@ -15,13 +28,36 @@ interface OnlineStoreWorkspaceProps {
   isTenantOwner: boolean;
   isDemoMode: boolean;
   getAccessToken: () => Promise<string | null>;
+  products?: ProductData[];
+  categories?: CategoryData[];
+  finishings?: FinishingData[];
+  customers?: CustomerData[];
+  productCostMetadata?: Record<number, ProductCostMeta>;
+  productCostGroups?: ProductCostGroup[];
+  finishingCostMetadata?: Record<number, FinishingCostMeta>;
+  onAddCustomer?: (customer: Omit<CustomerData, 'id' | 'joinDate'>) => Promise<void> | void;
+  onSaveOrderToPos?: (
+    order: SavedOrder
+  ) => Promise<{ ok: boolean; savedId?: string; error?: string }>;
   onSendOrderToPos: (order: OnlineStoreOrderRecord) => void;
   onOpenOnlineStoreSettings: () => void;
   onOpenReceivableByNota?: (notaId: string) => void;
   onPosDataChanged?: () => void;
 }
 
-type OrderFilterTab = 'all' | 'wa_action' | 'midtrans_pending' | 'converted' | 'cancelled';
+type OrderPrimaryTab = 'action_required' | 'converted' | 'cancelled' | 'all';
+type ActionSubFilter = 'action_required' | 'wa_action' | 'midtrans_pending';
+
+const ORDERS_PAGE_SIZE = 40;
+
+const EMPTY_COUNTS: OnlineStoreOrdersBucketCounts = {
+  total: 0,
+  actionRequired: 0,
+  waAction: 0,
+  midtransPending: 0,
+  converted: 0,
+  cancelled: 0,
+};
 
 const formatDateTimeId = (iso: string | null | undefined): string => {
   if (!iso) return '-';
@@ -100,6 +136,15 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   isTenantOwner,
   isDemoMode,
   getAccessToken,
+  products = [],
+  categories = [],
+  finishings = [],
+  customers = [],
+  productCostMetadata,
+  productCostGroups,
+  finishingCostMetadata,
+  onAddCustomer,
+  onSaveOrderToPos,
   onSendOrderToPos,
   onOpenOnlineStoreSettings,
   onOpenReceivableByNota,
@@ -108,84 +153,153 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   const [store, setStore] = useState<TenantOnlineStoreConfig | null>(null);
   const [publishedProductCount, setPublishedProductCount] = useState(0);
   const [orders, setOrders] = useState<OnlineStoreOrderRecord[]>([]);
+  const [counts, setCounts] = useState<OnlineStoreOrdersBucketCounts>(EMPTY_COUNTS);
+  const [hasMore, setHasMore] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [schemaNotReady, setSchemaNotReady] = useState(false);
-  const [activeFilter, setActiveFilter] = useState<OrderFilterTab>('all');
+  const [activePrimaryTab, setActivePrimaryTab] = useState<OrderPrimaryTab>('action_required');
+  const [actionSubFilter, setActionSubFilter] = useState<ActionSubFilter>('action_required');
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
   const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
   const [confirmCancelOrderId, setConfirmCancelOrderId] = useState<string | null>(null);
   const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
   const [copiedStoreUrl, setCopiedStoreUrl] = useState(false);
+  const [processingModalOrder, setProcessingModalOrder] = useState<OnlineStoreOrderRecord | null>(
+    null
+  );
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error' | 'info';
     text: string;
+    notaId?: string;
   } | null>(null);
-
-  const loadWorkspaceData = useCallback(async () => {
-    if (isDemoMode) {
-      setIsLoading(false);
-      return;
-    }
-    setIsLoading(true);
-    try {
-      const token = await getAccessToken();
-      if (!token) {
-        setFeedback({ type: 'error', text: 'Sesi login tidak ditemukan. Muat ulang halaman.' });
-        return;
-      }
-
-      const orderParams = new URLSearchParams();
-      if (activeBranchId) orderParams.set('branchId', activeBranchId);
-      orderParams.set('status', 'all');
-      orderParams.set('limit', '100');
-
-      const [summaryRes, ordersRes] = await Promise.all([
-        fetch('/api/tenant/online-store/summary', {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-        }),
-        fetch(`/api/tenant/online-store/orders?${orderParams.toString()}`, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-        }),
-      ]);
-
-      const summaryData = await summaryRes.json().catch(() => ({}));
-      const ordersData = await ordersRes.json().catch(() => ({}));
-
-      if (summaryData?.schemaNotReady || ordersData?.schemaNotReady) {
-        setSchemaNotReady(true);
-      } else {
-        setSchemaNotReady(false);
-      }
-
-      if (summaryRes.ok && summaryData?.ok) {
-        setStore(summaryData.store || null);
-        setPublishedProductCount(Number(summaryData.publishedProductCount || 0));
-      }
-
-      if (ordersRes.ok && ordersData?.ok) {
-        setOrders(Array.isArray(ordersData.orders) ? ordersData.orders : []);
-      } else if (!ordersData?.schemaNotReady) {
-        setFeedback({
-          type: 'error',
-          text: ordersData?.error || 'Gagal memuat daftar pesanan Online Store.',
-        });
-      }
-    } catch (err: unknown) {
-      setFeedback({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Gagal menghubungi server Online Store.',
-      });
-    } finally {
-      setIsLoading(false);
-    }
-  }, [activeBranchId, getAccessToken, isDemoMode]);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
-    void loadWorkspaceData();
-  }, [loadWorkspaceData]);
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchQuery.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
+  const effectiveBucket: OnlineStoreOrderFilterBucket = useMemo(() => {
+    if (activePrimaryTab === 'action_required') {
+      return actionSubFilter;
+    }
+    return activePrimaryTab;
+  }, [activePrimaryTab, actionSubFilter]);
+
+  const loadWorkspaceData = useCallback(
+    async (opts?: { append?: boolean; offsetOverride?: number; includeSummary?: boolean }) => {
+      if (isDemoMode) {
+        setIsLoading(false);
+        setIsLoadingMore(false);
+        return;
+      }
+      const append = Boolean(opts?.append);
+      const nextOffset = append ? opts?.offsetOverride ?? orders.length : 0;
+      const includeSummary = opts?.includeSummary !== false;
+      const seq = ++requestSeqRef.current;
+
+      if (append) {
+        setIsLoadingMore(true);
+      } else {
+        setIsLoading(true);
+      }
+
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          setFeedback({ type: 'error', text: 'Sesi login tidak ditemukan. Muat ulang halaman.' });
+          return;
+        }
+
+        const orderParams = new URLSearchParams();
+        if (activeBranchId) orderParams.set('branchId', activeBranchId);
+        orderParams.set('bucket', effectiveBucket);
+        orderParams.set('limit', String(ORDERS_PAGE_SIZE));
+        orderParams.set('offset', String(nextOffset));
+        if (debouncedSearch) {
+          orderParams.set('search', debouncedSearch);
+        }
+
+        const ordersPromise = fetch(`/api/tenant/online-store/orders?${orderParams.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const summaryPromise = includeSummary
+          ? fetch('/api/tenant/online-store/summary', {
+              headers: { Authorization: `Bearer ${token}` },
+              cache: 'no-store',
+            })
+          : Promise.resolve(null);
+
+        const [summaryRes, ordersRes] = await Promise.all([summaryPromise, ordersPromise]);
+
+        if (seq !== requestSeqRef.current) return;
+
+        const summaryData = summaryRes ? await summaryRes.json().catch(() => ({})) : null;
+        const ordersData = await ordersRes.json().catch(() => ({}));
+
+        if (summaryData?.schemaNotReady || ordersData?.schemaNotReady) {
+          setSchemaNotReady(true);
+        } else {
+          setSchemaNotReady(false);
+        }
+
+        if (summaryRes && summaryRes.ok && summaryData?.ok) {
+          setStore(summaryData.store || null);
+          setPublishedProductCount(Number(summaryData.publishedProductCount || 0));
+        }
+
+        if (ordersRes.ok && ordersData?.ok) {
+          const nextRows: OnlineStoreOrderRecord[] = Array.isArray(ordersData.orders)
+            ? ordersData.orders
+            : [];
+          setOrders((prev) => {
+            if (!append) return nextRows;
+            const seen = new Set(prev.map((o) => o.id));
+            return [...prev, ...nextRows.filter((o) => !seen.has(o.id))];
+          });
+          setHasMore(Boolean(ordersData.hasMore));
+          if (ordersData.counts && typeof ordersData.counts === 'object') {
+            setCounts({
+              total: Number(ordersData.counts.total || 0),
+              actionRequired: Number(ordersData.counts.actionRequired || 0),
+              waAction: Number(ordersData.counts.waAction || 0),
+              midtransPending: Number(ordersData.counts.midtransPending || 0),
+              converted: Number(ordersData.counts.converted || 0),
+              cancelled: Number(ordersData.counts.cancelled || 0),
+            });
+          }
+        } else if (!ordersData?.schemaNotReady) {
+          setFeedback({
+            type: 'error',
+            text: ordersData?.error || 'Gagal memuat daftar pesanan Online Store.',
+          });
+        }
+      } catch (err: unknown) {
+        if (seq !== requestSeqRef.current) return;
+        setFeedback({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Gagal menghubungi server Online Store.',
+        });
+      } finally {
+        if (seq === requestSeqRef.current) {
+          setIsLoading(false);
+          setIsLoadingMore(false);
+        }
+      }
+    },
+    [activeBranchId, debouncedSearch, effectiveBucket, getAccessToken, isDemoMode, orders.length]
+  );
+
+  useEffect(() => {
+    void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeBranchId, effectiveBucket, debouncedSearch, isDemoMode]);
 
   const handleUpdateOrderStatus = async (
     orderId: string,
@@ -223,7 +337,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               ? 'Pesanan ditandai sudah dikonfirmasi dengan pelanggan.'
               : 'Status pesanan berhasil diperbarui.',
       });
-      await loadWorkspaceData();
+      await loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
     } catch (err: unknown) {
       setFeedback({
         type: 'error',
@@ -231,6 +345,46 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
       });
     } finally {
       setBusyOrderId(null);
+    }
+  };
+
+  const handleLinkOrderConverted = async (
+    onlineOrderId: string,
+    linkedPosOrderId: string,
+    posCustomerName: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (isDemoMode) return { ok: true };
+    try {
+      const token = await getAccessToken();
+      if (!token) return { ok: false, error: 'Sesi login tidak ditemukan.' };
+      const res = await fetch(
+        `/api/tenant/online-store/orders/${encodeURIComponent(onlineOrderId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            status: 'converted_to_pos',
+            linkedPosOrderId,
+            posCustomerName,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          error: data?.error || 'Gagal memperbarui status Masuk POS pada pesanan Online Store.',
+        };
+      }
+      return { ok: true };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menghubungi server Online Store.',
+      };
     }
   };
 
@@ -260,25 +414,33 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         return;
       }
 
-      if (data.paymentStatus === 'paid' && data.linkedPosOrderId) {
+      const syncedPaymentStatus = data.paymentStatus || data.order?.paymentStatus;
+      const syncedNotaId = data.linkedPosOrderId || data.order?.linkedPosOrderId || null;
+
+      if (syncedPaymentStatus === 'paid' && syncedNotaId) {
         setFeedback({
           type: 'success',
-          text: `Pembayaran #${order.orderCode} LUNAS! Pesanan otomatis masuk antrian POS dengan nomor nota #${data.linkedPosOrderId} (Lunas · Non-Tunai Midtrans).`,
+          text: `Pembayaran #${order.orderCode} LUNAS! Pesanan otomatis masuk antrian POS dengan nomor nota #${syncedNotaId} (Lunas · Non-Tunai Midtrans).`,
+          notaId: String(syncedNotaId),
         });
         onPosDataChanged?.();
-      } else if (data.paymentStatus === 'pending') {
+      } else if (syncedPaymentStatus === 'pending') {
         setFeedback({
           type: 'info',
-          text: `Status pembayaran #${order.orderCode} di Midtrans masih menunggu pembayaran pelanggan.`,
+          text:
+            data.message ||
+            `Status pembayaran #${order.orderCode} di Midtrans masih menunggu pembayaran pelanggan.`,
         });
       } else {
         setFeedback({
           type: 'info',
-          text: `Status pembayaran #${order.orderCode}: ${data.paymentStatus || 'belum lunas'}.`,
+          text:
+            data.message ||
+            `Status pembayaran #${order.orderCode}: ${syncedPaymentStatus || 'belum lunas'}.`,
         });
       }
 
-      await loadWorkspaceData();
+      await loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
     } catch (err: unknown) {
       setFeedback({
         type: 'error',
@@ -326,51 +488,13 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     }
   };
 
-  const stats = useMemo(() => {
-    let waAction = 0;
-    let midtransPending = 0;
-    let converted = 0;
-    let cancelled = 0;
-    for (const o of orders) {
-      if (o.status === 'cancelled') {
-        cancelled += 1;
-      } else if (o.paymentStatus === 'paid' || o.status === 'converted_to_pos' || Boolean(o.linkedPosOrderId)) {
-        converted += 1;
-      } else if (o.paymentMode === 'midtrans' && o.paymentStatus === 'pending') {
-        midtransPending += 1;
-      } else {
-        waAction += 1;
-      }
-    }
-    return {
-      total: orders.length,
-      waAction,
-      midtransPending,
-      converted,
-      cancelled,
-    };
-  }, [orders]);
-
-  const filteredOrders = useMemo(() => {
+  const displayedOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    // Server sudah memfilter bucket & pencarian teks utama; filter ringan di klien ini menjaga respons instan saat mengetik
+    if (!q || q === debouncedSearch.toLowerCase()) {
+      return orders;
+    }
     return orders.filter((o) => {
-      const isConverted =
-        o.paymentStatus === 'paid' ||
-        o.status === 'converted_to_pos' ||
-        Boolean(o.linkedPosOrderId);
-      const isMidtransPending =
-        !isConverted &&
-        o.status !== 'cancelled' &&
-        o.paymentMode === 'midtrans' &&
-        o.paymentStatus === 'pending';
-      const isWaAction = !isConverted && !isMidtransPending && o.status !== 'cancelled';
-
-      if (activeFilter === 'wa_action' && !isWaAction) return false;
-      if (activeFilter === 'midtrans_pending' && !isMidtransPending) return false;
-      if (activeFilter === 'converted' && !isConverted) return false;
-      if (activeFilter === 'cancelled' && o.status !== 'cancelled') return false;
-
-      if (!q) return true;
       const inItems = (o.items || []).some(
         (it) =>
           (it.itemDescription || '').toLowerCase().includes(q) ||
@@ -386,7 +510,9 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         inItems
       );
     });
-  }, [activeFilter, orders, searchQuery]);
+  }, [debouncedSearch, orders, searchQuery]);
+
+  const canUseInlineProcessModal = Boolean(onSaveOrderToPos && onAddCustomer && !isDemoMode);
 
   const publicUrl = store?.slug ? buildOnlineStorePublicUrl(store.slug) : '';
   const previewHref = store?.slug ? `/store/${store.slug}?preview=1` : '';
@@ -459,7 +585,9 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
             <button
               type="button"
               disabled={isLoading}
-              onClick={() => void loadWorkspaceData()}
+              onClick={() =>
+                void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: true })
+              }
               className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
             >
               {isLoading ? 'Memuat...' : 'Segarkan'}
@@ -482,10 +610,14 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           <strong>Migrasi Database Diperlukan:</strong> Pastikan file migrasi{' '}
           <code className="font-mono bg-white px-1 py-0.5 rounded border border-amber-200">
             supabase_stage3_26_online_store_addon.sql
-          </code>{' '}
-          dan{' '}
+          </code>
+          ,{' '}
           <code className="font-mono bg-white px-1 py-0.5 rounded border border-amber-200">
             supabase_stage3_27_online_store_checkout_payment.sql
+          </code>
+          , dan{' '}
+          <code className="font-mono bg-white px-1 py-0.5 rounded border border-amber-200">
+            supabase_stage3_29_online_store_payment_sync_fix.sql
           </code>{' '}
           sudah dijalankan di Supabase SQL Editor.
         </div>
@@ -493,7 +625,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
 
       {feedback && (
         <div
-          className={`rounded-xl border px-4 py-3 text-xs font-medium flex items-center justify-between gap-3 ${
+          className={`rounded-xl border px-4 py-3 text-xs font-medium flex flex-wrap items-center justify-between gap-3 ${
             feedback.type === 'success'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
               : feedback.type === 'info'
@@ -502,66 +634,124 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           }`}
         >
           <span>{feedback.text}</span>
-          <button
-            type="button"
-            onClick={() => setFeedback(null)}
-            className="text-xs font-bold opacity-70 hover:opacity-100"
-          >
-            Tutup
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {feedback.notaId && onOpenReceivableByNota && (
+              <button
+                type="button"
+                onClick={() => onOpenReceivableByNota(feedback.notaId!)}
+                className="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-700"
+              >
+                Lihat Nota #{feedback.notaId}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-xs font-bold opacity-70 hover:opacity-100"
+            >
+              Tutup
+            </button>
+          </div>
         </div>
       )}
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-white border border-gray-200 rounded-xl p-4">
-          <p className="text-xs font-medium text-gray-500">Total Pesanan Etalase</p>
-          <p className="text-2xl font-extrabold text-gray-900 mt-1 tabular-nums">{stats.total}</p>
-        </div>
-        <div className="bg-white border border-amber-200 rounded-xl p-4">
-          <p className="text-xs font-medium text-amber-700">Perlu Konfirmasi WA</p>
-          <p className="text-2xl font-extrabold text-amber-800 mt-1 tabular-nums">
-            {stats.waAction}
+        <button
+          type="button"
+          onClick={() => {
+            setActivePrimaryTab('action_required');
+            setActionSubFilter('action_required');
+          }}
+          className="text-left bg-white border border-amber-200 rounded-xl p-4 hover:bg-amber-50/40 transition-colors"
+        >
+          <p className="text-xs font-medium text-amber-800">Perlu Tindakan</p>
+          <p className="text-2xl font-extrabold text-amber-900 mt-1 tabular-nums">
+            {counts.actionRequired}
           </p>
-        </div>
-        <div className="bg-white border border-sky-200 rounded-xl p-4">
-          <p className="text-xs font-medium text-sky-700">Menunggu Bayar Midtrans</p>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActivePrimaryTab('action_required');
+            setActionSubFilter('wa_action');
+          }}
+          className="text-left bg-white border border-gray-200 rounded-xl p-4 hover:bg-gray-50 transition-colors"
+        >
+          <p className="text-xs font-medium text-gray-600">Konfirmasi WA</p>
+          <p className="text-2xl font-extrabold text-gray-900 mt-1 tabular-nums">
+            {counts.waAction}
+          </p>
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setActivePrimaryTab('action_required');
+            setActionSubFilter('midtrans_pending');
+          }}
+          className="text-left bg-white border border-sky-200 rounded-xl p-4 hover:bg-sky-50/40 transition-colors"
+        >
+          <p className="text-xs font-medium text-sky-700">Menunggu Midtrans</p>
           <p className="text-2xl font-extrabold text-sky-900 mt-1 tabular-nums">
-            {stats.midtransPending}
+            {counts.midtransPending}
           </p>
-        </div>
-        <div className="bg-white border border-emerald-200 rounded-xl p-4">
-          <p className="text-xs font-medium text-emerald-700">Lunas · Masuk POS</p>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActivePrimaryTab('converted')}
+          className="text-left bg-white border border-emerald-200 rounded-xl p-4 hover:bg-emerald-50/40 transition-colors"
+        >
+          <p className="text-xs font-medium text-emerald-700">Masuk POS</p>
           <p className="text-2xl font-extrabold text-emerald-800 mt-1 tabular-nums">
-            {stats.converted}
+            {counts.converted}
           </p>
-        </div>
+        </button>
       </div>
 
       {/* Filter & Search Bar */}
-      <div className="bg-white border border-gray-200 rounded-2xl p-4 space-y-4">
+      <div className="bg-white border border-gray-200 rounded-2xl p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
-                { key: 'all', label: `Semua (${stats.total})` },
-                { key: 'wa_action', label: `Konfirmasi WA (${stats.waAction})` },
-                { key: 'midtrans_pending', label: `Menunggu Midtrans (${stats.midtransPending})` },
-                { key: 'converted', label: `Masuk POS (${stats.converted})` },
-                { key: 'cancelled', label: `Dibatalkan (${stats.cancelled})` },
+                {
+                  key: 'action_required',
+                  label: 'Perlu Tindakan',
+                  count: counts.actionRequired,
+                  highlight: counts.actionRequired > 0,
+                },
+                { key: 'converted', label: 'Masuk POS', count: counts.converted, highlight: false },
+                { key: 'cancelled', label: 'Dibatalkan', count: counts.cancelled, highlight: false },
+                { key: 'all', label: 'Semua', count: counts.total, highlight: false },
               ] as const
             ).map((tab) => (
               <button
                 key={tab.key}
                 type="button"
-                onClick={() => setActiveFilter(tab.key)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                  activeFilter === tab.key
+                onClick={() => {
+                  setActivePrimaryTab(tab.key);
+                  if (tab.key === 'action_required') {
+                    setActionSubFilter('action_required');
+                  }
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors inline-flex items-center gap-1.5 ${
+                  activePrimaryTab === tab.key
                     ? 'bg-gray-900 text-white border-gray-900'
                     : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
                 }`}
               >
-                {tab.label}
+                <span>{tab.label}</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold tabular-nums ${
+                    activePrimaryTab === tab.key
+                      ? 'bg-white/20 text-white'
+                      : tab.highlight
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-gray-100 text-gray-600'
+                  }`}
+                >
+                  {tab.count}
+                </span>
               </button>
             ))}
           </div>
@@ -570,10 +760,40 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Cari #ONL, nama, WA, deskripsi, atau #INV..."
+            placeholder="Cari #ONL, nama, WA, atau #INV..."
             className="w-full sm:w-72 rounded-lg border border-gray-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:ring-indigo-500"
           />
         </div>
+
+        {/* Sub-filter cepat khusus tab Perlu Tindakan */}
+        {activePrimaryTab === 'action_required' && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 border-t border-gray-100">
+            <span className="text-[11px] font-medium text-gray-500 mr-1">Filter cepat:</span>
+            {(
+              [
+                {
+                  key: 'action_required',
+                  label: `Semua Perlu Tindakan (${counts.actionRequired})`,
+                },
+                { key: 'wa_action', label: `Konfirmasi WA (${counts.waAction})` },
+                { key: 'midtrans_pending', label: `Menunggu Midtrans (${counts.midtransPending})` },
+              ] as const
+            ).map((chip) => (
+              <button
+                key={chip.key}
+                type="button"
+                onClick={() => setActionSubFilter(chip.key)}
+                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
+                  actionSubFilter === chip.key
+                    ? 'bg-amber-100 text-amber-900 border-amber-300'
+                    : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                }`}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Orders List */}
         {isLoading ? (
@@ -599,13 +819,15 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               </button>
             )}
           </div>
-        ) : filteredOrders.length === 0 ? (
+        ) : displayedOrders.length === 0 ? (
           <div className="py-12 text-center text-xs text-gray-500 border border-dashed border-gray-200 rounded-xl">
-            Belum ada pesanan Online Store pada filter ini.
+            {activePrimaryTab === 'action_required' && !debouncedSearch
+              ? 'Semua pesanan aktif sudah tertangani. Tidak ada pesanan yang menunggu tindakan saat ini.'
+              : 'Belum ada pesanan Online Store pada filter ini.'}
           </div>
         ) : (
           <div className="space-y-3">
-            {filteredOrders.map((order) => {
+            {displayedOrders.map((order) => {
               const statusMeta = STATUS_BADGE[order.status] || STATUS_BADGE.pending_review;
               const paymentMeta = getPaymentBadge(order);
               const isPaidOrConverted =
@@ -778,14 +1000,22 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          onSendOrderToPos(order);
-                          if (order.status === 'pending_review') {
-                            void handleUpdateOrderStatus(order.id, 'confirmed');
+                          if (canUseInlineProcessModal) {
+                            setProcessingModalOrder(order);
+                          } else {
+                            onSendOrderToPos(order);
+                            if (order.status === 'pending_review') {
+                              void handleUpdateOrderStatus(order.id, 'confirmed');
+                            }
                           }
                         }}
-                        className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700"
+                        className={
+                          order.paymentMode === 'midtrans' && order.paymentStatus === 'pending'
+                            ? 'px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-800 hover:bg-indigo-100'
+                            : 'px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700'
+                        }
                       >
-                        Kirim ke Form Order POS
+                        Simulasikan / Proses
                       </button>
                     )}
 
@@ -799,13 +1029,15 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyOrderText(order)}
-                      className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50"
-                    >
-                      {copiedOrderId === order.id ? 'Format Tersalin!' : 'Salin Format Online Order'}
-                    </button>
+                    {!isPaidOrConverted && order.status !== 'cancelled' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyOrderText(order)}
+                        className="px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                      >
+                        {copiedOrderId === order.id ? 'Format Tersalin!' : 'Salin Format Online Order'}
+                      </button>
+                    )}
 
                     {waHref && (
                       <a
@@ -862,9 +1094,57 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                 </div>
               );
             })}
+
+            {hasMore && (
+              <div className="pt-2 flex items-center justify-center">
+                <button
+                  type="button"
+                  disabled={isLoadingMore}
+                  onClick={() =>
+                    void loadWorkspaceData({
+                      append: true,
+                      offsetOverride: orders.length,
+                      includeSummary: false,
+                    })
+                  }
+                  className="px-4 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                >
+                  {isLoadingMore
+                    ? 'Memuat pesanan berikutnya...'
+                    : `Muat Lebih Banyak (Ditampilkan ${orders.length})`}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>
+
+      {processingModalOrder && onSaveOrderToPos && onAddCustomer && (
+        <OnlineStoreProcessModal
+          order={processingModalOrder}
+          storeName={store?.storeDisplayName || storeName}
+          products={products}
+          categories={categories}
+          finishings={finishings}
+          customers={customers}
+          productCostMetadata={productCostMetadata}
+          productCostGroups={productCostGroups}
+          finishingCostMetadata={finishingCostMetadata}
+          onAddCustomer={onAddCustomer}
+          onSaveOrderToPos={onSaveOrderToPos}
+          onLinkOrderConverted={handleLinkOrderConverted}
+          onClose={() => setProcessingModalOrder(null)}
+          onSuccess={({ orderCode, savedNotaId, customerName }) => {
+            setProcessingModalOrder(null);
+            setFeedback({
+              type: 'success',
+              text: `Pesanan #${orderCode} (${customerName}) berhasil disimpan ke POS dengan nomor nota #${savedNotaId} (Belum Lunas · Dalam Antrian) dan dipindahkan ke tab Masuk POS.`,
+              notaId: savedNotaId,
+            });
+            void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
+          }}
+        />
+      )}
     </div>
   );
 };

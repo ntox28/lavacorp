@@ -5991,6 +5991,89 @@ const App: React.FC = () => {
     }
   }, [tenantInfo?.status, allocateNextNotaNumber, syncAppSequenceFallback, notificationSettings]);
 
+  const handleSaveOnlineStoreOrderToPos = useCallback(async (newOrder: SavedOrder): Promise<{ ok: boolean; savedId?: string; error?: string }> => {
+    if (tenantInfo?.status === 'suspended') {
+      return {
+        ok: false,
+        error: 'Workspace sedang dinonaktifkan (suspended). Transaksi baru tidak dapat disimpan.',
+      };
+    }
+    try {
+      let orderData: SavedOrder | null = null;
+      let orderError: any = null;
+      let usedAlloc: { notaId: string; usedFallback: boolean; usedCounter: number; prefixUsed: string } | null = null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const alloc = await allocateNextNotaNumber(attempt);
+        usedAlloc = alloc;
+        const candidate: SavedOrder = { ...newOrder, id: alloc.notaId };
+        const res = await supabase.from('orders').insert(candidate).select().single();
+        if (!res.error && res.data) {
+          orderData = res.data as SavedOrder;
+          orderError = null;
+          break;
+        }
+        orderError = res.error;
+        const isDuplicate = res.error?.code === '23505' || (res.error?.message || '').toLowerCase().includes('duplicate');
+        if (!isDuplicate) break;
+      }
+
+      if (orderError || !orderData) {
+        return { ok: false, error: orderError?.message || 'Gagal menyimpan nota POS.' };
+      }
+
+      if (usedAlloc?.usedFallback) {
+        const nextSeq = usedAlloc.usedCounter + 1;
+        setNoteCounter(nextSeq);
+        const { error: seqError } = await syncAppSequenceFallback(usedAlloc.prefixUsed, nextSeq);
+        if (seqError) console.error('Failed to update sequence for online store order:', seqError.message);
+      }
+
+      setAllOrders(prev => (prev.some(o => o.id === orderData!.id) ? prev : [...prev, orderData!]));
+
+      const dueDate = new Date(orderData.orderDate || new Date().toISOString().substring(0, 10));
+      dueDate.setDate(dueDate.getDate() + (notificationSettings.defaultDueDateDays || 7));
+      const newDueDate = Number.isNaN(dueDate.getTime())
+        ? new Date(Date.now() + 7 * 86400_000).toISOString().substring(0, 10)
+        : dueDate.toISOString().substring(0, 10);
+
+      const newReceivable: Omit<ReceivableItem, 'payments'> = {
+        id: orderData.id,
+        customer: orderData.customer,
+        amount: orderData.totalPrice,
+        due: newDueDate,
+        paymentStatus: 'Belum Lunas',
+        productionStatus: 'Dalam Antrian',
+      };
+
+      const { error: receivableError } = await supabase.from('receivables').insert(newReceivable);
+      if (receivableError) {
+        return {
+          ok: false,
+          error: `Nota ${orderData.id} tersimpan di orders, namun gagal membuat data piutang: ${receivableError.message}`,
+        };
+      }
+
+      setReceivables(prev => (prev.some(r => r.id === newReceivable.id) ? prev : [...prev, { ...newReceivable, payments: [] }]));
+
+      dispatchOperationalWebPushClient({
+        isDemoMode,
+        branchId: activeBranchId,
+        eventType: 'new_order',
+        orderId: orderData.id,
+        customerName: orderData.customer,
+        dedupeKey: `order-${orderData.id}`,
+      });
+
+      return { ok: true, savedId: orderData.id };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal menyimpan order Online Store ke POS.',
+      };
+    }
+  }, [tenantInfo?.status, allocateNextNotaNumber, syncAppSequenceFallback, notificationSettings.defaultDueDateDays, isDemoMode, activeBranchId]);
+
   const formatAuditRp = (amount: number): string =>
     `Rp${Math.round(Number(amount) || 0).toLocaleString('id-ID')}`;
 
@@ -12282,7 +12365,7 @@ const App: React.FC = () => {
       case 'cashFlow': return <CashFlow allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} ownerMonthlyClosings={ownerMonthlyClosings} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddCashTransfer={handleAddCashTransfer} onUpdateCashTransfer={handleUpdateCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
       case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} userLevel={profile?.level} isTenantOwner={isTenantOwner} activeBranchId={activeBranch?.id || activeBranchId} activeBranchName={activeBranch?.name} getAccessToken={getAccessToken} serverCashBalances={serverCashBalances} serverMonthlySummary={serverOwnerMonthlySummary} isLoadingServerMonthlySummary={isLoadingServerOwnerMonthlySummary} onRefreshServerMonthlySummary={() => void fetchServerOwnerMonthlySummary(true)} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onNavigateMenu={handleMenuClick} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} wasteRecords={wasteRecords} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onUpdateTransaction={handleUpdateOwnerTransaction} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} onAddCustomer={handleAddCustomer} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} tenantPlan={tenantInfo?.plan} activeBranchId={activeBranch?.id || activeBranchId} getAccessToken={getAccessToken} isFullHistoryLoaded={isFullHistoryLoaded} tenantAiSettings={tenantAiSettings} pendingOnlineStoreOrderForPos={pendingOnlineStoreOrderForPos} onClearPendingOnlineStoreOrderForPos={() => setPendingOnlineStoreOrderForPos(null)} />;
-      case 'onlineStore': return <OnlineStoreWorkspace activeBranchId={activeBranch?.id || activeBranchId} activeBranchName={activeBranch?.name} storeName={displayStoreInfo.name} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onSendOrderToPos={(order) => { setPendingOnlineStoreOrderForPos(order); handleMenuClick('sales'); }} onOpenOnlineStoreSettings={() => { setSettingsInitialTab('addons'); setActiveMenu('settings'); }} onOpenReceivableByNota={handleOpenReceivableSearch} onPosDataChanged={() => void handleManualSyncWorkspace('Menyinkronkan order POS Online Store...')} />;
+      case 'onlineStore': return <OnlineStoreWorkspace activeBranchId={activeBranch?.id || activeBranchId} activeBranchName={activeBranch?.name} storeName={displayStoreInfo.name} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} getAccessToken={getAccessToken} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} onAddCustomer={handleAddCustomer} onSaveOrderToPos={handleSaveOnlineStoreOrderToPos} onSendOrderToPos={(order) => { setPendingOnlineStoreOrderForPos(order); handleMenuClick('sales'); }} onOpenOnlineStoreSettings={() => { setSettingsInitialTab('addons'); setActiveMenu('settings'); }} onOpenReceivableByNota={handleOpenReceivableSearch} onPosDataChanged={() => void handleManualSyncWorkspace('Menyinkronkan order POS Online Store...')} />;
       case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} onUpdatePaidPayments={handleUpdateReceivablePayments} onRefreshReceivable={handleRefreshSingleReceivable} getAccessToken={getAccessToken} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeCashSnapshot={liveStoreCashSnapshot} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onUpdateCashDrawerLog={handleUpdateCashDrawerLog} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} platformBranding={platformBranding} tenantPublicSlug={isDemoMode ? null : tenantInfo?.publicSlug} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} onOpenQRScanner={handleOpenQRScannerFromReceivables} />;
       case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeInfo={displayStoreInfo} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
       case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} supplierBills={supplierBills} expenseMetadata={expenseMetadata} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddPurchase={handleAddPurchase} onUpdatePurchasePayment={handleUpdatePurchasePayment} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;

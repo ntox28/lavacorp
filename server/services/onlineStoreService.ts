@@ -19,8 +19,10 @@ import {
   sanitizeSafeHttpUrl,
   sanitizeSafeHttpsDesignUrl,
   type OnlineStoreAssetCategory,
+  type OnlineStoreOrderFilterBucket,
   type OnlineStoreOrderItemSnapshot,
   type OnlineStoreOrderRecord,
+  type OnlineStoreOrdersBucketCounts,
   type OnlineStoreOrderStatus,
   type OnlineStorePaymentMode,
   type OnlineStorePaymentStatus,
@@ -52,6 +54,7 @@ import {
   sanitizePublicCustomerErrorMessage,
 } from './tenantOrderPaymentService.js';
 import {
+  TenantMidtransApiError,
   checkTenantMidtransTransactionStatus,
   createTenantMidtransSnapTransaction,
   verifyTenantMidtransWebhookSignature,
@@ -1734,49 +1737,226 @@ export async function saveTenantOnlineStoreProductsBatch(params: {
   };
 }
 
+function sanitizePostgrestSearchToken(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[%_(),.*\\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .slice(0, 80)
+    .trim();
+}
+
 export async function listTenantOnlineStoreOrders(params: {
   adminClient: SupabaseClient;
   tenantId: string;
   branchId?: string | null;
   isOwner: boolean;
   status?: string | null;
+  bucket?: OnlineStoreOrderFilterBucket | null;
+  limit?: number | null;
+  offset?: number | null;
+  search?: string | null;
 }): Promise<{
   schemaNotReady: boolean;
   orders: OnlineStoreOrderRecord[];
+  hasMore: boolean;
+  limit: number;
+  offset: number;
+  pendingCount: number;
+  counts: OnlineStoreOrdersBucketCounts;
 }> {
-  let query = params.adminClient
-    .from('online_store_orders')
-    .select('*')
-    .eq('tenant_id', params.tenantId)
-    .order('created_at', { ascending: false })
-    .limit(120);
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(params.limit) || 40)));
+  const safeOffset = Math.max(0, Math.floor(Number(params.offset) || 0));
+  const cleanSearch = sanitizePostgrestSearchToken(params.search || '');
+  const requestedBucket: OnlineStoreOrderFilterBucket | null =
+    params.bucket === 'action_required' ||
+    params.bucket === 'wa_action' ||
+    params.bucket === 'midtrans_pending' ||
+    params.bucket === 'converted' ||
+    params.bucket === 'cancelled' ||
+    params.bucket === 'all'
+      ? params.bucket
+      : null;
 
-  if (!params.isOwner && params.branchId) {
-    query = query.eq('branch_id', params.branchId);
-  } else if (params.branchId) {
-    query = query.eq('branch_id', params.branchId);
-  }
+  const emptyCounts: OnlineStoreOrdersBucketCounts = {
+    total: 0,
+    actionRequired: 0,
+    waAction: 0,
+    midtransPending: 0,
+    converted: 0,
+    cancelled: 0,
+  };
 
-  if (
-    params.status === 'pending_review' ||
-    params.status === 'confirmed' ||
-    params.status === 'converted_to_pos' ||
-    params.status === 'cancelled'
-  ) {
-    query = query.eq('status', params.status);
-  }
+  const buildListQuery = (withPaymentCols: boolean) => {
+    let q = params.adminClient
+      .from('online_store_orders')
+      .select('*')
+      .eq('tenant_id', params.tenantId);
 
-  const { data, error } = await query;
-  if (error) {
-    if (isMissingOnlineStoreSchemaError(error)) {
-      return { schemaNotReady: true, orders: [] };
+    if (params.branchId) {
+      q = q.eq('branch_id', params.branchId);
     }
-    throw error;
+
+    if (requestedBucket && requestedBucket !== 'all') {
+      if (requestedBucket === 'cancelled') {
+        q = q.eq('status', 'cancelled');
+      } else if (requestedBucket === 'converted') {
+        q = q.neq('status', 'cancelled');
+        q = withPaymentCols
+          ? q.or('status.eq.converted_to_pos,payment_status.eq.paid,linked_pos_order_id.not.is.null')
+          : q.or('status.eq.converted_to_pos,linked_pos_order_id.not.is.null');
+      } else if (requestedBucket === 'midtrans_pending') {
+        q = q
+          .neq('status', 'cancelled')
+          .neq('status', 'converted_to_pos')
+          .is('linked_pos_order_id', null);
+        if (withPaymentCols) {
+          q = q.eq('payment_mode', 'midtrans').eq('payment_status', 'pending');
+        } else {
+          // Without Stage 3.27 payment columns, there are no Midtrans pending orders
+          q = q.eq('status', '__none__');
+        }
+      } else if (requestedBucket === 'wa_action') {
+        q = q
+          .neq('status', 'cancelled')
+          .neq('status', 'converted_to_pos')
+          .is('linked_pos_order_id', null);
+        if (withPaymentCols) {
+          q = q
+            .neq('payment_status', 'paid')
+            .or('payment_mode.neq.midtrans,payment_status.neq.pending');
+        }
+      } else if (requestedBucket === 'action_required') {
+        q = q
+          .neq('status', 'cancelled')
+          .neq('status', 'converted_to_pos')
+          .is('linked_pos_order_id', null);
+        if (withPaymentCols) {
+          q = q.neq('payment_status', 'paid');
+        }
+      }
+    } else if (
+      params.status === 'pending_review' ||
+      params.status === 'confirmed' ||
+      params.status === 'converted_to_pos' ||
+      params.status === 'cancelled'
+    ) {
+      q = q.eq('status', params.status);
+    }
+
+    if (cleanSearch) {
+      const pattern = `%${cleanSearch}%`;
+      q = withPaymentCols
+        ? q.or(
+            `order_code.ilike.${pattern},customer_name.ilike.${pattern},customer_phone.ilike.${pattern},linked_pos_order_id.ilike.${pattern},pos_customer_name.ilike.${pattern}`
+          )
+        : q.or(
+            `order_code.ilike.${pattern},customer_name.ilike.${pattern},customer_phone.ilike.${pattern},linked_pos_order_id.ilike.${pattern}`
+          );
+    }
+
+    return q
+      .order('created_at', { ascending: false })
+      .range(safeOffset, safeOffset + safeLimit);
+  };
+
+  let withPaymentCols = true;
+  let listResult = await buildListQuery(true);
+  if (listResult.error && isMissingOnlineStorePaymentColumnsError(listResult.error)) {
+    withPaymentCols = false;
+    listResult = await buildListQuery(false);
+  }
+
+  if (listResult.error) {
+    if (isMissingOnlineStoreSchemaError(listResult.error)) {
+      return {
+        schemaNotReady: true,
+        orders: [],
+        hasMore: false,
+        limit: safeLimit,
+        offset: safeOffset,
+        pendingCount: 0,
+        counts: emptyCounts,
+      };
+    }
+    throw listResult.error;
+  }
+
+  const rawRows = (listResult.data || []) as Array<Record<string, unknown>>;
+  const hasMore = rawRows.length > safeLimit;
+  const pageOrders = rawRows.slice(0, safeLimit).map((r) => normalizeOrderRow(r));
+
+  // Hitung ringkasan per tab secara efisien (head-only exact count) agar tetap akurat meski pesanan ribuan
+  const buildCountBase = () => {
+    let q = params.adminClient
+      .from('online_store_orders')
+      .select('id', { count: 'exact', head: true })
+      .eq('tenant_id', params.tenantId);
+    if (params.branchId) {
+      q = q.eq('branch_id', params.branchId);
+    }
+    return q;
+  };
+
+  let counts: OnlineStoreOrdersBucketCounts = { ...emptyCounts };
+  try {
+    const [totalRes, cancelledRes, convertedRes, actionRes, midtransPendingRes] = await Promise.all([
+      buildCountBase(),
+      buildCountBase().eq('status', 'cancelled'),
+      withPaymentCols
+        ? buildCountBase()
+            .neq('status', 'cancelled')
+            .or('status.eq.converted_to_pos,payment_status.eq.paid,linked_pos_order_id.not.is.null')
+        : buildCountBase()
+            .neq('status', 'cancelled')
+            .or('status.eq.converted_to_pos,linked_pos_order_id.not.is.null'),
+      withPaymentCols
+        ? buildCountBase()
+            .neq('status', 'cancelled')
+            .neq('status', 'converted_to_pos')
+            .neq('payment_status', 'paid')
+            .is('linked_pos_order_id', null)
+        : buildCountBase()
+            .neq('status', 'cancelled')
+            .neq('status', 'converted_to_pos')
+            .is('linked_pos_order_id', null),
+      withPaymentCols
+        ? buildCountBase()
+            .neq('status', 'cancelled')
+            .neq('status', 'converted_to_pos')
+            .is('linked_pos_order_id', null)
+            .eq('payment_mode', 'midtrans')
+            .eq('payment_status', 'pending')
+        : Promise.resolve({ count: 0, error: null }),
+    ]);
+
+    const total = Number(totalRes.count || 0);
+    const cancelled = Number(cancelledRes.count || 0);
+    const converted = Number(convertedRes.count || 0);
+    const actionRequired = Number(actionRes.count || 0);
+    const midtransPending = Number(midtransPendingRes.count || 0);
+    const waAction = Math.max(0, actionRequired - midtransPending);
+
+    counts = {
+      total,
+      actionRequired,
+      waAction,
+      midtransPending,
+      converted,
+      cancelled,
+    };
+  } catch (countErr) {
+    console.warn('[onlineStoreService] bucket count fallback:', countErr);
   }
 
   return {
     schemaNotReady: false,
-    orders: (data || []).map((r) => normalizeOrderRow(r as Record<string, unknown>)),
+    orders: pageOrders,
+    hasMore,
+    limit: safeLimit,
+    offset: safeOffset,
+    pendingCount: counts.actionRequired,
+    counts,
   };
 }
 
@@ -1788,6 +1968,7 @@ export async function updateTenantOnlineStoreOrderStatus(params: {
   orderId: string;
   status: OnlineStoreOrderStatus;
   linkedPosOrderId?: string | null;
+  posCustomerName?: string | null;
   actorEmail: string;
 }): Promise<
   | { ok: true; order: OnlineStoreOrderRecord }
@@ -1809,23 +1990,40 @@ export async function updateTenantOnlineStoreOrderStatus(params: {
     return { ok: false, status: 403, error: 'Pesanan ini berada di cabang lain.' };
   }
 
-  const updatePayload: Record<string, unknown> = {
+  const basePayload: Record<string, unknown> = {
     status: params.status,
     handled_by_email: params.actorEmail,
     handled_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
   };
   if (typeof params.linkedPosOrderId === 'string' && params.linkedPosOrderId.trim()) {
-    updatePayload.linked_pos_order_id = sanitizePlainText(params.linkedPosOrderId, 64);
+    basePayload.linked_pos_order_id = sanitizePlainText(params.linkedPosOrderId, 64);
   }
 
-  const { data: updated, error: updateErr } = await params.adminClient
+  const updatePayload: Record<string, unknown> = { ...basePayload };
+  if (typeof params.posCustomerName === 'string' && params.posCustomerName.trim()) {
+    updatePayload.pos_customer_name = sanitizePlainText(params.posCustomerName, 120);
+  }
+
+  let { data: updated, error: updateErr } = await params.adminClient
     .from('online_store_orders')
     .update(updatePayload)
     .eq('id', params.orderId)
     .eq('tenant_id', params.tenantId)
     .select('*')
     .single();
+
+  if (updateErr && isMissingOnlineStorePaymentColumnsError(updateErr) && 'pos_customer_name' in updatePayload) {
+    const fallbackRes = await params.adminClient
+      .from('online_store_orders')
+      .update(basePayload)
+      .eq('id', params.orderId)
+      .eq('tenant_id', params.tenantId)
+      .select('*')
+      .single();
+    updated = fallbackRes.data;
+    updateErr = fallbackRes.error;
+  }
 
   if (updateErr || !updated) {
     return {
@@ -2119,11 +2317,26 @@ function isMissingOnlineStorePaymentColumnsError(error: unknown): boolean {
   const errObj = error as { code?: string; message?: string; details?: string };
   const code = String(errObj.code || '').toUpperCase();
   const text = `${errObj.message || ''} ${errObj.details || ''}`.toLowerCase();
-  if (code === '42703' || code === 'PGRST204') return true;
+
+  // PGRST203 = overload ambiguity (bukan kolom/fungsi hilang) -> jangan salah deteksi sebagai schema missing
+  if (code === 'PGRST203') return false;
+  if (code === '42703' || code === 'PGRST204' || code === 'PGRST202' || code === '42883') {
+    return true;
+  }
+
+  const looksMissing =
+    text.includes('does not exist') ||
+    text.includes('could not find the function') ||
+    text.includes('could not find the') ||
+    text.includes('schema cache');
+
+  if (!looksMissing) return false;
+
   return (
     text.includes('payment_mode') ||
     text.includes('payment_status') ||
     text.includes('midtrans_external_order_id') ||
+    text.includes('pos_customer_name') ||
     text.includes('finalize_paid_online_store_order')
   );
 }
@@ -2941,19 +3154,34 @@ async function finalizePaidOnlineStoreOrderInDb(params: {
   });
 
   if (error) {
-    console.error('[onlineStoreService] finalize_paid_online_store_order RPC error:', error.message);
+    const errCode = String((error as { code?: string }).code || '').toUpperCase();
+    const errDetails = String((error as { details?: string }).details || '');
+    console.error('[onlineStoreService] finalize_paid_online_store_order RPC error:', {
+      code: errCode || 'UNKNOWN',
+      message: error.message,
+      details: errDetails || undefined,
+      orderCode: params.order.orderCode,
+    });
+    if (errCode === 'PGRST203' || error.message.toLowerCase().includes('could not choose the best candidate function')) {
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'Konflik overload fungsi sinkronisasi pembayaran (PGRST203). Jalankan migrasi supabase_stage3_29_online_store_payment_sync_fix.sql di Supabase SQL Editor lalu coba lagi.',
+      };
+    }
     if (isMissingOnlineStorePaymentColumnsError(error)) {
       return {
         ok: false,
         status: 503,
         error:
-          'Skema sinkronisasi pembayaran Online Store (Stage 3.27) belum dijalankan di Supabase.',
+          'Skema sinkronisasi pembayaran Online Store (Stage 3.27/3.29) belum dijalankan di Supabase.',
       };
     }
     return {
       ok: false,
       status: 500,
-      error: 'Gagal membuat nota POS otomatis setelah pembayaran lunas.',
+      error: 'Gagal membuat nota POS otomatis setelah pembayaran lunas. Silakan coba cek status kembali.',
     };
   }
 
@@ -3041,12 +3269,48 @@ async function syncOnlineStoreOrderWithMidtransCore(params: {
     return { ok: false, status: runtime.status, error: runtime.error };
   }
 
-  const statusRes = await checkTenantMidtransTransactionStatus({
-    environment: order.midtransEnvironment || runtime.environment,
-    serverKey: runtime.serverKey,
-    externalOrderId: order.midtransExternalOrderId,
-    fetchImpl: params.fetchImpl,
-  });
+  let statusRes;
+  try {
+    statusRes = await checkTenantMidtransTransactionStatus({
+      environment: order.midtransEnvironment || runtime.environment,
+      serverKey: runtime.serverKey,
+      externalOrderId: order.midtransExternalOrderId,
+      fetchImpl: params.fetchImpl,
+    });
+  } catch (err: unknown) {
+    const credentialAccountChanged = Boolean(
+      order.midtransClientKey &&
+        runtime.clientKey &&
+        order.midtransClientKey !== runtime.clientKey
+    );
+    if (err instanceof TenantMidtransApiError) {
+      console.error('[onlineStoreService] Midtrans status sync error:', {
+        orderCode: order.orderCode,
+        httpStatus: err.httpStatus,
+        midtransStatusCode: err.midtransStatusCode,
+        environment: err.environment,
+        message: err.message,
+      });
+      const rotatedHint =
+        credentialAccountChanged && (err.httpStatus === 401 || err.httpStatus === 403)
+          ? ' Pengaturan akun Midtrans toko telah berubah sejak transaksi ini dibuat.'
+          : '';
+      return {
+        ok: false,
+        status: err.suggestedStatus,
+        error: `${err.userMessage}${rotatedHint}`,
+      };
+    }
+    console.error('[onlineStoreService] Midtrans status sync unexpected error:', {
+      orderCode: order.orderCode,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return {
+      ok: false,
+      status: 502,
+      error: 'Koneksi ke layanan pembayaran sedang bermasalah. Silakan coba beberapa saat lagi.',
+    };
+  }
 
   if (!statusRes.found) {
     return {
@@ -3353,6 +3617,10 @@ export async function syncTenantOnlineStoreOrderPayment(params: {
   | {
       ok: true;
       order: OnlineStoreOrderRecord;
+      paymentStatus: OnlineStorePaymentStatus;
+      orderStatus: OnlineStoreOrderStatus;
+      linkedPosOrderId: string | null;
+      posCustomerName: string | null;
       message: string;
     }
   | { ok: false; status: number; error: string }
@@ -3388,9 +3656,14 @@ export async function syncTenantOnlineStoreOrderPayment(params: {
     .eq('tenant_id', params.tenantId)
     .single();
 
+  const normalizedOrder = normalizeOrderRow((refreshed || orderRow) as Record<string, unknown>);
   return {
     ok: true,
-    order: normalizeOrderRow((refreshed || orderRow) as Record<string, unknown>),
+    order: normalizedOrder,
+    paymentStatus: syncRes.paymentStatus,
+    orderStatus: syncRes.orderStatus,
+    linkedPosOrderId: syncRes.linkedPosOrderId || normalizedOrder.linkedPosOrderId,
+    posCustomerName: syncRes.posCustomerName || normalizedOrder.posCustomerName,
     message: syncRes.message,
   };
 }

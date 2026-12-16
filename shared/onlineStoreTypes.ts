@@ -351,6 +351,23 @@ export interface OnlineStoreOrderRecord {
   updatedAt: string;
 }
 
+export type OnlineStoreOrderFilterBucket =
+  | 'action_required'
+  | 'wa_action'
+  | 'midtrans_pending'
+  | 'converted'
+  | 'cancelled'
+  | 'all';
+
+export interface OnlineStoreOrdersBucketCounts {
+  total: number;
+  actionRequired: number;
+  waAction: number;
+  midtransPending: number;
+  converted: number;
+  cancelled: number;
+}
+
 export type OnlineStoreAssetCategory = 'logo' | 'banner' | 'product';
 
 export interface OnlineStoreStorageAssetItem {

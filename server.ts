@@ -2262,6 +2262,7 @@ export function createApiApp(): express.Express {
         externalOrderId,
       });
 
+      res.setHeader('Cache-Control', 'no-store');
       if (syncRes.ok === false) {
         return res.status(syncRes.status).json({ ok: false, error: syncRes.error });
       }
@@ -8810,6 +8811,19 @@ export function createApiApp(): express.Express {
           ? req.query.branchId.trim()
           : null;
       const statusFilter = typeof req.query?.status === 'string' ? req.query.status.trim() : null;
+      const rawBucket = typeof req.query?.bucket === 'string' ? req.query.bucket.trim() : '';
+      const bucketFilter =
+        rawBucket === 'action_required' ||
+        rawBucket === 'wa_action' ||
+        rawBucket === 'midtrans_pending' ||
+        rawBucket === 'converted' ||
+        rawBucket === 'cancelled' ||
+        rawBucket === 'all'
+          ? rawBucket
+          : null;
+      const parsedLimit = Number(req.query?.limit);
+      const parsedOffset = Number(req.query?.offset);
+      const searchFilter = typeof req.query?.search === 'string' ? req.query.search.trim() : null;
 
       const effectiveBranchId = ctx.isOwner
         ? requestedBranch
@@ -8821,8 +8835,13 @@ export function createApiApp(): express.Express {
         branchId: effectiveBranchId,
         isOwner: ctx.isOwner,
         status: statusFilter,
+        bucket: bucketFilter,
+        limit: Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : 40,
+        offset: Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0,
+        search: searchFilter,
       });
 
+      res.setHeader('Cache-Control', 'no-store');
       return res.json({ ok: true, ...listRes });
     } catch (err: unknown) {
       console.error('[GET /api/tenant/online-store/orders] error:', err);
@@ -8854,6 +8873,8 @@ export function createApiApp(): express.Express {
 
       const linkedPosOrderId =
         typeof req.body?.linkedPosOrderId === 'string' ? req.body.linkedPosOrderId.trim() : null;
+      const posCustomerName =
+        typeof req.body?.posCustomerName === 'string' ? req.body.posCustomerName.trim() : null;
 
       const updRes = await updateTenantOnlineStoreOrderStatus({
         adminClient: ctx.adminClient,
@@ -8863,6 +8884,7 @@ export function createApiApp(): express.Express {
         orderId,
         status: rawStatus,
         linkedPosOrderId,
+        posCustomerName,
         actorEmail: ctx.callerUser.email || '',
       });
 
@@ -8896,6 +8918,7 @@ export function createApiApp(): express.Express {
         orderId,
       });
 
+      res.setHeader('Cache-Control', 'no-store');
       if (syncRes.ok === false) {
         return res.status(syncRes.status).json({ error: syncRes.error });
       }

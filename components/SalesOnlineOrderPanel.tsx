@@ -57,6 +57,10 @@ interface SalesOnlineOrderPanelProps {
   totalPrice: number;
   hasParsedOnce: boolean;
   onProceedToOrder: () => void;
+  submitLabel?: string;
+  submitHelperText?: string;
+  isSubmitting?: boolean;
+  hidePasteBoxByDefault?: boolean;
 }
 
 const CUSTOMER_LEVEL_OPTIONS: CustomerData['level'][] = [
@@ -86,11 +90,16 @@ export const SalesOnlineOrderPanel: React.FC<SalesOnlineOrderPanelProps> = ({
   totalPrice,
   hasParsedOnce,
   onProceedToOrder,
+  submitLabel,
+  submitHelperText,
+  isSubmitting = false,
+  hidePasteBoxByDefault = false,
 }) => {
   const [isSavingCustomer, setIsSavingCustomer] = useState(false);
   const [customerSaveNote, setCustomerSaveNote] = useState<string>('');
   const [customerActionNote, setCustomerActionNote] = useState<string>('');
   const [manualCustomerSearch, setManualCustomerSearch] = useState('');
+  const [showPasteBox, setShowPasteBox] = useState(!hidePasteBoxByDefault);
   const [activeQuickSuggestField, setActiveQuickSuggestField] = useState<'name' | 'whatsapp' | null>(
     null
   );
@@ -230,67 +239,91 @@ export const SalesOnlineOrderPanel: React.FC<SalesOnlineOrderPanelProps> = ({
       </div>
 
       {/* Paste Box */}
-      <div className="space-y-2">
-        <div className="flex items-center justify-between gap-2">
-          <label htmlFor="online-order-paste" className="text-xs font-bold text-gray-800">
-            Tempel Teks Ringkasan Pesanan Online
-          </label>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
+      {hidePasteBoxByDefault && !showPasteBox ? (
+        <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-teal-50/60 border border-teal-200/80 text-xs">
+          <span className="text-teal-900 font-medium">
+            Data ringkasan pesanan Online Store sudah terisi otomatis.
+          </span>
+          <button
+            type="button"
+            onClick={() => setShowPasteBox(true)}
+            className="text-[11px] font-bold text-teal-700 hover:underline whitespace-nowrap"
+          >
+            Lihat / Ubah Teks Mentah
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="online-order-paste" className="text-xs font-bold text-gray-800">
+              Tempel Teks Ringkasan Pesanan Online
+            </label>
+            <div className="flex items-center gap-2">
+              {hidePasteBoxByDefault && (
+                <button
+                  type="button"
+                  onClick={() => setShowPasteBox(false)}
+                  className="text-[11px] font-semibold text-gray-500 hover:underline"
+                >
+                  Sembunyikan
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomerActionNote('');
+                  onRawTextChange(SAMPLE_ONLINE_ORDER_TEMPLATE);
+                  onParseAndApply(SAMPLE_ONLINE_ORDER_TEMPLATE);
+                }}
+                className="text-[11px] font-semibold text-teal-700 hover:underline"
+              >
+                Isi Contoh
+              </button>
+            </div>
+          </div>
+          <textarea
+            id="online-order-paste"
+            rows={6}
+            value={rawText}
+            onChange={(e) => onRawTextChange(e.target.value)}
+            onPaste={(e) => {
+              const pasted = e.clipboardData?.getData('text');
+              if (pasted && pasted.trim()) {
                 setCustomerActionNote('');
-                onRawTextChange(SAMPLE_ONLINE_ORDER_TEMPLATE);
-                onParseAndApply(SAMPLE_ONLINE_ORDER_TEMPLATE);
-              }}
-              className="text-[11px] font-semibold text-teal-700 hover:underline"
-            >
-              Isi Contoh
-            </button>
+                window.setTimeout(() => onParseAndApply(pasted), 0);
+              }
+            }}
+            placeholder={`Tempel format baku di sini...\n[ONLINE ORDER - NALA MEDIA]\nRef: #ONL-...\nNama: ...\nWA: ...\n[ITEM]\n1. ...`}
+            className="w-full p-2.5 border border-teal-200 rounded-lg text-xs font-mono bg-teal-50/30 focus:bg-white focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] text-gray-500">
+              Otomatis membaca saat ditempel, atau klik tombol konversi.
+            </p>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleClearForm}
+                disabled={!hasAnyDataToClear}
+                className="px-2.5 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-semibold hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:opacity-45 disabled:hover:bg-white disabled:hover:text-gray-700 disabled:hover:border-gray-300 whitespace-nowrap transition-colors"
+              >
+                Bersihkan Form
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomerActionNote('');
+                  onParseAndApply();
+                }}
+                disabled={!rawText.trim()}
+                className="px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-bold hover:bg-teal-700 disabled:bg-gray-300 whitespace-nowrap"
+              >
+                Konversi ke Simulasi
+              </button>
+            </div>
           </div>
         </div>
-        <textarea
-          id="online-order-paste"
-          rows={6}
-          value={rawText}
-          onChange={(e) => onRawTextChange(e.target.value)}
-          onPaste={(e) => {
-            const pasted = e.clipboardData?.getData('text');
-            if (pasted && pasted.trim()) {
-              setCustomerActionNote('');
-              window.setTimeout(() => onParseAndApply(pasted), 0);
-            }
-          }}
-          placeholder={`Tempel format baku di sini...\n[ONLINE ORDER - NALA MEDIA]\nRef: #ONL-...\nNama: ...\nWA: ...\n[ITEM]\n1. ...`}
-          className="w-full p-2.5 border border-teal-200 rounded-lg text-xs font-mono bg-teal-50/30 focus:bg-white focus:ring-2 focus:ring-teal-500 focus:border-teal-500"
-        />
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-[11px] text-gray-500">
-            Otomatis membaca saat ditempel, atau klik tombol konversi.
-          </p>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleClearForm}
-              disabled={!hasAnyDataToClear}
-              className="px-2.5 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-semibold hover:bg-red-50 hover:text-red-700 hover:border-red-200 disabled:opacity-45 disabled:hover:bg-white disabled:hover:text-gray-700 disabled:hover:border-gray-300 whitespace-nowrap transition-colors"
-            >
-              Bersihkan Form
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setCustomerActionNote('');
-                onParseAndApply();
-              }}
-              disabled={!rawText.trim()}
-              className="px-3 py-1.5 rounded-lg bg-teal-600 text-white text-xs font-bold hover:bg-teal-700 disabled:bg-gray-300 whitespace-nowrap"
-            >
-              Konversi ke Simulasi
-            </button>
-          </div>
-        </div>
-      </div>
+      )}
 
       {/* Quick-Correction Metadata */}
       <div className="p-3 rounded-xl bg-gray-50 border border-gray-200 space-y-2.5">
@@ -645,18 +678,28 @@ export const SalesOnlineOrderPanel: React.FC<SalesOnlineOrderPanelProps> = ({
         )}
 
         <p className="text-[11px] text-pink-900/85">
-          Mentransfer draf ke tab <strong>Buat Order</strong> untuk ditinjau (nota tidak disimpan
-          otomatis sebelum Anda klik <strong>Simpan Order</strong>).
+          {submitHelperText ? (
+            submitHelperText
+          ) : (
+            <>
+              Mentransfer draf ke tab <strong>Buat Order</strong> untuk ditinjau (nota tidak
+              disimpan otomatis sebelum Anda klik <strong>Simpan Order</strong>).
+            </>
+          )}
         </p>
 
         <button
           type="button"
-          disabled={!canProceed}
+          disabled={!canProceed || isSubmitting}
           onClick={onProceedToOrder}
           className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg text-xs font-bold text-white bg-pink-600 hover:bg-pink-700 disabled:bg-gray-300 disabled:cursor-not-allowed transition-colors"
         >
           <ShoppingCartIcon className="h-4 w-4" />
-          <span>Lanjut ke Order ({formatIdr(totalPrice)})</span>
+          <span>
+            {isSubmitting
+              ? 'Menyimpan ke POS...'
+              : submitLabel || `Lanjut ke Order (${formatIdr(totalPrice)})`}
+          </span>
         </button>
         {!isCustomerMatched && (
           <p className="text-[11px] font-semibold text-red-700 text-center">
