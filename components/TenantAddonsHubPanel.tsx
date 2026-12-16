@@ -4,19 +4,10 @@ import {
   ADDON_METADATA,
   ALL_ADDON_CODES,
   type AddonCode,
+  type EffectiveAddonAccess,
 } from '../shared/tenantAiTypes';
 import OwnerMidtransSettingsPanel from './OwnerMidtransSettingsPanel';
 import TenantOnlineStorePanel from './TenantOnlineStorePanel';
-
-interface AddonStatusEntry {
-  addonCode: AddonCode;
-  isActive: boolean;
-  isDeveloperEnabled: boolean;
-  isOwnerEnabled: boolean;
-  isExpired: boolean;
-  expiresAt: string | null;
-  lockReason?: string;
-}
 
 interface TenantAddonsHubPanelProps {
   initialAddonCode?: AddonCode;
@@ -49,9 +40,32 @@ Bahan/Finishing: Mata Ayam 4 Sudut`;
 const formatShortDate = (iso: string | null | undefined): string => {
   if (!iso) return 'Aktif';
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return `s.d. ${d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}`;
+  if (Number.isNaN(d.getTime())) return 'Aktif';
+  return `Aktif · s.d. ${d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' })}`;
 };
+
+const buildDemoAddonAccess = (
+  addonCode: AddonCode,
+  canAccess: boolean
+): EffectiveAddonAccess => ({
+  addonCode,
+  canAccess,
+  isEnabled: canAccess,
+  revokedByDeveloper: false,
+  disabledByOwner: false,
+  tenantActive: true,
+  tenantStatus: 'active',
+  tenantExpiry: null,
+  startsAt: null,
+  expiresAt: null,
+  effectiveExpiry: null,
+  lockReason: canAccess ? null : 'ADDON_DISABLED',
+  lockMessage: canAccess
+    ? ''
+    : 'Mode Demo hanya menampilkan pratinjau struktur add-on ini.',
+  deactivationReason: '',
+  agreementNote: '',
+});
 
 const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
   initialAddonCode = 'ai_assistant',
@@ -67,8 +81,9 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
   renderAiSettingsPanel,
 }) => {
   const [selectedAddon, setSelectedAddon] = useState<AddonCode>(initialAddonCode);
-  const [addonsMap, setAddonsMap] = useState<Partial<Record<AddonCode, AddonStatusEntry>>>({});
+  const [addonsMap, setAddonsMap] = useState<Partial<Record<AddonCode, EffectiveAddonAccess>>>({});
   const [isLoadingStatus, setIsLoadingStatus] = useState(false);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [onlineOrderToggleBusy, setOnlineOrderToggleBusy] = useState(false);
   const [onlineOrderFeedback, setOnlineOrderFeedback] = useState<{
     type: 'success' | 'error';
@@ -82,56 +97,38 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
 
   const loadAddonStatuses = useCallback(async () => {
     if (isDemoMode) {
+      setStatusError(null);
       setAddonsMap({
-        ai_assistant: {
-          addonCode: 'ai_assistant',
-          isActive: true,
-          isDeveloperEnabled: true,
-          isOwnerEnabled: true,
-          isExpired: false,
-          expiresAt: null,
-        },
-        online_order: {
-          addonCode: 'online_order',
-          isActive: true,
-          isDeveloperEnabled: true,
-          isOwnerEnabled: true,
-          isExpired: false,
-          expiresAt: null,
-        },
-        midtrans_gateway: {
-          addonCode: 'midtrans_gateway',
-          isActive: false,
-          isDeveloperEnabled: false,
-          isOwnerEnabled: true,
-          isExpired: false,
-          expiresAt: null,
-        },
-        online_store: {
-          addonCode: 'online_store',
-          isActive: false,
-          isDeveloperEnabled: false,
-          isOwnerEnabled: true,
-          isExpired: false,
-          expiresAt: null,
-        },
+        ai_assistant: buildDemoAddonAccess('ai_assistant', true),
+        online_order: buildDemoAddonAccess('online_order', true),
+        midtrans_gateway: buildDemoAddonAccess('midtrans_gateway', false),
+        online_store: buildDemoAddonAccess('online_store', false),
       });
       return;
     }
 
     setIsLoadingStatus(true);
+    setStatusError(null);
     try {
       const token = await getAccessToken();
-      if (!token) return;
+      if (!token) {
+        setStatusError('Sesi login tidak ditemukan. Muat ulang halaman.');
+        return;
+      }
       const res = await fetch('/api/tenant/addons/status', {
         headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
       });
       const data = await res.json().catch(() => ({}));
-      if (res.ok && data?.ok && data.addons) {
-        setAddonsMap(data.addons);
+      if (!res.ok || !data?.ok || !data.addons) {
+        setStatusError(data?.error || 'Gagal memuat status add-on dari server.');
+        return;
       }
-    } catch {
-      // Non-blocking fallback
+      setAddonsMap(data.addons as Partial<Record<AddonCode, EffectiveAddonAccess>>);
+    } catch (err: unknown) {
+      setStatusError(
+        err instanceof Error ? err.message : 'Koneksi bermasalah saat memeriksa status add-on.'
+      );
     } finally {
       setIsLoadingStatus(false);
     }
@@ -154,7 +151,7 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ isOwnerEnabled: nextEnabled }),
+        body: JSON.stringify({ enabled: nextEnabled }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
@@ -171,10 +168,10 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
           : 'Add-on Online Order (Parser POS) dinonaktifkan sementara.',
       });
       await loadAddonStatuses();
-    } catch (err: any) {
+    } catch (err: unknown) {
       setOnlineOrderFeedback({
         type: 'error',
-        text: err?.message || 'Gagal menghubungi server.',
+        text: err instanceof Error ? err.message : 'Gagal menghubungi server.',
       });
     } finally {
       setOnlineOrderToggleBusy(false);
@@ -198,35 +195,73 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
         <span className="text-[11px] font-medium text-gray-400">Memeriksa...</span>
       );
     }
-    if (!entry || !entry.isDeveloperEnabled) {
+    if (!entry) {
       return (
         <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-gray-100 text-gray-600 border-gray-200">
           Terkunci
         </span>
       );
     }
-    if (entry.isExpired) {
+    if (entry.canAccess) {
       return (
-        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-amber-50 text-amber-800 border-amber-200">
-          Kedaluwarsa
+        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200">
+          {formatShortDate(entry.effectiveExpiry || entry.expiresAt)}
         </span>
       );
     }
-    if (!entry.isOwnerEnabled) {
+    if (entry.lockReason === 'DISABLED_BY_OWNER') {
       return (
         <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-gray-100 text-gray-700 border-gray-200">
           Nonaktif (Owner)
         </span>
       );
     }
+    if (
+      entry.lockReason === 'ADDON_EXPIRED' ||
+      entry.lockReason === 'TENANT_EXPIRED' ||
+      entry.lockReason === 'TENANT_PAST_DUE'
+    ) {
+      return (
+        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-amber-50 text-amber-800 border-amber-200">
+          Kedaluwarsa
+        </span>
+      );
+    }
+    if (entry.lockReason === 'REVOKED_BY_DEVELOPER') {
+      return (
+        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-rose-50 text-rose-700 border-rose-200">
+          Dicabut
+        </span>
+      );
+    }
+    if (entry.lockReason === 'ADDON_NOT_STARTED') {
+      return (
+        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-blue-50 text-blue-700 border-blue-200">
+          Terjadwal
+        </span>
+      );
+    }
+    if (entry.lockReason === 'GLOBAL_KILL_SWITCH' || entry.lockReason === 'TENANT_SUSPENDED') {
+      return (
+        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-amber-50 text-amber-800 border-amber-200">
+          Ditangguhkan
+        </span>
+      );
+    }
     return (
-      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-emerald-50 text-emerald-700 border-emerald-200">
-        {formatShortDate(entry.expiresAt)}
+      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-gray-100 text-gray-600 border-gray-200">
+        Terkunci
       </span>
     );
   };
 
   const onlineOrderStatus = addonsMap.online_order;
+  const canOwnerToggleOnlineOrder = Boolean(
+    isTenantOwner &&
+      !isDemoMode &&
+      onlineOrderStatus &&
+      (onlineOrderStatus.canAccess || onlineOrderStatus.lockReason === 'DISABLED_BY_OWNER')
+  );
 
   return (
     <div className="space-y-6">
@@ -240,12 +275,30 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
               Midtrans Payment Gateway, dan Online Store (Etalase Publik).
             </p>
           </div>
-          {!isTenantOwner && (
-            <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
-              Admin Cabang · Sebagian pengaturan khusus Owner
-            </span>
-          )}
+          <div className="flex items-center gap-2 flex-wrap">
+            {!isTenantOwner && (
+              <span className="text-[11px] font-semibold px-2.5 py-1 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
+                Admin Cabang · Sebagian pengaturan khusus Owner
+              </span>
+            )}
+            {!isDemoMode && (
+              <button
+                type="button"
+                disabled={isLoadingStatus}
+                onClick={() => void loadAddonStatuses()}
+                className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+              >
+                {isLoadingStatus ? 'Menyegarkan...' : 'Segarkan Status'}
+              </button>
+            )}
+          </div>
         </div>
+
+        {statusError && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            {statusError}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
           {ALL_ADDON_CODES.map((code) => {
@@ -354,40 +407,35 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
                 Status Add-on Online Order
               </p>
               <p className="text-xs text-gray-500 mt-0.5">
-                {onlineOrderStatus?.isDeveloperEnabled && !onlineOrderStatus.isExpired
-                  ? onlineOrderStatus.isOwnerEnabled
-                    ? 'Aktif dan siap digunakan di Menu Penjualan → Mode Simulasi.'
-                    : 'Dinonaktifkan sementara oleh Owner.'
-                  : onlineOrderStatus?.isExpired
-                    ? 'Masa aktif add-on telah berakhir. Hubungi Developer untuk perpanjangan.'
+                {onlineOrderStatus?.canAccess
+                  ? 'Aktif dan siap digunakan di Menu Penjualan → Mode Simulasi.'
+                  : onlineOrderStatus?.lockMessage
+                    ? onlineOrderStatus.lockMessage
                     : `Belum diaktifkan pada akun toko ini.${
                         supportContact ? ` Hubungi Developer: ${supportContact}.` : ''
                       }`}
               </p>
             </div>
-            {isTenantOwner &&
-              !isDemoMode &&
-              onlineOrderStatus?.isDeveloperEnabled &&
-              !onlineOrderStatus.isExpired && (
-                <button
-                  type="button"
-                  disabled={onlineOrderToggleBusy}
-                  onClick={() =>
-                    void handleToggleOnlineOrderOwner(!onlineOrderStatus.isOwnerEnabled)
-                  }
-                  className={`px-4 py-2 rounded-lg text-xs font-semibold border transition-colors ${
-                    onlineOrderStatus.isOwnerEnabled
-                      ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
-                      : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-                  } disabled:opacity-50`}
-                >
-                  {onlineOrderToggleBusy
-                    ? 'Menyimpan...'
-                    : onlineOrderStatus.isOwnerEnabled
-                      ? 'Aktif (Nonaktifkan Sementara)'
-                      : 'Aktifkan Kembali'}
-                </button>
-              )}
+            {canOwnerToggleOnlineOrder && onlineOrderStatus && (
+              <button
+                type="button"
+                disabled={onlineOrderToggleBusy}
+                onClick={() =>
+                  void handleToggleOnlineOrderOwner(onlineOrderStatus.disabledByOwner)
+                }
+                className={`px-4 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                  !onlineOrderStatus.disabledByOwner
+                    ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                    : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                } disabled:opacity-50`}
+              >
+                {onlineOrderToggleBusy
+                  ? 'Menyimpan...'
+                  : !onlineOrderStatus.disabledByOwner
+                    ? 'Aktif (Nonaktifkan Sementara)'
+                    : 'Aktifkan Kembali'}
+              </button>
+            )}
           </div>
 
           {/* Sample Format */}

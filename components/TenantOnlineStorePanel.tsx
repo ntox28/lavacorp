@@ -12,16 +12,7 @@ import {
   type TenantOnlineStoreConfig,
   type TenantOnlineStoreProductAdminRow,
 } from '../shared/onlineStoreTypes';
-
-interface OnlineStoreAccessSummary {
-  addonCode: 'online_store';
-  isActive: boolean;
-  isDeveloperEnabled: boolean;
-  isOwnerEnabled: boolean;
-  isExpired: boolean;
-  expiresAt: string | null;
-  lockReason: string;
-}
+import type { EffectiveAddonAccess } from '../shared/tenantAiTypes';
 
 interface TenantOnlineStorePanelProps {
   branches: BranchItem[];
@@ -114,7 +105,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
 }) => {
   const [isLoading, setIsLoading] = useState(true);
   const [schemaNotReady, setSchemaNotReady] = useState(false);
-  const [access, setAccess] = useState<OnlineStoreAccessSummary | null>(null);
+  const [access, setAccess] = useState<EffectiveAddonAccess | null>(null);
   const [store, setStore] = useState<TenantOnlineStoreConfig | null>(null);
   const [templates, setTemplates] = useState<OnlineStoreTemplateMeta[]>([
     ...BUILTIN_ONLINE_STORE_TEMPLATES,
@@ -234,12 +225,21 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       setSchemaNotReady(false);
       setAccess({
         addonCode: 'online_store',
-        isActive: false,
-        isDeveloperEnabled: false,
-        isOwnerEnabled: true,
-        isExpired: false,
+        canAccess: false,
+        isEnabled: false,
+        revokedByDeveloper: false,
+        disabledByOwner: false,
+        tenantActive: true,
+        tenantStatus: 'active',
+        tenantExpiry: null,
+        startsAt: null,
         expiresAt: null,
-        lockReason: 'Mode Demo hanya menampilkan pratinjau struktur Online Store tanpa membuat domain publik.',
+        effectiveExpiry: null,
+        lockReason: 'ADDON_DISABLED',
+        lockMessage:
+          'Mode Demo hanya menampilkan pratinjau struktur Online Store tanpa membuat domain publik.',
+        deactivationReason: '',
+        agreementNote: '',
       });
       setStore(null);
       setTemplates([...BUILTIN_ONLINE_STORE_TEMPLATES]);
@@ -255,6 +255,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       }
       const res = await fetch('/api/tenant/online-store/config', {
         headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
@@ -265,7 +266,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
         return;
       }
       setSchemaNotReady(Boolean(data.schemaNotReady));
-      setAccess(data.access || null);
+      setAccess((data.addonAccess || data.access || null) as EffectiveAddonAccess | null);
       setStore(data.store || null);
       if (Array.isArray(data.templates) && data.templates.length > 0) {
         setTemplates(data.templates);
@@ -318,7 +319,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ isOwnerEnabled: nextEnabled }),
+        body: JSON.stringify({ enabled: nextEnabled }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
@@ -604,7 +605,17 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
 
   const publicUrl = store?.slug ? buildOnlineStorePublicUrl(store.slug) : '';
   const localPreviewHref = store?.slug ? `/store/${store.slug}?preview=1` : '';
-  const isUnlocked = Boolean(access?.isActive);
+  const isUnlocked = Boolean(access?.canAccess);
+  const canOwnerToggleAddon = Boolean(
+    isTenantOwner &&
+      !isDemoMode &&
+      access &&
+      (access.canAccess || access.lockReason === 'DISABLED_BY_OWNER')
+  );
+  const isExpiredLock =
+    access?.lockReason === 'ADDON_EXPIRED' ||
+    access?.lockReason === 'TENANT_EXPIRED' ||
+    access?.lockReason === 'TENANT_PAST_DUE';
 
   return (
     <div className="space-y-5">
@@ -622,13 +633,21 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             </p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
-            {access?.isDeveloperEnabled && !access.isExpired ? (
+            {access?.canAccess ? (
               <span className="text-xs font-semibold px-2.5 py-1 rounded-md border bg-emerald-50 text-emerald-800 border-emerald-200">
-                Lisensi Aktif · {formatExpiryDate(access.expiresAt)}
+                Lisensi Aktif · {formatExpiryDate(access.effectiveExpiry || access.expiresAt)}
               </span>
-            ) : access?.isExpired ? (
+            ) : access?.lockReason === 'DISABLED_BY_OWNER' ? (
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-md border bg-gray-100 text-gray-700 border-gray-200">
+                Nonaktif Sementara (Owner)
+              </span>
+            ) : isExpiredLock ? (
               <span className="text-xs font-semibold px-2.5 py-1 rounded-md border bg-amber-50 text-amber-800 border-amber-200">
                 Masa Aktif Habis
+              </span>
+            ) : access?.lockReason === 'REVOKED_BY_DEVELOPER' ? (
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-md border bg-rose-50 text-rose-700 border-rose-200">
+                Dicabut Developer
               </span>
             ) : (
               <span className="text-xs font-semibold px-2.5 py-1 rounded-md border bg-gray-100 text-gray-700 border-gray-200">
@@ -639,7 +658,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
         </div>
 
         {/* Owner self-toggle when developer enabled */}
-        {isTenantOwner && !isDemoMode && access?.isDeveloperEnabled && !access.isExpired && (
+        {canOwnerToggleAddon && access && (
           <div className="mt-4 pt-3.5 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3">
             <div>
               <p className="text-xs font-semibold text-gray-800">
@@ -652,16 +671,16 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             <button
               type="button"
               disabled={isTogglingOwnerAddon}
-              onClick={() => void handleToggleOwnerAddon(!access.isOwnerEnabled)}
+              onClick={() => void handleToggleOwnerAddon(access.disabledByOwner)}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                access.isOwnerEnabled
+                !access.disabledByOwner
                   ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
                   : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
               } disabled:opacity-50`}
             >
               {isTogglingOwnerAddon
                 ? 'Menyimpan...'
-                : access.isOwnerEnabled
+                : !access.disabledByOwner
                   ? 'Aktif (Klik untuk Nonaktifkan)'
                   : 'Nonaktif (Klik untuk Aktifkan)'}
             </button>
@@ -701,12 +720,14 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
           <h4 className="text-sm font-bold text-gray-900">
             {isDemoMode
               ? 'Pratinjau Add-on Online Store (Mode Demo)'
-              : access?.isDeveloperEnabled && !access.isOwnerEnabled
+              : access?.lockReason === 'DISABLED_BY_OWNER'
                 ? 'Online Store Sedang Dinonaktifkan oleh Owner'
-                : 'Add-on Online Store Belum Aktif'}
+                : isExpiredLock
+                  ? 'Masa Aktif Add-on Online Store Berakhir'
+                  : 'Add-on Online Store Belum Aktif'}
           </h4>
           <p className="text-xs text-gray-600 leading-relaxed">
-            {access?.lockReason ||
+            {access?.lockMessage ||
               'Hubungi Developer NalaMedia untuk mengaktifkan Add-on Online Store pada akun toko Anda.'}
           </p>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">

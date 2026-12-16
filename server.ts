@@ -8169,6 +8169,7 @@ export function createApiApp(): express.Express {
         tenant: tenantSnapshot,
       });
 
+      res.setHeader('Cache-Control', 'no-store');
       return res.json({
         ok: true,
         addonsSchemaNotReady: addonsBundle.addonsSchemaNotReady,
@@ -8368,7 +8369,12 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'Kode add-on tidak valid.' });
       }
 
-      const enabled = Boolean(req.body?.enabled);
+      const enabled =
+        typeof req.body?.enabled === 'boolean'
+          ? req.body.enabled
+          : typeof req.body?.isOwnerEnabled === 'boolean'
+            ? req.body.isOwnerEnabled
+            : false;
       const { error: updateErr } = await ctx.adminClient
         .from('tenant_addons')
         .update({
@@ -8408,6 +8414,7 @@ export function createApiApp(): express.Express {
         },
       });
 
+      res.setHeader('Cache-Control', 'no-store');
       return res.json({ ok: true, ...bundle });
     } catch (err: unknown) {
       console.error('[GET /api/tenant/online-store/config] error:', err);
