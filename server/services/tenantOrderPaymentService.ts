@@ -1149,6 +1149,33 @@ export async function processTenantMidtransOrderWebhook(params: {
   }
 
   if (!txRow) {
+    // Official Midtrans Dashboard "Test Notification URL" probe uses `payment_notif_test_<merchant>_<uuid>`.
+    // Acknowledge with HTTP 200 OK so Midtrans verifies URL reachability, without touching any order/receivable.
+    if (/^payment_notif_test_[A-Za-z0-9_-]{4,120}$/i.test(externalOrderId)) {
+      await recordOrderPaymentEventLog({
+        adminClient: params.adminClient,
+        tenantId: null,
+        transactionId: null,
+        environment: null,
+        eventType: 'midtrans_webhook_test_ping',
+        externalOrderId,
+        externalTransactionId,
+        signatureValid: false,
+        processingStatus: 'acknowledged_test_ping',
+        errorMessage: null,
+        payload,
+      });
+      return {
+        ok: true,
+        result: {
+          testPing: true,
+          acknowledged: true,
+          externalOrderId,
+          message: 'Test notification Midtrans diterima dengan baik.',
+        },
+      };
+    }
+
     await recordOrderPaymentEventLog({
       adminClient: params.adminClient,
       tenantId: null,
