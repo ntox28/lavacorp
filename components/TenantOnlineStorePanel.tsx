@@ -20,6 +20,7 @@ interface TenantOnlineStorePanelProps {
   storePhone?: string;
   storeAddress?: string;
   storeOpenHours?: string;
+  tenantFallbackLogoUrl?: string;
   isTenantOwner: boolean;
   isDemoMode: boolean;
   getAccessToken: () => Promise<string | null>;
@@ -35,10 +36,15 @@ async function compressImageToDataUrl(
   file: File,
   maxWidth: number,
   maxHeight: number,
-  maxBytes: number
+  maxBytes: number,
+  preferAlpha = false
 ): Promise<{ dataUrl: string; sizeBytes: number }> {
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-    throw new Error('Format file harus PNG, JPG, atau WebP (SVG tidak diizinkan).');
+  const allowedMimes = ['image/png', 'image/jpeg', 'image/webp'];
+  if (!allowedMimes.includes(file.type)) {
+    throw new Error('Format file harus PNG, JPG, atau WebP (SVG/GIF/PDF tidak diizinkan).');
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    throw new Error('Ukuran file sumber terlalu besar (maks. 15 MB sebelum kompresi).');
   }
 
   const bitmapUrl = URL.createObjectURL(file);
@@ -62,15 +68,18 @@ async function compressImageToDataUrl(
     ctx.drawImage(img, 0, 0, width, height);
 
     const qualities = [0.85, 0.72, 0.58, 0.45];
-    const mimeCandidates: ('image/webp' | 'image/jpeg')[] = ['image/webp', 'image/jpeg'];
+    const mimeCandidates: ('image/webp' | 'image/png' | 'image/jpeg')[] = preferAlpha
+      ? ['image/webp', 'image/png', 'image/jpeg']
+      : ['image/webp', 'image/jpeg'];
 
     for (const mime of mimeCandidates) {
-      for (const quality of qualities) {
+      const attempts = mime === 'image/png' ? [1] : qualities;
+      for (const quality of attempts) {
         const dataUrl = canvas.toDataURL(mime, quality);
         if (!dataUrl.startsWith(`data:${mime};base64,`)) continue;
         const base64Len = dataUrl.split(',')[1]?.length || 0;
         const approxBytes = Math.floor((base64Len * 3) / 4);
-        if (approxBytes <= maxBytes) {
+        if (approxBytes > 0 && approxBytes <= maxBytes) {
           return { dataUrl, sizeBytes: approxBytes };
         }
       }
@@ -97,6 +106,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   storePhone = '',
   storeAddress = '',
   storeOpenHours = '',
+  tenantFallbackLogoUrl = '',
   isTenantOwner,
   isDemoMode,
   getAccessToken,
@@ -148,6 +158,10 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   );
   const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [uploadingAsset, setUploadingAsset] = useState<'logo' | 'banner' | number | null>(null);
+  const [mediaFeedback, setMediaFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // QR Code & Copy feedback
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
@@ -436,25 +450,39 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
 
   const handleAssetUpload = async (
     file: File | null,
-    assetType: 'logo' | 'banner' | 'product',
+    assetKind: 'logo' | 'banner' | 'product',
     productId?: number
   ) => {
     if (!file || !isTenantOwner || !store || isDemoMode) return;
-    setUploadingAsset(assetType === 'product' ? productId ?? null : assetType);
+    setUploadingAsset(assetKind === 'product' ? productId ?? null : assetKind);
     setFeedback(null);
+    if (assetKind === 'logo' || assetKind === 'banner') {
+      setMediaFeedback(null);
+    }
     try {
-      const maxWidth = assetType === 'banner' ? 1400 : 800;
-      const maxHeight = assetType === 'banner' ? 800 : 800;
+      const maxWidth = assetKind === 'banner' ? 1400 : 800;
+      const maxHeight = assetKind === 'banner' ? 800 : 800;
       const maxBytes =
-        assetType === 'banner'
+        assetKind === 'banner'
           ? MAX_UPLOAD_BYTES_BANNER
-          : assetType === 'logo'
+          : assetKind === 'logo'
             ? MAX_UPLOAD_BYTES_LOGO
             : MAX_UPLOAD_BYTES_PRODUCT;
 
-      const compressed = await compressImageToDataUrl(file, maxWidth, maxHeight, maxBytes);
+      const compressed = await compressImageToDataUrl(
+        file,
+        maxWidth,
+        maxHeight,
+        maxBytes,
+        assetKind === 'logo'
+      );
       const token = await getAccessToken();
-      if (!token) return;
+      if (!token) {
+        const msg = 'Sesi login tidak ditemukan. Muat ulang halaman lalu coba unggah kembali.';
+        setFeedback({ type: 'error', text: msg });
+        if (assetKind !== 'product') setMediaFeedback({ type: 'error', text: msg });
+        return;
+      }
 
       const res = await fetch('/api/tenant/online-store/assets/upload', {
         method: 'POST',
@@ -463,32 +491,37 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          assetType,
+          assetKind,
           dataUrl: compressed.dataUrl,
           productId,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        setFeedback({ type: 'error', text: data?.error || 'Gagal mengunggah gambar.' });
+        const errMsg =
+          data?.error ||
+          `Gagal mengunggah ${
+            assetKind === 'banner' ? 'banner' : assetKind === 'logo' ? 'logo' : 'foto produk'
+          } (HTTP ${res.status}).`;
+        setFeedback({ type: 'error', text: errMsg });
+        if (assetKind !== 'product') setMediaFeedback({ type: 'error', text: errMsg });
         return;
       }
 
-      if (assetType === 'logo') {
+      const sizeKb = Math.max(1, Math.round(compressed.sizeBytes / 1024));
+      if (assetKind === 'logo') {
         setLogoUrl(data.publicUrl);
         setLogoStoragePath(data.storagePath);
-        setFeedback({
-          type: 'success',
-          text: 'Logo berhasil diunggah & dikompresi. Klik "Simpan Pengaturan Toko" untuk menerapkan.',
-        });
-      } else if (assetType === 'banner') {
+        const okMsg = `Logo khusus Online Store (${sizeKb} KB) berhasil diunggah. Klik "Simpan Pengaturan Toko" untuk menerapkan.`;
+        setFeedback({ type: 'success', text: okMsg });
+        setMediaFeedback({ type: 'success', text: okMsg });
+      } else if (assetKind === 'banner') {
         setBannerUrl(data.publicUrl);
         setBannerStoragePath(data.storagePath);
-        setFeedback({
-          type: 'success',
-          text: 'Banner berhasil diunggah & dikompresi. Klik "Simpan Pengaturan Toko" untuk menerapkan.',
-        });
-      } else if (assetType === 'product' && typeof productId === 'number') {
+        const okMsg = `Banner Toko Online (${sizeKb} KB) berhasil diunggah. Klik "Simpan Pengaturan Toko" untuk menerapkan.`;
+        setFeedback({ type: 'success', text: okMsg });
+        setMediaFeedback({ type: 'success', text: okMsg });
+      } else if (assetKind === 'product' && typeof productId === 'number') {
         setCatalogRows((prev) =>
           prev.map((row) =>
             row.productId === productId
@@ -502,11 +535,13 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
         );
         setFeedback({
           type: 'success',
-          text: 'Foto produk diunggah. Klik "Simpan Katalog Publik" untuk menyimpan perubahan.',
+          text: `Foto produk (${sizeKb} KB) berhasil diunggah. Klik "Simpan Katalog Publik" untuk menyimpan perubahan.`,
         });
       }
-    } catch (err: any) {
-      setFeedback({ type: 'error', text: err?.message || 'Gagal memproses gambar.' });
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : 'Gagal memproses gambar.';
+      setFeedback({ type: 'error', text: errMsg });
+      if (assetKind !== 'product') setMediaFeedback({ type: 'error', text: errMsg });
     } finally {
       setUploadingAsset(null);
     }
@@ -1057,88 +1092,175 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                     />
                   </div>
 
-                  {/* Logo & Banner Uploaders */}
-                  <div className="rounded-lg border border-gray-200 p-3.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-gray-800">Logo Toko (≤ 250 KB)</span>
-                      {logoUrl && isTenantOwner && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setLogoUrl('');
-                            setLogoStoragePath(null);
-                          }}
-                          className="text-[11px] text-red-600 hover:underline"
-                        >
-                          Hapus
-                        </button>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <div className="w-12 h-12 rounded-lg border border-gray-200 bg-gray-50 flex items-center justify-center overflow-hidden flex-shrink-0">
-                        {logoUrl ? (
-                          <img src={logoUrl} alt="Logo" className="w-full h-full object-contain" />
-                        ) : (
-                          <span className="text-[10px] text-gray-400">Logo</span>
-                        )}
-                      </div>
-                      <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
-                        {uploadingAsset === 'logo' ? 'Mengunggah...' : 'Pilih Gambar Logo'}
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          disabled={!isTenantOwner || uploadingAsset !== null}
-                          onChange={(e) => {
-                            const f = e.target.files?.[0] || null;
-                            e.target.value = '';
-                            void handleAssetUpload(f, 'logo');
-                          }}
-                          className="hidden"
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  <div className="rounded-lg border border-gray-200 p-3.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-gray-800">
-                        Banner Etalase (16:9 · ≤ 500 KB)
+                  {/* Aset Khusus Online Store: Logo Toko Online & Banner Etalase */}
+                  <div className="md:col-span-2 space-y-2.5 pt-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <span className="text-xs font-bold text-gray-800">
+                        Aset Visual Khusus Online Store
                       </span>
-                      {bannerUrl && isTenantOwner && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setBannerUrl('');
-                            setBannerStoragePath(null);
-                          }}
-                          className="text-[11px] text-red-600 hover:underline"
-                        >
-                          Hapus
-                        </button>
-                      )}
+                      <span className="text-[11px] text-gray-500">
+                        Terpisah dari Logo Utama POS/Nota · Format PNG, JPG, atau WebP (dikompresi otomatis)
+                      </span>
                     </div>
-                    <div className="flex items-center gap-3">
-                      <div className="w-20 h-12 rounded-lg border border-gray-200 bg-gray-50 flex items-center justify-center overflow-hidden flex-shrink-0">
-                        {bannerUrl ? (
-                          <img src={bannerUrl} alt="Banner" className="w-full h-full object-cover" />
-                        ) : (
-                          <span className="text-[10px] text-gray-400">Banner</span>
-                        )}
+
+                    {mediaFeedback && (
+                      <div
+                        className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                          mediaFeedback.type === 'success'
+                            ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                            : 'border-red-200 bg-red-50 text-red-700'
+                        }`}
+                      >
+                        {mediaFeedback.text}
                       </div>
-                      <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
-                        {uploadingAsset === 'banner' ? 'Mengunggah...' : 'Pilih Gambar Banner'}
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp"
-                          disabled={!isTenantOwner || uploadingAsset !== null}
-                          onChange={(e) => {
-                            const f = e.target.files?.[0] || null;
-                            e.target.value = '';
-                            void handleAssetUpload(f, 'banner');
-                          }}
-                          className="hidden"
-                        />
-                      </label>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {/* Logo Khusus Toko Online (dengan fallback logo utama tenant) */}
+                      <div className="rounded-lg border border-gray-200 p-3.5 space-y-2.5 bg-gray-50/40">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-semibold text-gray-900">
+                              Logo Toko Online (≤ 250 KB)
+                            </span>
+                            <p className="text-[11px] text-gray-500">
+                              {logoUrl
+                                ? 'Memakai logo khusus Online Store.'
+                                : tenantFallbackLogoUrl
+                                  ? 'Otomatis memakai Logo Utama Tenant sebagai fallback.'
+                                  : 'Opsional · Tampil di header etalase publik.'}
+                            </p>
+                          </div>
+                          {logoUrl && isTenantOwner && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLogoUrl('');
+                                setLogoStoragePath(null);
+                                setMediaFeedback({
+                                  type: 'success',
+                                  text: tenantFallbackLogoUrl
+                                    ? 'Logo khusus dihapus (akan memakai Logo Utama Tenant). Klik "Simpan Pengaturan Toko" untuk menerapkan.'
+                                    : 'Logo Online Store dihapus. Klik "Simpan Pengaturan Toko" untuk menerapkan.',
+                                });
+                              }}
+                              className="text-[11px] font-semibold text-red-600 hover:underline whitespace-nowrap"
+                            >
+                              {tenantFallbackLogoUrl ? 'Pakai Logo Utama' : 'Hapus'}
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <div className="w-14 h-14 rounded-lg border border-gray-200 bg-white flex items-center justify-center overflow-hidden flex-shrink-0">
+                            {logoUrl ? (
+                              <img
+                                src={logoUrl}
+                                alt="Logo Khusus Online Store"
+                                className="w-full h-full object-contain p-0.5"
+                              />
+                            ) : tenantFallbackLogoUrl ? (
+                              <img
+                                src={tenantFallbackLogoUrl}
+                                alt="Fallback Logo Utama Tenant"
+                                className="w-full h-full object-contain p-0.5 opacity-85"
+                              />
+                            ) : (
+                              <span className="text-[10px] text-gray-400">Logo</span>
+                            )}
+                          </div>
+                          <div className="space-y-1">
+                            <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
+                              {uploadingAsset === 'logo'
+                                ? 'Mengunggah...'
+                                : logoUrl
+                                  ? 'Ganti Logo Online Store'
+                                  : 'Unggah Logo Khusus'}
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                disabled={!isTenantOwner || uploadingAsset !== null}
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0] || null;
+                                  e.target.value = '';
+                                  void handleAssetUpload(f, 'logo');
+                                }}
+                                className="hidden"
+                              />
+                            </label>
+                            <p className="text-[10px] text-gray-500">
+                              Logo POS/nota utama di tab Toko & Tema Warna tidak berubah.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Banner Khusus Toko Online */}
+                      <div className="rounded-lg border border-gray-200 p-3.5 space-y-2.5 bg-gray-50/40">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="text-xs font-semibold text-gray-900">
+                              Banner Toko Online (16:9 · ≤ 500 KB)
+                            </span>
+                            <p className="text-[11px] text-gray-500">
+                              {bannerUrl
+                                ? 'Banner aktif tampil di header template etalase.'
+                                : 'Opsional · Tampil pada template Katalog Bersih & Studio Cetak.'}
+                            </p>
+                          </div>
+                          {bannerUrl && isTenantOwner && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBannerUrl('');
+                                setBannerStoragePath(null);
+                                setMediaFeedback({
+                                  type: 'success',
+                                  text: 'Banner Toko Online dihapus. Klik "Simpan Pengaturan Toko" untuk menerapkan.',
+                                });
+                              }}
+                              className="text-[11px] font-semibold text-red-600 hover:underline whitespace-nowrap"
+                            >
+                              Hapus
+                            </button>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <div className="w-24 h-14 rounded-lg border border-gray-200 bg-white flex items-center justify-center overflow-hidden flex-shrink-0">
+                            {bannerUrl ? (
+                              <img
+                                src={bannerUrl}
+                                alt="Banner Toko Online"
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <span className="text-[10px] text-gray-400">Banner 16:9</span>
+                            )}
+                          </div>
+                          <div className="space-y-1">
+                            <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
+                              {uploadingAsset === 'banner'
+                                ? 'Mengunggah...'
+                                : bannerUrl
+                                  ? 'Ganti Banner Etalase'
+                                  : 'Unggah Banner Etalase'}
+                              <input
+                                type="file"
+                                accept="image/png,image/jpeg,image/webp"
+                                disabled={!isTenantOwner || uploadingAsset !== null}
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0] || null;
+                                  e.target.value = '';
+                                  void handleAssetUpload(f, 'banner');
+                                }}
+                                className="hidden"
+                              />
+                            </label>
+                            <p className="text-[10px] text-gray-500">
+                              Rekomendasi rasio lebar 16:9 (mis. 1280×720 px).
+                            </p>
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </div>
 

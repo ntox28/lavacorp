@@ -158,6 +158,92 @@ function normalizeTemplateRow(
   };
 }
 
+const SIGNED_URL_TTL_SECONDS = 60 * 60 * 24;
+
+async function resolveStoreLogoBucketUrl(
+  adminClient: SupabaseClient,
+  storagePath: string | null | undefined,
+  fallbackUrl?: string | null
+): Promise<string> {
+  const cleanPath = typeof storagePath === 'string' ? storagePath.trim() : '';
+  if (cleanPath && !cleanPath.includes('..') && !cleanPath.startsWith('/')) {
+    try {
+      const { data: signedData } = await adminClient.storage
+        .from(ONLINE_STORE_STORAGE_BUCKET)
+        .createSignedUrl(cleanPath, SIGNED_URL_TTL_SECONDS);
+      const signed = sanitizeSafeHttpUrl(signedData?.signedUrl);
+      if (signed) return signed;
+    } catch {
+      // Fall through to public URL or fallback
+    }
+    try {
+      const { data: pubData } = adminClient.storage
+        .from(ONLINE_STORE_STORAGE_BUCKET)
+        .getPublicUrl(cleanPath);
+      const pub = sanitizeSafeHttpUrl(pubData?.publicUrl);
+      if (pub) return pub;
+    } catch {
+      // Fall through to fallback
+    }
+  }
+  return sanitizeSafeHttpUrl(fallbackUrl);
+}
+
+async function resolveStoreAssetsUrls(
+  adminClient: SupabaseClient,
+  store: TenantOnlineStoreConfig
+): Promise<TenantOnlineStoreConfig> {
+  const [logoUrl, bannerUrl] = await Promise.all([
+    store.logoStoragePath && isSafeOnlineStoreStoragePath(store.logoStoragePath, store.tenantId, store.id)
+      ? resolveStoreLogoBucketUrl(adminClient, store.logoStoragePath, store.logoUrl)
+      : Promise.resolve(sanitizeSafeHttpUrl(store.logoUrl)),
+    store.bannerStoragePath && isSafeOnlineStoreStoragePath(store.bannerStoragePath, store.tenantId, store.id)
+      ? resolveStoreLogoBucketUrl(adminClient, store.bannerStoragePath, store.bannerUrl)
+      : Promise.resolve(sanitizeSafeHttpUrl(store.bannerUrl)),
+  ]);
+  return {
+    ...store,
+    logoUrl,
+    bannerUrl,
+  };
+}
+
+async function resolveTenantFallbackMainLogoUrl(
+  adminClient: SupabaseClient,
+  tenantId: string,
+  tenantRowLogoUrl?: unknown
+): Promise<string> {
+  let candidate = '';
+  try {
+    const { data: settingsRow } = await adminClient
+      .from('app_settings')
+      .select('value')
+      .eq('tenant_id', tenantId)
+      .eq('key', 'store_info')
+      .maybeSingle();
+    const val = (settingsRow as { value?: Record<string, unknown> } | null)?.value;
+    if (typeof val?.logoUrl === 'string' && val.logoUrl.trim()) {
+      candidate = val.logoUrl.trim();
+    }
+  } catch {
+    // Non-blocking fallback
+  }
+  if (!candidate && typeof tenantRowLogoUrl === 'string' && tenantRowLogoUrl.trim()) {
+    candidate = tenantRowLogoUrl.trim();
+  }
+  if (!candidate) return '';
+
+  if (candidate.startsWith('storage:')) {
+    const storagePath = candidate.slice('storage:'.length).trim();
+    if (storagePath && storagePath.startsWith(`${tenantId}/`) && !storagePath.includes('..')) {
+      return resolveStoreLogoBucketUrl(adminClient, storagePath, '');
+    }
+    return '';
+  }
+
+  return sanitizeSafeHttpUrl(candidate);
+}
+
 function normalizeStoreRow(raw: Record<string, unknown>): TenantOnlineStoreConfig {
   return {
     id: String(raw.id || ''),
@@ -564,9 +650,10 @@ export async function getTenantOnlineStoreBundle(params: {
     throw storeRes.error;
   }
 
-  const store = storeRes.data
+  const rawStore = storeRes.data
     ? normalizeStoreRow(storeRes.data as Record<string, unknown>)
     : null;
+  const store = rawStore ? await resolveStoreAssetsUrls(params.adminClient, rawStore) : null;
 
   let publishedProductCount = 0;
   let pendingOrdersCount = 0;
@@ -926,9 +1013,12 @@ export async function saveTenantOnlineStoreConfig(params: {
     };
   }
 
+  const normalizedSaved = normalizeStoreRow(saved as Record<string, unknown>);
+  const resolvedSaved = await resolveStoreAssetsUrls(params.adminClient, normalizedSaved);
+
   return {
     ok: true,
-    store: normalizeStoreRow(saved as Record<string, unknown>),
+    store: resolvedSaved,
   };
 }
 
@@ -1018,13 +1108,18 @@ export async function uploadTenantOnlineStoreAsset(params: {
     };
   }
 
-  const { data: pubData } = params.adminClient.storage
-    .from(ONLINE_STORE_STORAGE_BUCKET)
-    .getPublicUrl(storagePath);
+  const resolvedUrl = await resolveStoreLogoBucketUrl(params.adminClient, storagePath, '');
+  if (!resolvedUrl) {
+    return {
+      ok: false,
+      status: 500,
+      error: 'Gambar berhasil diunggah tetapi tautan gambar tidak dapat dibuat.',
+    };
+  }
 
   return {
     ok: true,
-    publicUrl: pubData.publicUrl,
+    publicUrl: resolvedUrl,
     storagePath,
   };
 }
@@ -1124,7 +1219,24 @@ export async function listTenantOnlineStoreProducts(params: {
     return a.productName.localeCompare(b.productName);
   });
 
-  return { ok: true, storeId, targetBranchId, products };
+  const resolvedProducts = await Promise.all(
+    products.map(async (item) => {
+      if (
+        item.imageStoragePath &&
+        isSafeOnlineStoreStoragePath(item.imageStoragePath, params.tenant.id, storeId)
+      ) {
+        const freshUrl = await resolveStoreLogoBucketUrl(
+          params.adminClient,
+          item.imageStoragePath,
+          item.imageUrl
+        );
+        return { ...item, imageUrl: freshUrl };
+      }
+      return item;
+    })
+  );
+
+  return { ok: true, storeId, targetBranchId, products: resolvedProducts };
 }
 
 export async function saveTenantOnlineStoreProductsBatch(params: {
@@ -1542,6 +1654,30 @@ export async function getPublicStorefrontBySlug(
 
   const branchRow = (branchRes.data || {}) as Record<string, unknown>;
 
+  const resolvedProducts = await Promise.all(
+    products.map(async (prod) => {
+      const cur = curatedRows.find((r) => Number(r.product_id) === prod.productId);
+      const storagePath =
+        cur && typeof cur.image_storage_path === 'string' && cur.image_storage_path.trim()
+          ? cur.image_storage_path.trim()
+          : null;
+      if (storagePath && isSafeOnlineStoreStoragePath(storagePath, store.tenantId, store.id)) {
+        const freshUrl = await resolveStoreLogoBucketUrl(adminClient, storagePath, prod.imageUrl);
+        return { ...prod, imageUrl: freshUrl };
+      }
+      return prod;
+    })
+  );
+
+  const resolvedStoreAssets = await resolveStoreAssetsUrls(adminClient, store);
+  const effectiveLogoUrl =
+    resolvedStoreAssets.logoUrl ||
+    (await resolveTenantFallbackMainLogoUrl(
+      adminClient,
+      store.tenantId,
+      (tenantRow as Record<string, unknown>).logo_url
+    ));
+
   return {
     ok: true,
     payload: {
@@ -1551,8 +1687,8 @@ export async function getPublicStorefrontBySlug(
         tagline: store.tagline,
         templateCode: store.templateCode,
         themePreset: store.themePreset,
-        logoUrl: sanitizeSafeHttpUrl(store.logoUrl),
-        bannerUrl: sanitizeSafeHttpUrl(store.bannerUrl),
+        logoUrl: effectiveLogoUrl,
+        bannerUrl: resolvedStoreAssets.bannerUrl,
         whatsappNumber: store.whatsappNumber || normalizeWhatsappNumber(branchRow.phone || ''),
         pickupAddress: store.pickupAddress || String(branchRow.address || ''),
         openHours: store.openHours,
@@ -1564,7 +1700,7 @@ export async function getPublicStorefrontBySlug(
         branchName: String(branchRow.name || 'Cabang Pusat'),
       },
       categories: Array.from(categorySet),
-      products,
+      products: resolvedProducts,
       finishings,
     },
   };

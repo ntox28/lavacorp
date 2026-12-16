@@ -8499,11 +8499,14 @@ export function createApiApp(): express.Express {
       const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false });
       if (!ctx) return;
 
-      const rawKind = String(req.body?.assetKind || '').trim().toLowerCase();
+      const rawKind = String(req.body?.assetKind ?? req.body?.assetType ?? '').trim().toLowerCase();
       if (rawKind !== 'logo' && rawKind !== 'banner' && rawKind !== 'product') {
         return res.status(400).json({ error: 'Jenis aset tidak valid (gunakan logo, banner, atau product).' });
       }
-      const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+      const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+      if (!dataUrl) {
+        return res.status(400).json({ error: 'Data gambar tidak ditemukan. Silakan pilih file PNG, JPG, atau WebP.' });
+      }
       const productId =
         req.body?.productId !== undefined && req.body?.productId !== null
           ? Number(req.body.productId)
