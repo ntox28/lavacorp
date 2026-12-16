@@ -132,16 +132,21 @@ import {
   validateRegisterDevicePayload,
 } from './server/services/linkedDevicesService.js';
 import {
+  deleteTenantOnlineStoreAsset,
   getPublicStorefrontBySlug,
   getTenantOnlineStoreBundle,
   initializeTenantOnlineStore,
   listOnlineStoreTemplates,
   listSuperAdminOnlineStoresOverview,
+  listTenantOnlineStoreAssets,
   listTenantOnlineStoreOrders,
   listTenantOnlineStoreProducts,
+  processOnlineStoreMidtransWebhook,
   saveTenantOnlineStoreConfig,
   saveTenantOnlineStoreProductsBatch,
   submitPublicStorefrontOrder,
+  syncPublicOnlineStoreOrderPayment,
+  syncTenantOnlineStoreOrderPayment,
   updateTenantOnlineStoreOrderStatus,
   uploadTenantOnlineStoreAsset,
   upsertSuperAdminOnlineStoreTemplate,
@@ -2184,6 +2189,49 @@ export function createApiApp(): express.Express {
         ok: false,
         code: 'SERVICE_UNAVAILABLE',
         error: 'Gagal mengirim pesanan saat ini. Silakan coba lagi atau hubungi toko via WhatsApp.',
+      });
+    }
+  });
+
+  app.post('/api/public/store/:slug/orders/:orderCode/payment-sync', async (req: Request, res: Response) => {
+    try {
+      const slug = String(req.params?.slug || '').trim().toLowerCase();
+      const orderCode = String(req.params?.orderCode || '').trim().toUpperCase();
+      const externalOrderId =
+        typeof req.body?.externalOrderId === 'string' ? req.body.externalOrderId.trim() : '';
+      const clientIp = extractClientIp(req);
+
+      if (!consumePublicRateSlot(`pub-store-sync:${clientIp}:${orderCode}`, 20, 10 * 60_000)) {
+        return res.status(429).json({
+          ok: false,
+          error: 'Terlalu sering memeriksa status pembayaran. Mohon tunggu beberapa detik.',
+        });
+      }
+
+      const { client: adminClient } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Layanan pemeriksaan pembayaran sedang tidak tersedia sementara.',
+        });
+      }
+
+      const syncRes = await syncPublicOnlineStoreOrderPayment({
+        adminClient,
+        slug,
+        orderCode,
+        externalOrderId,
+      });
+
+      if (syncRes.ok === false) {
+        return res.status(syncRes.status).json({ ok: false, error: syncRes.error });
+      }
+      return res.json(syncRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/public/store/:slug/orders/:orderCode/payment-sync] error:', err);
+      return res.status(503).json({
+        ok: false,
+        error: 'Status pembayaran belum dapat diperiksa saat ini. Silakan coba lagi sebentar lagi.',
       });
     }
   });
@@ -8538,6 +8586,120 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.get('/api/tenant/online-store/assets', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const listRes = await listTenantOnlineStoreAssets({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+      });
+
+      if (listRes.ok === false) {
+        return res.status(listRes.status).json({ error: listRes.error });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(listRes);
+    } catch (err: unknown) {
+      console.error('[GET /api/tenant/online-store/assets] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memuat daftar aset gambar toko online.',
+      });
+    }
+  });
+
+  app.delete('/api/tenant/online-store/assets', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false });
+      if (!ctx) return;
+
+      const storagePath =
+        typeof req.body?.storagePath === 'string'
+          ? req.body.storagePath.trim()
+          : typeof req.query?.storagePath === 'string'
+            ? req.query.storagePath.trim()
+            : '';
+
+      if (!storagePath) {
+        return res.status(400).json({ error: 'Path file storage wajib diisi.' });
+      }
+
+      const delRes = await deleteTenantOnlineStoreAsset({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        storagePath,
+      });
+
+      if (delRes.ok === false) {
+        return res.status(delRes.status).json({ error: delRes.error });
+      }
+      return res.json(delRes);
+    } catch (err: unknown) {
+      console.error('[DELETE /api/tenant/online-store/assets] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menghapus file dari storage.',
+      });
+    }
+  });
+
+  app.get('/api/tenant/online-store/summary', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const bundle = await getTenantOnlineStoreBundle({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          name: ctx.tenant.name,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        ok: true,
+        schemaNotReady: bundle.schemaNotReady,
+        addonAccess: bundle.addonAccess,
+        store: bundle.store
+          ? {
+              id: bundle.store.id,
+              slug: bundle.store.slug,
+              storeDisplayName: bundle.store.storeDisplayName,
+              targetBranchId: bundle.store.targetBranchId,
+              isPublished: bundle.store.isPublished,
+              isOpen: bundle.store.isOpen,
+              whatsappNumber: bundle.store.whatsappNumber,
+              logoUrl: bundle.store.logoUrl,
+            }
+          : null,
+        publishedProductCount: bundle.publishedProductCount,
+        pendingOrdersCount: bundle.pendingOrdersCount,
+      });
+    } catch (err: unknown) {
+      console.error('[GET /api/tenant/online-store/summary] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memuat ringkasan Online Store.',
+      });
+    }
+  });
+
   app.get('/api/tenant/online-store/products', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
@@ -8673,6 +8835,36 @@ export function createApiApp(): express.Express {
       console.error('[PATCH /api/tenant/online-store/orders/:orderId] error:', err);
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal memperbarui status pesanan online.',
+      });
+    }
+  });
+
+  app.post('/api/tenant/online-store/orders/:orderId/payment-sync', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: false });
+      if (!ctx) return;
+
+      const orderId = String(req.params?.orderId || '').trim();
+      if (!UUID_REGEX.test(orderId)) {
+        return res.status(400).json({ error: 'ID pesanan tidak valid.' });
+      }
+
+      const syncRes = await syncTenantOnlineStoreOrderPayment({
+        adminClient: ctx.adminClient,
+        tenantId: ctx.tenant.id,
+        branchId: ctx.callerProfile.branch_id || null,
+        isOwner: ctx.isOwner,
+        orderId,
+      });
+
+      if (syncRes.ok === false) {
+        return res.status(syncRes.status).json({ error: syncRes.error });
+      }
+      return res.json(syncRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/tenant/online-store/orders/:orderId/payment-sync] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memeriksa status pembayaran Midtrans.',
       });
     }
   });
@@ -8870,6 +9062,22 @@ export function createApiApp(): express.Express {
       if (!adminClient) {
         console.error('[POST /api/tenant-payments/webhook/midtrans] Admin client unavailable.');
         return res.status(503).json({ error: 'Layanan penerima notifikasi pembayaran belum siap.' });
+      }
+
+      const rawExternalOrderId =
+        typeof req.body?.order_id === 'string' ? req.body.order_id.trim() : '';
+
+      // Routing terisolasi untuk transaksi Online Store Midtrans (prefix `OS-`),
+      // tanpa mengubah alur webhook POS `/cek-order` (`NLA-...`) yang sudah berjalan.
+      if (rawExternalOrderId.startsWith('OS-')) {
+        const osProcessed = await processOnlineStoreMidtransWebhook({
+          adminClient,
+          body: req.body,
+        });
+        if (osProcessed.ok === false) {
+          return res.status(osProcessed.statusCode).json({ error: osProcessed.error });
+        }
+        return res.json({ ok: true, result: osProcessed.result });
       }
 
       const processed = await processTenantMidtransOrderWebhook({

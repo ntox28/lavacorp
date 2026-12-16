@@ -21,6 +21,7 @@ export interface StorefrontCartItem {
   finishingId: number | null;
   finishingName: string;
   finishingPrice: number;
+  itemDescription: string;
   itemNote: string;
   lineSubtotal: number;
 }

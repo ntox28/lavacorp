@@ -6,6 +6,8 @@ import {
   ONLINE_STORE_THEME_PRESETS,
   buildOnlineStorePublicUrl,
   isCategoryAreaBased,
+  type OnlineStoreAssetCategory,
+  type OnlineStoreStorageAssetItem,
   type OnlineStoreTemplateCode,
   type OnlineStoreTemplateMeta,
   type OnlineStoreThemePresetId,
@@ -175,6 +177,29 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   const [catalogFilter, setCatalogFilter] = useState<'all' | 'published' | 'hidden'>('all');
   const [expandedProductId, setExpandedProductId] = useState<number | null>(null);
   const [activeSubSection, setActiveSubSection] = useState<'setup' | 'catalog'>('setup');
+
+  // Storage Asset Manager & Safe Delete Confirmation Modal state
+  const [assetLibraryTarget, setAssetLibraryTarget] = useState<
+    'logo' | 'banner' | { productId: number } | 'manage' | null
+  >(null);
+  const [assetLibraryCategory, setAssetLibraryCategory] = useState<
+    'all' | OnlineStoreAssetCategory | 'unused'
+  >('all');
+  const [storageAssets, setStorageAssets] = useState<OnlineStoreStorageAssetItem[]>([]);
+  const [isLoadingAssets, setIsLoadingAssets] = useState(false);
+  const [assetLibraryFeedback, setAssetLibraryFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [deletingAssetPath, setDeletingAssetPath] = useState<string | null>(null);
+  const [confirmDeleteStoragePath, setConfirmDeleteStoragePath] = useState<string | null>(null);
+  const [removeAssetConfirm, setRemoveAssetConfirm] = useState<
+    | { kind: 'logo'; storagePath: string | null }
+    | { kind: 'banner'; storagePath: string | null }
+    | { kind: 'product'; productId: number; productName: string; storagePath: string | null }
+    | null
+  >(null);
+  const [isProcessingRemoveAsset, setIsProcessingRemoveAsset] = useState(false);
 
   useEffect(() => {
     if (!initBranchId && defaultBranchId) {
@@ -348,6 +373,9 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       });
       await loadConfig();
       onAddonStatusChanged?.();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('nalamedia:online-store-addon-changed'));
+      }
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Gagal menghubungi server.' });
     } finally {
@@ -544,6 +572,268 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       if (assetKind !== 'product') setMediaFeedback({ type: 'error', text: errMsg });
     } finally {
       setUploadingAsset(null);
+    }
+  };
+
+  const fetchStorageAssets = useCallback(async () => {
+    if (!isTenantOwner || !store || isDemoMode) return;
+    setIsLoadingAssets(true);
+    setAssetLibraryFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch('/api/tenant/online-store/assets', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setAssetLibraryFeedback({
+          type: 'error',
+          text: data?.error || 'Gagal memuat daftar aset tersimpan di storage.',
+        });
+        return;
+      }
+      setStorageAssets(Array.isArray(data.assets) ? data.assets : []);
+    } catch (err: unknown) {
+      setAssetLibraryFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghubungi server storage.',
+      });
+    } finally {
+      setIsLoadingAssets(false);
+    }
+  }, [getAccessToken, isDemoMode, isTenantOwner, store]);
+
+  const openAssetLibrary = (
+    target: 'logo' | 'banner' | { productId: number } | 'manage'
+  ) => {
+    setAssetLibraryTarget(target);
+    setConfirmDeleteStoragePath(null);
+    setAssetLibraryFeedback(null);
+    if (target === 'logo') setAssetLibraryCategory('logo');
+    else if (target === 'banner') setAssetLibraryCategory('banner');
+    else if (target === 'manage') setAssetLibraryCategory('all');
+    else setAssetLibraryCategory('product');
+    void fetchStorageAssets();
+  };
+
+  const handleSelectSavedAsset = (asset: OnlineStoreStorageAssetItem) => {
+    if (!assetLibraryTarget || assetLibraryTarget === 'manage') return;
+    if (assetLibraryTarget === 'logo') {
+      setLogoUrl(asset.signedUrl);
+      setLogoStoragePath(asset.storagePath);
+      const msg = `Logo dipilih dari galeri aset (${asset.fileName}). Klik "Simpan Pengaturan Toko" untuk menerapkan.`;
+      setMediaFeedback({ type: 'success', text: msg });
+      setFeedback({ type: 'success', text: msg });
+    } else if (assetLibraryTarget === 'banner') {
+      setBannerUrl(asset.signedUrl);
+      setBannerStoragePath(asset.storagePath);
+      const msg = `Banner dipilih dari galeri aset (${asset.fileName}). Klik "Simpan Pengaturan Toko" untuk menerapkan.`;
+      setMediaFeedback({ type: 'success', text: msg });
+      setFeedback({ type: 'success', text: msg });
+    } else if (typeof assetLibraryTarget === 'object') {
+      const pid = assetLibraryTarget.productId;
+      setCatalogRows((prev) =>
+        prev.map((row) =>
+          row.productId === pid
+            ? {
+                ...row,
+                imageUrl: asset.signedUrl,
+                imageStoragePath: asset.storagePath,
+              }
+            : row
+        )
+      );
+      setFeedback({
+        type: 'success',
+        text: `Foto produk dipilih dari galeri aset (${asset.fileName}). Klik "Simpan Katalog Publik" untuk menyimpan perubahan.`,
+      });
+    }
+    setAssetLibraryTarget(null);
+  };
+
+  const handleDeleteStorageAssetPermanent = async (storagePath: string) => {
+    if (!isTenantOwner || !store || isDemoMode) return;
+    setDeletingAssetPath(storagePath);
+    setAssetLibraryFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch('/api/tenant/online-store/assets', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ storagePath }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setAssetLibraryFeedback({
+          type: 'error',
+          text: data?.error || 'Gagal menghapus file dari storage.',
+        });
+        return;
+      }
+      setConfirmDeleteStoragePath(null);
+      setStorageAssets((prev) => prev.filter((item) => item.storagePath !== storagePath));
+      setAssetLibraryFeedback({
+        type: 'success',
+        text: 'File berhasil dihapus permanen dari storage Online Store.',
+      });
+    } catch (err: unknown) {
+      setAssetLibraryFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghapus file.',
+      });
+    } finally {
+      setDeletingAssetPath(null);
+    }
+  };
+
+  const handleConfirmRemoveAsset = async (alsoDeleteFromStorage: boolean) => {
+    if (!removeAssetConfirm || !isTenantOwner || !store || isDemoMode) return;
+    setIsProcessingRemoveAsset(true);
+    try {
+      if (removeAssetConfirm.kind === 'logo' || removeAssetConfirm.kind === 'banner') {
+        const isLogo = removeAssetConfirm.kind === 'logo';
+        if (alsoDeleteFromStorage) {
+          const token = await getAccessToken();
+          if (!token) return;
+          const res = await fetch('/api/tenant/online-store/config', {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              storeDisplayName: displayName,
+              tagline,
+              targetBranchId,
+              templateCode,
+              themePreset,
+              logoUrl: isLogo ? '' : logoUrl,
+              logoStoragePath: isLogo ? null : logoStoragePath,
+              bannerUrl: isLogo ? bannerUrl : '',
+              bannerStoragePath: isLogo ? bannerStoragePath : null,
+              deletePreviousLogoFile: isLogo,
+              deletePreviousBannerFile: !isLogo,
+              whatsappNumber,
+              pickupAddress,
+              openHours,
+              allowPickup,
+              allowDelivery,
+              checkoutNote,
+              isPublished,
+              isOpen,
+              closedMessage,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data?.ok) {
+            const errMsg = data?.error || 'Gagal menghapus aset dari pengaturan toko.';
+            setMediaFeedback({ type: 'error', text: errMsg });
+            setFeedback({ type: 'error', text: errMsg });
+            return;
+          }
+          // If the removed storagePath was unsaved/uploaded in this session, try cleaning it too
+          if (
+            removeAssetConfirm.storagePath &&
+            removeAssetConfirm.storagePath !==
+              (isLogo ? store.logoStoragePath : store.bannerStoragePath)
+          ) {
+            await fetch('/api/tenant/online-store/assets', {
+              method: 'DELETE',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ storagePath: removeAssetConfirm.storagePath }),
+            }).catch(() => {});
+          }
+          setStore(data.store);
+          hydrateStoreForm(data.store);
+          const msg = isLogo
+            ? 'Logo khusus Online Store dilepas dan file fisik dihapus dari storage (bila tidak dipakai di tempat lain).'
+            : 'Banner Toko Online dilepas dan file fisik dihapus dari storage (bila tidak dipakai di tempat lain).';
+          setMediaFeedback({ type: 'success', text: msg });
+          setFeedback({ type: 'success', text: msg });
+        } else {
+          if (isLogo) {
+            setLogoUrl('');
+            setLogoStoragePath(null);
+          } else {
+            setBannerUrl('');
+            setBannerStoragePath(null);
+          }
+          const msg = isLogo
+            ? 'Logo khusus dilepas dari tampilan (file tetap tersimpan di Galeri Aset). Klik "Simpan Pengaturan Toko" untuk menerapkan.'
+            : 'Banner dilepas dari tampilan (file tetap tersimpan di Galeri Aset). Klik "Simpan Pengaturan Toko" untuk menerapkan.';
+          setMediaFeedback({ type: 'success', text: msg });
+        }
+      } else if (removeAssetConfirm.kind === 'product') {
+        const pid = removeAssetConfirm.productId;
+        const nextRows = catalogRows.map((item) =>
+          item.productId === pid ? { ...item, imageUrl: '', imageStoragePath: null } : item
+        );
+        setCatalogRows(nextRows);
+        if (alsoDeleteFromStorage) {
+          const token = await getAccessToken();
+          if (token) {
+            // Save catalog first so DB reference is released before physical deletion
+            const items = nextRows.map((row) => ({
+              productId: row.productId,
+              isPublished: row.isPublished,
+              displayOrder: row.displayOrder,
+              publicTitle: row.publicTitle,
+              publicDescription: row.publicDescription,
+              imageUrl: row.imageUrl,
+              imageStoragePath: row.imageStoragePath,
+              allowCustomSize: row.allowCustomSize,
+              minQty: row.minQty,
+            }));
+            const saveRes = await fetch('/api/tenant/online-store/products', {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ items }),
+            });
+            if (saveRes.ok && removeAssetConfirm.storagePath) {
+              const delRes = await fetch('/api/tenant/online-store/assets', {
+                method: 'DELETE',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ storagePath: removeAssetConfirm.storagePath }),
+              });
+              const delData = await delRes.json().catch(() => ({}));
+              setFeedback({
+                type: 'success',
+                text: delRes.ok
+                  ? `Foto produk "${removeAssetConfirm.productName}" dilepas dan file fisik dihapus dari storage.`
+                  : `Foto produk dilepas dari katalog. (${delData?.error || 'File masih dipakai di item lain sehingga tidak dihapus.'})`,
+              });
+            }
+          }
+        } else {
+          setFeedback({
+            type: 'info',
+            text: `Foto produk "${removeAssetConfirm.productName}" dilepas (file tetap tersimpan di Galeri Aset). Klik "Simpan Katalog Publik" untuk menyimpan.`,
+          });
+        }
+      }
+      setRemoveAssetConfirm(null);
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal memproses penghapusan aset.',
+      });
+    } finally {
+      setIsProcessingRemoveAsset(false);
     }
   };
 
@@ -1094,13 +1384,24 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
 
                   {/* Aset Khusus Online Store: Logo Toko Online & Banner Etalase */}
                   <div className="md:col-span-2 space-y-2.5 pt-1">
-                    <div className="flex flex-wrap items-center justify-between gap-1">
-                      <span className="text-xs font-bold text-gray-800">
-                        Aset Visual Khusus Online Store
-                      </span>
-                      <span className="text-[11px] text-gray-500">
-                        Terpisah dari Logo Utama POS/Nota · Format PNG, JPG, atau WebP (dikompresi otomatis)
-                      </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-bold text-gray-800">
+                          Aset Visual Khusus Online Store
+                        </span>
+                        <p className="text-[11px] text-gray-500">
+                          Terpisah dari Logo Utama POS/Nota · Format PNG, JPG, atau WebP (dikompresi otomatis)
+                        </p>
+                      </div>
+                      {isTenantOwner && (
+                        <button
+                          type="button"
+                          onClick={() => openAssetLibrary('manage')}
+                          className="px-3 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 whitespace-nowrap"
+                        >
+                          Kelola Aset Storage
+                        </button>
+                      )}
                     </div>
 
                     {mediaFeedback && (
@@ -1134,16 +1435,12 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                           {logoUrl && isTenantOwner && (
                             <button
                               type="button"
-                              onClick={() => {
-                                setLogoUrl('');
-                                setLogoStoragePath(null);
-                                setMediaFeedback({
-                                  type: 'success',
-                                  text: tenantFallbackLogoUrl
-                                    ? 'Logo khusus dihapus (akan memakai Logo Utama Tenant). Klik "Simpan Pengaturan Toko" untuk menerapkan.'
-                                    : 'Logo Online Store dihapus. Klik "Simpan Pengaturan Toko" untuk menerapkan.',
-                                });
-                              }}
+                              onClick={() =>
+                                setRemoveAssetConfirm({
+                                  kind: 'logo',
+                                  storagePath: logoStoragePath,
+                                })
+                              }
                               className="text-[11px] font-semibold text-red-600 hover:underline whitespace-nowrap"
                             >
                               {tenantFallbackLogoUrl ? 'Pakai Logo Utama' : 'Hapus'}
@@ -1168,25 +1465,36 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                               <span className="text-[10px] text-gray-400">Logo</span>
                             )}
                           </div>
-                          <div className="space-y-1">
-                            <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
-                              {uploadingAsset === 'logo'
-                                ? 'Mengunggah...'
-                                : logoUrl
-                                  ? 'Ganti Logo Online Store'
-                                  : 'Unggah Logo Khusus'}
-                              <input
-                                type="file"
-                                accept="image/png,image/jpeg,image/webp"
-                                disabled={!isTenantOwner || uploadingAsset !== null}
-                                onChange={(e) => {
-                                  const f = e.target.files?.[0] || null;
-                                  e.target.value = '';
-                                  void handleAssetUpload(f, 'logo');
-                                }}
-                                className="hidden"
-                              />
-                            </label>
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
+                                {uploadingAsset === 'logo'
+                                  ? 'Mengunggah...'
+                                  : logoUrl
+                                    ? 'Ganti Logo'
+                                    : 'Unggah Logo'}
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  disabled={!isTenantOwner || uploadingAsset !== null}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] || null;
+                                    e.target.value = '';
+                                    void handleAssetUpload(f, 'logo');
+                                  }}
+                                  className="hidden"
+                                />
+                              </label>
+                              {isTenantOwner && (
+                                <button
+                                  type="button"
+                                  onClick={() => openAssetLibrary('logo')}
+                                  className="px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                                >
+                                  Pilih dari Aset
+                                </button>
+                              )}
+                            </div>
                             <p className="text-[10px] text-gray-500">
                               Logo POS/nota utama di tab Toko & Tema Warna tidak berubah.
                             </p>
@@ -1210,14 +1518,12 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                           {bannerUrl && isTenantOwner && (
                             <button
                               type="button"
-                              onClick={() => {
-                                setBannerUrl('');
-                                setBannerStoragePath(null);
-                                setMediaFeedback({
-                                  type: 'success',
-                                  text: 'Banner Toko Online dihapus. Klik "Simpan Pengaturan Toko" untuk menerapkan.',
-                                });
-                              }}
+                              onClick={() =>
+                                setRemoveAssetConfirm({
+                                  kind: 'banner',
+                                  storagePath: bannerStoragePath,
+                                })
+                              }
                               className="text-[11px] font-semibold text-red-600 hover:underline whitespace-nowrap"
                             >
                               Hapus
@@ -1236,25 +1542,36 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                               <span className="text-[10px] text-gray-400">Banner 16:9</span>
                             )}
                           </div>
-                          <div className="space-y-1">
-                            <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
-                              {uploadingAsset === 'banner'
-                                ? 'Mengunggah...'
-                                : bannerUrl
-                                  ? 'Ganti Banner Etalase'
-                                  : 'Unggah Banner Etalase'}
-                              <input
-                                type="file"
-                                accept="image/png,image/jpeg,image/webp"
-                                disabled={!isTenantOwner || uploadingAsset !== null}
-                                onChange={(e) => {
-                                  const f = e.target.files?.[0] || null;
-                                  e.target.value = '';
-                                  void handleAssetUpload(f, 'banner');
-                                }}
-                                className="hidden"
-                              />
-                            </label>
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
+                                {uploadingAsset === 'banner'
+                                  ? 'Mengunggah...'
+                                  : bannerUrl
+                                    ? 'Ganti Banner'
+                                    : 'Unggah Banner'}
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  disabled={!isTenantOwner || uploadingAsset !== null}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] || null;
+                                    e.target.value = '';
+                                    void handleAssetUpload(f, 'banner');
+                                  }}
+                                  className="hidden"
+                                />
+                              </label>
+                              {isTenantOwner && (
+                                <button
+                                  type="button"
+                                  onClick={() => openAssetLibrary('banner')}
+                                  className="px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                                >
+                                  Pilih dari Aset
+                                </button>
+                              )}
+                            </div>
                             <p className="text-[10px] text-gray-500">
                               Rekomendasi rasio lebar 16:9 (mis. 1280×720 px).
                             </p>
@@ -1626,7 +1943,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                                 className="w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs"
                               />
                             </div>
-                            <div className="flex items-center gap-3">
+                            <div className="flex flex-wrap items-center gap-2">
                               <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
                                 {uploadingAsset === row.productId
                                   ? 'Mengunggah...'
@@ -1643,17 +1960,25 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                                   className="hidden"
                                 />
                               </label>
+                              {isTenantOwner && (
+                                <button
+                                  type="button"
+                                  onClick={() => openAssetLibrary({ productId: row.productId })}
+                                  className="px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                                >
+                                  Pilih dari Aset
+                                </button>
+                              )}
                               {row.imageUrl && isTenantOwner && (
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setCatalogRows((prev) =>
-                                      prev.map((item) =>
-                                        item.productId === row.productId
-                                          ? { ...item, imageUrl: '', imageStoragePath: null }
-                                          : item
-                                      )
-                                    )
+                                    setRemoveAssetConfirm({
+                                      kind: 'product',
+                                      productId: row.productId,
+                                      productName: row.publicTitle || row.productName,
+                                      storagePath: row.imageStoragePath,
+                                    })
                                   }
                                   className="text-xs text-red-600 hover:underline"
                                 >
@@ -1705,6 +2030,275 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             </div>
           )}
         </>
+      )}
+
+      {/* Modal Konfirmasi Lepas / Hapus File Aset dari Storage */}
+      {removeAssetConfirm && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-gray-200 max-w-md w-full p-5 shadow-xl space-y-4">
+            <div>
+              <h4 className="text-sm font-bold text-gray-900">
+                {removeAssetConfirm.kind === 'logo'
+                  ? 'Hapus Logo Khusus Online Store?'
+                  : removeAssetConfirm.kind === 'banner'
+                    ? 'Hapus Banner Toko Online?'
+                    : `Hapus Foto Produk "${removeAssetConfirm.productName}"?`}
+              </h4>
+              <p className="text-xs text-gray-600 mt-1.5 leading-relaxed">
+                Pilih apakah Anda ingin menghapus file fisik dari storage{' '}
+                <code className="font-mono text-[11px] bg-gray-100 px-1 rounded">store-logos</code>{' '}
+                (aman — hanya menghapus bila tidak dipakai item lain dan tidak menyentuh Logo Utama POS),
+                atau cukup melepasnya agar masih bisa dipilih kembali dari Galeri Aset.
+              </p>
+            </div>
+            <div className="flex flex-col gap-2">
+              {removeAssetConfirm.storagePath && (
+                <button
+                  type="button"
+                  disabled={isProcessingRemoveAsset}
+                  onClick={() => void handleConfirmRemoveAsset(true)}
+                  className="w-full py-2 px-3 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 disabled:opacity-50"
+                >
+                  {isProcessingRemoveAsset
+                    ? 'Memproses...'
+                    : 'Lepas & Hapus File Fisik dari Storage'}
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={isProcessingRemoveAsset}
+                onClick={() => void handleConfirmRemoveAsset(false)}
+                className="w-full py-2 px-3 rounded-lg border border-gray-300 bg-white text-gray-800 text-xs font-semibold hover:bg-gray-50 disabled:opacity-50"
+              >
+                Lepas dari Tampilan Saja (Simpan di Galeri Aset)
+              </button>
+              <button
+                type="button"
+                disabled={isProcessingRemoveAsset}
+                onClick={() => setRemoveAssetConfirm(null)}
+                className="w-full py-2 px-3 rounded-lg text-gray-500 text-xs font-semibold hover:text-gray-800"
+              >
+                Batal
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Pilih dari Aset Tersimpan / Kelola Storage Online Store */}
+      {assetLibraryTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-gray-200 max-w-3xl w-full max-h-[85vh] flex flex-col shadow-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-gray-200 flex items-center justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-bold text-gray-900">
+                  {assetLibraryTarget === 'logo'
+                    ? 'Pilih Logo dari Aset Tersimpan'
+                    : assetLibraryTarget === 'banner'
+                      ? 'Pilih Banner dari Aset Tersimpan'
+                      : assetLibraryTarget === 'manage'
+                        ? 'Kelola Aset Storage Online Store'
+                        : 'Pilih Foto Produk dari Aset Tersimpan'}
+                </h4>
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  Menampilkan file khusus folder Online Store milik toko ini. Logo Utama POS tidak tersentuh.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAssetLibraryTarget(null)}
+                className="px-2.5 py-1 rounded-lg border border-gray-200 text-xs font-semibold text-gray-600 hover:bg-gray-50"
+              >
+                Tutup
+              </button>
+            </div>
+
+            <div className="px-5 py-3 border-b border-gray-100 flex flex-wrap items-center justify-between gap-2 bg-gray-50/70">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: 'all', label: `Semua (${storageAssets.length})` },
+                    {
+                      key: 'logo',
+                      label: `Logo (${storageAssets.filter((a) => a.assetCategory === 'logo').length})`,
+                    },
+                    {
+                      key: 'banner',
+                      label: `Banner (${storageAssets.filter((a) => a.assetCategory === 'banner').length})`,
+                    },
+                    {
+                      key: 'product',
+                      label: `Produk (${storageAssets.filter((a) => a.assetCategory === 'product').length})`,
+                    },
+                    {
+                      key: 'unused',
+                      label: `Tidak Dipakai (${storageAssets.filter((a) => !a.isUsed).length})`,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setAssetLibraryCategory(tab.key)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
+                      assetLibraryCategory === tab.key
+                        ? 'bg-gray-900 text-white border-gray-900'
+                        : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                disabled={isLoadingAssets}
+                onClick={() => void fetchStorageAssets()}
+                className="text-xs font-semibold text-indigo-700 hover:underline disabled:opacity-50"
+              >
+                {isLoadingAssets ? 'Memuat...' : 'Segarkan'}
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex-1 space-y-3">
+              {assetLibraryFeedback && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-xs font-medium ${
+                    assetLibraryFeedback.type === 'success'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-red-200 bg-red-50 text-red-700'
+                  }`}
+                >
+                  {assetLibraryFeedback.text}
+                </div>
+              )}
+
+              {isLoadingAssets ? (
+                <div className="py-10 text-center text-xs text-gray-500">
+                  Memuat daftar file aset di storage...
+                </div>
+              ) : (() => {
+                const filtered = storageAssets.filter((item) => {
+                  if (assetLibraryCategory === 'all') return true;
+                  if (assetLibraryCategory === 'unused') return !item.isUsed;
+                  return item.assetCategory === assetLibraryCategory;
+                });
+
+                if (filtered.length === 0) {
+                  return (
+                    <div className="py-10 text-center text-xs text-gray-500 border border-dashed border-gray-200 rounded-xl">
+                      Belum ada file aset pada kategori ini.
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {filtered.map((asset) => {
+                      const sizeKb = Math.max(1, Math.round((asset.sizeBytes || 0) / 1024));
+                      const isConfirming = confirmDeleteStoragePath === asset.storagePath;
+                      const isDeleting = deletingAssetPath === asset.storagePath;
+                      return (
+                        <div
+                          key={asset.storagePath}
+                          className="rounded-xl border border-gray-200 bg-white overflow-hidden flex flex-col"
+                        >
+                          <div className="h-28 bg-gray-100 flex items-center justify-center overflow-hidden border-b border-gray-100">
+                            {asset.signedUrl ? (
+                              <img
+                                src={asset.signedUrl}
+                                alt={asset.fileName}
+                                className="w-full h-full object-contain p-1"
+                              />
+                            ) : (
+                              <span className="text-[11px] text-gray-400">Pratinjau tidak tersedia</span>
+                            )}
+                          </div>
+                          <div className="p-3 space-y-2 flex-1 flex flex-col justify-between">
+                            <div>
+                              <p
+                                className="text-xs font-semibold text-gray-900 truncate"
+                                title={asset.fileName}
+                              >
+                                {asset.fileName}
+                              </p>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-700 uppercase">
+                                  {asset.assetCategory}
+                                </span>
+                                <span className="text-[10px] text-gray-500 tabular-nums">
+                                  {sizeKb} KB
+                                </span>
+                                <span
+                                  className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                    asset.isUsed
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                                  }`}
+                                >
+                                  {asset.isUsed ? 'Sedang Dipakai' : 'Tidak Dipakai'}
+                                </span>
+                              </div>
+                              {asset.inUseBy.length > 0 && (
+                                <p className="text-[10px] text-gray-500 mt-1 truncate">
+                                  Dipakai: {asset.inUseBy.join(', ')}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5 pt-1">
+                              {assetLibraryTarget !== 'manage' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectSavedAsset(asset)}
+                                  className="flex-1 py-1.5 px-2 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700"
+                                >
+                                  Pilih Aset
+                                </button>
+                              )}
+                              {!asset.isUsed && (
+                                isConfirming ? (
+                                  <div className="flex items-center gap-1 flex-1">
+                                    <button
+                                      type="button"
+                                      disabled={isDeleting}
+                                      onClick={() =>
+                                        void handleDeleteStorageAssetPermanent(asset.storagePath)
+                                      }
+                                      className="flex-1 py-1.5 px-2 rounded-lg bg-red-600 text-white text-[11px] font-semibold hover:bg-red-700 disabled:opacity-50"
+                                    >
+                                      {isDeleting ? 'Menghapus...' : 'Ya, Hapus'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isDeleting}
+                                      onClick={() => setConfirmDeleteStoragePath(null)}
+                                      className="py-1.5 px-2 rounded-lg border border-gray-200 text-[11px] text-gray-600 hover:bg-gray-50"
+                                    >
+                                      Batal
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteStoragePath(asset.storagePath)}
+                                    className="py-1.5 px-2.5 rounded-lg border border-red-200 bg-red-50 text-red-700 text-[11px] font-semibold hover:bg-red-100"
+                                  >
+                                    Hapus File
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

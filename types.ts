@@ -5,6 +5,7 @@ export type MenuKey =
   | 'cashFlow'
   | 'ownerFinance'
   | 'sales'
+  | 'onlineStore'
   | 'receivables'
   | 'expenses'
   | 'purchases'

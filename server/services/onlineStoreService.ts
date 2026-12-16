@@ -7,6 +7,7 @@ import {
   ONLINE_STORE_MAX_PRODUCT_IMAGE_BYTES,
   ONLINE_STORE_RANDOM_ALPHABET,
   ONLINE_STORE_STORAGE_BUCKET,
+  buildOnlineStoreUniqueCustomerName,
   computeStorefrontItemEstimate,
   formatOnlineStoreOrderForWhatsapp,
   isCategoryAreaBased,
@@ -14,11 +15,16 @@ import {
   isValidOnlineStoreSlug,
   normalizeOnlineStorePrefix,
   normalizeOnlineStoreThemePreset,
+  normalizeStorefrontCustomerPhone,
   sanitizeSafeHttpUrl,
   sanitizeSafeHttpsDesignUrl,
+  type OnlineStoreAssetCategory,
   type OnlineStoreOrderItemSnapshot,
   type OnlineStoreOrderRecord,
   type OnlineStoreOrderStatus,
+  type OnlineStorePaymentMode,
+  type OnlineStorePaymentStatus,
+  type OnlineStoreStorageAssetItem,
   type OnlineStoreTemplateMeta,
   type OnlineStoreThemePresetId,
   type PublicStorefrontFinishing,
@@ -27,12 +33,27 @@ import {
   type TenantOnlineStoreConfig,
   type TenantOnlineStoreProductAdminRow,
 } from '../../shared/onlineStoreTypes.js';
-import type { EffectiveAddonAccess } from '../../shared/tenantAiTypes.js';
+import {
+  calculateCustomerMidtransSurcharge,
+  type EffectiveAddonAccess,
+  type TenantMidtransEnvironment,
+  type TenantMidtransPaymentMethodCode,
+} from '../../shared/tenantAiTypes.js';
 import {
   evaluateAddonAccess,
   loadTenantAddonsRows,
   type TenantSubscriptionSnapshot,
 } from './addonEntitlementService.js';
+import {
+  getTenantOrderMidtransAvailability,
+  resolveActiveTenantMidtransRuntime,
+  sanitizePublicCustomerErrorMessage,
+} from './tenantOrderPaymentService.js';
+import {
+  checkTenantMidtransTransactionStatus,
+  createTenantMidtransSnapTransaction,
+  verifyTenantMidtransWebhookSignature,
+} from '../payments/tenantMidtransClient.js';
 
 const ONLINE_STORE_TABLE_NAMES = [
   'online_store_templates',
@@ -215,13 +236,23 @@ async function resolveTenantFallbackMainLogoUrl(
 ): Promise<string> {
   let candidate = '';
   try {
-    const { data: settingsRow } = await adminClient
+    // App.tsx menyimpan profil toko di app_settings.key = 'storeInfo' (branch_id IS NULL);
+    // tetap dukung 'store_info' sebagai fallback kompatibilitas lama.
+    const { data: settingsRows } = await adminClient
       .from('app_settings')
-      .select('value')
+      .select('key, value, branch_id')
       .eq('tenant_id', tenantId)
-      .eq('key', 'store_info')
-      .maybeSingle();
-    const val = (settingsRow as { value?: Record<string, unknown> } | null)?.value;
+      .in('key', ['storeInfo', 'store_info'])
+      .limit(5);
+
+    const rows = Array.isArray(settingsRows)
+      ? (settingsRows as Array<{ key?: string; value?: Record<string, unknown>; branch_id?: string | null }>)
+      : [];
+    const preferred =
+      rows.find((r) => r.key === 'storeInfo' && !r.branch_id) ||
+      rows.find((r) => r.key === 'storeInfo') ||
+      rows.find((r) => r.key === 'store_info');
+    const val = preferred?.value;
     if (typeof val?.logoUrl === 'string' && val.logoUrl.trim()) {
       candidate = val.logoUrl.trim();
     }
@@ -302,6 +333,7 @@ function normalizeOrderRow(raw: Record<string, unknown>): OnlineStoreOrderRecord
       finishingPrice: Number(it.finishingPrice || 0),
       unitPrice: Number(it.unitPrice || 0),
       lineSubtotal: Number(it.lineSubtotal || 0),
+      itemDescription: String(it.itemDescription || it.description || ''),
       itemNote: String(it.itemNote || ''),
     }));
 
@@ -310,6 +342,28 @@ function normalizeOrderRow(raw: Record<string, unknown>): OnlineStoreOrderRecord
     rawStatus === 'confirmed' || rawStatus === 'converted_to_pos' || rawStatus === 'cancelled'
       ? rawStatus
       : 'pending_review';
+
+  const rawPayMode = String(raw.payment_mode || 'whatsapp').trim().toLowerCase();
+  const paymentMode: OnlineStorePaymentMode = rawPayMode === 'midtrans' ? 'midtrans' : 'whatsapp';
+
+  const rawPayStatus = String(raw.payment_status || 'unpaid').trim().toLowerCase();
+  const paymentStatus: OnlineStorePaymentStatus =
+    rawPayStatus === 'pending' ||
+    rawPayStatus === 'paid' ||
+    rawPayStatus === 'failed' ||
+    rawPayStatus === 'expired' ||
+    rawPayStatus === 'cancelled'
+      ? rawPayStatus
+      : 'unpaid';
+
+  const rawEnv = String(raw.midtrans_environment || '').trim().toLowerCase();
+  const midtransEnvironment: TenantMidtransEnvironment | null =
+    rawEnv === 'production' || rawEnv === 'sandbox' ? rawEnv : null;
+
+  const estimatedTotal = Number(raw.estimated_total || 0);
+  const principalAmount = Number(raw.principal_amount || 0) || estimatedTotal;
+  const customerFeeAmount = Number(raw.customer_fee_amount || 0);
+  const totalChargedAmount = Number(raw.total_charged_amount || 0) || principalAmount + customerFeeAmount;
 
   return {
     id: String(raw.id || ''),
@@ -325,7 +379,7 @@ function normalizeOrderRow(raw: Record<string, unknown>): OnlineStoreOrderRecord
     designLink: String(raw.design_link || ''),
     generalNote: String(raw.general_note || ''),
     items,
-    estimatedTotal: Number(raw.estimated_total || 0),
+    estimatedTotal,
     status,
     linkedPosOrderId:
       typeof raw.linked_pos_order_id === 'string' && raw.linked_pos_order_id.trim()
@@ -336,6 +390,44 @@ function normalizeOrderRow(raw: Record<string, unknown>): OnlineStoreOrderRecord
         ? raw.handled_by_email.trim()
         : null,
     handledAt: typeof raw.handled_at === 'string' ? raw.handled_at : null,
+    paymentMode,
+    paymentStatus,
+    paymentChannel:
+      typeof raw.payment_channel === 'string' && raw.payment_channel.trim()
+        ? raw.payment_channel.trim()
+        : null,
+    midtransEnvironment,
+    midtransExternalOrderId:
+      typeof raw.midtrans_external_order_id === 'string' && raw.midtrans_external_order_id.trim()
+        ? raw.midtrans_external_order_id.trim()
+        : null,
+    midtransTransactionId:
+      typeof raw.midtrans_transaction_id === 'string' && raw.midtrans_transaction_id.trim()
+        ? raw.midtrans_transaction_id.trim()
+        : null,
+    midtransSnapToken:
+      typeof raw.midtrans_snap_token === 'string' && raw.midtrans_snap_token.trim()
+        ? raw.midtrans_snap_token.trim()
+        : null,
+    midtransRedirectUrl:
+      typeof raw.midtrans_redirect_url === 'string' && raw.midtrans_redirect_url.trim()
+        ? raw.midtrans_redirect_url.trim()
+        : null,
+    midtransClientKey:
+      typeof raw.midtrans_client_key === 'string' && raw.midtrans_client_key.trim()
+        ? raw.midtrans_client_key.trim()
+        : null,
+    principalAmount,
+    customerFeeAmount,
+    totalChargedAmount,
+    paidAmount: Number(raw.paid_amount || 0),
+    paidAt: typeof raw.paid_at === 'string' ? raw.paid_at : null,
+    paymentExpiresAt: typeof raw.payment_expires_at === 'string' ? raw.payment_expires_at : null,
+    posAutoCreatedAt: typeof raw.pos_auto_created_at === 'string' ? raw.pos_auto_created_at : null,
+    posCustomerName:
+      typeof raw.pos_customer_name === 'string' && raw.pos_customer_name.trim()
+        ? raw.pos_customer_name.trim()
+        : null,
     createdAt: String(raw.created_at || ''),
     updatedAt: String(raw.updated_at || ''),
   };
@@ -949,35 +1041,64 @@ export async function saveTenantOnlineStoreConfig(params: {
     updatePayload.checkout_note = sanitizePlainText(params.patch.checkoutNote, 260);
   }
 
+  const pathsToDeleteIfUnused: string[] = [];
+
   if (params.patch.logoUrl === '' || params.patch.logoUrl === null) {
     updatePayload.logo_url = null;
     updatePayload.logo_storage_path = null;
-  } else if (typeof params.patch.logoUrl === 'string') {
-    const safeLogo = sanitizeSafeHttpUrl(params.patch.logoUrl);
-    if (safeLogo) {
-      updatePayload.logo_url = safeLogo;
+    if (params.patch.deletePreviousLogoFile === true && current.logoStoragePath) {
+      pathsToDeleteIfUnused.push(current.logoStoragePath);
+    }
+  } else {
+    const incomingLogoPath =
+      typeof params.patch.logoStoragePath === 'string' &&
+      isSafeOnlineStoreStoragePath(params.patch.logoStoragePath, params.tenant.id, current.id)
+        ? params.patch.logoStoragePath.trim()
+        : null;
+    const safeLogo = typeof params.patch.logoUrl === 'string' ? sanitizeSafeHttpUrl(params.patch.logoUrl) : '';
+    if (incomingLogoPath) {
+      updatePayload.logo_storage_path = incomingLogoPath;
+      updatePayload.logo_url =
+        safeLogo || (await resolveStoreLogoBucketUrl(params.adminClient, incomingLogoPath, '')) || null;
       if (
-        typeof params.patch.logoStoragePath === 'string' &&
-        isSafeOnlineStoreStoragePath(params.patch.logoStoragePath, params.tenant.id, current.id)
+        params.patch.deletePreviousLogoFile === true &&
+        current.logoStoragePath &&
+        current.logoStoragePath !== incomingLogoPath
       ) {
-        updatePayload.logo_storage_path = params.patch.logoStoragePath.trim();
+        pathsToDeleteIfUnused.push(current.logoStoragePath);
       }
+    } else if (safeLogo) {
+      updatePayload.logo_url = safeLogo;
     }
   }
 
   if (params.patch.bannerUrl === '' || params.patch.bannerUrl === null) {
     updatePayload.banner_url = null;
     updatePayload.banner_storage_path = null;
-  } else if (typeof params.patch.bannerUrl === 'string') {
-    const safeBanner = sanitizeSafeHttpUrl(params.patch.bannerUrl);
-    if (safeBanner) {
-      updatePayload.banner_url = safeBanner;
+    if (params.patch.deletePreviousBannerFile === true && current.bannerStoragePath) {
+      pathsToDeleteIfUnused.push(current.bannerStoragePath);
+    }
+  } else {
+    const incomingBannerPath =
+      typeof params.patch.bannerStoragePath === 'string' &&
+      isSafeOnlineStoreStoragePath(params.patch.bannerStoragePath, params.tenant.id, current.id)
+        ? params.patch.bannerStoragePath.trim()
+        : null;
+    const safeBanner =
+      typeof params.patch.bannerUrl === 'string' ? sanitizeSafeHttpUrl(params.patch.bannerUrl) : '';
+    if (incomingBannerPath) {
+      updatePayload.banner_storage_path = incomingBannerPath;
+      updatePayload.banner_url =
+        safeBanner || (await resolveStoreLogoBucketUrl(params.adminClient, incomingBannerPath, '')) || null;
       if (
-        typeof params.patch.bannerStoragePath === 'string' &&
-        isSafeOnlineStoreStoragePath(params.patch.bannerStoragePath, params.tenant.id, current.id)
+        params.patch.deletePreviousBannerFile === true &&
+        current.bannerStoragePath &&
+        current.bannerStoragePath !== incomingBannerPath
       ) {
-        updatePayload.banner_storage_path = params.patch.bannerStoragePath.trim();
+        pathsToDeleteIfUnused.push(current.bannerStoragePath);
       }
+    } else if (safeBanner) {
+      updatePayload.banner_url = safeBanner;
     }
   }
 
@@ -1011,6 +1132,20 @@ export async function saveTenantOnlineStoreConfig(params: {
       status: 500,
       error: updateErr?.message || 'Gagal menyimpan pengaturan toko online.',
     };
+  }
+
+  // Hapus file storage lama secara aman hanya jika diminta & tidak dipakai di tempat lain
+  for (const oldPath of pathsToDeleteIfUnused) {
+    try {
+      await deleteTenantOnlineStoreAsset({
+        adminClient: params.adminClient,
+        tenant: params.tenant,
+        storagePath: oldPath,
+        skipEntitlementCheck: true,
+      });
+    } catch {
+      // Non-blocking cleanup
+    }
   }
 
   const normalizedSaved = normalizeStoreRow(saved as Record<string, unknown>);
@@ -1122,6 +1257,238 @@ export async function uploadTenantOnlineStoreAsset(params: {
     publicUrl: resolvedUrl,
     storagePath,
   };
+}
+
+async function collectOnlineStoreAssetReferences(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  storeId: string;
+}): Promise<Map<string, string[]>> {
+  const usageMap = new Map<string, string[]>();
+  const addRef = (pathVal: unknown, label: string) => {
+    const clean = typeof pathVal === 'string' ? pathVal.trim() : '';
+    if (!clean) return;
+    const list = usageMap.get(clean) || [];
+    if (!list.includes(label)) list.push(label);
+    usageMap.set(clean, list);
+  };
+
+  const [storeRes, prodRes] = await Promise.all([
+    params.adminClient
+      .from('tenant_online_stores')
+      .select('logo_storage_path, banner_storage_path')
+      .eq('id', params.storeId)
+      .eq('tenant_id', params.tenantId)
+      .maybeSingle(),
+    params.adminClient
+      .from('tenant_online_store_products')
+      .select('product_id, public_title, image_storage_path')
+      .eq('store_id', params.storeId)
+      .eq('tenant_id', params.tenantId),
+  ]);
+
+  if (storeRes.data) {
+    const s = storeRes.data as Record<string, unknown>;
+    addRef(s.logo_storage_path, 'Logo Toko Online');
+    addRef(s.banner_storage_path, 'Banner Toko Online');
+  }
+  for (const row of (prodRes.data || []) as Array<Record<string, unknown>>) {
+    const title = String(row.public_title || '').trim() || `Produk #${row.product_id}`;
+    addRef(row.image_storage_path, `Produk: ${title}`);
+  }
+  return usageMap;
+}
+
+export async function listTenantOnlineStoreAssets(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+}): Promise<
+  | { ok: true; storeId: string; assets: OnlineStoreStorageAssetItem[] }
+  | { ok: false; status: number; error: string }
+> {
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select('id')
+    .eq('tenant_id', params.tenant.id)
+    .maybeSingle();
+
+  if (storeErr || !storeRow) {
+    return { ok: false, status: 404, error: 'Toko online belum diinisialisasi.' };
+  }
+
+  const storeId = String((storeRow as Record<string, unknown>).id);
+  const basePrefix = `${params.tenant.id}/online-store/${storeId}`;
+  const usageMap = await collectOnlineStoreAssetReferences({
+    adminClient: params.adminClient,
+    tenantId: params.tenant.id,
+    storeId,
+  });
+
+  type RawListedEntry = {
+    storagePath: string;
+    fileName: string;
+    assetCategory: OnlineStoreAssetCategory;
+    sizeBytes: number;
+    createdAt: string | null;
+    updatedAt: string | null;
+  };
+  const collected: RawListedEntry[] = [];
+
+  const listFolderFiles = async (folderPath: string, category: OnlineStoreAssetCategory) => {
+    const { data, error } = await params.adminClient.storage
+      .from(ONLINE_STORE_STORAGE_BUCKET)
+      .list(folderPath, { limit: 100, sortBy: { column: 'created_at', order: 'desc' } });
+    if (error || !Array.isArray(data)) return;
+    for (const entry of data) {
+      const name = String(entry.name || '').trim();
+      if (!name || name === '.emptyFolderPlaceholder') continue;
+      // File object in Supabase Storage has metadata or id
+      const isFile = Boolean(entry.id || entry.metadata);
+      if (!isFile) continue;
+      const fullPath = `${folderPath}/${name}`;
+      if (!isSafeOnlineStoreStoragePath(fullPath, params.tenant.id, storeId)) continue;
+      const meta = (entry.metadata || {}) as Record<string, unknown>;
+      collected.push({
+        storagePath: fullPath,
+        fileName: name,
+        assetCategory: category,
+        sizeBytes: Number(meta.size || 0),
+        createdAt: typeof entry.created_at === 'string' ? entry.created_at : null,
+        updatedAt: typeof entry.updated_at === 'string' ? entry.updated_at : null,
+      });
+    }
+  };
+
+  await Promise.all([
+    listFolderFiles(`${basePrefix}/logo`, 'logo'),
+    listFolderFiles(`${basePrefix}/banner`, 'banner'),
+    (async () => {
+      const { data: prodFolders } = await params.adminClient.storage
+        .from(ONLINE_STORE_STORAGE_BUCKET)
+        .list(`${basePrefix}/products`, { limit: 100 });
+      if (!Array.isArray(prodFolders)) return;
+      await Promise.all(
+        prodFolders.map(async (entry) => {
+          const name = String(entry.name || '').trim();
+          if (!name || name === '.emptyFolderPlaceholder') return;
+          const isFile = Boolean(entry.id || entry.metadata);
+          if (isFile) {
+            const fullPath = `${basePrefix}/products/${name}`;
+            if (isSafeOnlineStoreStoragePath(fullPath, params.tenant.id, storeId)) {
+              const meta = (entry.metadata || {}) as Record<string, unknown>;
+              collected.push({
+                storagePath: fullPath,
+                fileName: name,
+                assetCategory: 'product',
+                sizeBytes: Number(meta.size || 0),
+                createdAt: typeof entry.created_at === 'string' ? entry.created_at : null,
+                updatedAt: typeof entry.updated_at === 'string' ? entry.updated_at : null,
+              });
+            }
+          } else {
+            await listFolderFiles(`${basePrefix}/products/${name}`, 'product');
+          }
+        })
+      );
+    })(),
+  ]);
+
+  const assets: OnlineStoreStorageAssetItem[] = await Promise.all(
+    collected.slice(0, 120).map(async (item) => {
+      const signedUrl = await resolveStoreLogoBucketUrl(params.adminClient, item.storagePath, '');
+      const inUseBy = usageMap.get(item.storagePath) || [];
+      return {
+        ...item,
+        signedUrl,
+        inUseBy,
+        isUsed: inUseBy.length > 0,
+      };
+    })
+  );
+
+  assets.sort((a, b) => {
+    const tA = a.createdAt ? Date.parse(a.createdAt) : 0;
+    const tB = b.createdAt ? Date.parse(b.createdAt) : 0;
+    return tB - tA;
+  });
+
+  return { ok: true, storeId, assets };
+}
+
+export async function deleteTenantOnlineStoreAsset(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+  storagePath: string;
+  skipEntitlementCheck?: boolean;
+}): Promise<
+  | { ok: true; deleted: boolean; skippedInUse?: boolean; storagePath: string }
+  | { ok: false; status: number; error: string }
+> {
+  if (!params.skipEntitlementCheck) {
+    const entitlement = await evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant);
+    if (!entitlement.access.canAccess) {
+      return {
+        ok: false,
+        status: 403,
+        error: entitlement.access.lockMessage || 'Add-on Online Store tidak aktif.',
+      };
+    }
+  }
+
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select('id')
+    .eq('tenant_id', params.tenant.id)
+    .maybeSingle();
+
+  if (storeErr || !storeRow) {
+    return { ok: false, status: 404, error: 'Toko online belum diinisialisasi.' };
+  }
+
+  const storeId = String((storeRow as Record<string, unknown>).id);
+  const cleanPath = String(params.storagePath || '').trim();
+
+  // Proteksi ketat: hanya boleh menghapus di folder `${tenantId}/online-store/${storeId}/`
+  // Tidak pernah menyentuh logo utama POS (`${tenantId}/logo-...`) atau tenant lain!
+  if (!isSafeOnlineStoreStoragePath(cleanPath, params.tenant.id, storeId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Path aset tidak berada di ruang penyimpanan Online Store tenant ini.',
+    };
+  }
+
+  const usageMap = await collectOnlineStoreAssetReferences({
+    adminClient: params.adminClient,
+    tenantId: params.tenant.id,
+    storeId,
+  });
+
+  const usedBy = usageMap.get(cleanPath) || [];
+  if (usedBy.length > 0) {
+    if (params.skipEntitlementCheck) {
+      return { ok: true, deleted: false, skippedInUse: true, storagePath: cleanPath };
+    }
+    return {
+      ok: false,
+      status: 409,
+      error: `File masih dipakai oleh ${usedBy.join(', ')}. Lepaskan aset terlebih dahulu sebelum menghapus file dari storage.`,
+    };
+  }
+
+  const { error: removeErr } = await params.adminClient.storage
+    .from(ONLINE_STORE_STORAGE_BUCKET)
+    .remove([cleanPath]);
+
+  if (removeErr) {
+    return {
+      ok: false,
+      status: 500,
+      error: `Gagal menghapus file dari storage: ${removeErr.message}`,
+    };
+  }
+
+  return { ok: true, deleted: true, storagePath: cleanPath };
 }
 
 export async function listTenantOnlineStoreProducts(params: {
@@ -1669,7 +2036,14 @@ export async function getPublicStorefrontBySlug(
     })
   );
 
-  const resolvedStoreAssets = await resolveStoreAssetsUrls(adminClient, store);
+  const [resolvedStoreAssets, midtransAvailability] = await Promise.all([
+    resolveStoreAssetsUrls(adminClient, store),
+    getTenantOrderMidtransAvailability({
+      adminClient,
+      tenant: tenantSnapshot,
+    }).catch(() => null),
+  ]);
+
   const effectiveLogoUrl =
     resolvedStoreAssets.logoUrl ||
     (await resolveTenantFallbackMainLogoUrl(
@@ -1677,6 +2051,8 @@ export async function getPublicStorefrontBySlug(
       store.tenantId,
       (tenantRow as Record<string, unknown>).logo_url
     ));
+
+  const midtransAvailable = Boolean(midtransAvailability?.ok && midtransAvailability.available);
 
   return {
     ok: true,
@@ -1698,11 +2074,145 @@ export async function getPublicStorefrontBySlug(
         allowDelivery: store.allowDelivery,
         checkoutNote: store.checkoutNote,
         branchName: String(branchRow.name || 'Cabang Pusat'),
+        midtransAvailable,
+        ...(midtransAvailable && midtransAvailability
+          ? {
+              midtransEnvironment: midtransAvailability.environment,
+              midtransClientKey: midtransAvailability.clientKey,
+              midtransAllowedChannels: midtransAvailability.allowedPaymentMethods,
+              midtransFeeConfig: midtransAvailability.feeConfig,
+            }
+          : {}),
       },
       categories: Array.from(categorySet),
       products: resolvedProducts,
       finishings,
     },
+  };
+}
+
+function isMissingOnlineStorePaymentColumnsError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errObj = error as { code?: string; message?: string; details?: string };
+  const code = String(errObj.code || '').toUpperCase();
+  const text = `${errObj.message || ''} ${errObj.details || ''}`.toLowerCase();
+  if (code === '42703' || code === 'PGRST204') return true;
+  return (
+    text.includes('payment_mode') ||
+    text.includes('payment_status') ||
+    text.includes('midtrans_external_order_id') ||
+    text.includes('finalize_paid_online_store_order')
+  );
+}
+
+function generateOnlineStoreMidtransExternalOrderId(tenantId: string, orderCode: string): string {
+  const tenantHash = crypto
+    .createHash('sha256')
+    .update(String(tenantId || '').trim().toLowerCase())
+    .digest('hex')
+    .slice(0, 8);
+  const cleanCode = String(orderCode || 'ONL')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]+/g, '')
+    .slice(0, 16);
+  const rand = crypto.randomBytes(2).toString('hex').toUpperCase();
+  // Prefix ketat `OS-` (<= 46 karakter, batas Midtrans 50 karakter)
+  return `OS-${tenantHash}-${cleanCode}-${rand}`.slice(0, 48);
+}
+
+function buildPosOrderItemsAndDetailsFromOnlineStoreOrder(order: OnlineStoreOrderRecord): {
+  orderItems: Array<Record<string, unknown>>;
+  details: string;
+} {
+  const orderItems = order.items.map((item, idx) => {
+    const cleanDesc = String(item.itemDescription || '').trim();
+    const descForPos = cleanDesc
+      ? `${cleanDesc} (#${order.orderCode})`
+      : `#${order.orderCode} - ${item.publicTitle || item.productName}`;
+    const lengthM =
+      item.isAreaBased && item.lengthCm && item.lengthCm > 0
+        ? Math.round((item.lengthCm / 100) * 1000) / 1000
+        : 1;
+    const widthM =
+      item.isAreaBased && item.widthCm && item.widthCm > 0
+        ? Math.round((item.widthCm / 100) * 1000) / 1000
+        : 1;
+    return {
+      id: idx + 1,
+      productId: item.productId,
+      finishing: item.finishingName || 'Tanpa Finishing',
+      description: descForPos,
+      length: lengthM,
+      width: widthM,
+      qty: item.qty,
+      unitPriceSnapshot: item.unitPrice,
+      finishingPriceSnapshot: item.finishingPrice,
+    };
+  });
+
+  const detailSegments = order.items.map((item) => {
+    const cleanDesc = String(item.itemDescription || '').trim();
+    const descForPos = cleanDesc
+      ? `${cleanDesc} (#${order.orderCode})`
+      : `#${order.orderCode} - ${item.publicTitle || item.productName}`;
+    const material = item.productName || item.publicTitle || 'Produk';
+    const size =
+      item.isAreaBased && item.lengthCm && item.widthCm
+        ? `${Math.round((item.lengthCm / 100) * 100) / 100}X${Math.round((item.widthCm / 100) * 100) / 100}`
+        : '-';
+    return `${descForPos} - ${material} - ${size} - ${item.qty} Pcs`;
+  });
+
+  return {
+    orderItems,
+    details: detailSegments.join('; '),
+  };
+}
+
+export interface PublicOnlineStoreOrderSubmitSuccess {
+  ok: true;
+  orderCode: string;
+  estimatedTotal: number;
+  whatsappNumber: string;
+  whatsappText: string;
+  items: OnlineStoreOrderItemSnapshot[];
+  paymentMode: OnlineStorePaymentMode;
+  paymentStatus: OnlineStorePaymentStatus;
+  payment: {
+    provider: 'midtrans';
+    environment: TenantMidtransEnvironment;
+    clientKey: string;
+    snapToken: string;
+    redirectUrl: string;
+    externalOrderId: string;
+    selectedChannel: TenantMidtransPaymentMethodCode;
+    principalAmount: number;
+    customerFeeAmount: number;
+    totalChargedAmount: number;
+    expiresAt: string;
+  } | null;
+  order: {
+    orderCode: string;
+    estimatedTotal: number;
+    whatsappNumber: string;
+    whatsappText: string;
+    items: OnlineStoreOrderItemSnapshot[];
+    paymentMode: OnlineStorePaymentMode;
+    paymentStatus: OnlineStorePaymentStatus;
+    payment: {
+      provider: 'midtrans';
+      environment: TenantMidtransEnvironment;
+      clientKey: string;
+      snapToken: string;
+      redirectUrl: string;
+      externalOrderId: string;
+      selectedChannel: TenantMidtransPaymentMethodCode;
+      principalAmount: number;
+      customerFeeAmount: number;
+      totalChargedAmount: number;
+      expiresAt: string;
+    } | null;
   };
 }
 
@@ -1712,14 +2222,7 @@ export async function submitPublicStorefrontOrder(params: {
   body: Record<string, unknown>;
   clientIp: string;
 }): Promise<
-  | {
-      ok: true;
-      orderCode: string;
-      estimatedTotal: number;
-      whatsappNumber: string;
-      whatsappText: string;
-      items: OnlineStoreOrderItemSnapshot[];
-    }
+  | PublicOnlineStoreOrderSubmitSuccess
   | { ok: false; status: number; code: string; error: string }
 > {
   // Honeypot anti-spam trap (hidden field must stay empty)
@@ -1753,24 +2256,30 @@ export async function submitPublicStorefrontOrder(params: {
   }
 
   const customerName = sanitizePlainText(params.body.customerName, 80);
-  const customerPhone = normalizeWhatsappNumber(params.body.customerPhone);
+  const phoneCheck = normalizeStorefrontCustomerPhone(params.body.customerPhone);
   const deliveryMethod = params.body.deliveryMethod === 'delivery' ? 'delivery' : 'pickup';
   const deliveryAddress = sanitizePlainText(params.body.deliveryAddress, 260);
   const rawDesignLink = typeof params.body.designLink === 'string' ? params.body.designLink.trim() : '';
   const designLink = rawDesignLink ? sanitizeSafeHttpsDesignUrl(rawDesignLink) : '';
   const generalNote = sanitizeMultilineText(params.body.generalNote, 400);
+  const requestedPaymentMode: OnlineStorePaymentMode =
+    String(params.body.paymentMode || '').trim().toLowerCase() === 'midtrans'
+      ? 'midtrans'
+      : 'whatsapp';
 
   if (customerName.length < 2) {
     return { ok: false, status: 400, code: 'INVALID_INPUT', error: 'Nama pemesan minimal 2 karakter.' };
   }
-  if (customerPhone.length < 10 || customerPhone.length > 16) {
+  if (!phoneCheck.valid) {
     return {
       ok: false,
       status: 400,
       code: 'INVALID_INPUT',
-      error: 'Nomor WhatsApp harus valid (10–16 digit angka).',
+      error: phoneCheck.error || 'Nomor WhatsApp harus valid (minimal 10 digit angka).',
     };
   }
+  const customerPhone = phoneCheck.canonicalLocal;
+
   if (deliveryMethod === 'pickup' && !store.allowPickup) {
     return { ok: false, status: 400, code: 'INVALID_INPUT', error: 'Pengambilan di workshop tidak tersedia.' };
   }
@@ -1827,6 +2336,16 @@ export async function submitPublicStorefrontOrder(params: {
         status: 400,
         code: 'PRODUCT_UNAVAILABLE',
         error: 'Salah satu produk di keranjang sudah tidak tersedia di katalog toko.',
+      };
+    }
+
+    const itemDescription = sanitizePlainText(obj.itemDescription ?? obj.description, 160);
+    if (itemDescription.length < 2) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_DESCRIPTION',
+        error: `Deskripsi cetak / judul orderan wajib diisi untuk produk "${prod.title}" (minimal 2 karakter).`,
       };
     }
 
@@ -1900,11 +2419,12 @@ export async function submitPublicStorefrontOrder(params: {
       finishingPrice,
       unitPrice: prod.unitPrice,
       lineSubtotal,
+      itemDescription,
       itemNote: sanitizePlainText(obj.itemNote, 180),
     });
   }
 
-  // Fetch store ids for foreign keys
+  // Fetch store ids + tenant snapshot for foreign keys & optional Midtrans runtime
   const { data: storeKeyRow, error: keyErr } = await params.adminClient
     .from('tenant_online_stores')
     .select('id, tenant_id, target_branch_id, slug')
@@ -1922,27 +2442,186 @@ export async function submitPublicStorefrontOrder(params: {
     .digest('hex')
     .slice(0, 32);
 
-  const { error: insertErr } = await params.adminClient
-    .from('online_store_orders')
-    .insert({
-      order_code: orderCode,
-      tenant_id: storeKeyRow.tenant_id,
-      branch_id: storeKeyRow.target_branch_id,
-      store_id: storeKeyRow.id,
-      store_slug_snapshot: storeKeyRow.slug,
-      customer_name: customerName,
-      customer_phone: customerPhone,
-      delivery_method: deliveryMethod,
-      delivery_address: deliveryAddress,
-      design_link: designLink || null,
-      general_note: generalNote,
-      items_snapshot: itemsSnapshot,
-      estimated_total: estimatedTotal,
-      status: 'pending_review',
-      client_ip_hash: ipHash,
+  let paymentInfo: PublicOnlineStoreOrderSubmitSuccess['payment'] = null;
+  let paymentStatus: OnlineStorePaymentStatus = 'unpaid';
+  let paymentExtraCols: Record<string, unknown> = {
+    payment_mode: 'whatsapp',
+    payment_status: 'unpaid',
+    principal_amount: estimatedTotal,
+    customer_fee_amount: 0,
+    total_charged_amount: estimatedTotal,
+  };
+
+  if (requestedPaymentMode === 'midtrans') {
+    if (estimatedTotal <= 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_AMOUNT',
+        error: 'Total pesanan harus lebih dari Rp 0 untuk pembayaran online.',
+      };
+    }
+
+    const { data: tenantRow } = await params.adminClient
+      .from('tenants')
+      .select('id, plan, status, trial_ends_at, current_period_end')
+      .eq('id', storeKeyRow.tenant_id)
+      .maybeSingle();
+
+    if (!tenantRow) {
+      return { ok: false, status: 404, code: 'NOT_FOUND', error: 'Toko online tidak ditemukan.' };
+    }
+
+    const tenantSnapshot: TenantSubscriptionSnapshot = {
+      id: String(tenantRow.id),
+      plan: tenantRow.plan,
+      status: tenantRow.status,
+      trial_ends_at: (tenantRow as Record<string, unknown>).trial_ends_at as string | null | undefined,
+      current_period_end: (tenantRow as Record<string, unknown>).current_period_end as string | null | undefined,
+    };
+
+    const runtime = await resolveActiveTenantMidtransRuntime({
+      adminClient: params.adminClient,
+      tenant: tenantSnapshot,
+      requireAddonActive: true,
+      requireOwnerEnabled: true,
     });
 
+    if (runtime.ok === false) {
+      return {
+        ok: false,
+        status: runtime.status,
+        code: 'MIDTRANS_UNAVAILABLE',
+        error: sanitizePublicCustomerErrorMessage(
+          runtime.error,
+          'Pembayaran online Midtrans sedang tidak tersedia. Silakan lanjutkan konfirmasi via WhatsApp.'
+        ),
+      };
+    }
+
+    const rawChannel = String(params.body.selectedChannel || '').trim().toLowerCase() as TenantMidtransPaymentMethodCode;
+    const allowedChannels = runtime.allowedPaymentMethods;
+    const selectedChannel: TenantMidtransPaymentMethodCode = allowedChannels.includes(rawChannel)
+      ? rawChannel
+      : allowedChannels[0] || 'qris';
+
+    const surcharge = calculateCustomerMidtransSurcharge({
+      principalAmount: estimatedTotal,
+      selectedChannel,
+      feeConfig: runtime.feeConfig,
+    });
+
+    const externalOrderId = generateOnlineStoreMidtransExternalOrderId(
+      String(storeKeyRow.tenant_id),
+      orderCode
+    );
+    const expiryMinutes = 60;
+    const expiresAt = new Date(Date.now() + expiryMinutes * 60_000).toISOString();
+
+    let snapRes;
+    try {
+      snapRes = await createTenantMidtransSnapTransaction({
+        environment: runtime.environment,
+        serverKey: runtime.serverKey,
+        externalOrderId,
+        idempotencyKey: externalOrderId,
+        amount: surcharge.totalChargedAmount,
+        principalAmount: surcharge.principalAmount,
+        customerFeeAmount: surcharge.customerFeeAmount,
+        orderId: orderCode,
+        paymentStage: 'full',
+        customerName,
+        customerPhone,
+        selectedChannel,
+        allowedPaymentMethods: [selectedChannel],
+        expiryMinutes,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      return {
+        ok: false,
+        status: 502,
+        code: 'MIDTRANS_SNAP_ERROR',
+        error: sanitizePublicCustomerErrorMessage(
+          msg,
+          'Halaman pembayaran online belum dapat dibuat saat ini. Anda tetap dapat memesan via WhatsApp.'
+        ),
+      };
+    }
+
+    paymentStatus = 'pending';
+    paymentInfo = {
+      provider: 'midtrans',
+      environment: runtime.environment,
+      clientKey: runtime.clientKey,
+      snapToken: snapRes.snapToken,
+      redirectUrl: snapRes.redirectUrl,
+      externalOrderId,
+      selectedChannel,
+      principalAmount: surcharge.principalAmount,
+      customerFeeAmount: surcharge.customerFeeAmount,
+      totalChargedAmount: surcharge.totalChargedAmount,
+      expiresAt,
+    };
+
+    paymentExtraCols = {
+      payment_mode: 'midtrans',
+      payment_status: 'pending',
+      payment_channel: selectedChannel,
+      midtrans_environment: runtime.environment,
+      midtrans_external_order_id: externalOrderId,
+      midtrans_snap_token: snapRes.snapToken,
+      midtrans_redirect_url: snapRes.redirectUrl,
+      midtrans_client_key: runtime.clientKey,
+      principal_amount: surcharge.principalAmount,
+      customer_fee_amount: surcharge.customerFeeAmount,
+      total_charged_amount: surcharge.totalChargedAmount,
+      payment_expires_at: expiresAt,
+      payment_raw_response: snapRes.rawResponse || {},
+    };
+  }
+
+  const baseInsertPayload = {
+    order_code: orderCode,
+    tenant_id: storeKeyRow.tenant_id,
+    branch_id: storeKeyRow.target_branch_id,
+    store_id: storeKeyRow.id,
+    store_slug_snapshot: storeKeyRow.slug,
+    customer_name: customerName,
+    customer_phone: customerPhone,
+    delivery_method: deliveryMethod,
+    delivery_address: deliveryAddress,
+    design_link: designLink || null,
+    general_note: generalNote,
+    items_snapshot: itemsSnapshot,
+    estimated_total: estimatedTotal,
+    status: 'pending_review',
+    client_ip_hash: ipHash,
+  };
+
+  let { error: insertErr } = await params.adminClient
+    .from('online_store_orders')
+    .insert({ ...baseInsertPayload, ...paymentExtraCols });
+
+  // Kompatibilitas bila migrasi Stage 3.27 belum dijalankan di Supabase untuk mode WhatsApp
+  if (insertErr && isMissingOnlineStorePaymentColumnsError(insertErr)) {
+    if (requestedPaymentMode === 'midtrans') {
+      return {
+        ok: false,
+        status: 503,
+        code: 'PAYMENT_SCHEMA_NOT_READY',
+        error:
+          'Pembayaran online di etalase sedang disiapkan oleh pengelola toko. Silakan gunakan opsi Pesan & Konfirmasi via WhatsApp.',
+      };
+    }
+    const fallbackInsert = await params.adminClient
+      .from('online_store_orders')
+      .insert(baseInsertPayload);
+    insertErr = fallbackInsert.error;
+  }
+
   if (insertErr) {
+    console.error('[onlineStoreService] submitPublicStorefrontOrder insertErr:', insertErr.message);
     return {
       ok: false,
       status: 500,
@@ -1964,12 +2643,535 @@ export async function submitPublicStorefrontOrder(params: {
     estimatedTotal,
   });
 
-  return {
-    ok: true,
+  const orderSummary = {
     orderCode,
     estimatedTotal,
     whatsappNumber: store.whatsappNumber,
     whatsappText,
     items: itemsSnapshot,
+    paymentMode: requestedPaymentMode,
+    paymentStatus,
+    payment: paymentInfo,
+  };
+
+  return {
+    ok: true,
+    ...orderSummary,
+    order: orderSummary,
+  };
+}
+
+async function finalizePaidOnlineStoreOrderInDb(params: {
+  adminClient: SupabaseClient;
+  order: OnlineStoreOrderRecord;
+  externalOrderId: string;
+  externalTransactionId: string | null;
+  paymentType: string | null;
+  grossAmount: number;
+  feeRuleSnapshot: Record<string, unknown>;
+  rawPayload: Record<string, unknown>;
+}): Promise<
+  | {
+      ok: true;
+      idempotent: boolean;
+      linkedPosOrderId: string;
+      posCustomerName: string;
+      methodName: string;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const phoneNorm = normalizeStorefrontCustomerPhone(params.order.customerPhone);
+  const normalizedLocalPhone = phoneNorm.valid ? phoneNorm.canonicalLocal : params.order.customerPhone;
+  const fallbackCustomerName = buildOnlineStoreUniqueCustomerName({
+    customerName: params.order.customerName,
+    storeSlug: params.order.storeSlugSnapshot,
+    randomSuffix4: generateRandomSuffix(4),
+  });
+
+  const { orderItems, details } = buildPosOrderItemsAndDetailsFromOnlineStoreOrder(params.order);
+
+  const { data, error } = await params.adminClient.rpc('finalize_paid_online_store_order', {
+    p_online_order_id: params.order.id,
+    p_external_order_id: params.externalOrderId,
+    p_external_transaction_id: params.externalTransactionId,
+    p_payment_type: params.paymentType || params.order.paymentChannel || 'online',
+    p_gross_amount: params.grossAmount || params.order.totalChargedAmount || params.order.estimatedTotal,
+    p_principal_amount: params.order.principalAmount || params.order.estimatedTotal,
+    p_customer_fee_amount: params.order.customerFeeAmount || 0,
+    p_fee_rule_snapshot: params.feeRuleSnapshot || {},
+    p_raw_payload: params.rawPayload || {},
+    p_normalized_phone: normalizedLocalPhone,
+    p_fallback_customer_name: fallbackCustomerName,
+    p_order_items: orderItems,
+    p_order_details: details,
+  });
+
+  if (error) {
+    console.error('[onlineStoreService] finalize_paid_online_store_order RPC error:', error.message);
+    if (isMissingOnlineStorePaymentColumnsError(error)) {
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'Skema sinkronisasi pembayaran Online Store (Stage 3.27) belum dijalankan di Supabase.',
+      };
+    }
+    return {
+      ok: false,
+      status: 500,
+      error: 'Gagal membuat nota POS otomatis setelah pembayaran lunas.',
+    };
+  }
+
+  const resObj = (data || {}) as Record<string, unknown>;
+  if (!resObj.ok) {
+    return {
+      ok: false,
+      status: 400,
+      error: String(resObj.error || 'Gagal menyelesaikan konversi nota POS otomatis.'),
+    };
+  }
+
+  return {
+    ok: true,
+    idempotent: Boolean(resObj.idempotent),
+    linkedPosOrderId: String(resObj.linked_pos_order_id || ''),
+    posCustomerName: String(resObj.pos_customer_name || params.order.customerName),
+    methodName: String(resObj.method_name || 'Midtrans (Online)'),
+  };
+}
+
+async function syncOnlineStoreOrderWithMidtransCore(params: {
+  adminClient: SupabaseClient;
+  orderRow: Record<string, unknown>;
+  fetchImpl?: typeof fetch;
+}): Promise<
+  | {
+      ok: true;
+      paymentStatus: OnlineStorePaymentStatus;
+      orderStatus: OnlineStoreOrderStatus;
+      linkedPosOrderId: string | null;
+      posCustomerName: string | null;
+      message: string;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const order = normalizeOrderRow(params.orderRow);
+  if (order.paymentMode !== 'midtrans' || !order.midtransExternalOrderId) {
+    return {
+      ok: true,
+      paymentStatus: order.paymentStatus,
+      orderStatus: order.status,
+      linkedPosOrderId: order.linkedPosOrderId,
+      posCustomerName: order.posCustomerName,
+      message: 'Pesanan ini menggunakan metode konfirmasi WhatsApp.',
+    };
+  }
+
+  if (order.paymentStatus === 'paid' && order.linkedPosOrderId) {
+    return {
+      ok: true,
+      paymentStatus: 'paid',
+      orderStatus: order.status,
+      linkedPosOrderId: order.linkedPosOrderId,
+      posCustomerName: order.posCustomerName,
+      message: `Pembayaran sudah lunas dan tercatat di nota POS ${order.linkedPosOrderId}.`,
+    };
+  }
+
+  const { data: tenantRow } = await params.adminClient
+    .from('tenants')
+    .select('id, plan, status, trial_ends_at, current_period_end')
+    .eq('id', order.tenantId)
+    .maybeSingle();
+
+  if (!tenantRow) {
+    return { ok: false, status: 404, error: 'Workspace toko tidak ditemukan.' };
+  }
+
+  const runtime = await resolveActiveTenantMidtransRuntime({
+    adminClient: params.adminClient,
+    tenant: {
+      id: String(tenantRow.id),
+      plan: tenantRow.plan,
+      status: tenantRow.status,
+      trial_ends_at: (tenantRow as Record<string, unknown>).trial_ends_at as string | null | undefined,
+      current_period_end: (tenantRow as Record<string, unknown>).current_period_end as string | null | undefined,
+    },
+    requireAddonActive: false,
+    requireOwnerEnabled: false,
+    expectedEnvironment: order.midtransEnvironment || undefined,
+  });
+
+  if (runtime.ok === false) {
+    return { ok: false, status: runtime.status, error: runtime.error };
+  }
+
+  const statusRes = await checkTenantMidtransTransactionStatus({
+    environment: order.midtransEnvironment || runtime.environment,
+    serverKey: runtime.serverKey,
+    externalOrderId: order.midtransExternalOrderId,
+    fetchImpl: params.fetchImpl,
+  });
+
+  if (!statusRes.found) {
+    return {
+      ok: true,
+      paymentStatus: order.paymentStatus,
+      orderStatus: order.status,
+      linkedPosOrderId: order.linkedPosOrderId,
+      posCustomerName: order.posCustomerName,
+      message: 'Menunggu pelanggan menyelesaikan pembayaran di halaman Midtrans.',
+    };
+  }
+
+  if (statusRes.status === 'settled') {
+    const expectedAmount = Math.round(order.totalChargedAmount || order.estimatedTotal);
+    const reportedAmount = Math.round(Number(statusRes.grossAmount || 0));
+    if (reportedAmount > 0 && Math.abs(reportedAmount - expectedAmount) > 10) {
+      console.error(
+        '[onlineStoreService] grossAmount mismatch during sync:',
+        { orderCode: order.orderCode, expectedAmount, reportedAmount }
+      );
+      return {
+        ok: false,
+        status: 409,
+        error: 'Nominal pembayaran tidak sesuai dengan total tagihan pesanan.',
+      };
+    }
+
+    const surchargeSnap = calculateCustomerMidtransSurcharge({
+      principalAmount: order.principalAmount || order.estimatedTotal,
+      selectedChannel: (order.paymentChannel as TenantMidtransPaymentMethodCode) || 'qris',
+      feeConfig: runtime.feeConfig,
+    }).snapshot;
+
+    const finalized = await finalizePaidOnlineStoreOrderInDb({
+      adminClient: params.adminClient,
+      order,
+      externalOrderId: order.midtransExternalOrderId,
+      externalTransactionId: statusRes.externalTransactionId,
+      paymentType: statusRes.paymentType,
+      grossAmount: reportedAmount || expectedAmount,
+      feeRuleSnapshot: surchargeSnap as unknown as Record<string, unknown>,
+      rawPayload: statusRes.rawResponse,
+    });
+
+    if (finalized.ok === false) {
+      return finalized;
+    }
+
+    return {
+      ok: true,
+      paymentStatus: 'paid',
+      orderStatus: 'converted_to_pos',
+      linkedPosOrderId: finalized.linkedPosOrderId,
+      posCustomerName: finalized.posCustomerName,
+      message: `Pembayaran lunas terverifikasi! Pesanan otomatis masuk antrian POS dengan nota ${finalized.linkedPosOrderId}.`,
+    };
+  }
+
+  const mappedPaymentStatus: OnlineStorePaymentStatus =
+    statusRes.status === 'expired'
+      ? 'expired'
+      : statusRes.status === 'cancelled'
+        ? 'cancelled'
+        : statusRes.status === 'failed'
+          ? 'failed'
+          : 'pending';
+
+  await params.adminClient
+    .from('online_store_orders')
+    .update({
+      payment_status: mappedPaymentStatus,
+      midtrans_transaction_id: statusRes.externalTransactionId || order.midtransTransactionId,
+      payment_raw_response: statusRes.rawResponse,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', order.id)
+    .eq('tenant_id', order.tenantId);
+
+  const labelByStatus: Record<OnlineStorePaymentStatus, string> = {
+    unpaid: 'Belum dibayar.',
+    pending: 'Pembayaran masih menunggu penyelesaian dari pelanggan.',
+    paid: 'Pembayaran sudah lunas.',
+    expired: 'Batas waktu pembayaran Midtrans telah berakhir.',
+    cancelled: 'Pembayaran Midtrans dibatalkan.',
+    failed: 'Pembayaran Midtrans ditolak atau gagal.',
+  };
+
+  return {
+    ok: true,
+    paymentStatus: mappedPaymentStatus,
+    orderStatus: order.status,
+    linkedPosOrderId: order.linkedPosOrderId,
+    posCustomerName: order.posCustomerName,
+    message: labelByStatus[mappedPaymentStatus],
+  };
+}
+
+export async function syncPublicOnlineStoreOrderPayment(params: {
+  adminClient: SupabaseClient;
+  slug: string;
+  orderCode: string;
+  externalOrderId: string;
+}): Promise<
+  | {
+      ok: true;
+      orderCode: string;
+      paymentStatus: OnlineStorePaymentStatus;
+      orderStatus: OnlineStoreOrderStatus;
+      linkedPosOrderId: string | null;
+      message: string;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const cleanSlug = String(params.slug || '').trim().toLowerCase();
+  const cleanCode = String(params.orderCode || '').trim().toUpperCase();
+  const cleanExtId = String(params.externalOrderId || '').trim();
+
+  if (!isValidOnlineStoreSlug(cleanSlug) || !cleanCode || !cleanExtId) {
+    return { ok: false, status: 400, error: 'Parameter pemeriksaan status pembayaran tidak valid.' };
+  }
+
+  const { data: orderRow, error } = await params.adminClient
+    .from('online_store_orders')
+    .select('*')
+    .ilike('store_slug_snapshot', cleanSlug)
+    .eq('order_code', cleanCode)
+    .eq('midtrans_external_order_id', cleanExtId)
+    .maybeSingle();
+
+  if (error || !orderRow) {
+    return { ok: false, status: 404, error: 'Transaksi pesanan tidak ditemukan.' };
+  }
+
+  const syncRes = await syncOnlineStoreOrderWithMidtransCore({
+    adminClient: params.adminClient,
+    orderRow: orderRow as Record<string, unknown>,
+  });
+
+  if (syncRes.ok === false) {
+    return {
+      ok: false,
+      status: syncRes.status,
+      error: sanitizePublicCustomerErrorMessage(
+        syncRes.error,
+        'Status pembayaran belum dapat diperiksa saat ini. Silakan coba lagi sebentar lagi.'
+      ),
+    };
+  }
+
+  return {
+    ok: true,
+    orderCode: cleanCode,
+    paymentStatus: syncRes.paymentStatus,
+    orderStatus: syncRes.orderStatus,
+    linkedPosOrderId: syncRes.linkedPosOrderId,
+    message: syncRes.message,
+  };
+}
+
+export async function syncTenantOnlineStoreOrderPayment(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  branchId?: string | null;
+  isOwner: boolean;
+  orderId: string;
+}): Promise<
+  | {
+      ok: true;
+      order: OnlineStoreOrderRecord;
+      message: string;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const { data: orderRow, error } = await params.adminClient
+    .from('online_store_orders')
+    .select('*')
+    .eq('id', params.orderId)
+    .eq('tenant_id', params.tenantId)
+    .maybeSingle();
+
+  if (error || !orderRow) {
+    return { ok: false, status: 404, error: 'Pesanan Online Store tidak ditemukan.' };
+  }
+
+  if (!params.isOwner && params.branchId && String((orderRow as Record<string, unknown>).branch_id) !== params.branchId) {
+    return { ok: false, status: 403, error: 'Pesanan ini berada di cabang lain.' };
+  }
+
+  const syncRes = await syncOnlineStoreOrderWithMidtransCore({
+    adminClient: params.adminClient,
+    orderRow: orderRow as Record<string, unknown>,
+  });
+
+  if (syncRes.ok === false) {
+    return syncRes;
+  }
+
+  const { data: refreshed } = await params.adminClient
+    .from('online_store_orders')
+    .select('*')
+    .eq('id', params.orderId)
+    .eq('tenant_id', params.tenantId)
+    .single();
+
+  return {
+    ok: true,
+    order: normalizeOrderRow((refreshed || orderRow) as Record<string, unknown>),
+    message: syncRes.message,
+  };
+}
+
+export async function processOnlineStoreMidtransWebhook(params: {
+  adminClient: SupabaseClient;
+  body: unknown;
+  fetchImpl?: typeof fetch;
+}): Promise<
+  | { ok: true; result: Record<string, unknown> }
+  | { ok: false; statusCode: number; error: string }
+> {
+  const payload =
+    params.body && typeof params.body === 'object' && !Array.isArray(params.body)
+      ? (params.body as Record<string, unknown>)
+      : {};
+  const externalOrderId = typeof payload.order_id === 'string' ? payload.order_id.trim() : '';
+
+  if (!externalOrderId || !externalOrderId.startsWith('OS-')) {
+    return { ok: false, statusCode: 400, error: 'Kode order Online Store Midtrans tidak valid.' };
+  }
+
+  const { data: orderRow, error } = await params.adminClient
+    .from('online_store_orders')
+    .select('*')
+    .eq('midtrans_external_order_id', externalOrderId)
+    .maybeSingle();
+
+  if (error) {
+    if (isMissingOnlineStorePaymentColumnsError(error) || isMissingOnlineStoreSchemaError(error)) {
+      return { ok: false, statusCode: 503, error: 'Skema pembayaran Online Store belum siap.' };
+    }
+    return { ok: false, statusCode: 500, error: 'Gagal mencari transaksi Online Store.' };
+  }
+
+  if (!orderRow) {
+    return { ok: false, statusCode: 404, error: 'Transaksi Online Store tidak ditemukan.' };
+  }
+
+  const order = normalizeOrderRow(orderRow as Record<string, unknown>);
+  const { data: tenantRow } = await params.adminClient
+    .from('tenants')
+    .select('id, plan, status, trial_ends_at, current_period_end')
+    .eq('id', order.tenantId)
+    .maybeSingle();
+
+  if (!tenantRow) {
+    return { ok: false, statusCode: 404, error: 'Workspace toko tidak ditemukan.' };
+  }
+
+  const runtime = await resolveActiveTenantMidtransRuntime({
+    adminClient: params.adminClient,
+    tenant: {
+      id: String(tenantRow.id),
+      plan: tenantRow.plan,
+      status: tenantRow.status,
+      trial_ends_at: (tenantRow as Record<string, unknown>).trial_ends_at as string | null | undefined,
+      current_period_end: (tenantRow as Record<string, unknown>).current_period_end as string | null | undefined,
+    },
+    requireAddonActive: false,
+    requireOwnerEnabled: false,
+    expectedEnvironment: order.midtransEnvironment || undefined,
+  });
+
+  if (runtime.ok === false) {
+    return { ok: false, statusCode: runtime.status, error: runtime.error };
+  }
+
+  const verified = verifyTenantMidtransWebhookSignature({
+    payload,
+    serverKey: runtime.serverKey,
+  });
+
+  if (!verified.valid) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: verified.reason || 'Tanda tangan webhook Midtrans tidak valid.',
+    };
+  }
+
+  const expectedAmount = Math.round(order.totalChargedAmount || order.estimatedTotal);
+  const reportedAmount = Math.round(Number(verified.grossAmount || 0));
+  if (reportedAmount > 0 && Math.abs(reportedAmount - expectedAmount) > 10) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'Nominal webhook tidak sesuai dengan nilai tagihan pesanan.',
+    };
+  }
+
+  if (verified.status === 'settled') {
+    const surchargeSnap = calculateCustomerMidtransSurcharge({
+      principalAmount: order.principalAmount || order.estimatedTotal,
+      selectedChannel: (order.paymentChannel as TenantMidtransPaymentMethodCode) || 'qris',
+      feeConfig: runtime.feeConfig,
+    }).snapshot;
+
+    const finalized = await finalizePaidOnlineStoreOrderInDb({
+      adminClient: params.adminClient,
+      order,
+      externalOrderId,
+      externalTransactionId: verified.externalTransactionId,
+      paymentType: verified.paymentType,
+      grossAmount: reportedAmount || expectedAmount,
+      feeRuleSnapshot: surchargeSnap as unknown as Record<string, unknown>,
+      rawPayload: payload,
+    });
+
+    if (finalized.ok === false) {
+      return { ok: false, statusCode: finalized.status, error: finalized.error };
+    }
+
+    return {
+      ok: true,
+      result: {
+        source: 'online_store',
+        orderCode: order.orderCode,
+        linkedPosOrderId: finalized.linkedPosOrderId,
+        posCustomerName: finalized.posCustomerName,
+        idempotent: finalized.idempotent,
+        paymentStatus: 'paid',
+      },
+    };
+  }
+
+  const mappedPaymentStatus: OnlineStorePaymentStatus =
+    verified.status === 'expired'
+      ? 'expired'
+      : verified.status === 'cancelled'
+        ? 'cancelled'
+        : verified.status === 'failed'
+          ? 'failed'
+          : 'pending';
+
+  await params.adminClient
+    .from('online_store_orders')
+    .update({
+      payment_status: mappedPaymentStatus,
+      midtrans_transaction_id: verified.externalTransactionId || order.midtransTransactionId,
+      payment_raw_response: payload,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', order.id)
+    .eq('tenant_id', order.tenantId);
+
+  return {
+    ok: true,
+    result: {
+      source: 'online_store',
+      orderCode: order.orderCode,
+      paymentStatus: mappedPaymentStatus,
+    },
   };
 }

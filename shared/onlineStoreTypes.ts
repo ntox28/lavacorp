@@ -2,6 +2,12 @@
 // SHARED CONTRACTS & UTILITIES: ADD-ON ONLINE STORE (order.nalamedia.com)
 // ============================================================================
 
+import type {
+  TenantMidtransEnvironment,
+  TenantMidtransFeeConfig,
+  TenantMidtransPaymentMethodCode,
+} from './tenantAiTypes';
+
 export const ONLINE_STORE_BASE_DOMAIN = 'order.nalamedia.com';
 export const ONLINE_STORE_STORAGE_BUCKET = 'store-logos';
 export const ONLINE_STORE_STORAGE_ROOT_PREFIX = 'online-stores';
@@ -259,6 +265,11 @@ export interface PublicStorefrontPayload {
     allowDelivery: boolean;
     checkoutNote: string;
     branchName: string;
+    midtransAvailable?: boolean;
+    midtransEnvironment?: TenantMidtransEnvironment;
+    midtransClientKey?: string;
+    midtransAllowedChannels?: TenantMidtransPaymentMethodCode[];
+    midtransFeeConfig?: TenantMidtransFeeConfig;
   };
   categories: string[];
   products: PublicStorefrontProduct[];
@@ -269,6 +280,16 @@ export type OnlineStoreOrderStatus =
   | 'pending_review'
   | 'confirmed'
   | 'converted_to_pos'
+  | 'cancelled';
+
+export type OnlineStorePaymentMode = 'whatsapp' | 'midtrans';
+
+export type OnlineStorePaymentStatus =
+  | 'unpaid'
+  | 'pending'
+  | 'paid'
+  | 'failed'
+  | 'expired'
   | 'cancelled';
 
 export interface OnlineStoreOrderItemSnapshot {
@@ -286,6 +307,7 @@ export interface OnlineStoreOrderItemSnapshot {
   finishingPrice: number;
   unitPrice: number;
   lineSubtotal: number;
+  itemDescription: string;
   itemNote: string;
 }
 
@@ -308,8 +330,39 @@ export interface OnlineStoreOrderRecord {
   linkedPosOrderId: string | null;
   handledByEmail: string | null;
   handledAt: string | null;
+  paymentMode: OnlineStorePaymentMode;
+  paymentStatus: OnlineStorePaymentStatus;
+  paymentChannel: string | null;
+  midtransEnvironment: TenantMidtransEnvironment | null;
+  midtransExternalOrderId: string | null;
+  midtransTransactionId: string | null;
+  midtransSnapToken: string | null;
+  midtransRedirectUrl: string | null;
+  midtransClientKey: string | null;
+  principalAmount: number;
+  customerFeeAmount: number;
+  totalChargedAmount: number;
+  paidAmount: number;
+  paidAt: string | null;
+  paymentExpiresAt: string | null;
+  posAutoCreatedAt: string | null;
+  posCustomerName: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export type OnlineStoreAssetCategory = 'logo' | 'banner' | 'product';
+
+export interface OnlineStoreStorageAssetItem {
+  storagePath: string;
+  fileName: string;
+  assetCategory: OnlineStoreAssetCategory;
+  signedUrl: string;
+  sizeBytes: number;
+  createdAt: string | null;
+  updatedAt: string | null;
+  inUseBy: string[];
+  isUsed: boolean;
 }
 
 // ============================================================================
@@ -390,7 +443,8 @@ export function isSafeOnlineStoreStoragePath(
 export function sanitizeSafeHttpUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 500) return '';
+  // Signed URL Supabase Storage dapat mencapai 600-900 karakter (JWT token panjang)
+  if (!trimmed || trimmed.length > 2048) return '';
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
@@ -403,7 +457,7 @@ export function sanitizeSafeHttpUrl(raw: unknown): string {
 export function sanitizeSafeHttpsDesignUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 500) return '';
+  if (!trimmed || trimmed.length > 1000) return '';
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'https:') return '';
@@ -411,6 +465,107 @@ export function sanitizeSafeHttpsDesignUrl(raw: unknown): string {
   } catch {
     return '';
   }
+}
+
+export interface NormalizedStorefrontPhone {
+  valid: boolean;
+  digitsOnly: string;
+  canonicalLocal: string;
+  whatsapp62: string;
+  error?: string;
+}
+
+/**
+ * Validasi & normalisasi nomor WhatsApp pelanggan:
+ * - Wajib minimal 10 digit angka (maksimal 15 digit standar E.164).
+ * - Format lokal standar `08...` untuk pencatatan POS & `customers`.
+ * - Format `628...` untuk tautan `wa.me`.
+ */
+export function normalizeStorefrontCustomerPhone(raw: unknown): NormalizedStorefrontPhone {
+  const digitsOnly = String(raw ?? '').replace(/[^0-9]+/g, '');
+  if (!digitsOnly) {
+    return {
+      valid: false,
+      digitsOnly: '',
+      canonicalLocal: '',
+      whatsapp62: '',
+      error: 'Nomor WhatsApp wajib diisi.',
+    };
+  }
+
+  let canonicalLocal = digitsOnly;
+  let whatsapp62 = digitsOnly;
+
+  if (digitsOnly.startsWith('62')) {
+    const tail = digitsOnly.slice(2).replace(/^0+/, '');
+    canonicalLocal = tail ? `0${tail}` : digitsOnly;
+    whatsapp62 = tail ? `62${tail}` : digitsOnly;
+  } else if (digitsOnly.startsWith('0')) {
+    canonicalLocal = digitsOnly;
+    whatsapp62 = `62${digitsOnly.slice(1)}`;
+  } else if (digitsOnly.startsWith('8')) {
+    canonicalLocal = `0${digitsOnly}`;
+    whatsapp62 = `62${digitsOnly}`;
+  }
+
+  const effectiveDigits = canonicalLocal.replace(/[^0-9]+/g, '');
+  if (effectiveDigits.length < 10) {
+    return {
+      valid: false,
+      digitsOnly,
+      canonicalLocal,
+      whatsapp62,
+      error: 'Nomor WhatsApp tidak valid. Masukkan minimal 10 digit angka (contoh: 081234567890).',
+    };
+  }
+  if (effectiveDigits.length > 15) {
+    return {
+      valid: false,
+      digitsOnly,
+      canonicalLocal,
+      whatsapp62,
+      error: 'Nomor WhatsApp terlalu panjang (maksimal 15 digit angka).',
+    };
+  }
+
+  return {
+    valid: true,
+    digitsOnly,
+    canonicalLocal,
+    whatsapp62,
+  };
+}
+
+export function extractOnlineStoreSlugSuffix4(slug: unknown): string {
+  const clean = String(slug ?? '').trim().toLowerCase();
+  const match = clean.match(/-([a-z0-9]{4})$/);
+  if (match && match[1]) return match[1];
+  const alnum = clean.replace(/[^a-z0-9]+/g, '');
+  return (alnum.slice(-4) || 'stor').padEnd(4, 'x');
+}
+
+/**
+ * Membangun nama pelanggan baru unik dari Online Store mengikuti pola resmi:
+ * `<Nama>#OS:<4-huruf-store>#<4-alphanumeric>`
+ * Contoh: `Antok Sugiyanto#OS:y8vk#k45h`
+ */
+export function buildOnlineStoreUniqueCustomerName(params: {
+  customerName: string;
+  storeSlug: string;
+  randomSuffix4: string;
+}): string {
+  const baseName = String(params.customerName || 'Pelanggan Online')
+    .replace(/#OS:[a-z0-9]{4}#[a-z0-9]{4}$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 72) || 'Pelanggan Online';
+  const storeCode4 = extractOnlineStoreSlugSuffix4(params.storeSlug);
+  const rand4 = String(params.randomSuffix4 || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+    .slice(0, 4)
+    .padEnd(4, 'a');
+  return `${baseName}#OS:${storeCode4}#${rand4}`;
 }
 
 export function isCategoryAreaBased(unitType: unknown): boolean {
@@ -491,8 +646,12 @@ export function formatOnlineStoreOrderForWhatsapp(params: {
   lines.push('[ITEM]');
 
   params.items.forEach((item, idx) => {
+    const cleanDesc = String(item.itemDescription || '').trim();
+    const displayDesc = cleanDesc
+      ? `${cleanDesc} (#${params.orderCode})`
+      : `#${params.orderCode} - ${item.publicTitle || item.productName}`;
     lines.push(`${idx + 1}. ${item.productName || item.publicTitle}`);
-    lines.push(`Deskripsi: #${params.orderCode} - ${item.publicTitle || item.productName}`);
+    lines.push(`Deskripsi: ${displayDesc}`);
     if (item.isAreaBased && item.lengthCm && item.widthCm) {
       lines.push(`Ukuran: ${item.lengthCm} x ${item.widthCm} cm`);
     }

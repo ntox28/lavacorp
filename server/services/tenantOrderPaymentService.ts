@@ -251,7 +251,7 @@ async function loadRawTenantMidtransGatewayRow(
   };
 }
 
-async function resolveActiveTenantMidtransRuntime(params: {
+export async function resolveActiveTenantMidtransRuntime(params: {
   adminClient: SupabaseClient;
   tenant: TenantSubscriptionSnapshot;
   requireAddonActive?: boolean;

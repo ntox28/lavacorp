@@ -25,6 +25,7 @@ interface SidebarProps {
   isTenantOwner?: boolean;
   activeBranch?: BranchItem | null;
   branchesCount?: number;
+  isOnlineStoreAddonActive?: boolean;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -49,6 +50,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   isTenantOwner = false,
   activeBranch = null,
   branchesCount = 0,
+  isOnlineStoreAddonActive = false,
 }) => {
   const baseTransition = 'transition-all duration-300 ease-in-out';
 
@@ -59,13 +61,21 @@ const Sidebar: React.FC<SidebarProps> = ({
   const accessCtx = { isDemoMode, plan, menuOverrides };
   const currentUserLevel = currentUser.level;
   const accessibleMenuKeys = menuPermissions[currentUserLevel] || [];
-  // Pada mode demo, tampilkan seluruh menu; pada akun reguler sembunyikan menu yang dinonaktifkan developer,
-  // filter sesuai role tenant, dan kunci Owner Dashboard khusus Admin Owner
+  // Pada mode demo, tampilkan seluruh menu (kecuali menu add-on Online Store); pada akun reguler sembunyikan menu yang dinonaktifkan developer,
+  // filter sesuai role tenant, kunci Owner Dashboard khusus Admin Owner, dan tampilkan Online Store hanya jika Add-on aktif
   const accessibleMenuItems = isDemoMode
-    ? MENU_ITEMS
+    ? MENU_ITEMS.filter(item => item.key !== 'onlineStore')
     : MENU_ITEMS.filter(item => {
         if (isMenuHiddenByDeveloper(item.key, accessCtx)) return false;
         if (item.key === 'ownerFinance' && !isTenantOwner) return false;
+        if (item.key === 'onlineStore') {
+          if (!isOnlineStoreAddonActive) return false;
+          return (
+            isTenantOwner ||
+            accessibleMenuKeys.includes('onlineStore') ||
+            accessibleMenuKeys.includes('sales')
+          );
+        }
         return accessibleMenuKeys.includes(item.key);
       });
 

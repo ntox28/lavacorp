@@ -456,6 +456,8 @@ interface SalesProps {
   getAccessToken?: () => Promise<string | null>;
   isFullHistoryLoaded?: boolean;
   tenantAiSettings?: TenantAiSettings;
+  pendingOnlineStoreOrderForPos?: OnlineStoreOrderRecord | null;
+  onClearPendingOnlineStoreOrderForPos?: () => void;
 }
 
 const NALA_CUSTOMER_LEVELS: PriceAssistantCustomerLevel[] = [
@@ -471,7 +473,8 @@ const Sales: React.FC<SalesProps> = ({
   products, categories, finishings, customers, onAddCustomer,
   allOrders, boardData, noteCounter, notePrefix, onUpdateNoteSettings,
   receivables, profile, onSaveLegacyOrder, productCostMetadata, productCostGroups, finishingCostMetadata, storeInfo, paymentMethods,
-  isTenantOwner = false, isDemoMode = false, tenantPlan, activeBranchId = null, getAccessToken, isFullHistoryLoaded = false, tenantAiSettings
+  isTenantOwner = false, isDemoMode = false, tenantPlan, activeBranchId = null, getAccessToken, isFullHistoryLoaded = false, tenantAiSettings,
+  pendingOnlineStoreOrderForPos = null, onClearPendingOnlineStoreOrderForPos
 }) => {
   const [orderItems, setOrderItems] = useState<OrderItemData[]>(getInitialState().orderItems);
   const [customer, setCustomer] = useState(getInitialState().customer);
@@ -1720,17 +1723,22 @@ const Sales: React.FC<SalesProps> = ({
         it.isAreaBased && it.widthCm && it.widthCm > 0
           ? String(Number((it.widthCm / 100).toFixed(2)))
           : '1';
+      const primaryDesc =
+        (it.itemDescription || '').trim() ||
+        it.publicTitle ||
+        it.productName ||
+        'Pesanan Online';
       const descParts = [
-        `#${incoming.orderCode}`,
-        it.publicTitle || it.productName || 'Pesanan Online',
-        it.itemNote ? `(${it.itemNote})` : '',
+        primaryDesc,
+        `(#${incoming.orderCode})`,
+        it.itemNote ? `[${it.itemNote}]` : '',
       ].filter(Boolean);
 
       return {
         id: baseId + idx + 1,
         productId: matchedProduct ? matchedProduct.id : null,
         finishing: matchedFinishing,
-        description: descParts.join(' - '),
+        description: descParts.join(' '),
         length: lenMeters,
         width: widMeters,
         qty: Math.max(1, Math.floor(Number(it.qty) || 1)),
@@ -1762,6 +1770,13 @@ const Sales: React.FC<SalesProps> = ({
     setTransferredQuoteBanner(null);
     setMode('order');
   };
+
+  useEffect(() => {
+    if (!pendingOnlineStoreOrderForPos) return;
+    handleApplyOnlineStoreInboxOrder(pendingOnlineStoreOrderForPos);
+    onClearPendingOnlineStoreOrderForPos?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingOnlineStoreOrderForPos]);
 
   const handleNewOrder = () => { resetForm(); alert("Formulir dibersihkan."); };
 

@@ -182,13 +182,11 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                   <button
                     type="button"
                     disabled={!store.isOpen}
-                    onClick={() =>
-                      needsSpec ? onOpenProduct(product) : onQuickAddProduct(product)
-                    }
+                    onClick={() => onOpenProduct(product)}
                     className="px-3 py-1.5 rounded-lg text-xs font-bold text-white flex-shrink-0 disabled:opacity-40"
                     style={{ backgroundColor: theme.accentHex }}
                   >
-                    {needsSpec ? 'Ukuran' : '+ Tambah'}
+                    {needsSpec ? 'Ukuran' : 'Pesan'}
                   </button>
                 </div>
               );

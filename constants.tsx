@@ -2,7 +2,7 @@
 import React from 'react';
 import { type MenuItem } from './types';
 import { 
-  HomeIcon, ShoppingCartIcon, CreditCardIcon, ReceiptTaxIcon, CircleStackIcon, CubeIcon, 
+  HomeIcon, ShoppingCartIcon, BuildingStorefrontIcon, CreditCardIcon, ReceiptTaxIcon, CircleStackIcon, CubeIcon, 
   WrenchScrewdriverIcon, ChartBarIcon, Cog6ToothIcon, TableCellsIcon, CalendarDaysIcon, Squares2X2Icon, TruckIcon, CurrencyDollarIcon, BriefcaseIcon, ShieldCheckIcon
 } from './components/Icons';
 
@@ -29,6 +29,7 @@ export const MENU_ITEMS: MenuItem[] = [
     ]
   },
   { key: 'sales', label: 'Order', icon: <ShoppingCartIcon /> },
+  { key: 'onlineStore', label: 'Online Store', icon: <BuildingStorefrontIcon /> },
   { key: 'production', label: 'Produksi', icon: <WrenchScrewdriverIcon /> },
   { key: 'receivables', label: 'Pembayaran', icon: <CreditCardIcon /> },
   { 

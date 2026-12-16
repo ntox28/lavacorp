@@ -45,6 +45,7 @@ interface MobileNavProps {
   isWakeLockSupported?: boolean;
   isWakeLockActive?: boolean;
   onToggleWakeLock?: () => void;
+  isOnlineStoreAddonActive?: boolean;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -56,6 +57,7 @@ const getInitials = (text: string, fallback = 'TC'): string => {
 };
 
 const SHORTCUT_KEYS_ORDER: MenuKey[] = [
+  'onlineStore',
   'expenses',
   'purchases',
   'cashFlow',
@@ -67,6 +69,7 @@ const SHORTCUT_KEYS_ORDER: MenuKey[] = [
 ];
 
 const SHORTCUT_SHORT_LABELS: Partial<Record<MenuKey, string>> = {
+  onlineStore: 'Online Store',
   receivables: 'Pembayaran',
   inventory: 'Stok',
   expenses: 'Pengeluaran',
@@ -99,6 +102,7 @@ const MobileNav: React.FC<MobileNavProps> = ({
   isWakeLockSupported = false,
   isWakeLockActive = false,
   onToggleWakeLock,
+  isOnlineStoreAddonActive = false,
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [menuSearch, setMenuSearch] = useState('');
@@ -125,13 +129,21 @@ const MobileNav: React.FC<MobileNavProps> = ({
   const accessibleMenuItems = useMemo(
     () =>
       isDemoMode
-        ? MENU_ITEMS
+        ? MENU_ITEMS.filter((item) => item.key !== 'onlineStore')
         : MENU_ITEMS.filter((item) => {
             if (isMenuHiddenByDeveloper(item.key, accessCtx)) return false;
             if (item.key === 'ownerFinance' && !isTenantOwner) return false;
+            if (item.key === 'onlineStore') {
+              if (!isOnlineStoreAddonActive) return false;
+              return (
+                isTenantOwner ||
+                accessibleMenuKeys.includes('onlineStore') ||
+                accessibleMenuKeys.includes('sales')
+              );
+            }
             return accessibleMenuKeys.includes(item.key);
           }),
-    [accessibleMenuKeys, accessCtx, isDemoMode, isTenantOwner]
+    [accessibleMenuKeys, accessCtx, isDemoMode, isOnlineStoreAddonActive, isTenantOwner]
   );
 
   const canSeeSettings = isDemoMode ? true : accessibleMenuKeys.includes(SETTINGS_MENU_ITEM.key);
@@ -177,15 +189,26 @@ const MobileNav: React.FC<MobileNavProps> = ({
     const list: MenuItem[] = [];
     for (const key of SHORTCUT_KEYS_ORDER) {
       if (key === 'ownerFinance' && !isDemoMode && !isTenantOwner) continue;
+      if (key === 'onlineStore') {
+        if (isDemoMode || !isOnlineStoreAddonActive) continue;
+        if (
+          !isTenantOwner &&
+          !accessibleMenuKeys.includes('onlineStore') &&
+          !accessibleMenuKeys.includes('sales')
+        ) {
+          continue;
+        }
+      } else if (!isDemoMode && !accessibleMenuKeys.includes(key)) {
+        continue;
+      }
       if (!isMenuAllowed(key, accessCtx)) continue;
-      if (!isDemoMode && !accessibleMenuKeys.includes(key)) continue;
       if (primaryBottomKeySet.has(key)) continue;
       const found = MENU_ITEMS.find((m) => m.key === key);
       if (found) list.push(found);
       if (list.length >= 6) break;
     }
     return list;
-  }, [accessibleMenuKeys, accessCtx, isDemoMode, isTenantOwner, primaryBottomKeySet]);
+  }, [accessibleMenuKeys, accessCtx, isDemoMode, isOnlineStoreAddonActive, isTenantOwner, primaryBottomKeySet]);
 
   const normalizedQuery = menuSearch.trim().toLowerCase();
 

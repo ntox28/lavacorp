@@ -219,6 +219,21 @@ const SalesOnlineStoreInboxPanel: React.FC<SalesOnlineStoreInboxPanelProps> = ({
                           >
                             {badge.label}
                           </span>
+                          {order.paymentStatus === 'paid' && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded border bg-emerald-100 text-emerald-900 border-emerald-300">
+                              Lunas · Midtrans
+                            </span>
+                          )}
+                          {order.paymentMode === 'midtrans' && order.paymentStatus === 'pending' && (
+                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded border bg-sky-50 text-sky-800 border-sky-200">
+                              Menunggu Midtrans
+                            </span>
+                          )}
+                          {order.linkedPosOrderId && (
+                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-emerald-600 text-white">
+                              Nota #{order.linkedPosOrderId}
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs font-bold text-gray-900 mt-0.5 truncate">
                           {order.customerName} · {order.customerPhone}
@@ -238,6 +253,8 @@ const SalesOnlineStoreInboxPanel: React.FC<SalesOnlineStoreInboxPanelProps> = ({
                       {order.items.map((item, i) => (
                         <div key={`${order.id}-${i}`} className="flex justify-between gap-2">
                           <span className="truncate">
+                            {item.itemDescription ? <strong>{item.itemDescription}</strong> : null}
+                            {item.itemDescription ? ' · ' : ''}
                             {item.qty}× {item.publicTitle || item.productName}
                             {item.isAreaBased && item.lengthCm && item.widthCm
                               ? ` (${item.lengthCm}×${item.widthCm} cm)`
@@ -267,18 +284,20 @@ const SalesOnlineStoreInboxPanel: React.FC<SalesOnlineStoreInboxPanelProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onApplyToPosOrder(order);
-                          if (order.status === 'pending_review') {
-                            void handleUpdateStatus(order.id, 'confirmed');
-                          }
-                        }}
-                        className="px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700"
-                      >
-                        Isi ke Form Order POS
-                      </button>
+                      {!order.linkedPosOrderId && order.paymentStatus !== 'paid' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onApplyToPosOrder(order);
+                            if (order.status === 'pending_review') {
+                              void handleUpdateStatus(order.id, 'confirmed');
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700"
+                        >
+                          Isi ke Form Order POS
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => void handleCopyText(order)}

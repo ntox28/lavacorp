@@ -5,11 +5,24 @@ import {
   computeStorefrontItemEstimate,
   formatOnlineStoreOrderForWhatsapp,
   normalizeOnlineStoreThemePreset,
+  normalizeStorefrontCustomerPhone,
   type OnlineStoreOrderItemSnapshot,
+  type OnlineStorePaymentMode,
+  type OnlineStorePaymentStatus,
   type OnlineStoreTemplateCode,
   type PublicStorefrontPayload,
   type PublicStorefrontProduct,
 } from '../../shared/onlineStoreTypes';
+import {
+  TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS,
+  calculateCustomerMidtransSurcharge,
+  type TenantMidtransEnvironment,
+  type TenantMidtransPaymentMethodCode,
+} from '../../shared/tenantAiTypes';
+import {
+  isSafeMidtransRedirectUrl,
+  loadMidtransSnapScript,
+} from '../../src/utils/midtransSnap';
 import {
   buildWhatsappDirectHref,
   formatRupiah,
@@ -51,6 +64,20 @@ function extractSlugFromLocation(): { slug: string; isPreview: boolean } {
   return { slug: segment.trim().toLowerCase(), isPreview };
 }
 
+interface SubmittedOrderPaymentInfo {
+  provider: 'midtrans';
+  environment: TenantMidtransEnvironment;
+  clientKey: string;
+  snapToken: string;
+  redirectUrl: string;
+  externalOrderId: string;
+  selectedChannel: TenantMidtransPaymentMethodCode;
+  principalAmount: number;
+  customerFeeAmount: number;
+  totalChargedAmount: number;
+  expiresAt: string;
+}
+
 interface SubmittedOrderResult {
   orderCode: string;
   estimatedTotal: number;
@@ -62,6 +89,10 @@ interface SubmittedOrderResult {
   generalNote: string;
   items: OnlineStoreOrderItemSnapshot[];
   whatsappText: string;
+  paymentMode: OnlineStorePaymentMode;
+  paymentStatus: OnlineStorePaymentStatus;
+  payment: SubmittedOrderPaymentInfo | null;
+  linkedPosOrderId: string | null;
 }
 
 const PublicOnlineStoreApp: React.FC = () => {
@@ -80,7 +111,9 @@ const PublicOnlineStoreApp: React.FC = () => {
   const [modalLengthCm, setModalLengthCm] = useState<string>('100');
   const [modalWidthCm, setModalWidthCm] = useState<string>('100');
   const [modalFinishingId, setModalFinishingId] = useState<number | null>(null);
+  const [modalItemDescription, setModalItemDescription] = useState<string>('');
   const [modalItemNote, setModalItemNote] = useState<string>('');
+  const [modalFormError, setModalFormError] = useState<string | null>(null);
 
   // Cart & Checkout drawer state (isolated per slug in localStorage)
   const cartStorageKey = slug ? `nala_store_cart_v1:${slug}` : '';
@@ -90,7 +123,12 @@ const PublicOnlineStoreApp: React.FC = () => {
       const raw = window.localStorage.getItem(cartStorageKey);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed : [];
+      return Array.isArray(parsed)
+        ? parsed.map((item) => ({
+            ...item,
+            itemDescription: typeof item?.itemDescription === 'string' ? item.itemDescription : '',
+          }))
+        : [];
     } catch {
       return [];
     }
@@ -106,10 +144,19 @@ const PublicOnlineStoreApp: React.FC = () => {
   const [designLink, setDesignLink] = useState('');
   const [generalNote, setGeneralNote] = useState('');
   const [honeypotWebsite, setHoneypotWebsite] = useState('');
+  const [paymentMode, setPaymentMode] = useState<OnlineStorePaymentMode>('whatsapp');
+  const [selectedMidtransChannel, setSelectedMidtransChannel] =
+    useState<TenantMidtransPaymentMethodCode>('qris');
   const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [submittedOrder, setSubmittedOrder] = useState<SubmittedOrderResult | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
+  const [isOpeningSnap, setIsOpeningSnap] = useState(false);
+  const [isSyncingPayment, setIsSyncingPayment] = useState(false);
+  const [paymentNotice, setPaymentNotice] = useState<{
+    type: 'success' | 'info' | 'error';
+    text: string;
+  } | null>(null);
 
   // Persist cart per slug
   useEffect(() => {
@@ -170,6 +217,13 @@ const PublicOnlineStoreApp: React.FC = () => {
           setDeliveryMethod('delivery');
         } else {
           setDeliveryMethod('pickup');
+        }
+        if (loaded.store.midtransAvailable) {
+          setPaymentMode('midtrans');
+          const firstChannel = loaded.store.midtransAllowedChannels?.[0];
+          if (firstChannel) setSelectedMidtransChannel(firstChannel);
+        } else {
+          setPaymentMode('whatsapp');
         }
 
         if (typeof document !== 'undefined') {
@@ -237,67 +291,17 @@ const PublicOnlineStoreApp: React.FC = () => {
     setModalLengthCm('100');
     setModalWidthCm('100');
     setModalFinishingId(null);
+    setModalItemDescription('');
     setModalItemNote('');
+    setModalFormError(null);
   }, []);
 
+  // Pastikan setiap item selalu melewati modal spesifikasi (termasuk Deskripsi Cetak wajib)
   const handleQuickAddProduct = useCallback(
     (product: PublicStorefrontProduct) => {
-      const qtyToAdd = Math.max(1, product.minQty || 1);
-      const cartKey = `${product.productId}::std::none`;
-      setCart((prev) => {
-        const existing = prev.find((it) => it.cartKey === cartKey);
-        if (existing) {
-          const nextQty = existing.qty + 1;
-          return prev.map((it) =>
-            it.cartKey === cartKey
-              ? {
-                  ...it,
-                  qty: nextQty,
-                  lineSubtotal: computeStorefrontItemEstimate({
-                    unitPrice: it.unitPrice,
-                    isAreaBased: it.isAreaBased,
-                    qty: nextQty,
-                    lengthCm: it.lengthCm,
-                    widthCm: it.widthCm,
-                    finishingPrice: it.finishingPrice,
-                  }),
-                }
-              : it
-          );
-        }
-        return [
-          ...prev,
-          {
-            cartKey,
-            productId: product.productId,
-            title: product.title,
-            originalName: product.originalName,
-            category: product.category,
-            unitType: product.unitType,
-            isAreaBased: product.isAreaBased,
-            unitPrice: product.unitPrice,
-            qty: qtyToAdd,
-            minQty: Math.max(1, product.minQty || 1),
-            lengthCm: product.isAreaBased ? 100 : null,
-            widthCm: product.isAreaBased ? 100 : null,
-            finishingId: null,
-            finishingName: 'Tanpa Finishing',
-            finishingPrice: 0,
-            itemNote: '',
-            lineSubtotal: computeStorefrontItemEstimate({
-              unitPrice: product.unitPrice,
-              isAreaBased: product.isAreaBased,
-              qty: qtyToAdd,
-              lengthCm: product.isAreaBased ? 100 : null,
-              widthCm: product.isAreaBased ? 100 : null,
-              finishingPrice: 0,
-            }),
-          },
-        ];
-      });
-      showToast(`${product.title} ditambahkan ke keranjang`);
+      handleOpenProduct(product);
     },
-    [showToast]
+    [handleOpenProduct]
   );
 
   const applicableModalFinishings = useMemo(() => {
@@ -335,6 +339,12 @@ const PublicOnlineStoreApp: React.FC = () => {
   const handleConfirmAddModalProduct = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeProduct) return;
+    const cleanDescription = modalItemDescription.trim().slice(0, 160);
+    if (cleanDescription.length < 2) {
+      setModalFormError('Deskripsi cetak / judul orderan wajib diisi (minimal 2 karakter).');
+      return;
+    }
+    setModalFormError(null);
     const safeQty = Math.max(activeProduct.minQty || 1, Math.floor(modalQty || 1));
     const lenCm = activeProduct.isAreaBased
       ? Math.min(10000, Math.max(1, Number(modalLengthCm) || 100))
@@ -346,7 +356,7 @@ const PublicOnlineStoreApp: React.FC = () => {
     const finName = selectedModalFinishing?.name ?? 'Tanpa Finishing';
     const finPrice = selectedModalFinishing?.price ?? 0;
     const cleanNote = modalItemNote.trim().slice(0, 200);
-    const cartKey = `${activeProduct.productId}::${lenCm ?? 's'}x${widCm ?? 's'}::${finId ?? 'none'}::${cleanNote}`;
+    const cartKey = `${activeProduct.productId}::${lenCm ?? 's'}x${widCm ?? 's'}::${finId ?? 'none'}::${cleanDescription}::${cleanNote}`;
 
     const lineSubtotal = computeStorefrontItemEstimate({
       unitPrice: activeProduct.unitPrice,
@@ -396,6 +406,7 @@ const PublicOnlineStoreApp: React.FC = () => {
           finishingId: finId,
           finishingName: finName,
           finishingPrice: finPrice,
+          itemDescription: cleanDescription,
           itemNote: cleanNote,
           lineSubtotal,
         },
@@ -435,28 +446,177 @@ const PublicOnlineStoreApp: React.FC = () => {
     setCart((prev) => prev.filter((it) => it.cartKey !== cartKey));
   };
 
+  const handleUpdateCartItemDescription = (cartKey: string, nextDesc: string) => {
+    setCart((prev) =>
+      prev.map((it) =>
+        it.cartKey === cartKey ? { ...it, itemDescription: nextDesc.slice(0, 160) } : it
+      )
+    );
+  };
+
+  const midtransSurchargePreview = useMemo(() => {
+    if (!payload?.store.midtransAvailable || paymentMode !== 'midtrans' || cartTotal <= 0) {
+      return null;
+    }
+    return calculateCustomerMidtransSurcharge({
+      principalAmount: cartTotal,
+      selectedChannel: selectedMidtransChannel,
+      feeConfig: payload.store.midtransFeeConfig,
+    });
+  }, [cartTotal, payload?.store.midtransAvailable, payload?.store.midtransFeeConfig, paymentMode, selectedMidtransChannel]);
+
+  const handleSyncSubmittedPayment = useCallback(
+    async (targetOrder?: SubmittedOrderResult | null) => {
+      const target = targetOrder ?? submittedOrder;
+      if (!payload || !target || !target.payment?.externalOrderId) return;
+      setIsSyncingPayment(true);
+      try {
+        const res = await fetch(
+          `/api/public/store/${encodeURIComponent(payload.store.slug)}/orders/${encodeURIComponent(target.orderCode)}/payment-sync`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              externalOrderId: target.payment.externalOrderId,
+            }),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          setPaymentNotice({
+            type: 'error',
+            text: data?.error || 'Status pembayaran belum dapat diperiksa. Silakan coba lagi.',
+          });
+          return;
+        }
+
+        const nextStatus = (data.paymentStatus || target.paymentStatus) as OnlineStorePaymentStatus;
+        const nextNota =
+          typeof data.linkedPosOrderId === 'string' && data.linkedPosOrderId.trim()
+            ? data.linkedPosOrderId.trim()
+            : target.linkedPosOrderId;
+
+        setSubmittedOrder((prev) =>
+          prev && prev.orderCode === target.orderCode
+            ? {
+                ...prev,
+                paymentStatus: nextStatus,
+                linkedPosOrderId: nextNota,
+              }
+            : prev
+        );
+
+        setPaymentNotice({
+          type: nextStatus === 'paid' ? 'success' : nextStatus === 'pending' ? 'info' : 'error',
+          text:
+            data.message ||
+            (nextStatus === 'paid'
+              ? 'Pembayaran lunas terverifikasi dan pesanan sudah masuk antrian POS!'
+              : 'Menunggu penyelesaian pembayaran.'),
+        });
+      } catch {
+        setPaymentNotice({
+          type: 'error',
+          text: 'Koneksi bermasalah saat memeriksa status pembayaran.',
+        });
+      } finally {
+        setIsSyncingPayment(false);
+      }
+    },
+    [payload, submittedOrder]
+  );
+
+  const handleOpenMidtransSnapPopup = useCallback(
+    async (targetOrder?: SubmittedOrderResult | null) => {
+      const target = targetOrder ?? submittedOrder;
+      if (!target?.payment?.snapToken || !target.payment.clientKey) return;
+      setIsOpeningSnap(true);
+      setPaymentNotice(null);
+      try {
+        const snap = await loadMidtransSnapScript({
+          environment: target.payment.environment,
+          clientKey: target.payment.clientKey,
+        });
+        snap.pay(target.payment.snapToken, {
+          onSuccess: () => {
+            setPaymentNotice({
+              type: 'info',
+              text: 'Pembayaran diterima! Memverifikasi status lunas & membuat nota POS...',
+            });
+            void handleSyncSubmittedPayment(target);
+          },
+          onPending: () => {
+            setPaymentNotice({
+              type: 'info',
+              text: 'Tagihan pembayaran sudah dibuat. Silakan selesaikan pembayaran lalu klik "Cek Status Pembayaran".',
+            });
+            void handleSyncSubmittedPayment(target);
+          },
+          onError: () => {
+            setPaymentNotice({
+              type: 'error',
+              text: 'Pembayaran belum berhasil. Anda dapat mencoba lagi atau gunakan tombol Halaman Pembayaran.',
+            });
+          },
+          onClose: () => {
+            void handleSyncSubmittedPayment(target);
+          },
+        });
+      } catch (err: unknown) {
+        setPaymentNotice({
+          type: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : 'Popup pembayaran belum dapat dibuka. Gunakan tombol Buka Halaman Pembayaran.',
+        });
+      } finally {
+        setIsOpeningSnap(false);
+      }
+    },
+    [handleSyncSubmittedPayment, submittedOrder]
+  );
+
   const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!payload || cart.length === 0 || isSubmittingOrder) return;
 
     setCheckoutError(null);
+    setPaymentNotice(null);
+
+    const missingDescItem = cart.find((it) => String(it.itemDescription || '').trim().length < 2);
+    if (missingDescItem) {
+      setCheckoutError(
+        `Mohon isi Deskripsi Cetak untuk item "${missingDescItem.title}" (minimal 2 karakter).`
+      );
+      return;
+    }
+
     if (!customerName.trim() || customerName.trim().length < 2) {
       setCheckoutError('Nama pemesan wajib diisi (minimal 2 karakter).');
       return;
     }
-    const cleanDigits = customerPhone.replace(/[^0-9]/g, '');
-    if (cleanDigits.length < 9 || cleanDigits.length > 15) {
-      setCheckoutError('Masukkan nomor WhatsApp yang valid (9–15 digit).');
+
+    const phoneValidation = normalizeStorefrontCustomerPhone(customerPhone);
+    if (!phoneValidation.valid) {
+      setCheckoutError(
+        phoneValidation.error ||
+          'Nomor WhatsApp tidak valid. Masukkan minimal 10 digit angka (contoh: 081234567890).'
+      );
       return;
     }
-    if (deliveryMethod === 'delivery' && deliveryAddress.trim().length < 5) {
-      setCheckoutError('Alamat pengiriman wajib diisi untuk pengiriman kurir.');
+
+    if (deliveryMethod === 'delivery' && deliveryAddress.trim().length < 6) {
+      setCheckoutError('Alamat pengiriman wajib diisi lengkap untuk pengiriman kurir.');
       return;
     }
     if (designLink.trim() && !designLink.trim().startsWith('https://')) {
       setCheckoutError('Link file desain harus diawali https:// (mis. Google Drive / Canva).');
       return;
     }
+
+    const effectivePaymentMode: OnlineStorePaymentMode =
+      payload.store.midtransAvailable && paymentMode === 'midtrans' ? 'midtrans' : 'whatsapp';
 
     setIsSubmittingOrder(true);
     try {
@@ -465,11 +625,13 @@ const PublicOnlineStoreApp: React.FC = () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           customerName: customerName.trim(),
-          customerPhone: customerPhone.trim(),
+          customerPhone: phoneValidation.canonicalLocal,
           deliveryMethod,
           deliveryAddress: deliveryMethod === 'delivery' ? deliveryAddress.trim() : '',
           designLink: designLink.trim(),
           generalNote: generalNote.trim(),
+          paymentMode: effectivePaymentMode,
+          selectedChannel: effectivePaymentMode === 'midtrans' ? selectedMidtransChannel : undefined,
           website: honeypotWebsite,
           items: cart.map((item) => ({
             productId: item.productId,
@@ -477,45 +639,64 @@ const PublicOnlineStoreApp: React.FC = () => {
             lengthCm: item.lengthCm,
             widthCm: item.widthCm,
             finishingId: item.finishingId,
+            itemDescription: item.itemDescription.trim(),
             itemNote: item.itemNote,
           })),
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok || !data.order) {
+      const resultOrder = data?.order || (data?.orderCode ? data : null);
+      if (!res.ok || !data?.ok || !resultOrder?.orderCode) {
         setCheckoutError(data?.error || 'Gagal mengirim pesanan. Silakan coba lagi.');
         return;
       }
 
-      const serverItems: OnlineStoreOrderItemSnapshot[] = Array.isArray(data.order.items)
-        ? data.order.items
+      const serverItems: OnlineStoreOrderItemSnapshot[] = Array.isArray(resultOrder.items)
+        ? resultOrder.items
         : [];
-      const whatsappText = formatOnlineStoreOrderForWhatsapp({
-        storeName: payload.store.displayName,
-        orderCode: data.order.orderCode,
-        customerName: data.order.customerName,
-        customerPhone: data.order.customerPhone,
-        deliveryMethod: data.order.deliveryMethod,
-        deliveryAddress: data.order.deliveryAddress,
-        designLink: data.order.designLink,
-        generalNote: data.order.generalNote,
-        items: serverItems,
-        estimatedTotal: Number(data.order.estimatedTotal || 0),
-      });
+      const orderCode = String(resultOrder.orderCode);
+      const estimatedTotal = Number(resultOrder.estimatedTotal || 0);
+      const finalPhone = phoneValidation.canonicalLocal;
+      const whatsappText =
+        typeof resultOrder.whatsappText === 'string' && resultOrder.whatsappText.trim()
+          ? resultOrder.whatsappText
+          : formatOnlineStoreOrderForWhatsapp({
+              storeName: payload.store.displayName,
+              orderCode,
+              customerName: customerName.trim(),
+              customerPhone: finalPhone,
+              deliveryMethod,
+              deliveryAddress: deliveryMethod === 'delivery' ? deliveryAddress.trim() : '',
+              designLink: designLink.trim(),
+              generalNote: generalNote.trim(),
+              items: serverItems,
+              estimatedTotal,
+            });
 
-      setSubmittedOrder({
-        orderCode: data.order.orderCode,
-        estimatedTotal: Number(data.order.estimatedTotal || 0),
-        customerName: data.order.customerName,
-        customerPhone: data.order.customerPhone,
-        deliveryMethod: data.order.deliveryMethod,
-        deliveryAddress: data.order.deliveryAddress,
-        designLink: data.order.designLink,
-        generalNote: data.order.generalNote,
+      const nextSubmitted: SubmittedOrderResult = {
+        orderCode,
+        estimatedTotal,
+        customerName: customerName.trim(),
+        customerPhone: finalPhone,
+        deliveryMethod,
+        deliveryAddress: deliveryMethod === 'delivery' ? deliveryAddress.trim() : '',
+        designLink: designLink.trim(),
+        generalNote: generalNote.trim(),
         items: serverItems,
         whatsappText,
-      });
+        paymentMode: (resultOrder.paymentMode || effectivePaymentMode) as OnlineStorePaymentMode,
+        paymentStatus: (resultOrder.paymentStatus ||
+          (effectivePaymentMode === 'midtrans' ? 'pending' : 'unpaid')) as OnlineStorePaymentStatus,
+        payment: resultOrder.payment || null,
+        linkedPosOrderId: null,
+      };
+
+      setSubmittedOrder(nextSubmitted);
       setCart([]);
+
+      if (nextSubmitted.paymentMode === 'midtrans' && nextSubmitted.payment?.snapToken) {
+        void handleOpenMidtransSnapPopup(nextSubmitted);
+      }
     } catch {
       setCheckoutError('Koneksi bermasalah saat mengirim pesanan. Silakan coba lagi.');
     } finally {
@@ -753,7 +934,29 @@ const PublicOnlineStoreApp: React.FC = () => {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Catatan Item (Opsional)
+                  Deskripsi Cetak / Judul Orderan <span className="text-red-600">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={160}
+                  value={modalItemDescription}
+                  onChange={(e) => {
+                    setModalItemDescription(e.target.value);
+                    if (modalFormError) setModalFormError(null);
+                  }}
+                  placeholder="Contoh: Spanduk Grand Opening Warung Bakso / Stiker Label 5x5cm"
+                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Wajib diisi agar tim produksi & kasir mengenali nama cetakan Anda.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Catatan Tambahan Item (Opsional)
                 </label>
                 <input
                   type="text"
@@ -764,6 +967,12 @@ const PublicOnlineStoreApp: React.FC = () => {
                   className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
                 />
               </div>
+
+              {modalFormError && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                  {modalFormError}
+                </div>
+              )}
 
               <div className="pt-3 border-t border-stone-200 flex items-center justify-between gap-3">
                 <div>
@@ -812,19 +1021,78 @@ const PublicOnlineStoreApp: React.FC = () => {
             <div className="flex-1 overflow-y-auto p-5 space-y-5">
               {submittedOrder ? (
                 <div className="space-y-4">
-                  <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-1.5">
-                    <p className="text-xs font-semibold text-emerald-800 uppercase tracking-wider">
-                      Kode Referensi Pesanan
-                    </p>
-                    <p className="text-xl font-extrabold font-mono text-emerald-950">
-                      #{submittedOrder.orderCode}
-                    </p>
-                    <p className="text-xs text-emerald-900 leading-relaxed">
-                      Pesanan Anda sudah masuk ke sistem kasir{' '}
-                      <strong>{payload.store.displayName}</strong>. Silakan lanjutkan konfirmasi
-                      via WhatsApp agar segera diproses.
-                    </p>
-                  </div>
+                  {submittedOrder.paymentMode === 'midtrans' ? (
+                    submittedOrder.paymentStatus === 'paid' ? (
+                      <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2">
+                        <p className="text-xs font-bold text-emerald-800 uppercase tracking-wider">
+                          Pembayaran Lunas · Masuk Antrian POS
+                        </p>
+                        <div className="flex items-baseline justify-between gap-2 flex-wrap">
+                          <p className="text-xl font-extrabold font-mono text-emerald-950">
+                            {submittedOrder.linkedPosOrderId
+                              ? `#${submittedOrder.linkedPosOrderId}`
+                              : `#${submittedOrder.orderCode}`}
+                          </p>
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-200 text-emerald-900">
+                            LUNAS (Midtrans)
+                          </span>
+                        </div>
+                        <p className="text-xs text-emerald-900 leading-relaxed">
+                          Terima kasih! Pembayaran Anda sudah lunas terverifikasi dan pesanan otomatis
+                          masuk ke antrian produksi <strong>{payload.store.displayName}</strong>.
+                          {submittedOrder.linkedPosOrderId && (
+                            <>
+                              {' '}
+                              Simpan nomor nota resmi{' '}
+                              <strong className="font-mono">{submittedOrder.linkedPosOrderId}</strong>{' '}
+                              untuk pelacakan di halaman Cek Order.
+                            </>
+                          )}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2">
+                        <p className="text-xs font-bold text-amber-800 uppercase tracking-wider">
+                          Menunggu Pembayaran Online (Midtrans)
+                        </p>
+                        <p className="text-xl font-extrabold font-mono text-amber-950">
+                          #{submittedOrder.orderCode}
+                        </p>
+                        <p className="text-xs text-amber-900 leading-relaxed">
+                          Selesaikan pembayaran melalui Midtrans agar pesanan otomatis masuk ke
+                          antrian produksi POS. Pesanan belum masuk nota POS sebelum pembayaran lunas.
+                        </p>
+                      </div>
+                    )
+                  ) : (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 space-y-1.5">
+                      <p className="text-xs font-semibold text-emerald-800 uppercase tracking-wider">
+                        Kode Referensi Pesanan
+                      </p>
+                      <p className="text-xl font-extrabold font-mono text-emerald-950">
+                        #{submittedOrder.orderCode}
+                      </p>
+                      <p className="text-xs text-emerald-900 leading-relaxed">
+                        Rincian pesanan sudah tercatat untuk konfirmasi ke kasir{' '}
+                        <strong>{payload.store.displayName}</strong>. Pesanan akan dibuatkan nota
+                        POS setelah Anda mengirim & mengonfirmasi via WhatsApp toko.
+                      </p>
+                    </div>
+                  )}
+
+                  {paymentNotice && (
+                    <div
+                      className={`rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                        paymentNotice.type === 'success'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : paymentNotice.type === 'error'
+                            ? 'border-red-200 bg-red-50 text-red-700'
+                            : 'border-sky-200 bg-sky-50 text-sky-800'
+                      }`}
+                    >
+                      {paymentNotice.text}
+                    </div>
+                  )}
 
                   <div className="rounded-xl border border-stone-200 p-4 space-y-2 text-xs">
                     <div className="flex justify-between">
@@ -847,30 +1115,100 @@ const PublicOnlineStoreApp: React.FC = () => {
                           : 'Ambil di Workshop'}
                       </span>
                     </div>
-                    <div className="pt-2 border-t border-stone-100 space-y-1">
+                    <div className="pt-2 border-t border-stone-100 space-y-1.5">
                       {submittedOrder.items.map((item, idx) => (
                         <div key={idx} className="flex justify-between gap-2">
-                          <span className="text-slate-700">
-                            {item.qty}× {item.publicTitle || item.productName}
-                            {item.isAreaBased && item.lengthCm && item.widthCm
-                              ? ` (${item.lengthCm}×${item.widthCm} cm)`
-                              : ''}
-                          </span>
-                          <span className="font-semibold tabular-nums">
+                          <div className="text-slate-700 min-w-0">
+                            <p className="font-semibold text-slate-900">
+                              {item.qty}× {item.publicTitle || item.productName}
+                              {item.isAreaBased && item.lengthCm && item.widthCm
+                                ? ` (${item.lengthCm}×${item.widthCm} cm)`
+                                : ''}
+                            </p>
+                            {item.itemDescription && (
+                              <p className="text-[11px] text-slate-500">
+                                Deskripsi: {item.itemDescription}
+                              </p>
+                            )}
+                          </div>
+                          <span className="font-semibold tabular-nums flex-shrink-0">
                             {formatRupiah(item.lineSubtotal)}
                           </span>
                         </div>
                       ))}
                     </div>
-                    <div className="pt-2 border-t border-stone-200 flex justify-between text-sm font-bold text-slate-900">
-                      <span>Estimasi Total</span>
-                      <span className="tabular-nums">
-                        {formatRupiah(submittedOrder.estimatedTotal)}
-                      </span>
-                    </div>
+                    {submittedOrder.payment ? (
+                      <div className="pt-2 border-t border-stone-200 space-y-1">
+                        <div className="flex justify-between text-slate-600">
+                          <span>Subtotal Pesanan</span>
+                          <span className="tabular-nums">
+                            {formatRupiah(submittedOrder.payment.principalAmount)}
+                          </span>
+                        </div>
+                        {submittedOrder.payment.customerFeeAmount > 0 && (
+                          <div className="flex justify-between text-slate-600">
+                            <span>Biaya Layanan Pembayaran</span>
+                            <span className="tabular-nums">
+                              {formatRupiah(submittedOrder.payment.customerFeeAmount)}
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex justify-between text-sm font-bold text-slate-900 pt-1">
+                          <span>Total Tagihan</span>
+                          <span className="tabular-nums">
+                            {formatRupiah(submittedOrder.payment.totalChargedAmount)}
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="pt-2 border-t border-stone-200 flex justify-between text-sm font-bold text-slate-900">
+                        <span>Estimasi Total</span>
+                        <span className="tabular-nums">
+                          {formatRupiah(submittedOrder.estimatedTotal)}
+                        </span>
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-2">
+                    {submittedOrder.paymentMode === 'midtrans' &&
+                      submittedOrder.paymentStatus !== 'paid' &&
+                      submittedOrder.payment && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isOpeningSnap}
+                            onClick={() => void handleOpenMidtransSnapPopup(submittedOrder)}
+                            className="w-full px-4 py-3 rounded-xl text-sm font-bold text-white disabled:opacity-50"
+                            style={{ backgroundColor: theme.accentHex }}
+                          >
+                            {isOpeningSnap
+                              ? 'Membuka Halaman Pembayaran...'
+                              : 'Bayar Sekarang via Midtrans'}
+                          </button>
+                          {isSafeMidtransRedirectUrl(submittedOrder.payment.redirectUrl) && (
+                            <a
+                              href={submittedOrder.payment.redirectUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="w-full inline-flex items-center justify-center px-4 py-2.5 rounded-xl border border-stone-300 text-xs font-semibold text-slate-800 hover:bg-stone-50"
+                            >
+                              Buka Halaman Pembayaran di Tab Baru
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            disabled={isSyncingPayment}
+                            onClick={() => void handleSyncSubmittedPayment(submittedOrder)}
+                            className="w-full px-4 py-2.5 rounded-xl border border-emerald-300 bg-emerald-50 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                          >
+                            {isSyncingPayment
+                              ? 'Memeriksa Status Pembayaran...'
+                              : 'Cek Status Pembayaran'}
+                          </button>
+                        </>
+                      )}
+
                     {waConfirmHref && (
                       <a
                         href={waConfirmHref}
@@ -879,7 +1217,9 @@ const PublicOnlineStoreApp: React.FC = () => {
                         className="w-full inline-flex items-center justify-center px-4 py-3 rounded-xl text-sm font-bold text-white"
                         style={{ backgroundColor: '#16a34a' }}
                       >
-                        Konfirmasi Pesanan via WhatsApp
+                        {submittedOrder.paymentStatus === 'paid'
+                          ? 'Kirim Bukti / File Desain via WhatsApp'
+                          : 'Kirim & Konfirmasi via WhatsApp Toko'}
                       </a>
                     )}
                     <button
@@ -895,7 +1235,7 @@ const PublicOnlineStoreApp: React.FC = () => {
                       }}
                       className="w-full px-4 py-2.5 rounded-xl border border-stone-300 text-xs font-semibold text-slate-700 hover:bg-stone-50"
                     >
-                      {copiedSummary ? 'Ringkasan Pesanan Tersalin!' : 'Salin Ringkasan Pesanan'}
+                      {copiedSummary ? 'Format Pesanan Tersalin!' : 'Salin Pesanan'}
                     </button>
                   </div>
                 </div>
@@ -916,7 +1256,7 @@ const PublicOnlineStoreApp: React.FC = () => {
                         className="rounded-xl border border-stone-200 p-3 space-y-2"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <p className="text-sm font-bold text-slate-900 truncate">
                               {item.title}
                             </p>
@@ -928,6 +1268,25 @@ const PublicOnlineStoreApp: React.FC = () => {
                                 ? ` · ${item.finishingName}`
                                 : ''}
                             </p>
+                            {item.itemDescription ? (
+                              <p className="text-[11px] font-medium text-slate-700 mt-0.5">
+                                Deskripsi: {item.itemDescription}
+                              </p>
+                            ) : (
+                              <div className="mt-1.5">
+                                <input
+                                  type="text"
+                                  required
+                                  maxLength={160}
+                                  value={item.itemDescription}
+                                  onChange={(e) =>
+                                    handleUpdateCartItemDescription(item.cartKey, e.target.value)
+                                  }
+                                  placeholder="Wajib isi deskripsi cetak item ini..."
+                                  className="w-full rounded border border-amber-400 bg-amber-50 px-2 py-1 text-xs text-slate-900"
+                                />
+                              </div>
+                            )}
                             {item.itemNote && (
                               <p className="text-[11px] text-slate-500 italic mt-0.5">
                                 Catatan: {item.itemNote}
@@ -1017,12 +1376,16 @@ const PublicOnlineStoreApp: React.FC = () => {
                       <input
                         type="tel"
                         required
+                        minLength={10}
                         maxLength={24}
                         value={customerPhone}
                         onChange={(e) => setCustomerPhone(e.target.value)}
                         placeholder="Contoh: 081234567890"
                         className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
                       />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Minimal 10 digit angka aktif untuk konfirmasi & pelacakan pesanan.
+                      </p>
                     </div>
 
                     {/* Delivery Method */}
@@ -1117,6 +1480,116 @@ const PublicOnlineStoreApp: React.FC = () => {
                       />
                     </div>
 
+                    {/* Pilihan Metode Checkout (Opsi A saat Midtrans Aktif) */}
+                    {payload.store.midtransAvailable && (
+                      <div className="pt-2 border-t border-stone-200 space-y-2.5">
+                        <label className="block text-xs font-bold uppercase tracking-wider text-slate-600">
+                          Metode Pembayaran & Konfirmasi
+                        </label>
+                        <div className="space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => setPaymentMode('midtrans')}
+                            className={`w-full text-left rounded-xl border p-3 transition-colors ${
+                              paymentMode === 'midtrans'
+                                ? 'border-slate-900 bg-slate-50 ring-1 ring-slate-900'
+                                : 'border-stone-200 bg-white hover:border-stone-300'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-900">
+                                1. Bayar Online Sekarang (Midtrans)
+                              </span>
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                Otomatis Antrian POS
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
+                              Bayar via QRIS / Virtual Account / E-Wallet. Begitu lunas, pesanan
+                              langsung tercatat resmi di antrian produksi toko.
+                            </p>
+                          </button>
+
+                          {paymentMode === 'midtrans' &&
+                            Array.isArray(payload.store.midtransAllowedChannels) &&
+                            payload.store.midtransAllowedChannels.length > 0 && (
+                              <div className="rounded-xl border border-stone-200 bg-stone-50 p-3 space-y-2">
+                                <p className="text-[11px] font-semibold text-slate-700">
+                                  Pilih Kanal Pembayaran
+                                </p>
+                                <div className="grid grid-cols-2 gap-1.5">
+                                  {payload.store.midtransAllowedChannels.map((ch) => {
+                                    const meta = TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS.find(
+                                      (opt) => opt.code === ch
+                                    );
+                                    const active = selectedMidtransChannel === ch;
+                                    return (
+                                      <button
+                                        key={ch}
+                                        type="button"
+                                        onClick={() => setSelectedMidtransChannel(ch)}
+                                        className={`px-2.5 py-2 rounded-lg border text-xs font-semibold text-left ${
+                                          active
+                                            ? 'text-white border-transparent'
+                                            : 'bg-white text-slate-700 border-stone-200 hover:border-stone-300'
+                                        }`}
+                                        style={
+                                          active ? { backgroundColor: theme.accentHex } : undefined
+                                        }
+                                      >
+                                        {meta?.label || ch.toUpperCase()}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                                {midtransSurchargePreview && (
+                                  <div className="pt-2 border-t border-stone-200 text-[11px] space-y-0.5 text-slate-600">
+                                    <div className="flex justify-between">
+                                      <span>Subtotal Pesanan</span>
+                                      <span className="tabular-nums font-medium text-slate-800">
+                                        {formatRupiah(midtransSurchargePreview.principalAmount)}
+                                      </span>
+                                    </div>
+                                    {midtransSurchargePreview.customerFeeAmount > 0 && (
+                                      <div className="flex justify-between">
+                                        <span>Biaya Layanan Pembayaran</span>
+                                        <span className="tabular-nums font-medium text-slate-800">
+                                          +{formatRupiah(midtransSurchargePreview.customerFeeAmount)}
+                                        </span>
+                                      </div>
+                                    )}
+                                    <div className="flex justify-between font-bold text-slate-900 pt-0.5">
+                                      <span>Total Bayar Midtrans</span>
+                                      <span className="tabular-nums">
+                                        {formatRupiah(midtransSurchargePreview.totalChargedAmount)}
+                                      </span>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                          <button
+                            type="button"
+                            onClick={() => setPaymentMode('whatsapp')}
+                            className={`w-full text-left rounded-xl border p-3 transition-colors ${
+                              paymentMode === 'whatsapp'
+                                ? 'border-slate-900 bg-slate-50 ring-1 ring-slate-900'
+                                : 'border-stone-200 bg-white hover:border-stone-300'
+                            }`}
+                          >
+                            <span className="text-xs font-bold text-slate-900">
+                              2. Pesan & Konfirmasi via WhatsApp
+                            </span>
+                            <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">
+                              Konsultasi dulu atau bayar manual ke kasir toko. Dapatkan kode
+                              referensi pesanan untuk dikirim ke WhatsApp toko.
+                            </p>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                     {checkoutError && (
                       <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
                         {checkoutError}
@@ -1131,9 +1604,17 @@ const PublicOnlineStoreApp: React.FC = () => {
             {!submittedOrder && cart.length > 0 && (
               <div className="p-4 border-t border-stone-200 bg-white space-y-2.5">
                 <div className="flex items-center justify-between text-sm">
-                  <span className="text-slate-600">Estimasi Total ({cartCount} item)</span>
+                  <span className="text-slate-600">
+                    {midtransSurchargePreview
+                      ? `Total Bayar (${cartCount} item)`
+                      : `Estimasi Total (${cartCount} item)`}
+                  </span>
                   <span className="text-lg font-extrabold text-slate-900 tabular-nums">
-                    {formatRupiah(cartTotal)}
+                    {formatRupiah(
+                      midtransSurchargePreview
+                        ? midtransSurchargePreview.totalChargedAmount
+                        : cartTotal
+                    )}
                   </span>
                 </div>
                 <button
@@ -1143,7 +1624,11 @@ const PublicOnlineStoreApp: React.FC = () => {
                   className="w-full py-3 rounded-xl text-sm font-bold text-white disabled:opacity-40"
                   style={{ backgroundColor: theme.accentHex }}
                 >
-                  {isSubmittingOrder ? 'Mengirim Pesanan...' : 'Kirim Pesanan'}
+                  {isSubmittingOrder
+                    ? 'Memproses Pesanan...'
+                    : payload.store.midtransAvailable && paymentMode === 'midtrans'
+                      ? 'Lanjut Bayar via Midtrans'
+                      : 'Buat Pesanan & Konfirmasi WhatsApp'}
                 </button>
               </div>
             )}

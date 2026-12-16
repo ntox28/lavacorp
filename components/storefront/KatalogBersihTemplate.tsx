@@ -287,13 +287,11 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                     <button
                       type="button"
                       disabled={!store.isOpen}
-                      onClick={() =>
-                        needsSpec ? onOpenProduct(product) : onQuickAddProduct(product)
-                      }
+                      onClick={() => onOpenProduct(product)}
                       className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white whitespace-nowrap disabled:opacity-40 transition-opacity hover:opacity-95"
                       style={{ backgroundColor: theme.accentHex }}
                     >
-                      {needsSpec ? 'Pilih Ukuran' : '+ Tambah'}
+                      {needsSpec ? 'Pilih Ukuran' : 'Pesan'}
                     </button>
                   </div>
                 </article>

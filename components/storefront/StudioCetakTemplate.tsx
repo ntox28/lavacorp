@@ -294,17 +294,6 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
                         >
                           {product.isAreaBased ? 'Atur Ukuran' : 'Pesan'}
                         </button>
-                        {!product.isAreaBased && (
-                          <button
-                            type="button"
-                            disabled={!store.isOpen}
-                            onClick={() => onQuickAddProduct(product)}
-                            className="px-2.5 py-1.5 rounded-md border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
-                            title="Tambah cepat"
-                          >
-                            +1
-                          </button>
-                        )}
                       </div>
                     </div>
                   </div>

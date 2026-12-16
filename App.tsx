@@ -29,6 +29,8 @@ import TenantSelector from './components/TenantSelector';
 import RegisterPage from './components/RegisterPage';
 import PrintLayout from './components/PrintLayout';
 import AllBranchesReport from './components/AllBranchesReport';
+import OnlineStoreWorkspace from './components/OnlineStoreWorkspace';
+import type { OnlineStoreOrderRecord } from './shared/onlineStoreTypes';
 import { PublicOrderTrackingView } from './components/PublicOrderTrackingView';
 const PublicOnlineStoreApp = React.lazy(() => import('./components/storefront/PublicOnlineStoreApp'));
 import {
@@ -646,6 +648,9 @@ const App: React.FC = () => {
   const [isSwitchingBranch, setIsSwitchingBranch] = useState<boolean>(false);
   const activeBranchIdRef = React.useRef<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
+  const [isOnlineStoreAddonActive, setIsOnlineStoreAddonActive] = useState<boolean>(false);
+  const [pendingOnlineStoreOrderForPos, setPendingOnlineStoreOrderForPos] =
+    useState<OnlineStoreOrderRecord | null>(null);
   const [myAccountModalState, setMyAccountModalState] = useState<{
     isOpen: boolean;
     tab: MyAccountModalTab;
@@ -11915,6 +11920,47 @@ const App: React.FC = () => {
   const handleUpdateDebt = (d: DebtItem) => genericUpdateHandler('debts', d);
   const handleDeleteDebt = (id: number) => genericDeleteHandler('debts', id);
   
+  const refreshOnlineStoreAddonVisibility = useCallback(async () => {
+    if (isDemoMode || !session || !tenantInfo?.id) {
+      setIsOnlineStoreAddonActive(false);
+      return;
+    }
+    try {
+      const token = await getAccessToken();
+      if (!token) {
+        setIsOnlineStoreAddonActive(false);
+        return;
+      }
+      const res = await fetch('/api/tenant/online-store/summary', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      const data = await res.json().catch(() => ({}));
+      const canAccess = Boolean(res.ok && data?.ok && data?.addonAccess?.canAccess);
+      setIsOnlineStoreAddonActive(canAccess);
+      if (!canAccess && activeMenuRef.current === 'onlineStore') {
+        setActiveMenu('dashboard');
+      }
+    } catch {
+      // Non-blocking: pertahankan state terakhir bila jaringan sementara gangguan
+    }
+  }, [getAccessToken, isDemoMode, session, tenantInfo?.id]);
+
+  useEffect(() => {
+    void refreshOnlineStoreAddonVisibility();
+  }, [refreshOnlineStoreAddonVisibility, activeBranchId]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleAddonEvent = () => {
+      void refreshOnlineStoreAddonVisibility();
+    };
+    window.addEventListener('nalamedia:online-store-addon-changed', handleAddonEvent);
+    return () => {
+      window.removeEventListener('nalamedia:online-store-addon-changed', handleAddonEvent);
+    };
+  }, [refreshOnlineStoreAddonVisibility]);
+
   const handleToggleSidebar = () => setSidebarOpen(prev => !prev);
   const handleMenuClick = (menu: MenuKey) => {
     const accessCtx = {
@@ -11931,7 +11977,17 @@ const App: React.FC = () => {
     if (menu === 'ownerFinance' && !isDemoMode && !isTenantOwner) {
       return;
     }
-    if (!isDemoMode && profile && menu !== 'allBranchesReport') {
+    if (menu === 'onlineStore') {
+      if (isDemoMode || !isOnlineStoreAddonActive) {
+        return;
+      }
+      if (profile && !isTenantOwner) {
+        const userPerms = menuPermissions[profile.level] || [];
+        if (!userPerms.includes('onlineStore') && !userPerms.includes('sales')) {
+          return;
+        }
+      }
+    } else if (!isDemoMode && profile && menu !== 'allBranchesReport') {
       const userPerms = menuPermissions[profile.level] || [];
       if (!userPerms.includes(menu)) {
         return;
@@ -12225,7 +12281,8 @@ const App: React.FC = () => {
       case 'dashboard': return dashboardElement;
       case 'cashFlow': return <CashFlow allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} ownerMonthlyClosings={ownerMonthlyClosings} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddCashTransfer={handleAddCashTransfer} onUpdateCashTransfer={handleUpdateCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
       case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} userLevel={profile?.level} isTenantOwner={isTenantOwner} activeBranchId={activeBranch?.id || activeBranchId} activeBranchName={activeBranch?.name} getAccessToken={getAccessToken} serverCashBalances={serverCashBalances} serverMonthlySummary={serverOwnerMonthlySummary} isLoadingServerMonthlySummary={isLoadingServerOwnerMonthlySummary} onRefreshServerMonthlySummary={() => void fetchServerOwnerMonthlySummary(true)} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onNavigateMenu={handleMenuClick} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} wasteRecords={wasteRecords} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onUpdateTransaction={handleUpdateOwnerTransaction} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
-      case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} onAddCustomer={handleAddCustomer} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} tenantPlan={tenantInfo?.plan} activeBranchId={activeBranch?.id || activeBranchId} getAccessToken={getAccessToken} isFullHistoryLoaded={isFullHistoryLoaded} tenantAiSettings={tenantAiSettings} />;
+      case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} onAddCustomer={handleAddCustomer} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} tenantPlan={tenantInfo?.plan} activeBranchId={activeBranch?.id || activeBranchId} getAccessToken={getAccessToken} isFullHistoryLoaded={isFullHistoryLoaded} tenantAiSettings={tenantAiSettings} pendingOnlineStoreOrderForPos={pendingOnlineStoreOrderForPos} onClearPendingOnlineStoreOrderForPos={() => setPendingOnlineStoreOrderForPos(null)} />;
+      case 'onlineStore': return <OnlineStoreWorkspace activeBranchId={activeBranch?.id || activeBranchId} activeBranchName={activeBranch?.name} storeName={displayStoreInfo.name} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onSendOrderToPos={(order) => { setPendingOnlineStoreOrderForPos(order); handleMenuClick('sales'); }} onOpenOnlineStoreSettings={() => { setSettingsInitialTab('addons'); setActiveMenu('settings'); }} onOpenReceivableByNota={handleOpenReceivableSearch} onPosDataChanged={() => void handleManualSyncWorkspace('Menyinkronkan order POS Online Store...')} />;
       case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} onUpdatePaidPayments={handleUpdateReceivablePayments} onRefreshReceivable={handleRefreshSingleReceivable} getAccessToken={getAccessToken} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeCashSnapshot={liveStoreCashSnapshot} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onUpdateCashDrawerLog={handleUpdateCashDrawerLog} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} platformBranding={platformBranding} tenantPublicSlug={isDemoMode ? null : tenantInfo?.publicSlug} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} onOpenQRScanner={handleOpenQRScannerFromReceivables} />;
       case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeInfo={displayStoreInfo} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
       case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} supplierBills={supplierBills} expenseMetadata={expenseMetadata} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddPurchase={handleAddPurchase} onUpdatePurchasePayment={handleUpdatePurchasePayment} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;
@@ -12706,6 +12763,7 @@ const App: React.FC = () => {
         isTenantOwner={isTenantOwner}
         activeBranch={activeBranch}
         branchesCount={branches.length}
+        isOnlineStoreAddonActive={isOnlineStoreAddonActive}
       />
       <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
         {isDemoMode && (
@@ -12946,6 +13004,7 @@ const App: React.FC = () => {
         isWakeLockSupported={screenWakeLock.isSupported}
         isWakeLockActive={screenWakeLock.isActive || screenWakeLock.isDesired}
         onToggleWakeLock={() => void screenWakeLock.toggle()}
+        isOnlineStoreAddonActive={isOnlineStoreAddonActive}
       />
       {profile && (
         <QRScannerModal

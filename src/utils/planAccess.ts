@@ -78,7 +78,7 @@ export const isMenuAllowedByPlanDefault = (
   plan?: string | null
 ): boolean => {
   const key = String(menuKey);
-  if (key === 'allBranchesReport') {
+  if (key === 'allBranchesReport' || key === 'onlineStore') {
     return true;
   }
   const normalizedPlan = normalizePlanCode(plan);
