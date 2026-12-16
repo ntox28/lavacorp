@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   buildWhatsappDirectHref,
   formatRupiah,
@@ -17,12 +17,15 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
   filteredProducts,
   cartCount,
   cartTotal,
+  historyCount,
   isPreviewMode,
   onOpenProduct,
   onQuickAddProduct,
   onOpenCart,
+  onOpenHistory,
 }) => {
   const { store } = payload;
+  const [failedImages, setFailedImages] = useState<Record<number, boolean>>({});
   const waHref = buildWhatsappDirectHref(
     store.whatsappNumber,
     `Halo ${store.displayName}, saya ingin pesan cetak.`
@@ -67,17 +70,29 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 flex-shrink-0">
+            <div className="flex items-center gap-1.5 flex-shrink-0">
               {waHref && (
                 <a
                   href={waHref}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  className="hidden sm:inline-flex px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
                   WA
                 </a>
               )}
+              <button
+                type="button"
+                onClick={onOpenHistory}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                <span>Riwayat</span>
+                {historyCount > 0 && (
+                  <span className="px-1 py-0.2 rounded bg-slate-100 text-[10px] font-bold text-slate-800 tabular-nums">
+                    {historyCount}
+                  </span>
+                )}
+              </button>
               <button
                 type="button"
                 onClick={onOpenCart}
@@ -147,11 +162,14 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                     className="flex items-center gap-3 min-w-0 flex-1 text-left"
                   >
                     <div className="w-14 h-14 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden flex-shrink-0 flex items-center justify-center">
-                      {product.imageUrl ? (
+                      {product.imageUrl && !failedImages[product.productId] ? (
                         <img
                           src={product.imageUrl}
                           alt={product.title}
                           loading="lazy"
+                          onError={() =>
+                            setFailedImages((prev) => ({ ...prev, [product.productId]: true }))
+                          }
                           className="w-full h-full object-cover"
                         />
                       ) : (

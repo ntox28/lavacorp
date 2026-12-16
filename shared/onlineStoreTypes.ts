@@ -365,6 +365,28 @@ export interface OnlineStoreStorageAssetItem {
   isUsed: boolean;
 }
 
+export interface PublicOrderStatusCheckRequestItem {
+  orderCode: string;
+  customerPhone: string;
+  externalOrderId?: string;
+}
+
+export interface PublicOrderStatusSnapshot {
+  orderCode: string;
+  status: OnlineStoreOrderStatus;
+  paymentMode: OnlineStorePaymentMode;
+  paymentStatus: OnlineStorePaymentStatus;
+  estimatedTotal: number;
+  totalChargedAmount: number;
+  linkedPosOrderId: string | null;
+  posProductionStatus: string | null;
+  posPaymentStatus: string | null;
+  paidAt: string | null;
+  paymentExpiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 // ============================================================================
 // SLUG UTILITIES (<nama-tenant>-<4-karakter-acak> anti-ambigu)
 // ============================================================================
@@ -566,6 +588,29 @@ export function buildOnlineStoreUniqueCustomerName(params: {
     .slice(0, 4)
     .padEnd(4, 'a');
   return `${baseName}#OS:${storeCode4}#${rand4}`;
+}
+
+/**
+ * Membersihkan nama pelanggan untuk pendaftaran otomatis POS (Opsi A):
+ * - Menghapus penanda `#OS:...#....` lama jika terbawa.
+ * - Jika `disambiguateWithPhone` true, menambahkan 4 digit terakhir WA: `<Nama> (7890)`.
+ */
+export function buildCleanOnlineStoreCustomerName(params: {
+  customerName: string;
+  customerPhone?: string;
+  disambiguateWithPhone?: boolean;
+}): string {
+  const baseName =
+    String(params.customerName || 'Pelanggan Online')
+      .replace(/#OS:[a-z0-9]{4}#[a-z0-9]{4}$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 72) || 'Pelanggan Online';
+
+  if (!params.disambiguateWithPhone) return baseName;
+  const digits = String(params.customerPhone || '').replace(/[^0-9]+/g, '');
+  const last4 = digits.length >= 4 ? digits.slice(-4) : '';
+  return last4 ? `${baseName.slice(0, 65)} (${last4})` : `${baseName.slice(0, 63)} (Online)`;
 }
 
 export function isCategoryAreaBased(unitType: unknown): boolean {

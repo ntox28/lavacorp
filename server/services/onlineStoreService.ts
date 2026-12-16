@@ -7,7 +7,7 @@ import {
   ONLINE_STORE_MAX_PRODUCT_IMAGE_BYTES,
   ONLINE_STORE_RANDOM_ALPHABET,
   ONLINE_STORE_STORAGE_BUCKET,
-  buildOnlineStoreUniqueCustomerName,
+  buildCleanOnlineStoreCustomerName,
   computeStorefrontItemEstimate,
   formatOnlineStoreOrderForWhatsapp,
   isCategoryAreaBased,
@@ -27,6 +27,8 @@ import {
   type OnlineStoreStorageAssetItem,
   type OnlineStoreTemplateMeta,
   type OnlineStoreThemePresetId,
+  type PublicOrderStatusCheckRequestItem,
+  type PublicOrderStatusSnapshot,
   type PublicStorefrontFinishing,
   type PublicStorefrontPayload,
   type PublicStorefrontProduct,
@@ -1611,7 +1613,7 @@ export async function saveTenantOnlineStoreProductsBatch(params: {
   tenant: TenantSubscriptionSnapshot;
   items: Array<Record<string, unknown>>;
 }): Promise<
-  | { ok: true; savedCount: number }
+  | { ok: true; savedCount: number; publishedCount: number }
   | { ok: false; status: number; error: string }
 > {
   const entitlement = await evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant);
@@ -1637,7 +1639,13 @@ export async function saveTenantOnlineStoreProductsBatch(params: {
   const targetBranchId = String((storeRow as Record<string, unknown>).target_branch_id);
 
   if (!Array.isArray(params.items) || params.items.length === 0) {
-    return { ok: true, savedCount: 0 };
+    const { count } = await params.adminClient
+      .from('tenant_online_store_products')
+      .select('id', { count: 'exact', head: true })
+      .eq('store_id', storeId)
+      .eq('tenant_id', params.tenant.id)
+      .eq('is_published', true);
+    return { ok: true, savedCount: 0, publishedCount: Number(count || 0) };
   }
   if (params.items.length > 500) {
     return { ok: false, status: 400, error: 'Maksimal 500 produk per penyimpanan batch.' };
@@ -1668,15 +1676,18 @@ export async function saveTenantOnlineStoreProductsBatch(params: {
   const validIdSet = new Set((validProducts || []).map((r) => Number((r as Record<string, unknown>).id)));
 
   const nowIso = new Date().toISOString();
-  const rowsToUpsert = params.items
-    .filter((i) => validIdSet.has(Number(i.productId)))
-    .map((item) => {
+  const validItems = params.items.filter((i) => validIdSet.has(Number(i.productId)));
+  const rowsToUpsert = await Promise.all(
+    validItems.map(async (item) => {
       const safeImg = sanitizeSafeHttpUrl(item.imageUrl);
       const rawPath =
         typeof item.imageStoragePath === 'string' &&
         isSafeOnlineStoreStoragePath(item.imageStoragePath, params.tenant.id, storeId)
           ? item.imageStoragePath.trim()
           : null;
+      const resolvedImg = rawPath
+        ? safeImg || (await resolveStoreLogoBucketUrl(params.adminClient, rawPath, ''))
+        : safeImg;
       const minQtyNum = Number(item.minQty);
       return {
         tenant_id: params.tenant.id,
@@ -1688,13 +1699,14 @@ export async function saveTenantOnlineStoreProductsBatch(params: {
           : 100,
         public_title: sanitizePlainText(item.publicTitle, 100) || null,
         public_description: sanitizePlainText(item.publicDescription, 300),
-        image_url: safeImg || null,
-        image_storage_path: safeImg ? rawPath : null,
+        image_url: resolvedImg || null,
+        image_storage_path: rawPath,
         allow_custom_size: item.allowCustomSize !== false,
         min_qty: Number.isFinite(minQtyNum) && minQtyNum > 0 ? Math.min(100000, minQtyNum) : 1,
         updated_at: nowIso,
       };
-    });
+    })
+  );
 
   if (rowsToUpsert.length === 0) {
     return { ok: false, status: 400, error: 'Tidak ada produk valid pada cabang toko online ini.' };
@@ -1708,7 +1720,18 @@ export async function saveTenantOnlineStoreProductsBatch(params: {
     return { ok: false, status: 500, error: upsertErr.message };
   }
 
-  return { ok: true, savedCount: rowsToUpsert.length };
+  const { count: publishedCount } = await params.adminClient
+    .from('tenant_online_store_products')
+    .select('id', { count: 'exact', head: true })
+    .eq('store_id', storeId)
+    .eq('tenant_id', params.tenant.id)
+    .eq('is_published', true);
+
+  return {
+    ok: true,
+    savedCount: rowsToUpsert.length,
+    publishedCount: Number(publishedCount || 0),
+  };
 }
 
 export async function listTenantOnlineStoreOrders(params: {
@@ -2435,12 +2458,146 @@ export async function submitPublicStorefrontOrder(params: {
     return { ok: false, status: 404, code: 'NOT_FOUND', error: 'Toko online tidak ditemukan.' };
   }
 
-  const orderCode = generateOrderCode();
   const ipHash = crypto
     .createHash('sha256')
     .update(`${params.clientIp || 'unknown'}:${storeKeyRow.tenant_id}`)
     .digest('hex')
     .slice(0, 32);
+
+  // ============================================================================
+  // PROTEKSI ANTI-SPAM & ANTI-DUPLIKAT LINTAS-SERVER (BERBASIS DB)
+  // - Tolak duplikat identik dalam 90 detik
+  // - Maks. 3 pesanan / 10 menit per nomor WA atau per IP pada toko ini
+  // - Maks. 10 pesanan belum dibayar / 24 jam per nomor WA atau per IP
+  // ============================================================================
+  const nowMs = Date.now();
+  const since24hIso = new Date(nowMs - 24 * 60 * 60_000).toISOString();
+  const duplicateWindowMs = 90_000;
+  const burstWindowMs = 10 * 60_000;
+
+  const buildOrderFingerprint = (
+    method: string,
+    total: number,
+    itemsList: unknown
+  ): string => {
+    const arr = Array.isArray(itemsList) ? itemsList : [];
+    const normalizedItems = arr
+      .map((entry) => {
+        const obj = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
+        return [
+          Number(obj.productId || 0),
+          Number(obj.qty || 0),
+          Number(obj.lengthCm || 0),
+          Number(obj.widthCm || 0),
+          Number(obj.finishingId || 0),
+          String(obj.itemDescription || '').trim().toLowerCase(),
+        ].join(':');
+      })
+      .sort()
+      .join('|');
+    return `${method}|${Math.round(Number(total || 0))}|${normalizedItems}`;
+  };
+
+  const incomingFingerprint = buildOrderFingerprint(
+    deliveryMethod,
+    estimatedTotal,
+    itemsSnapshot
+  );
+
+  try {
+    const [recentByPhoneRes, recentByIpRes] = await Promise.all([
+      params.adminClient
+        .from('online_store_orders')
+        .select('id, created_at, status, payment_status, delivery_method, estimated_total, items_snapshot, customer_phone, client_ip_hash')
+        .eq('store_id', storeKeyRow.id)
+        .eq('customer_phone', customerPhone)
+        .gte('created_at', since24hIso)
+        .order('created_at', { ascending: false })
+        .limit(25),
+      params.adminClient
+        .from('online_store_orders')
+        .select('id, created_at, status, payment_status, delivery_method, estimated_total, items_snapshot, customer_phone, client_ip_hash')
+        .eq('store_id', storeKeyRow.id)
+        .eq('client_ip_hash', ipHash)
+        .gte('created_at', since24hIso)
+        .order('created_at', { ascending: false })
+        .limit(25),
+    ]);
+
+    const recentPhoneRows = (recentByPhoneRes.data || []) as Array<Record<string, unknown>>;
+    const recentIpRows = (recentByIpRes.data || []) as Array<Record<string, unknown>>;
+    const combinedById = new Map<string, Record<string, unknown>>();
+    for (const r of [...recentPhoneRows, ...recentIpRows]) {
+      combinedById.set(String(r.id), r);
+    }
+
+    // 1) Tolak duplikat pesanan identik dalam 90 detik
+    for (const row of combinedById.values()) {
+      const createdMs = Date.parse(String(row.created_at || ''));
+      if (!Number.isFinite(createdMs) || nowMs - createdMs > duplicateWindowMs) continue;
+      if (String(row.status || '') === 'cancelled') continue;
+      const existingFp = buildOrderFingerprint(
+        String(row.delivery_method || 'pickup'),
+        Number(row.estimated_total || 0),
+        row.items_snapshot
+      );
+      if (existingFp === incomingFingerprint) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'DUPLICATE_ORDER_COOLDOWN',
+          error:
+            'Pesanan yang sama baru saja tercatat. Mohon tunggu 90 detik sebelum mengirim ulang, atau buka tombol Riwayat untuk melihat pesanan Anda.',
+        };
+      }
+    }
+
+    // 2) Maks. 3 pesanan / 10 menit per nomor WA atau per IP
+    const phoneBurstCount = recentPhoneRows.filter((row) => {
+      const ms = Date.parse(String(row.created_at || ''));
+      return Number.isFinite(ms) && nowMs - ms <= burstWindowMs;
+    }).length;
+    const ipBurstCount = recentIpRows.filter((row) => {
+      const ms = Date.parse(String(row.created_at || ''));
+      return Number.isFinite(ms) && nowMs - ms <= burstWindowMs;
+    }).length;
+
+    if (phoneBurstCount >= 3 || ipBurstCount >= 3) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'RATE_LIMITED',
+        error:
+          'Batas maksimal 3 pesanan dalam 10 menit telah tercapai. Silakan tunggu beberapa menit atau hubungi WhatsApp toko.',
+      };
+    }
+
+    // 3) Maks. 10 pesanan belum dibayar / 24 jam per nomor WA atau per IP
+    const isUnpaidActive = (row: Record<string, unknown>): boolean => {
+      const st = String(row.status || '').toLowerCase();
+      const paySt = String(row.payment_status || 'unpaid').toLowerCase();
+      if (st === 'cancelled' || st === 'converted_to_pos') return false;
+      if (paySt === 'paid') return false;
+      return true;
+    };
+
+    const unpaidPhone24h = recentPhoneRows.filter(isUnpaidActive).length;
+    const unpaidIp24h = recentIpRows.filter(isUnpaidActive).length;
+    if (unpaidPhone24h >= 10 || unpaidIp24h >= 10) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'UNPAID_DAILY_LIMIT',
+        error:
+          'Batas 10 pesanan belum dibayar dalam 24 jam telah tercapai. Silakan konfirmasi pesanan sebelumnya di menu Riwayat atau hubungi WhatsApp toko.',
+      };
+    }
+  } catch (antiSpamErr) {
+    // Non-blocking bila kolom payment_status belum ada (Stage 3.26 lama); in-memory rate limiter tetap aktif
+    console.warn('[onlineStoreService] anti-spam check fallback:', antiSpamErr);
+  }
+
+  const orderCode = generateOrderCode();
 
   let paymentInfo: PublicOnlineStoreOrderSubmitSuccess['payment'] = null;
   let paymentStatus: OnlineStorePaymentStatus = 'unpaid';
@@ -2661,6 +2818,81 @@ export async function submitPublicStorefrontOrder(params: {
   };
 }
 
+async function resolveCleanFallbackCustomerNameForPos(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  branchId: string;
+  customerName: string;
+  normalizedLocalPhone: string;
+}): Promise<string> {
+  const cleanBaseName = buildCleanOnlineStoreCustomerName({
+    customerName: params.customerName,
+    customerPhone: params.normalizedLocalPhone,
+    disambiguateWithPhone: false,
+  });
+
+  try {
+    const { data: existingRows } = await params.adminClient
+      .from('customers')
+      .select('id, name, contact')
+      .eq('tenant_id', params.tenantId)
+      .eq('branch_id', params.branchId)
+      .limit(500);
+
+    const rows = Array.isArray(existingRows)
+      ? (existingRows as Array<{ id?: number; name?: string; contact?: string }>)
+      : [];
+    const targetDigits = String(params.normalizedLocalPhone || '').replace(/[^0-9]+/g, '');
+    const targetTail10 = targetDigits.length >= 10 ? targetDigits.slice(-10) : '';
+
+    // 1. Jika nomor HP sudah terdaftar pada cabang ini, kembalikan nama pelanggan yang ada
+    if (targetDigits.length >= 8) {
+      const phoneMatches = rows.filter((r) => {
+        const d = String(r.contact || '').replace(/[^0-9]+/g, '');
+        if (!d) return false;
+        return d === targetDigits || (targetTail10 !== '' && d.length >= 10 && d.slice(-10) === targetTail10);
+      });
+      if (phoneMatches.length > 0) {
+        phoneMatches.sort((a, b) => {
+          const aExact = String(a.name || '').trim().toLowerCase() === cleanBaseName.toLowerCase() ? 0 : 1;
+          const bExact = String(b.name || '').trim().toLowerCase() === cleanBaseName.toLowerCase() ? 0 : 1;
+          if (aExact !== bExact) return aExact - bExact;
+          const aLegacy = /#OS:[a-z0-9]{4}#[a-z0-9]{4}$/i.test(String(a.name || '')) ? 1 : 0;
+          const bLegacy = /#OS:[a-z0-9]{4}#[a-z0-9]{4}$/i.test(String(b.name || '')) ? 1 : 0;
+          if (aLegacy !== bLegacy) return aLegacy - bLegacy;
+          return Number(a.id || 0) - Number(b.id || 0);
+        });
+        const matchedName = String(phoneMatches[0].name || '').trim();
+        if (matchedName) return matchedName;
+      }
+    }
+
+    // 2. Cek bentrok nama di cabang yang sama (nomor HP berbeda)
+    const lowerSet = new Set(rows.map((r) => String(r.name || '').trim().toLowerCase()));
+    if (!lowerSet.has(cleanBaseName.toLowerCase())) {
+      return cleanBaseName;
+    }
+
+    // 3. Opsi A: tambah 4 digit terakhir WA hanya saat bentrok nama
+    let candidate = buildCleanOnlineStoreCustomerName({
+      customerName: cleanBaseName,
+      customerPhone: params.normalizedLocalPhone,
+      disambiguateWithPhone: true,
+    });
+    let counter = 2;
+    while (lowerSet.has(candidate.toLowerCase()) && counter <= 20) {
+      const last4 = targetDigits.length >= 4 ? targetDigits.slice(-4) : '';
+      candidate = last4
+        ? `${cleanBaseName.slice(0, 62)} (${last4}-${counter})`
+        : `${cleanBaseName.slice(0, 62)} (${counter})`;
+      counter += 1;
+    }
+    return candidate;
+  } catch {
+    return cleanBaseName;
+  }
+}
+
 async function finalizePaidOnlineStoreOrderInDb(params: {
   adminClient: SupabaseClient;
   order: OnlineStoreOrderRecord;
@@ -2682,10 +2914,12 @@ async function finalizePaidOnlineStoreOrderInDb(params: {
 > {
   const phoneNorm = normalizeStorefrontCustomerPhone(params.order.customerPhone);
   const normalizedLocalPhone = phoneNorm.valid ? phoneNorm.canonicalLocal : params.order.customerPhone;
-  const fallbackCustomerName = buildOnlineStoreUniqueCustomerName({
+  const fallbackCustomerName = await resolveCleanFallbackCustomerNameForPos({
+    adminClient: params.adminClient,
+    tenantId: params.order.tenantId,
+    branchId: params.order.branchId,
     customerName: params.order.customerName,
-    storeSlug: params.order.storeSlugSnapshot,
-    randomSuffix4: generateRandomSuffix(4),
+    normalizedLocalPhone,
   });
 
   const { orderItems, details } = buildPosOrderItemsAndDetailsFromOnlineStoreOrder(params.order);
@@ -2970,6 +3204,143 @@ export async function syncPublicOnlineStoreOrderPayment(params: {
     linkedPosOrderId: syncRes.linkedPosOrderId,
     message: syncRes.message,
   };
+}
+
+/**
+ * Cek status aman untuk Riwayat Pesanan lokal pembeli di etalase publik.
+ * Wajib menyertakan pasangan `orderCode` + nomor HP yang cocok (anti-enumerasi).
+ */
+export async function checkPublicStorefrontOrderStatuses(params: {
+  adminClient: SupabaseClient;
+  slug: string;
+  orders: unknown[];
+}): Promise<
+  | { ok: true; statuses: PublicOrderStatusSnapshot[] }
+  | { ok: false; status: number; error: string }
+> {
+  const cleanSlug = String(params.slug || '').trim().toLowerCase();
+  if (!isValidOnlineStoreSlug(cleanSlug)) {
+    return { ok: false, status: 404, error: 'Toko online tidak ditemukan.' };
+  }
+
+  const rawList = Array.isArray(params.orders) ? params.orders.slice(0, 15) : [];
+  if (rawList.length === 0) {
+    return { ok: true, statuses: [] };
+  }
+
+  const validReqs: Array<{ orderCode: string; phoneCanonical: string; externalOrderId: string }> = [];
+  const seenCodes = new Set<string>();
+  for (const entry of rawList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Partial<PublicOrderStatusCheckRequestItem>;
+    const code = String(obj.orderCode || '').trim().toUpperCase();
+    if (!/^ONL-[A-Z0-9-]{4,32}$/.test(code) || seenCodes.has(code)) continue;
+    const phoneCheck = normalizeStorefrontCustomerPhone(obj.customerPhone);
+    if (!phoneCheck.valid) continue;
+    seenCodes.add(code);
+    validReqs.push({
+      orderCode: code,
+      phoneCanonical: phoneCheck.canonicalLocal,
+      externalOrderId: typeof obj.externalOrderId === 'string' ? obj.externalOrderId.trim() : '',
+    });
+  }
+
+  if (validReqs.length === 0) {
+    return { ok: true, statuses: [] };
+  }
+
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select('id, tenant_id')
+    .ilike('slug', cleanSlug)
+    .maybeSingle();
+
+  if (storeErr || !storeRow) {
+    return { ok: false, status: 404, error: 'Toko online tidak ditemukan.' };
+  }
+
+  const storeId = String((storeRow as Record<string, unknown>).id);
+  const tenantId = String((storeRow as Record<string, unknown>).tenant_id);
+  const reqMap = new Map(validReqs.map((r) => [r.orderCode, r]));
+
+  const { data: rows, error: rowsErr } = await params.adminClient
+    .from('online_store_orders')
+    .select('*')
+    .eq('store_id', storeId)
+    .in('order_code', Array.from(reqMap.keys()));
+
+  if (rowsErr) {
+    return { ok: false, status: 500, error: 'Gagal memuat status riwayat pesanan.' };
+  }
+
+  const matchedOrders: OnlineStoreOrderRecord[] = [];
+  for (const rawRow of (rows || []) as Array<Record<string, unknown>>) {
+    const rec = normalizeOrderRow(rawRow);
+    const reqItem = reqMap.get(rec.orderCode);
+    if (!reqItem) continue;
+    const storedPhone = normalizeStorefrontCustomerPhone(rec.customerPhone);
+    const phoneMatched =
+      storedPhone.valid && storedPhone.canonicalLocal === reqItem.phoneCanonical;
+    const extMatched =
+      !reqItem.externalOrderId ||
+      !rec.midtransExternalOrderId ||
+      rec.midtransExternalOrderId === reqItem.externalOrderId;
+    if (phoneMatched && extMatched) {
+      matchedOrders.push(rec);
+    }
+  }
+
+  const linkedNotaIds = Array.from(
+    new Set(
+      matchedOrders
+        .map((o) => o.linkedPosOrderId)
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    )
+  );
+
+  const receivableMap = new Map<string, { productionStatus: string | null; paymentStatus: string | null }>();
+  if (linkedNotaIds.length > 0) {
+    const { data: recRows } = await params.adminClient
+      .from('receivables')
+      .select('id, productionStatus, paymentStatus')
+      .eq('tenant_id', tenantId)
+      .in('id', linkedNotaIds);
+    for (const r of (recRows || []) as Array<Record<string, unknown>>) {
+      const id = String(r.id || '').trim();
+      if (!id) continue;
+      receivableMap.set(id, {
+        productionStatus:
+          typeof r.productionStatus === 'string' && r.productionStatus.trim()
+            ? r.productionStatus.trim()
+            : null,
+        paymentStatus:
+          typeof r.paymentStatus === 'string' && r.paymentStatus.trim()
+            ? r.paymentStatus.trim()
+            : null,
+      });
+    }
+  }
+
+  const statuses: PublicOrderStatusSnapshot[] = matchedOrders.map((rec) => {
+    const posMeta = rec.linkedPosOrderId ? receivableMap.get(rec.linkedPosOrderId) : undefined;
+    return {
+      orderCode: rec.orderCode,
+      status: rec.status,
+      paymentMode: rec.paymentMode,
+      paymentStatus: rec.paymentStatus,
+      estimatedTotal: rec.estimatedTotal,
+      totalChargedAmount: rec.totalChargedAmount || rec.estimatedTotal,
+      linkedPosOrderId: rec.linkedPosOrderId,
+      posProductionStatus: posMeta?.productionStatus ?? null,
+      posPaymentStatus: posMeta?.paymentStatus ?? null,
+      paidAt: rec.paidAt,
+      paymentExpiresAt: rec.paymentExpiresAt,
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt,
+    };
+  });
+
+  return { ok: true, statuses };
 }
 
 export async function syncTenantOnlineStoreOrderPayment(params: {

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   buildWhatsappDirectHref,
   formatRupiah,
@@ -17,12 +17,15 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
   filteredProducts,
   cartCount,
   cartTotal,
+  historyCount,
   isPreviewMode,
   onOpenProduct,
   onQuickAddProduct,
   onOpenCart,
+  onOpenHistory,
 }) => {
   const { store } = payload;
+  const [failedImages, setFailedImages] = useState<Record<number, boolean>>({});
   const waHref = buildWhatsappDirectHref(
     store.whatsappNumber,
     `Halo ${store.displayName}, saya ingin bertanya mengenai layanan cetak.`
@@ -88,7 +91,7 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
             />
           </div>
 
-          {/* Zone 3: Cart Action */}
+          {/* Zone 3: History & Cart Action */}
           <div className="flex items-center gap-2 flex-shrink-0">
             {waHref && (
               <a
@@ -100,6 +103,18 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                 WhatsApp
               </a>
             )}
+            <button
+              type="button"
+              onClick={onOpenHistory}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg border border-stone-200 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-50 whitespace-nowrap"
+            >
+              <span>Riwayat</span>
+              {historyCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-stone-100 text-[11px] font-bold text-slate-800 tabular-nums">
+                  {historyCount}
+                </span>
+              )}
+            </button>
             <button
               type="button"
               onClick={onOpenCart}
@@ -237,11 +252,14 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                     className="text-left focus:outline-none"
                   >
                     <div className="aspect-[4/3] bg-stone-100 overflow-hidden relative">
-                      {product.imageUrl ? (
+                      {product.imageUrl && !failedImages[product.productId] ? (
                         <img
                           src={product.imageUrl}
                           alt={product.title}
                           loading="lazy"
+                          onError={() =>
+                            setFailedImages((prev) => ({ ...prev, [product.productId]: true }))
+                          }
                           className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-300"
                         />
                       ) : (

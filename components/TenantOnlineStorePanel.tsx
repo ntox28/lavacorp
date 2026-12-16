@@ -177,6 +177,11 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   const [catalogFilter, setCatalogFilter] = useState<'all' | 'published' | 'hidden'>('all');
   const [expandedProductId, setExpandedProductId] = useState<number | null>(null);
   const [activeSubSection, setActiveSubSection] = useState<'setup' | 'catalog'>('setup');
+  const [productPhotoNotice, setProductPhotoNotice] = useState<{
+    productId: number;
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // Storage Asset Manager & Safe Delete Confirmation Modal state
   const [assetLibraryTarget, setAssetLibraryTarget] = useState<
@@ -476,6 +481,49 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     }
   };
 
+  const persistCatalogItemsBatch = useCallback(
+    async (
+      rowsToSave: TenantOnlineStoreProductAdminRow[]
+    ): Promise<{ ok: true; publishedCount: number } | { ok: false; error: string }> => {
+      const token = await getAccessToken();
+      if (!token) {
+        return { ok: false, error: 'Sesi login tidak ditemukan. Muat ulang halaman.' };
+      }
+      const chunkSize = 400;
+      let latestPublishedCount = 0;
+      for (let i = 0; i < rowsToSave.length; i += chunkSize) {
+        const chunk = rowsToSave.slice(i, i + chunkSize).map((row) => ({
+          productId: row.productId,
+          isPublished: row.isPublished,
+          displayOrder: row.displayOrder,
+          publicTitle: row.publicTitle,
+          publicDescription: row.publicDescription,
+          imageUrl: row.imageUrl,
+          imageStoragePath: row.imageStoragePath,
+          allowCustomSize: row.allowCustomSize,
+          minQty: row.minQty,
+        }));
+        const res = await fetch('/api/tenant/online-store/products', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ items: chunk }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          return { ok: false, error: data?.error || 'Gagal menyimpan katalog publik.' };
+        }
+        if (typeof data.publishedCount === 'number') {
+          latestPublishedCount = data.publishedCount;
+        }
+      }
+      return { ok: true, publishedCount: latestPublishedCount };
+    },
+    [getAccessToken]
+  );
+
   const handleAssetUpload = async (
     file: File | null,
     assetKind: 'logo' | 'banner' | 'product',
@@ -486,6 +534,8 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     setFeedback(null);
     if (assetKind === 'logo' || assetKind === 'banner') {
       setMediaFeedback(null);
+    } else if (typeof productId === 'number') {
+      setProductPhotoNotice(null);
     }
     try {
       const maxWidth = assetKind === 'banner' ? 1400 : 800;
@@ -533,6 +583,9 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
           } (HTTP ${res.status}).`;
         setFeedback({ type: 'error', text: errMsg });
         if (assetKind !== 'product') setMediaFeedback({ type: 'error', text: errMsg });
+        else if (typeof productId === 'number') {
+          setProductPhotoNotice({ productId, type: 'error', text: errMsg });
+        }
         return;
       }
 
@@ -550,6 +603,15 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
         setFeedback({ type: 'success', text: okMsg });
         setMediaFeedback({ type: 'success', text: okMsg });
       } else if (assetKind === 'product' && typeof productId === 'number') {
+        const existingRow = catalogRows.find((row) => row.productId === productId);
+        const updatedRow: TenantOnlineStoreProductAdminRow | null = existingRow
+          ? {
+              ...existingRow,
+              imageUrl: data.publicUrl,
+              imageStoragePath: data.storagePath,
+            }
+          : null;
+
         setCatalogRows((prev) =>
           prev.map((row) =>
             row.productId === productId
@@ -561,15 +623,32 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
               : row
           )
         );
-        setFeedback({
-          type: 'success',
-          text: `Foto produk (${sizeKb} KB) berhasil diunggah. Klik "Simpan Katalog Publik" untuk menyimpan perubahan.`,
-        });
+
+        if (updatedRow) {
+          const saveRes = await persistCatalogItemsBatch([updatedRow]);
+          if (saveRes.ok) {
+            const okMsg = `Foto produk (${sizeKb} KB) berhasil diunggah & otomatis tersimpan ke katalog publik.`;
+            setFeedback({ type: 'success', text: okMsg });
+            setProductPhotoNotice({ productId, type: 'success', text: okMsg });
+          } else {
+            const warnMsg = `Foto terunggah (${sizeKb} KB), tetapi gagal simpan otomatis (${saveRes.error}). Klik "Simpan Katalog Publik".`;
+            setFeedback({ type: 'error', text: warnMsg });
+            setProductPhotoNotice({ productId, type: 'error', text: warnMsg });
+          }
+        } else {
+          setFeedback({
+            type: 'success',
+            text: `Foto produk (${sizeKb} KB) berhasil diunggah. Klik "Simpan Katalog Publik" untuk menyimpan perubahan.`,
+          });
+        }
       }
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : 'Gagal memproses gambar.';
       setFeedback({ type: 'error', text: errMsg });
       if (assetKind !== 'product') setMediaFeedback({ type: 'error', text: errMsg });
+      else if (typeof productId === 'number') {
+        setProductPhotoNotice({ productId, type: 'error', text: errMsg });
+      }
     } finally {
       setUploadingAsset(null);
     }
@@ -618,7 +697,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     void fetchStorageAssets();
   };
 
-  const handleSelectSavedAsset = (asset: OnlineStoreStorageAssetItem) => {
+  const handleSelectSavedAsset = async (asset: OnlineStoreStorageAssetItem) => {
     if (!assetLibraryTarget || assetLibraryTarget === 'manage') return;
     if (assetLibraryTarget === 'logo') {
       setLogoUrl(asset.signedUrl);
@@ -634,6 +713,15 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       setFeedback({ type: 'success', text: msg });
     } else if (typeof assetLibraryTarget === 'object') {
       const pid = assetLibraryTarget.productId;
+      const existingRow = catalogRows.find((row) => row.productId === pid);
+      const updatedRow: TenantOnlineStoreProductAdminRow | null = existingRow
+        ? {
+            ...existingRow,
+            imageUrl: asset.signedUrl,
+            imageStoragePath: asset.storagePath,
+          }
+        : null;
+
       setCatalogRows((prev) =>
         prev.map((row) =>
           row.productId === pid
@@ -645,10 +733,21 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             : row
         )
       );
-      setFeedback({
-        type: 'success',
-        text: `Foto produk dipilih dari galeri aset (${asset.fileName}). Klik "Simpan Katalog Publik" untuk menyimpan perubahan.`,
-      });
+      setAssetLibraryTarget(null);
+
+      if (updatedRow) {
+        const saveRes = await persistCatalogItemsBatch([updatedRow]);
+        if (saveRes.ok) {
+          const okMsg = `Foto produk dipilih (${asset.fileName}) & otomatis tersimpan ke katalog publik.`;
+          setFeedback({ type: 'success', text: okMsg });
+          setProductPhotoNotice({ productId: pid, type: 'success', text: okMsg });
+        } else {
+          const warnMsg = `Foto dipilih (${asset.fileName}), tetapi gagal simpan otomatis (${saveRes.error}). Klik "Simpan Katalog Publik".`;
+          setFeedback({ type: 'error', text: warnMsg });
+          setProductPhotoNotice({ productId: pid, type: 'error', text: warnMsg });
+        }
+      }
+      return;
     }
     setAssetLibraryTarget(null);
   };
@@ -842,35 +941,14 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     setIsSavingCatalog(true);
     setFeedback(null);
     try {
-      const token = await getAccessToken();
-      if (!token) return;
-      const items = catalogRows.map((row) => ({
-        productId: row.productId,
-        isPublished: row.isPublished,
-        displayOrder: row.displayOrder,
-        publicTitle: row.publicTitle,
-        publicDescription: row.publicDescription,
-        imageUrl: row.imageUrl,
-        imageStoragePath: row.imageStoragePath,
-        allowCustomSize: row.allowCustomSize,
-        minQty: row.minQty,
-      }));
-      const res = await fetch('/api/tenant/online-store/products', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ items }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) {
-        setFeedback({ type: 'error', text: data?.error || 'Gagal menyimpan katalog publik.' });
+      const saveRes = await persistCatalogItemsBatch(catalogRows);
+      if (saveRes.ok === false) {
+        setFeedback({ type: 'error', text: saveRes.error });
         return;
       }
       setFeedback({
         type: 'success',
-        text: `Katalog publik diperbarui (${data.publishedCount ?? 0} produk tampil di toko online).`,
+        text: `Katalog publik diperbarui (${saveRes.publishedCount} produk tampil di toko online).`,
       });
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Gagal menyimpan katalog.' });
@@ -2006,6 +2084,17 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                                 />
                                 Izinkan pembeli mengisi ukuran custom (Panjang × Lebar cm)
                               </label>
+                            )}
+                            {productPhotoNotice && productPhotoNotice.productId === row.productId && (
+                              <div
+                                className={`md:col-span-2 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+                                  productPhotoNotice.type === 'success'
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : 'border-red-200 bg-red-50 text-red-700'
+                                }`}
+                              >
+                                {productPhotoNotice.text}
+                              </div>
                             )}
                           </div>
                         )}

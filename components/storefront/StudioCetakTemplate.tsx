@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   buildWhatsappDirectHref,
   formatRupiah,
@@ -18,12 +18,15 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
   finishings,
   cartCount,
   cartTotal,
+  historyCount,
   isPreviewMode,
   onOpenProduct,
   onQuickAddProduct,
   onOpenCart,
+  onOpenHistory,
 }) => {
   const { store } = payload;
+  const [failedImages, setFailedImages] = useState<Record<number, boolean>>({});
   const waHref = buildWhatsappDirectHref(
     store.whatsappNumber,
     `Halo ${store.displayName}, saya ingin konsultasi spesifikasi cetak.`
@@ -86,17 +89,31 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
             />
           </div>
 
-          <button
-            type="button"
-            onClick={onOpenCart}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs sm:text-sm font-bold text-white whitespace-nowrap"
-            style={{ backgroundColor: theme.accentHex }}
-          >
-            <span>Order</span>
-            <span className="px-1.5 py-0.5 rounded bg-black/20 text-xs tabular-nums">
-              {cartCount}
-            </span>
-          </button>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <button
+              type="button"
+              onClick={onOpenHistory}
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-md border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            >
+              <span>Riwayat</span>
+              {historyCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[11px] font-bold text-slate-800 tabular-nums">
+                  {historyCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenCart}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs sm:text-sm font-bold text-white whitespace-nowrap"
+              style={{ backgroundColor: theme.accentHex }}
+            >
+              <span>Order</span>
+              <span className="px-1.5 py-0.5 rounded bg-black/20 text-xs tabular-nums">
+                {cartCount}
+              </span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -226,11 +243,14 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
                     onClick={() => onOpenProduct(product)}
                     className="w-24 h-24 sm:w-28 sm:h-28 rounded-md border border-slate-200 bg-slate-100 overflow-hidden flex-shrink-0"
                   >
-                    {product.imageUrl ? (
+                    {product.imageUrl && !failedImages[product.productId] ? (
                       <img
                         src={product.imageUrl}
                         alt={product.title}
                         loading="lazy"
+                        onError={() =>
+                          setFailedImages((prev) => ({ ...prev, [product.productId]: true }))
+                        }
                         className="w-full h-full object-cover"
                       />
                     ) : (

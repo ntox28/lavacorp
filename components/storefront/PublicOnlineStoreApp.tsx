@@ -7,9 +7,11 @@ import {
   normalizeOnlineStoreThemePreset,
   normalizeStorefrontCustomerPhone,
   type OnlineStoreOrderItemSnapshot,
+  type OnlineStoreOrderStatus,
   type OnlineStorePaymentMode,
   type OnlineStorePaymentStatus,
   type OnlineStoreTemplateCode,
+  type PublicOrderStatusSnapshot,
   type PublicStorefrontPayload,
   type PublicStorefrontProduct,
 } from '../../shared/onlineStoreTypes';
@@ -95,6 +97,28 @@ interface SubmittedOrderResult {
   linkedPosOrderId: string | null;
 }
 
+interface StoredBuyerOrderHistoryEntry extends SubmittedOrderResult {
+  orderStatus: OnlineStoreOrderStatus;
+  posProductionStatus: string | null;
+  posPaymentStatus: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+const MAX_LOCAL_ORDER_HISTORY = 15;
+const WA_COOLDOWN_SECONDS = 15;
+
+function formatHistoryTimestamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 const PublicOnlineStoreApp: React.FC = () => {
   const [{ slug, isPreview }] = useState(() => extractSlugFromLocation());
   const [payload, setPayload] = useState<PublicStorefrontPayload | null>(null);
@@ -114,9 +138,11 @@ const PublicOnlineStoreApp: React.FC = () => {
   const [modalItemDescription, setModalItemDescription] = useState<string>('');
   const [modalItemNote, setModalItemNote] = useState<string>('');
   const [modalFormError, setModalFormError] = useState<string | null>(null);
+  const [modalImageFailed, setModalImageFailed] = useState(false);
 
   // Cart & Checkout drawer state (isolated per slug in localStorage)
   const cartStorageKey = slug ? `nala_store_cart_v1:${slug}` : '';
+  const historyStorageKey = slug ? `nala_store_orders_v1:${slug}` : '';
   const [cart, setCart] = useState<StorefrontCartItem[]>(() => {
     if (!cartStorageKey || typeof window === 'undefined') return [];
     try {
@@ -133,7 +159,28 @@ const PublicOnlineStoreApp: React.FC = () => {
       return [];
     }
   });
+  const [orderHistory, setOrderHistory] = useState<StoredBuyerOrderHistoryEntry[]>(() => {
+    if (!historyStorageKey || typeof window === 'undefined') return [];
+    try {
+      const raw = window.localStorage.getItem(historyStorageKey);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed
+        .filter((item) => item && typeof item.orderCode === 'string' && item.orderCode.trim() !== '')
+        .slice(0, MAX_LOCAL_ORDER_HISTORY);
+    } catch {
+      return [];
+    }
+  });
   const [isCartOpen, setIsCartOpen] = useState(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isRefreshingHistory, setIsRefreshingHistory] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [copiedHistoryCode, setCopiedHistoryCode] = useState<string | null>(null);
+  const [syncingHistoryCode, setSyncingHistoryCode] = useState<string | null>(null);
+  const [waCooldownUntil, setWaCooldownUntil] = useState<number>(0);
+  const [waCooldownRemaining, setWaCooldownRemaining] = useState<number>(0);
   const [toastText, setToastText] = useState<string | null>(null);
 
   // Checkout form state
@@ -167,6 +214,44 @@ const PublicOnlineStoreApp: React.FC = () => {
       // Ignore storage quota errors
     }
   }, [cart, cartStorageKey]);
+
+  // Persist buyer order history per slug
+  useEffect(() => {
+    if (!historyStorageKey || typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(
+        historyStorageKey,
+        JSON.stringify(orderHistory.slice(0, MAX_LOCAL_ORDER_HISTORY))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [historyStorageKey, orderHistory]);
+
+  // 15-second WhatsApp send button cooldown ticker
+  useEffect(() => {
+    if (waCooldownUntil <= Date.now()) {
+      setWaCooldownRemaining(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const left = Math.ceil((waCooldownUntil - Date.now()) / 1000);
+      if (left <= 0) {
+        setWaCooldownRemaining(0);
+        setWaCooldownUntil(0);
+      } else {
+        setWaCooldownRemaining(left);
+      }
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 500);
+    return () => window.clearInterval(timer);
+  }, [waCooldownUntil]);
+
+  const triggerWaCooldown = useCallback(() => {
+    setWaCooldownUntil(Date.now() + WA_COOLDOWN_SECONDS * 1000);
+    setWaCooldownRemaining(WA_COOLDOWN_SECONDS);
+  }, []);
 
   // Fetch public storefront payload
   useEffect(() => {
@@ -287,6 +372,7 @@ const PublicOnlineStoreApp: React.FC = () => {
 
   const handleOpenProduct = useCallback((product: PublicStorefrontProduct) => {
     setActiveProduct(product);
+    setModalImageFailed(false);
     setModalQty(Math.max(1, product.minQty || 1));
     setModalLengthCm('100');
     setModalWidthCm('100');
@@ -491,6 +577,8 @@ const PublicOnlineStoreApp: React.FC = () => {
         }
 
         const nextStatus = (data.paymentStatus || target.paymentStatus) as OnlineStorePaymentStatus;
+        const nextOrderStatus = (data.orderStatus ||
+          (nextStatus === 'paid' ? 'converted_to_pos' : 'pending_review')) as OnlineStoreOrderStatus;
         const nextNota =
           typeof data.linkedPosOrderId === 'string' && data.linkedPosOrderId.trim()
             ? data.linkedPosOrderId.trim()
@@ -504,6 +592,24 @@ const PublicOnlineStoreApp: React.FC = () => {
                 linkedPosOrderId: nextNota,
               }
             : prev
+        );
+
+        setOrderHistory((prev) =>
+          prev.map((entry) =>
+            entry.orderCode === target.orderCode
+              ? {
+                  ...entry,
+                  paymentStatus: nextStatus,
+                  orderStatus: nextOrderStatus,
+                  linkedPosOrderId: nextNota,
+                  posProductionStatus:
+                    nextStatus === 'paid' && !entry.posProductionStatus
+                      ? 'Dalam Antrian'
+                      : entry.posProductionStatus,
+                  updatedAt: new Date().toISOString(),
+                }
+              : entry
+          )
         );
 
         setPaymentNotice({
@@ -521,10 +627,79 @@ const PublicOnlineStoreApp: React.FC = () => {
         });
       } finally {
         setIsSyncingPayment(false);
+        setSyncingHistoryCode(null);
       }
     },
     [payload, submittedOrder]
   );
+
+  const handleRefreshOrderHistory = useCallback(
+    async (sourceList?: StoredBuyerOrderHistoryEntry[]) => {
+      const list = sourceList ?? orderHistory;
+      if (!payload || list.length === 0) return;
+      setIsRefreshingHistory(true);
+      setHistoryError(null);
+      try {
+        const res = await fetch(
+          `/api/public/store/${encodeURIComponent(payload.store.slug)}/orders/status-check`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              orders: list.slice(0, MAX_LOCAL_ORDER_HISTORY).map((o) => ({
+                orderCode: o.orderCode,
+                customerPhone: o.customerPhone,
+                externalOrderId: o.payment?.externalOrderId || undefined,
+              })),
+            }),
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          setHistoryError(data?.error || 'Status riwayat pesanan belum dapat diperbarui.');
+          return;
+        }
+        const snapshots = Array.isArray(data.statuses)
+          ? (data.statuses as PublicOrderStatusSnapshot[])
+          : [];
+        if (snapshots.length === 0) return;
+        const snapMap = new Map(snapshots.map((s) => [s.orderCode, s]));
+        setOrderHistory((prev) =>
+          prev.map((entry) => {
+            const snap = snapMap.get(entry.orderCode);
+            if (!snap) return entry;
+            return {
+              ...entry,
+              orderStatus: snap.status,
+              paymentMode: snap.paymentMode,
+              paymentStatus: snap.paymentStatus,
+              linkedPosOrderId: snap.linkedPosOrderId || entry.linkedPosOrderId,
+              posProductionStatus: snap.posProductionStatus ?? entry.posProductionStatus,
+              posPaymentStatus: snap.posPaymentStatus ?? entry.posPaymentStatus,
+              updatedAt: snap.updatedAt || entry.updatedAt,
+            };
+          })
+        );
+      } catch {
+        setHistoryError('Koneksi bermasalah saat menyegarkan status riwayat pesanan.');
+      } finally {
+        setIsRefreshingHistory(false);
+      }
+    },
+    [orderHistory, payload]
+  );
+
+  const handleOpenHistoryDrawer = useCallback(() => {
+    setIsHistoryOpen(true);
+    setHistoryError(null);
+    if (orderHistory.length > 0) {
+      void handleRefreshOrderHistory(orderHistory);
+    }
+  }, [handleRefreshOrderHistory, orderHistory]);
+
+  const handleRemoveHistoryItem = useCallback((orderCode: string) => {
+    setOrderHistory((prev) => prev.filter((item) => item.orderCode !== orderCode));
+  }, []);
 
   const handleOpenMidtransSnapPopup = useCallback(
     async (targetOrder?: SubmittedOrderResult | null) => {
@@ -691,6 +866,20 @@ const PublicOnlineStoreApp: React.FC = () => {
         linkedPosOrderId: null,
       };
 
+      const nowIso = new Date().toISOString();
+      const historyEntry: StoredBuyerOrderHistoryEntry = {
+        ...nextSubmitted,
+        orderStatus: 'pending_review',
+        posProductionStatus: null,
+        posPaymentStatus: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setOrderHistory((prev) => [
+        historyEntry,
+        ...prev.filter((item) => item.orderCode !== historyEntry.orderCode),
+      ].slice(0, MAX_LOCAL_ORDER_HISTORY));
+
       setSubmittedOrder(nextSubmitted);
       setCart([]);
 
@@ -760,6 +949,7 @@ const PublicOnlineStoreApp: React.FC = () => {
           finishings={payload.finishings}
           cartCount={cartCount}
           cartTotal={cartTotal}
+          historyCount={orderHistory.length}
           isPreviewMode={isPreview}
           onOpenProduct={handleOpenProduct}
           onQuickAddProduct={handleQuickAddProduct}
@@ -767,6 +957,7 @@ const PublicOnlineStoreApp: React.FC = () => {
             setCheckoutError(null);
             setIsCartOpen(true);
           }}
+          onOpenHistory={handleOpenHistoryDrawer}
         />
       </Suspense>
 
@@ -798,13 +989,24 @@ const PublicOnlineStoreApp: React.FC = () => {
             </div>
 
             <form onSubmit={handleConfirmAddModalProduct} className="p-5 space-y-4">
-              {activeProduct.imageUrl && (
+              {activeProduct.imageUrl && !modalImageFailed ? (
                 <div className="aspect-[16/9] rounded-xl overflow-hidden bg-stone-100 border border-stone-200">
                   <img
                     src={activeProduct.imageUrl}
                     alt={activeProduct.title}
+                    onError={() => setModalImageFailed(true)}
                     className="w-full h-full object-cover"
                   />
+                </div>
+              ) : (
+                <div className="rounded-xl bg-stone-100 border border-stone-200 px-4 py-5 text-center">
+                  <p
+                    className="text-[11px] font-bold uppercase tracking-wider"
+                    style={{ color: theme.accentHex }}
+                  >
+                    {activeProduct.category}
+                  </p>
+                  <p className="text-sm font-bold text-slate-800 mt-0.5">{activeProduct.title}</p>
                 </div>
               )}
 
@@ -1209,19 +1411,29 @@ const PublicOnlineStoreApp: React.FC = () => {
                         </>
                       )}
 
-                    {waConfirmHref && (
-                      <a
-                        href={waConfirmHref}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="w-full inline-flex items-center justify-center px-4 py-3 rounded-xl text-sm font-bold text-white"
-                        style={{ backgroundColor: '#16a34a' }}
-                      >
-                        {submittedOrder.paymentStatus === 'paid'
-                          ? 'Kirim Bukti / File Desain via WhatsApp'
-                          : 'Kirim & Konfirmasi via WhatsApp Toko'}
-                      </a>
-                    )}
+                    {waConfirmHref &&
+                      (waCooldownRemaining > 0 ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full inline-flex items-center justify-center px-4 py-3 rounded-xl text-sm font-bold text-white bg-emerald-600/60 cursor-not-allowed tabular-nums"
+                        >
+                          Tunggu {waCooldownRemaining} dtk sebelum kirim WhatsApp lagi
+                        </button>
+                      ) : (
+                        <a
+                          href={waConfirmHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={triggerWaCooldown}
+                          className="w-full inline-flex items-center justify-center px-4 py-3 rounded-xl text-sm font-bold text-white"
+                          style={{ backgroundColor: '#16a34a' }}
+                        >
+                          {submittedOrder.paymentStatus === 'paid'
+                            ? 'Kirim Bukti / File Desain via WhatsApp'
+                            : 'Kirim & Konfirmasi via WhatsApp Toko'}
+                        </a>
+                      ))}
                     <button
                       type="button"
                       onClick={async () => {
@@ -1236,6 +1448,17 @@ const PublicOnlineStoreApp: React.FC = () => {
                       className="w-full px-4 py-2.5 rounded-xl border border-stone-300 text-xs font-semibold text-slate-700 hover:bg-stone-50"
                     >
                       {copiedSummary ? 'Format Pesanan Tersalin!' : 'Salin Pesanan'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsCartOpen(false);
+                        setSubmittedOrder(null);
+                        handleOpenHistoryDrawer();
+                      }}
+                      className="w-full px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 hover:bg-stone-50"
+                    >
+                      Lihat di Riwayat Pesanan Saya
                     </button>
                   </div>
                 </div>
@@ -1632,6 +1855,249 @@ const PublicOnlineStoreApp: React.FC = () => {
                 </button>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Buyer Local Order History Drawer */}
+      {isHistoryOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex justify-end">
+          <div className="bg-white w-full max-w-md h-full flex flex-col shadow-2xl">
+            <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-slate-900">Riwayat Pesanan Saya</h3>
+                <p className="text-xs text-slate-500 truncate">
+                  Tersimpan di perangkat ini · {payload.store.displayName}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {orderHistory.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isRefreshingHistory}
+                    onClick={() => void handleRefreshOrderHistory()}
+                    className="px-2.5 py-1 rounded-lg border border-stone-200 text-xs font-semibold text-slate-700 hover:bg-stone-50 disabled:opacity-50"
+                  >
+                    {isRefreshingHistory ? 'Memuat...' : 'Segarkan'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsHistoryOpen(false)}
+                  className="px-2.5 py-1 rounded-lg border border-stone-200 text-xs font-semibold text-slate-600 hover:bg-stone-50"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-3.5">
+              {historyError && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+                  {historyError}
+                </div>
+              )}
+
+              {orderHistory.length === 0 ? (
+                <div className="py-14 text-center space-y-2">
+                  <p className="text-sm font-bold text-slate-800">Belum ada riwayat pesanan</p>
+                  <p className="text-xs text-slate-500 leading-relaxed max-w-xs mx-auto">
+                    Setelah Anda mengirim pesanan di toko ini, kode pesanan dan status terbarunya
+                    akan otomatis tersimpan di sini agar mudah dipantau kembali.
+                  </p>
+                </div>
+              ) : (
+                orderHistory.map((entry) => {
+                  const isPaidOrPos =
+                    entry.paymentStatus === 'paid' ||
+                    entry.orderStatus === 'converted_to_pos' ||
+                    Boolean(entry.linkedPosOrderId);
+                  const isMidtransPending =
+                    entry.paymentMode === 'midtrans' &&
+                    !isPaidOrPos &&
+                    (entry.paymentStatus === 'pending' || entry.paymentStatus === 'unpaid');
+                  const isCancelledOrFailed =
+                    entry.orderStatus === 'cancelled' ||
+                    entry.paymentStatus === 'cancelled' ||
+                    entry.paymentStatus === 'expired' ||
+                    entry.paymentStatus === 'failed';
+
+                  const badgeInfo = isPaidOrPos
+                    ? {
+                        label: entry.linkedPosOrderId
+                          ? `Masuk POS · ${entry.linkedPosOrderId}`
+                          : 'Lunas · Masuk POS',
+                        cls: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+                      }
+                    : isCancelledOrFailed
+                      ? {
+                          label:
+                            entry.paymentStatus === 'expired'
+                              ? 'Pembayaran Kedaluwarsa'
+                              : entry.paymentStatus === 'failed'
+                                ? 'Pembayaran Gagal'
+                                : 'Dibatalkan',
+                          cls: 'border-rose-200 bg-rose-50 text-rose-700',
+                        }
+                      : isMidtransPending
+                        ? {
+                            label: 'Menunggu Bayar Midtrans',
+                            cls: 'border-amber-200 bg-amber-50 text-amber-800',
+                          }
+                        : entry.orderStatus === 'confirmed'
+                          ? {
+                              label: 'Dikonfirmasi Toko',
+                              cls: 'border-sky-200 bg-sky-50 text-sky-800',
+                            }
+                          : {
+                              label: 'Menunggu Konfirmasi WA',
+                              cls: 'border-slate-200 bg-slate-100 text-slate-700',
+                            };
+
+                  const entryWaHref = buildWhatsappDirectHref(
+                    payload.store.whatsappNumber,
+                    entry.whatsappText
+                  );
+                  const totalDisplay =
+                    entry.payment?.totalChargedAmount || entry.estimatedTotal;
+
+                  return (
+                    <div
+                      key={entry.orderCode}
+                      className="rounded-xl border border-stone-200 bg-white p-3.5 space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-extrabold font-mono text-slate-900">
+                            #{entry.orderCode}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {formatHistoryTimestamp(entry.createdAt)} · {entry.customerName}
+                          </p>
+                        </div>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded-md border whitespace-nowrap ${badgeInfo.cls}`}
+                        >
+                          {badgeInfo.label}
+                        </span>
+                      </div>
+
+                      {entry.posProductionStatus && (
+                        <div className="rounded-lg bg-emerald-50/70 border border-emerald-200 px-2.5 py-1.5 text-[11px] text-emerald-900 flex items-center justify-between gap-2">
+                          <span>Status Produksi POS</span>
+                          <span className="font-bold">{entry.posProductionStatus}</span>
+                        </div>
+                      )}
+
+                      <div className="text-xs text-slate-700 space-y-1 border-t border-stone-100 pt-2">
+                        {entry.items.slice(0, 3).map((it, i) => (
+                          <p key={i} className="truncate">
+                            <span className="font-semibold">{it.qty}×</span>{' '}
+                            {it.publicTitle || it.productName}
+                            {it.itemDescription ? ` — ${it.itemDescription}` : ''}
+                          </p>
+                        ))}
+                        {entry.items.length > 3 && (
+                          <p className="text-[11px] text-slate-500">
+                            +{entry.items.length - 3} item lainnya
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs pt-1 border-t border-stone-100">
+                        <span className="text-slate-500">
+                          {entry.paymentMode === 'midtrans' ? 'Total Tagihan' : 'Estimasi Total'}
+                        </span>
+                        <span className="font-extrabold text-slate-900 tabular-nums">
+                          {formatRupiah(totalDisplay)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {isMidtransPending && entry.payment && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isOpeningSnap}
+                              onClick={() => void handleOpenMidtransSnapPopup(entry)}
+                              className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-white disabled:opacity-50"
+                              style={{ backgroundColor: theme.accentHex }}
+                            >
+                              Bayar Midtrans
+                            </button>
+                            <button
+                              type="button"
+                              disabled={syncingHistoryCode === entry.orderCode}
+                              onClick={() => {
+                                setSyncingHistoryCode(entry.orderCode);
+                                void handleSyncSubmittedPayment(entry);
+                              }}
+                              className="px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 text-[11px] font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                            >
+                              {syncingHistoryCode === entry.orderCode
+                                ? 'Memeriksa...'
+                                : 'Cek Bayar'}
+                            </button>
+                          </>
+                        )}
+
+                        {entryWaHref &&
+                          (waCooldownRemaining > 0 ? (
+                            <button
+                              type="button"
+                              disabled
+                              className="px-2.5 py-1.5 rounded-lg bg-emerald-600/50 text-[11px] font-semibold text-white cursor-not-allowed tabular-nums"
+                            >
+                              WA ({waCooldownRemaining} dtk)
+                            </button>
+                          ) : (
+                            <a
+                              href={entryWaHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={triggerWaCooldown}
+                              className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-white"
+                              style={{ backgroundColor: '#16a34a' }}
+                            >
+                              Kirim WA
+                            </a>
+                          ))}
+
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(entry.whatsappText);
+                              setCopiedHistoryCode(entry.orderCode);
+                              window.setTimeout(
+                                () =>
+                                  setCopiedHistoryCode((prev) =>
+                                    prev === entry.orderCode ? null : prev
+                                  ),
+                                1800
+                              );
+                            } catch {
+                              // Ignore clipboard failure
+                            }
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg border border-stone-200 text-[11px] font-semibold text-slate-700 hover:bg-stone-50"
+                        >
+                          {copiedHistoryCode === entry.orderCode ? 'Tersalin!' : 'Salin Pesanan'}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveHistoryItem(entry.orderCode)}
+                          className="ml-auto text-[11px] font-medium text-slate-400 hover:text-rose-600"
+                        >
+                          Hapus
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
         </div>
       )}

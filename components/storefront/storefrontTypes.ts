@@ -38,10 +38,12 @@ export interface StorefrontTemplateProps {
   finishings: PublicStorefrontFinishing[];
   cartCount: number;
   cartTotal: number;
+  historyCount: number;
   isPreviewMode: boolean;
   onOpenProduct: (product: PublicStorefrontProduct) => void;
   onQuickAddProduct: (product: PublicStorefrontProduct) => void;
   onOpenCart: () => void;
+  onOpenHistory: () => void;
 }
 
 export function formatRupiah(amount: number): string {

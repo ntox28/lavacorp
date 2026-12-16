@@ -132,6 +132,7 @@ import {
   validateRegisterDevicePayload,
 } from './server/services/linkedDevicesService.js';
 import {
+  checkPublicStorefrontOrderStatuses,
   deleteTenantOnlineStoreAsset,
   getPublicStorefrontBySlug,
   getTenantOnlineStoreBundle,
@@ -2119,11 +2120,8 @@ export function createApiApp(): express.Express {
         });
       }
 
-      if (!previewTenantId) {
-        res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
-      } else {
-        res.setHeader('Cache-Control', 'no-store');
-      }
+      // Selalu no-store agar foto produk & signed URL terbaru langsung tampil tanpa tertahan cache lama
+      res.setHeader('Cache-Control', 'no-store');
 
       return res.json({
         ok: true,
@@ -2145,13 +2143,13 @@ export function createApiApp(): express.Express {
       const clientIp = extractClientIp(req);
 
       if (
-        !consumePublicRateSlot(`pub-store-order-ip:${clientIp}`, 5, 15 * 60_000) ||
+        !consumePublicRateSlot(`pub-store-order-ip:${clientIp}`, 10, 15 * 60_000) ||
         !consumePublicRateSlot(`pub-store-order-slug:${clientIp}:${slug}`, 3, 10 * 60_000)
       ) {
         return res.status(429).json({
           ok: false,
           code: 'RATE_LIMITED',
-          error: 'Terlalu banyak pengiriman pesanan dalam waktu singkat. Silakan tunggu beberapa menit.',
+          error: 'Terlalu banyak pengiriman pesanan dalam waktu singkat (maks. 3 pesanan / 10 menit). Silakan tunggu sebentar.',
         });
       }
 
@@ -2189,6 +2187,47 @@ export function createApiApp(): express.Express {
         ok: false,
         code: 'SERVICE_UNAVAILABLE',
         error: 'Gagal mengirim pesanan saat ini. Silakan coba lagi atau hubungi toko via WhatsApp.',
+      });
+    }
+  });
+
+  app.post('/api/public/store/:slug/orders/status-check', async (req: Request, res: Response) => {
+    try {
+      const slug = String(req.params?.slug || '').trim().toLowerCase();
+      const clientIp = extractClientIp(req);
+
+      if (!consumePublicRateSlot(`pub-store-status:${clientIp}:${slug}`, 30, 60_000)) {
+        return res.status(429).json({
+          ok: false,
+          error: 'Terlalu sering memuat riwayat pesanan. Silakan tunggu beberapa detik.',
+        });
+      }
+
+      const { client: adminClient } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Layanan status pesanan sedang tidak tersedia sementara.',
+        });
+      }
+
+      const rawOrders = Array.isArray(req.body?.orders) ? req.body.orders : [];
+      const checkRes = await checkPublicStorefrontOrderStatuses({
+        adminClient,
+        slug,
+        orders: rawOrders,
+      });
+
+      if (checkRes.ok === false) {
+        return res.status(checkRes.status).json({ ok: false, error: checkRes.error });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(checkRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/public/store/:slug/orders/status-check] error:', err);
+      return res.status(503).json({
+        ok: false,
+        error: 'Status riwayat pesanan belum dapat diperiksa saat ini.',
       });
     }
   });
