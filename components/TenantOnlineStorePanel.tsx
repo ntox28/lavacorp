@@ -1,0 +1,1570 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import QRCode from 'qrcode';
+import type { BranchItem } from '../types';
+import {
+  BUILTIN_ONLINE_STORE_TEMPLATES,
+  ONLINE_STORE_THEME_PRESETS,
+  buildOnlineStorePublicUrl,
+  isCategoryAreaBased,
+  type OnlineStoreTemplateCode,
+  type OnlineStoreTemplateMeta,
+  type OnlineStoreThemePresetId,
+  type TenantOnlineStoreConfig,
+  type TenantOnlineStoreProductAdminRow,
+} from '../shared/onlineStoreTypes';
+
+interface OnlineStoreAccessSummary {
+  addonCode: 'online_store';
+  isActive: boolean;
+  isDeveloperEnabled: boolean;
+  isOwnerEnabled: boolean;
+  isExpired: boolean;
+  expiresAt: string | null;
+  lockReason: string;
+}
+
+interface TenantOnlineStorePanelProps {
+  branches: BranchItem[];
+  storeName: string;
+  storePhone?: string;
+  storeAddress?: string;
+  storeOpenHours?: string;
+  isTenantOwner: boolean;
+  isDemoMode: boolean;
+  getAccessToken: () => Promise<string | null>;
+  supportContact?: string;
+  onAddonStatusChanged?: () => void;
+}
+
+const MAX_UPLOAD_BYTES_LOGO = 250 * 1024;
+const MAX_UPLOAD_BYTES_BANNER = 500 * 1024;
+const MAX_UPLOAD_BYTES_PRODUCT = 250 * 1024;
+
+async function compressImageToDataUrl(
+  file: File,
+  maxWidth: number,
+  maxHeight: number,
+  maxBytes: number
+): Promise<{ dataUrl: string; sizeBytes: number }> {
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+    throw new Error('Format file harus PNG, JPG, atau WebP (SVG tidak diizinkan).');
+  }
+
+  const bitmapUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Gagal membaca gambar. Pastikan file tidak rusak.'));
+      el.src = bitmapUrl;
+    });
+
+    const scale = Math.min(1, maxWidth / (img.width || 1), maxHeight / (img.height || 1));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Browser tidak mendukung kompresi gambar.');
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const qualities = [0.85, 0.72, 0.58, 0.45];
+    const mimeCandidates: ('image/webp' | 'image/jpeg')[] = ['image/webp', 'image/jpeg'];
+
+    for (const mime of mimeCandidates) {
+      for (const quality of qualities) {
+        const dataUrl = canvas.toDataURL(mime, quality);
+        if (!dataUrl.startsWith(`data:${mime};base64,`)) continue;
+        const base64Len = dataUrl.split(',')[1]?.length || 0;
+        const approxBytes = Math.floor((base64Len * 3) / 4);
+        if (approxBytes <= maxBytes) {
+          return { dataUrl, sizeBytes: approxBytes };
+        }
+      }
+    }
+
+    throw new Error(
+      `Ukuran gambar setelah kompresi masih melebihi batas ${Math.round(maxBytes / 1024)} KB. Gunakan gambar beresolusi lebih kecil.`
+    );
+  } finally {
+    URL.revokeObjectURL(bitmapUrl);
+  }
+}
+
+const formatExpiryDate = (iso: string | null | undefined): string => {
+  if (!iso) return 'Tanpa batas waktu';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+};
+
+const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
+  branches,
+  storeName,
+  storePhone = '',
+  storeAddress = '',
+  storeOpenHours = '',
+  isTenantOwner,
+  isDemoMode,
+  getAccessToken,
+  supportContact,
+  onAddonStatusChanged,
+}) => {
+  const [isLoading, setIsLoading] = useState(true);
+  const [schemaNotReady, setSchemaNotReady] = useState(false);
+  const [access, setAccess] = useState<OnlineStoreAccessSummary | null>(null);
+  const [store, setStore] = useState<TenantOnlineStoreConfig | null>(null);
+  const [templates, setTemplates] = useState<OnlineStoreTemplateMeta[]>([
+    ...BUILTIN_ONLINE_STORE_TEMPLATES,
+  ]);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(
+    null
+  );
+
+  // Initialize state
+  const defaultBranchId = useMemo(() => {
+    const def = branches.find((b) => b.isDefault) || branches[0];
+    return def?.id || '';
+  }, [branches]);
+  const [initBranchId, setInitBranchId] = useState<string>(defaultBranchId);
+  const [isInitializing, setIsInitializing] = useState(false);
+
+  // Owner add-on self-toggle
+  const [isTogglingOwnerAddon, setIsTogglingOwnerAddon] = useState(false);
+
+  // Form state for store settings
+  const [displayName, setDisplayName] = useState('');
+  const [tagline, setTagline] = useState('');
+  const [targetBranchId, setTargetBranchId] = useState('');
+  const [templateCode, setTemplateCode] = useState<OnlineStoreTemplateCode>('katalog-bersih');
+  const [themePreset, setThemePreset] = useState<OnlineStoreThemePresetId>('slate');
+  const [logoUrl, setLogoUrl] = useState('');
+  const [logoStoragePath, setLogoStoragePath] = useState<string | null>(null);
+  const [bannerUrl, setBannerUrl] = useState('');
+  const [bannerStoragePath, setBannerStoragePath] = useState<string | null>(null);
+  const [whatsappNumber, setWhatsappNumber] = useState('');
+  const [pickupAddress, setPickupAddress] = useState('');
+  const [openHours, setOpenHours] = useState('');
+  const [allowPickup, setAllowPickup] = useState(true);
+  const [allowDelivery, setAllowDelivery] = useState(true);
+  const [checkoutNote, setCheckoutNote] = useState('');
+  const [isPublished, setIsPublished] = useState(false);
+  const [isOpen, setIsOpen] = useState(true);
+  const [closedMessage, setClosedMessage] = useState(
+    'Toko sedang tutup sementara. Silakan hubungi WhatsApp kami.'
+  );
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [uploadingAsset, setUploadingAsset] = useState<'logo' | 'banner' | number | null>(null);
+
+  // QR Code & Copy feedback
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  // Curated Catalog state
+  const [catalogRows, setCatalogRows] = useState<TenantOnlineStoreProductAdminRow[]>([]);
+  const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
+  const [isSavingCatalog, setIsSavingCatalog] = useState(false);
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogFilter, setCatalogFilter] = useState<'all' | 'published' | 'hidden'>('all');
+  const [expandedProductId, setExpandedProductId] = useState<number | null>(null);
+  const [activeSubSection, setActiveSubSection] = useState<'setup' | 'catalog'>('setup');
+
+  useEffect(() => {
+    if (!initBranchId && defaultBranchId) {
+      setInitBranchId(defaultBranchId);
+    }
+  }, [defaultBranchId, initBranchId]);
+
+  const hydrateStoreForm = useCallback(
+    (cfg: TenantOnlineStoreConfig | null) => {
+      if (!cfg) return;
+      setDisplayName(cfg.storeDisplayName || storeName || '');
+      setTagline(cfg.tagline || '');
+      setTargetBranchId(cfg.targetBranchId || defaultBranchId);
+      setTemplateCode(cfg.templateCode || 'katalog-bersih');
+      setThemePreset(cfg.themePreset || 'slate');
+      setLogoUrl(cfg.logoUrl || '');
+      setLogoStoragePath(cfg.logoStoragePath || null);
+      setBannerUrl(cfg.bannerUrl || '');
+      setBannerStoragePath(cfg.bannerStoragePath || null);
+      setWhatsappNumber(cfg.whatsappNumber || storePhone || '');
+      setPickupAddress(cfg.pickupAddress || storeAddress || '');
+      setOpenHours(cfg.openHours || storeOpenHours || '');
+      setAllowPickup(cfg.allowPickup !== false);
+      setAllowDelivery(cfg.allowDelivery !== false);
+      setCheckoutNote(cfg.checkoutNote || '');
+      setIsPublished(Boolean(cfg.isPublished));
+      setIsOpen(cfg.isOpen !== false);
+      setClosedMessage(
+        cfg.closedMessage || 'Toko sedang tutup sementara. Silakan hubungi WhatsApp kami.'
+      );
+    },
+    [defaultBranchId, storeAddress, storeName, storeOpenHours, storePhone]
+  );
+
+  const loadCatalog = useCallback(
+    async (branchOverride?: string) => {
+      if (isDemoMode) return;
+      setIsLoadingCatalog(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) return;
+        const query = branchOverride ? `?branchId=${encodeURIComponent(branchOverride)}` : '';
+        const res = await fetch(`/api/tenant/online-store/products${query}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data?.ok) {
+          setCatalogRows(Array.isArray(data.products) ? data.products : []);
+        }
+      } catch {
+        // Non-blocking
+      } finally {
+        setIsLoadingCatalog(false);
+      }
+    },
+    [getAccessToken, isDemoMode]
+  );
+
+  const loadConfig = useCallback(async () => {
+    if (isDemoMode) {
+      setIsLoading(false);
+      setSchemaNotReady(false);
+      setAccess({
+        addonCode: 'online_store',
+        isActive: false,
+        isDeveloperEnabled: false,
+        isOwnerEnabled: true,
+        isExpired: false,
+        expiresAt: null,
+        lockReason: 'Mode Demo hanya menampilkan pratinjau struktur Online Store tanpa membuat domain publik.',
+      });
+      setStore(null);
+      setTemplates([...BUILTIN_ONLINE_STORE_TEMPLATES]);
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) {
+        setFeedback({ type: 'error', text: 'Sesi login tidak ditemukan. Muat ulang halaman.' });
+        return;
+      }
+      const res = await fetch('/api/tenant/online-store/config', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setFeedback({
+          type: 'error',
+          text: data?.error || 'Gagal memuat pengaturan Online Store.',
+        });
+        return;
+      }
+      setSchemaNotReady(Boolean(data.schemaNotReady));
+      setAccess(data.access || null);
+      setStore(data.store || null);
+      if (Array.isArray(data.templates) && data.templates.length > 0) {
+        setTemplates(data.templates);
+      }
+      if (data.store) {
+        hydrateStoreForm(data.store);
+        void loadCatalog(data.store.targetBranchId);
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Koneksi ke server bermasalah.' });
+    } finally {
+      setIsLoading(false);
+    }
+  }, [getAccessToken, hydrateStoreForm, isDemoMode, loadCatalog]);
+
+  useEffect(() => {
+    void loadConfig();
+  }, [loadConfig]);
+
+  // Generate QR code whenever store slug is available
+  useEffect(() => {
+    if (!store?.slug) {
+      setQrDataUrl('');
+      return;
+    }
+    const url = buildOnlineStorePublicUrl(store.slug);
+    let cancelled = false;
+    QRCode.toDataURL(url, { width: 220, margin: 2, color: { dark: '#0f172a', light: '#ffffff' } })
+      .then((dataUrl) => {
+        if (!cancelled) setQrDataUrl(dataUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [store?.slug]);
+
+  const handleToggleOwnerAddon = async (nextEnabled: boolean) => {
+    if (!isTenantOwner || isDemoMode) return;
+    setIsTogglingOwnerAddon(true);
+    setFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch('/api/tenant/addons/online_store/owner-toggle', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ isOwnerEnabled: nextEnabled }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setFeedback({ type: 'error', text: data?.error || 'Gagal memperbarui saklar add-on.' });
+        return;
+      }
+      setFeedback({
+        type: 'success',
+        text: nextEnabled
+          ? 'Add-on Online Store diaktifkan kembali oleh Owner.'
+          : 'Add-on Online Store dinonaktifkan sementara oleh Owner (toko publik otomatis berhenti tayang).',
+      });
+      await loadConfig();
+      onAddonStatusChanged?.();
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal menghubungi server.' });
+    } finally {
+      setIsTogglingOwnerAddon(false);
+    }
+  };
+
+  const handleInitializeStore = async () => {
+    if (!isTenantOwner || isDemoMode) return;
+    setIsInitializing(true);
+    setFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch('/api/tenant/online-store/initialize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ targetBranchId: initBranchId || defaultBranchId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setFeedback({ type: 'error', text: data?.error || 'Gagal menginisialisasi Online Store.' });
+        return;
+      }
+      setStore(data.store);
+      hydrateStoreForm(data.store);
+      setFeedback({
+        type: 'success',
+        text: `Link toko online berhasil dibuat: ${buildOnlineStorePublicUrl(data.store.slug)}. Pilih template & produk katalog lalu publikasikan.`,
+      });
+      void loadCatalog(data.store.targetBranchId);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal menginisialisasi toko.' });
+    } finally {
+      setIsInitializing(false);
+    }
+  };
+
+  const handleSaveConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isTenantOwner || !store || isDemoMode) return;
+    setIsSavingConfig(true);
+    setFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch('/api/tenant/online-store/config', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          storeDisplayName: displayName,
+          tagline,
+          targetBranchId,
+          templateCode,
+          themePreset,
+          logoUrl,
+          logoStoragePath,
+          bannerUrl,
+          bannerStoragePath,
+          whatsappNumber,
+          pickupAddress,
+          openHours,
+          allowPickup,
+          allowDelivery,
+          checkoutNote,
+          isPublished,
+          isOpen,
+          closedMessage,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setFeedback({ type: 'error', text: data?.error || 'Gagal menyimpan pengaturan toko.' });
+        return;
+      }
+      const prevBranchId = store.targetBranchId;
+      setStore(data.store);
+      hydrateStoreForm(data.store);
+      setFeedback({
+        type: 'success',
+        text: data.store.isPublished
+          ? 'Pengaturan Online Store disimpan dan toko aktif tayang di publik.'
+          : 'Pengaturan Online Store disimpan (status masih Draft / belum dipublikasikan).',
+      });
+      if (data.store.targetBranchId !== prevBranchId) {
+        void loadCatalog(data.store.targetBranchId);
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal menyimpan konfigurasi.' });
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
+
+  const handleAssetUpload = async (
+    file: File | null,
+    assetType: 'logo' | 'banner' | 'product',
+    productId?: number
+  ) => {
+    if (!file || !isTenantOwner || !store || isDemoMode) return;
+    setUploadingAsset(assetType === 'product' ? productId ?? null : assetType);
+    setFeedback(null);
+    try {
+      const maxWidth = assetType === 'banner' ? 1400 : 800;
+      const maxHeight = assetType === 'banner' ? 800 : 800;
+      const maxBytes =
+        assetType === 'banner'
+          ? MAX_UPLOAD_BYTES_BANNER
+          : assetType === 'logo'
+            ? MAX_UPLOAD_BYTES_LOGO
+            : MAX_UPLOAD_BYTES_PRODUCT;
+
+      const compressed = await compressImageToDataUrl(file, maxWidth, maxHeight, maxBytes);
+      const token = await getAccessToken();
+      if (!token) return;
+
+      const res = await fetch('/api/tenant/online-store/assets/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          assetType,
+          dataUrl: compressed.dataUrl,
+          productId,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setFeedback({ type: 'error', text: data?.error || 'Gagal mengunggah gambar.' });
+        return;
+      }
+
+      if (assetType === 'logo') {
+        setLogoUrl(data.publicUrl);
+        setLogoStoragePath(data.storagePath);
+        setFeedback({
+          type: 'success',
+          text: 'Logo berhasil diunggah & dikompresi. Klik "Simpan Pengaturan Toko" untuk menerapkan.',
+        });
+      } else if (assetType === 'banner') {
+        setBannerUrl(data.publicUrl);
+        setBannerStoragePath(data.storagePath);
+        setFeedback({
+          type: 'success',
+          text: 'Banner berhasil diunggah & dikompresi. Klik "Simpan Pengaturan Toko" untuk menerapkan.',
+        });
+      } else if (assetType === 'product' && typeof productId === 'number') {
+        setCatalogRows((prev) =>
+          prev.map((row) =>
+            row.productId === productId
+              ? {
+                  ...row,
+                  imageUrl: data.publicUrl,
+                  imageStoragePath: data.storagePath,
+                }
+              : row
+          )
+        );
+        setFeedback({
+          type: 'success',
+          text: 'Foto produk diunggah. Klik "Simpan Katalog Publik" untuk menyimpan perubahan.',
+        });
+      }
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal memproses gambar.' });
+    } finally {
+      setUploadingAsset(null);
+    }
+  };
+
+  const handleSaveCatalog = async () => {
+    if (!isTenantOwner || !store || isDemoMode) return;
+    setIsSavingCatalog(true);
+    setFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const items = catalogRows.map((row) => ({
+        productId: row.productId,
+        isPublished: row.isPublished,
+        displayOrder: row.displayOrder,
+        publicTitle: row.publicTitle,
+        publicDescription: row.publicDescription,
+        imageUrl: row.imageUrl,
+        imageStoragePath: row.imageStoragePath,
+        allowCustomSize: row.allowCustomSize,
+        minQty: row.minQty,
+      }));
+      const res = await fetch('/api/tenant/online-store/products', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ items }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setFeedback({ type: 'error', text: data?.error || 'Gagal menyimpan katalog publik.' });
+        return;
+      }
+      setFeedback({
+        type: 'success',
+        text: `Katalog publik diperbarui (${data.publishedCount ?? 0} produk tampil di toko online).`,
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Gagal menyimpan katalog.' });
+    } finally {
+      setIsSavingCatalog(false);
+    }
+  };
+
+  const handleCopyPublicUrl = async () => {
+    if (!store?.slug) return;
+    const url = buildOnlineStorePublicUrl(store.slug);
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedUrl(true);
+      window.setTimeout(() => setCopiedUrl(false), 2000);
+    } catch {
+      setFeedback({ type: 'info', text: `Salin manual link toko: ${url}` });
+    }
+  };
+
+  const handleDownloadQr = () => {
+    if (!qrDataUrl || !store?.slug) return;
+    const link = document.createElement('a');
+    link.href = qrDataUrl;
+    link.download = `QR-Toko-${store.slug}.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const publishedCount = useMemo(
+    () => catalogRows.filter((row) => row.isPublished).length,
+    [catalogRows]
+  );
+
+  const filteredCatalogRows = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    return catalogRows.filter((row) => {
+      if (catalogFilter === 'published' && !row.isPublished) return false;
+      if (catalogFilter === 'hidden' && row.isPublished) return false;
+      if (!q) return true;
+      return (
+        row.productName.toLowerCase().includes(q) ||
+        row.category.toLowerCase().includes(q) ||
+        row.publicTitle.toLowerCase().includes(q)
+      );
+    });
+  }, [catalogFilter, catalogRows, catalogSearch]);
+
+  if (isLoading) {
+    return (
+      <div className="bg-white border border-gray-200 rounded-xl p-6 text-sm text-gray-500">
+        Memuat konfigurasi Online Store...
+      </div>
+    );
+  }
+
+  const publicUrl = store?.slug ? buildOnlineStorePublicUrl(store.slug) : '';
+  const localPreviewHref = store?.slug ? `/store/${store.slug}?preview=1` : '';
+  const isUnlocked = Boolean(access?.isActive);
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Entitlement Status */}
+      <div className="bg-white border border-gray-200 rounded-xl p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-lg font-bold text-gray-900">
+              Online Store — Etalase Web Publik
+            </h3>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Website katalog publik khusus toko Anda di{' '}
+              <span className="font-mono text-gray-700">order.nalamedia.com/&lt;nama-toko&gt;-xxxx</span>{' '}
+              menggunakan template resmi yang ringan & cepat di HP pelanggan.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {access?.isDeveloperEnabled && !access.isExpired ? (
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-md border bg-emerald-50 text-emerald-800 border-emerald-200">
+                Lisensi Aktif · {formatExpiryDate(access.expiresAt)}
+              </span>
+            ) : access?.isExpired ? (
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-md border bg-amber-50 text-amber-800 border-amber-200">
+                Masa Aktif Habis
+              </span>
+            ) : (
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-md border bg-gray-100 text-gray-700 border-gray-200">
+                Belum Diaktifkan Developer
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Owner self-toggle when developer enabled */}
+        {isTenantOwner && !isDemoMode && access?.isDeveloperEnabled && !access.isExpired && (
+          <div className="mt-4 pt-3.5 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold text-gray-800">
+                Saklar Add-on Online Store (Kontrol Owner)
+              </p>
+              <p className="text-[11px] text-gray-500">
+                Matikan sementara jika ingin menonaktifkan seluruh akses etalase publik tanpa menghapus pengaturan.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={isTogglingOwnerAddon}
+              onClick={() => void handleToggleOwnerAddon(!access.isOwnerEnabled)}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                access.isOwnerEnabled
+                  ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                  : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+              } disabled:opacity-50`}
+            >
+              {isTogglingOwnerAddon
+                ? 'Menyimpan...'
+                : access.isOwnerEnabled
+                  ? 'Aktif (Klik untuk Nonaktifkan)'
+                  : 'Nonaktif (Klik untuk Aktifkan)'}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Notices */}
+      {schemaNotReady && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
+          <strong>Migrasi Database Belum Dijalankan:</strong> Tabel Online Store belum tersedia di
+          Supabase. Jalankan file{' '}
+          <code className="font-mono bg-white px-1 py-0.5 rounded border border-amber-200">
+            supabase_stage3_26_online_store_addon.sql
+          </code>{' '}
+          di Supabase SQL Editor. Fitur POS dan kasir tetap berjalan normal.
+        </div>
+      )}
+
+      {feedback && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+            feedback.type === 'success'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : feedback.type === 'info'
+                ? 'border-blue-200 bg-blue-50 text-blue-800'
+                : 'border-red-200 bg-red-50 text-red-700'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* Locked / Demo / Non-owner Gate */}
+      {!isUnlocked && (
+        <div className="bg-white border border-gray-200 rounded-xl p-6 space-y-3">
+          <h4 className="text-sm font-bold text-gray-900">
+            {isDemoMode
+              ? 'Pratinjau Add-on Online Store (Mode Demo)'
+              : access?.isDeveloperEnabled && !access.isOwnerEnabled
+                ? 'Online Store Sedang Dinonaktifkan oleh Owner'
+                : 'Add-on Online Store Belum Aktif'}
+          </h4>
+          <p className="text-xs text-gray-600 leading-relaxed">
+            {access?.lockReason ||
+              'Hubungi Developer NalaMedia untuk mengaktifkan Add-on Online Store pada akun toko Anda.'}
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
+            <div className="rounded-lg border border-gray-100 bg-gray-50 p-3">
+              <p className="text-xs font-semibold text-gray-800">URL Unik & Stabil</p>
+              <p className="text-[11px] text-gray-500 mt-1">
+                Format <span className="font-mono">order.nalamedia.com/nama-toko-xxxx</span> dibuat otomatis dengan kode acak unik.
+              </p>
+            </div>
+            <div className="rounded-lg border border-gray-100 bg-gray-50 p-3">
+              <p className="text-xs font-semibold text-gray-800">Template Resmi Ringan</p>
+              <p className="text-[11px] text-gray-500 mt-1">
+                Cepat dibuka di HP pelanggan, pilihan preset warna rapi, tanpa perlu repot desain manual.
+              </p>
+            </div>
+            <div className="rounded-lg border border-gray-100 bg-gray-50 p-3">
+              <p className="text-xs font-semibold text-gray-800">Masuk Inbox POS</p>
+              <p className="text-[11px] text-gray-500 mt-1">
+                Pesanan pelanggan masuk ke Inbox Pesanan Online di menu Penjualan tanpa mengubah kas & nota otomatis.
+              </p>
+            </div>
+          </div>
+          {supportContact && (
+            <p className="text-xs text-gray-500 pt-1">
+              Kontak aktivasi Developer: <strong className="text-gray-800">{supportContact}</strong>
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* Unlocked but Store Not Initialized Yet */}
+      {isUnlocked && !schemaNotReady && !store && (
+        <div className="bg-white border border-indigo-200 rounded-xl p-6 space-y-4">
+          <div>
+            <h4 className="text-base font-bold text-gray-900">
+              Inisialisasi Link Toko Online Anda
+            </h4>
+            <p className="text-xs text-gray-600 mt-1 leading-relaxed">
+              Sistem akan membuat alamat publik unik{' '}
+              <span className="font-mono text-gray-800">
+                order.nalamedia.com/&lt;nama-toko&gt;-xxxx
+              </span>{' '}
+              secara otomatis. Link ini bersifat permanen agar QR Code yang sudah dicetak pada nota,
+              banner, atau bio media sosial tidak pernah rusak.
+            </p>
+          </div>
+
+          {!isTenantOwner ? (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+              Hanya <strong>Owner Toko</strong> yang dapat menginisialisasi dan mengubah pengaturan
+              Online Store.
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+              <div className="flex-1 max-w-sm">
+                <label className="block text-xs font-semibold text-gray-700 mb-1">
+                  Cabang Sumber Katalog & Penerima Pesanan
+                </label>
+                <select
+                  value={initBranchId}
+                  onChange={(e) => setInitBranchId(e.target.value)}
+                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm bg-white focus:border-indigo-500 focus:ring-indigo-500"
+                >
+                  {branches.map((branch) => (
+                    <option key={branch.id} value={branch.id}>
+                      {branch.name} {branch.isDefault ? '(Cabang Pusat)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                disabled={isInitializing || !initBranchId}
+                onClick={() => void handleInitializeStore()}
+                className="px-5 py-2.5 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+              >
+                {isInitializing ? 'Membuat Link Toko...' : 'Buat Link Toko Online'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Store Initialized — Full Self-Service Dashboard */}
+      {isUnlocked && !schemaNotReady && store && (
+        <>
+          {/* Link & QR Code Card */}
+          <div className="bg-white border border-gray-200 rounded-xl p-5">
+            <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-5 items-center">
+              <div className="space-y-3 min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`text-xs font-semibold px-2.5 py-0.5 rounded-md border ${
+                      store.isPublished
+                        ? store.isOpen
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-amber-50 text-amber-800 border-amber-200'
+                        : 'bg-gray-100 text-gray-700 border-gray-200'
+                    }`}
+                  >
+                    {!store.isPublished
+                      ? 'Draft · Belum Dipublikasikan'
+                      : store.isOpen
+                        ? 'Tayang Publik · Toko Buka'
+                        : 'Tayang Publik · Toko Tutup Sementara'}
+                  </span>
+                  <span className="text-xs text-gray-500">
+                    Katalog Publik: <strong className="text-gray-800 tabular-nums">{publishedCount}</strong> produk
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold uppercase tracking-wide text-gray-500 mb-1">
+                    Alamat Toko Online Permanen
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <code className="flex-1 min-w-[220px] px-3 py-2 rounded-lg bg-gray-50 border border-gray-200 text-xs sm:text-sm font-mono text-gray-900 truncate">
+                      {publicUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyPublicUrl()}
+                      className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 whitespace-nowrap"
+                    >
+                      {copiedUrl ? 'Tersalin!' : 'Salin Link'}
+                    </button>
+                    <a
+                      href={localPreviewHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3.5 py-2 rounded-lg bg-gray-900 text-white text-xs font-semibold hover:bg-gray-800 whitespace-nowrap"
+                    >
+                      Pratinjau Toko
+                    </a>
+                  </div>
+                  <p className="text-[11px] text-gray-500 mt-1.5">
+                    Slug <span className="font-mono">{store.slug}</span> dikunci otomatis agar link &
+                    QR Code promosi tidak pernah berubah.
+                  </p>
+                </div>
+              </div>
+
+              {qrDataUrl && (
+                <div className="flex flex-col items-center gap-2 border border-gray-200 rounded-xl p-3 bg-gray-50/70">
+                  <img
+                    src={qrDataUrl}
+                    alt={`QR Code ${store.storeDisplayName}`}
+                    className="w-28 h-28 rounded-lg bg-white p-1 border border-gray-200"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleDownloadQr}
+                    className="text-xs font-semibold text-indigo-700 hover:text-indigo-800"
+                  >
+                    Unduh QR (PNG)
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Sub-section Tabs: Setup vs Curated Catalog */}
+          <div className="flex items-center gap-2 border-b border-gray-200">
+            <button
+              type="button"
+              onClick={() => setActiveSubSection('setup')}
+              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
+                activeSubSection === 'setup'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-gray-500 hover:text-gray-800'
+              }`}
+            >
+              1. Template, Profil & Status Toko
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubSection('catalog')}
+              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
+                activeSubSection === 'catalog'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-gray-500 hover:text-gray-800'
+              }`}
+            >
+              2. Katalog Produk Publik ({publishedCount}/{catalogRows.length})
+            </button>
+          </div>
+
+          {!isTenantOwner && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+              Mode Baca Saja: Pengaturan Online Store & publikasi katalog dikelola oleh{' '}
+              <strong>Owner Toko</strong>.
+            </div>
+          )}
+
+          {/* SUB-SECTION 1: Template, Branding, Contact & Publish */}
+          {activeSubSection === 'setup' && (
+            <form onSubmit={handleSaveConfig} className="space-y-5">
+              {/* Official Lightweight Templates */}
+              <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-4">
+                <div>
+                  <h4 className="text-sm font-bold text-gray-900">
+                    Pilih Template Resmi Developer (Ringan & Mobile-Ready)
+                  </h4>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Seluruh template dirancang ringan agar cepat dibuka di browser HP tanpa custom CSS.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {templates
+                    .filter((tpl) => tpl.isActive)
+                    .map((tpl) => {
+                      const selected = templateCode === tpl.code;
+                      return (
+                        <button
+                          key={tpl.code}
+                          type="button"
+                          disabled={!isTenantOwner}
+                          onClick={() => setTemplateCode(tpl.code)}
+                          className={`text-left rounded-xl border p-4 transition-all ${
+                            selected
+                              ? 'border-indigo-600 bg-indigo-50/50 ring-2 ring-indigo-600/20'
+                              : 'border-gray-200 bg-white hover:border-gray-300'
+                          } disabled:opacity-70`}
+                        >
+                          <div className="flex items-center justify-between gap-2 mb-1.5">
+                            <span className="text-sm font-bold text-gray-900">{tpl.name}</span>
+                            {selected && (
+                              <span className="text-[11px] font-semibold text-indigo-700">
+                                Dipilih
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] font-medium text-indigo-700/90 uppercase tracking-wide mb-1.5">
+                            {tpl.category} · v{tpl.version}
+                          </p>
+                          <p className="text-xs text-gray-600 leading-relaxed">{tpl.description}</p>
+                        </button>
+                      );
+                    })}
+                </div>
+
+                {/* Curated Color Presets */}
+                <div className="pt-2 border-t border-gray-100">
+                  <label className="block text-xs font-semibold text-gray-800 mb-2">
+                    Preset Warna Resmi (Kontras Tinggi & Ramah Mata)
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                    {ONLINE_STORE_THEME_PRESETS.map((preset) => {
+                      const selected = themePreset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={!isTenantOwner}
+                          onClick={() => setThemePreset(preset.id)}
+                          className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-all ${
+                            selected
+                              ? 'border-gray-900 bg-gray-50 ring-2 ring-gray-900/15'
+                              : 'border-gray-200 bg-white hover:border-gray-300'
+                          }`}
+                        >
+                          <span
+                            className="w-5 h-5 rounded-full flex-shrink-0 border border-black/10"
+                            style={{ backgroundColor: preset.accentHex }}
+                          />
+                          <span className="text-xs font-semibold text-gray-800 truncate">
+                            {preset.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Store Identity, Media & Contact */}
+              <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-4">
+                <h4 className="text-sm font-bold text-gray-900">
+                  Identitas, Media & Kontak Pemesanan
+                </h4>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Nama Toko di Etalase *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      disabled={!isTenantOwner}
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                      maxLength={80}
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Cabang Sumber Produk & Inbox Order
+                    </label>
+                    <select
+                      disabled={!isTenantOwner}
+                      value={targetBranchId}
+                      onChange={(e) => setTargetBranchId(e.target.value)}
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm bg-white disabled:bg-gray-100"
+                    >
+                      {branches.map((branch) => (
+                        <option key={branch.id} value={branch.id}>
+                          {branch.name} {branch.isDefault ? '(Cabang Pusat)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Tagline Singkat (Opsional)
+                    </label>
+                    <input
+                      type="text"
+                      disabled={!isTenantOwner}
+                      value={tagline}
+                      onChange={(e) => setTagline(e.target.value)}
+                      maxLength={140}
+                      placeholder="Contoh: Cetak Cepat Banner, Stiker & Brosur — Bisa Ambil Hari Ini"
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100"
+                    />
+                  </div>
+
+                  {/* Logo & Banner Uploaders */}
+                  <div className="rounded-lg border border-gray-200 p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-gray-800">Logo Toko (≤ 250 KB)</span>
+                      {logoUrl && isTenantOwner && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLogoUrl('');
+                            setLogoStoragePath(null);
+                          }}
+                          className="text-[11px] text-red-600 hover:underline"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="w-12 h-12 rounded-lg border border-gray-200 bg-gray-50 flex items-center justify-center overflow-hidden flex-shrink-0">
+                        {logoUrl ? (
+                          <img src={logoUrl} alt="Logo" className="w-full h-full object-contain" />
+                        ) : (
+                          <span className="text-[10px] text-gray-400">Logo</span>
+                        )}
+                      </div>
+                      <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
+                        {uploadingAsset === 'logo' ? 'Mengunggah...' : 'Pilih Gambar Logo'}
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          disabled={!isTenantOwner || uploadingAsset !== null}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            e.target.value = '';
+                            void handleAssetUpload(f, 'logo');
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-gray-200 p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-gray-800">
+                        Banner Etalase (16:9 · ≤ 500 KB)
+                      </span>
+                      {bannerUrl && isTenantOwner && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBannerUrl('');
+                            setBannerStoragePath(null);
+                          }}
+                          className="text-[11px] text-red-600 hover:underline"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="w-20 h-12 rounded-lg border border-gray-200 bg-gray-50 flex items-center justify-center overflow-hidden flex-shrink-0">
+                        {bannerUrl ? (
+                          <img src={bannerUrl} alt="Banner" className="w-full h-full object-cover" />
+                        ) : (
+                          <span className="text-[10px] text-gray-400">Banner</span>
+                        )}
+                      </div>
+                      <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
+                        {uploadingAsset === 'banner' ? 'Mengunggah...' : 'Pilih Gambar Banner'}
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          disabled={!isTenantOwner || uploadingAsset !== null}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            e.target.value = '';
+                            void handleAssetUpload(f, 'banner');
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Nomor WhatsApp Konfirmasi Pesanan
+                    </label>
+                    <input
+                      type="text"
+                      disabled={!isTenantOwner}
+                      value={whatsappNumber}
+                      onChange={(e) => setWhatsappNumber(e.target.value)}
+                      placeholder="Contoh: 081234567890"
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Jam Operasional
+                    </label>
+                    <input
+                      type="text"
+                      disabled={!isTenantOwner}
+                      value={openHours}
+                      onChange={(e) => setOpenHours(e.target.value)}
+                      placeholder="Contoh: Senin–Sabtu 08.30–17.30"
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Alamat Workshop / Pengambilan
+                    </label>
+                    <input
+                      type="text"
+                      disabled={!isTenantOwner}
+                      value={pickupAddress}
+                      onChange={(e) => setPickupAddress(e.target.value)}
+                      maxLength={240}
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Catatan Checkout untuk Pembeli (Opsional)
+                    </label>
+                    <textarea
+                      rows={2}
+                      disabled={!isTenantOwner}
+                      value={checkoutNote}
+                      onChange={(e) => setCheckoutNote(e.target.value)}
+                      maxLength={280}
+                      placeholder="Contoh: File cetak resolusi tinggi bisa dilampirkan lewat Google Drive atau dikirim via WhatsApp setelah checkout."
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm disabled:bg-gray-100"
+                    />
+                  </div>
+                </div>
+
+                {/* Delivery Options & Publish/Open Toggles */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-gray-100">
+                  <div className="space-y-2.5">
+                    <p className="text-xs font-semibold text-gray-800">Opsi Pengambilan & Pengiriman</p>
+                    <label className="flex items-center gap-2 text-xs text-gray-700">
+                      <input
+                        type="checkbox"
+                        disabled={!isTenantOwner}
+                        checked={allowPickup}
+                        onChange={(e) => setAllowPickup(e.target.checked)}
+                        className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      Bisa Ambil di Workshop (Pickup)
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-gray-700">
+                      <input
+                        type="checkbox"
+                        disabled={!isTenantOwner}
+                        checked={allowDelivery}
+                        onChange={(e) => setAllowDelivery(e.target.checked)}
+                        className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      Bisa Kirim Kurir / Ekspedisi
+                    </label>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <p className="text-xs font-semibold text-gray-800">Status Publikasi & Buka/Tutup</p>
+                    <label className="flex items-center gap-2 text-xs text-gray-700">
+                      <input
+                        type="checkbox"
+                        disabled={!isTenantOwner}
+                        checked={isPublished}
+                        onChange={(e) => setIsPublished(e.target.checked)}
+                        className="rounded border-gray-300 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      <strong>Publikasikan Toko</strong> (dapat diakses pelanggan di link publik)
+                    </label>
+                    <label className="flex items-center gap-2 text-xs text-gray-700">
+                      <input
+                        type="checkbox"
+                        disabled={!isTenantOwner}
+                        checked={isOpen}
+                        onChange={(e) => setIsOpen(e.target.checked)}
+                        className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <strong>Toko Buka</strong> (menerima pesanan baru)
+                    </label>
+                    {!isOpen && (
+                      <input
+                        type="text"
+                        disabled={!isTenantOwner}
+                        value={closedMessage}
+                        onChange={(e) => setClosedMessage(e.target.value)}
+                        maxLength={200}
+                        placeholder="Pesan saat toko tutup sementara..."
+                        className="w-full rounded-lg border border-amber-300 bg-amber-50/40 px-3 py-1.5 text-xs"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                {isTenantOwner && (
+                  <div className="flex justify-end pt-3 border-t border-gray-100">
+                    <button
+                      type="submit"
+                      disabled={isSavingConfig}
+                      className="px-5 py-2.5 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+                    >
+                      {isSavingConfig ? 'Menyimpan...' : 'Simpan Pengaturan Toko'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </form>
+          )}
+
+          {/* SUB-SECTION 2: Curated Public Product Catalog */}
+          {activeSubSection === 'catalog' && (
+            <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-bold text-gray-900">
+                    Kurasi Produk & Jasa untuk Katalog Publik
+                  </h4>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Secara default seluruh produk tersembunyi. Centang produk yang ingin ditampilkan.
+                    Harga yang tampil di publik selalu menggunakan harga <strong>End Customer</strong>{' '}
+                    (harga Reseller/HPP tidak pernah terekspos).
+                  </p>
+                </div>
+                {isTenantOwner && (
+                  <button
+                    type="button"
+                    disabled={isSavingCatalog || isLoadingCatalog}
+                    onClick={() => void handleSaveCatalog()}
+                    className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {isSavingCatalog ? 'Menyimpan Katalog...' : 'Simpan Katalog Publik'}
+                  </button>
+                )}
+              </div>
+
+              {/* Search & Filter */}
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={catalogSearch}
+                  onChange={(e) => setCatalogSearch(e.target.value)}
+                  placeholder="Cari nama produk atau kategori..."
+                  className="flex-1 min-w-[200px] rounded-lg border border-gray-300 px-3 py-2 text-xs"
+                />
+                {(['all', 'published', 'hidden'] as const).map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setCatalogFilter(key)}
+                    className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                      catalogFilter === key
+                        ? 'bg-gray-900 text-white border-gray-900'
+                        : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+                    }`}
+                  >
+                    {key === 'all'
+                      ? `Semua (${catalogRows.length})`
+                      : key === 'published'
+                        ? `Tampil (${publishedCount})`
+                        : `Tersembunyi (${catalogRows.length - publishedCount})`}
+                  </button>
+                ))}
+              </div>
+
+              {isLoadingCatalog ? (
+                <div className="py-8 text-center text-xs text-gray-500">
+                  Memuat daftar produk cabang...
+                </div>
+              ) : filteredCatalogRows.length === 0 ? (
+                <div className="py-8 text-center text-xs text-gray-500 border border-dashed border-gray-200 rounded-xl">
+                  Tidak ada produk yang cocok dengan filter saat ini.
+                </div>
+              ) : (
+                <div className="divide-y divide-gray-100 border border-gray-200 rounded-xl overflow-hidden">
+                  {filteredCatalogRows.map((row) => {
+                    const isExpanded = expandedProductId === row.productId;
+                    const areaBased = isCategoryAreaBased(row.unitType);
+                    return (
+                      <div key={row.productId} className="p-3.5 bg-white">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              disabled={!isTenantOwner}
+                              checked={row.isPublished}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setCatalogRows((prev) =>
+                                  prev.map((item) =>
+                                    item.productId === row.productId
+                                      ? { ...item, isPublished: checked }
+                                      : item
+                                  )
+                                );
+                              }}
+                              className="h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 flex-shrink-0"
+                            />
+                            <div className="w-10 h-10 rounded-lg border border-gray-200 bg-gray-50 overflow-hidden flex-shrink-0 flex items-center justify-center">
+                              {row.imageUrl ? (
+                                <img
+                                  src={row.imageUrl}
+                                  alt={row.publicTitle || row.productName}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <span className="text-[10px] text-gray-400">Foto</span>
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-gray-900 truncate">
+                                {row.publicTitle || row.productName}
+                              </p>
+                              <p className="text-[11px] text-gray-500">
+                                {row.category} · {row.unitType || 'Per Pcs'} ·{' '}
+                                <span className="font-semibold text-gray-800 tabular-nums">
+                                  Rp {Math.round(row.endCustomerPrice).toLocaleString('id-ID')}
+                                </span>
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border ${
+                                row.isPublished
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-gray-50 text-gray-500 border-gray-200'
+                              }`}
+                            >
+                              {row.isPublished ? 'Tampil' : 'Tersembunyi'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedProductId(isExpanded ? null : row.productId)
+                              }
+                              className="px-2.5 py-1 rounded-lg border border-gray-200 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                            >
+                              {isExpanded ? 'Tutup' : 'Atur Detail'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="mt-3 pt-3 border-t border-gray-100 grid grid-cols-1 md:grid-cols-2 gap-3 bg-gray-50/70 rounded-lg p-3">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                                Judul Tampil Publik (Opsional)
+                              </label>
+                              <input
+                                type="text"
+                                disabled={!isTenantOwner}
+                                value={row.publicTitle}
+                                placeholder={row.productName}
+                                maxLength={120}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setCatalogRows((prev) =>
+                                    prev.map((item) =>
+                                      item.productId === row.productId
+                                        ? { ...item, publicTitle: val }
+                                        : item
+                                    )
+                                  );
+                                }}
+                                className="w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs"
+                              />
+                            </div>
+                            <div className="grid grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                                  Min. Order (Qty)
+                                </label>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={10000}
+                                  disabled={!isTenantOwner}
+                                  value={row.minQty}
+                                  onChange={(e) => {
+                                    const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
+                                    setCatalogRows((prev) =>
+                                      prev.map((item) =>
+                                        item.productId === row.productId
+                                          ? { ...item, minQty: val }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  className="w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs tabular-nums"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                                  Urutan Tampil
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={9999}
+                                  disabled={!isTenantOwner}
+                                  value={row.displayOrder}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Math.floor(Number(e.target.value) || 0));
+                                    setCatalogRows((prev) =>
+                                      prev.map((item) =>
+                                        item.productId === row.productId
+                                          ? { ...item, displayOrder: val }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  className="w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs tabular-nums"
+                                />
+                              </div>
+                            </div>
+                            <div className="md:col-span-2">
+                              <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                                Deskripsi Singkat untuk Pelanggan
+                              </label>
+                              <input
+                                type="text"
+                                disabled={!isTenantOwner}
+                                value={row.publicDescription}
+                                maxLength={240}
+                                placeholder="Contoh: Bahan flexi 280gr cetak full color outdoor, tahan cuaca."
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setCatalogRows((prev) =>
+                                    prev.map((item) =>
+                                      item.productId === row.productId
+                                        ? { ...item, publicDescription: val }
+                                        : item
+                                    )
+                                  );
+                                }}
+                                className="w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs"
+                              />
+                            </div>
+                            <div className="flex items-center gap-3">
+                              <label className="cursor-pointer inline-flex items-center px-3 py-1.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50">
+                                {uploadingAsset === row.productId
+                                  ? 'Mengunggah...'
+                                  : 'Unggah Foto Produk (≤ 250 KB)'}
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  disabled={!isTenantOwner || uploadingAsset !== null}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] || null;
+                                    e.target.value = '';
+                                    void handleAssetUpload(f, 'product', row.productId);
+                                  }}
+                                  className="hidden"
+                                />
+                              </label>
+                              {row.imageUrl && isTenantOwner && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCatalogRows((prev) =>
+                                      prev.map((item) =>
+                                        item.productId === row.productId
+                                          ? { ...item, imageUrl: '', imageStoragePath: null }
+                                          : item
+                                      )
+                                    )
+                                  }
+                                  className="text-xs text-red-600 hover:underline"
+                                >
+                                  Hapus Foto
+                                </button>
+                              )}
+                            </div>
+                            {areaBased && (
+                              <label className="flex items-center gap-2 text-xs text-gray-700">
+                                <input
+                                  type="checkbox"
+                                  disabled={!isTenantOwner}
+                                  checked={row.allowCustomSize}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setCatalogRows((prev) =>
+                                      prev.map((item) =>
+                                        item.productId === row.productId
+                                          ? { ...item, allowCustomSize: checked }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                                />
+                                Izinkan pembeli mengisi ukuran custom (Panjang × Lebar cm)
+                              </label>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {isTenantOwner && catalogRows.length > 0 && (
+                <div className="flex justify-end pt-2">
+                  <button
+                    type="button"
+                    disabled={isSavingCatalog}
+                    onClick={() => void handleSaveCatalog()}
+                    className="px-5 py-2.5 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {isSavingCatalog ? 'Menyimpan Katalog...' : 'Simpan Katalog Publik'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+};
+
+export default TenantOnlineStorePanel;

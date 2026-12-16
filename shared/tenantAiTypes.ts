@@ -189,12 +189,13 @@ export function isDefaultBranchBotHandle(rawHandle: unknown): boolean {
 // ADD-ON MANAGEMENT SHARED TYPES (FASE A)
 // ============================================================================
 
-export type AddonCode = 'ai_assistant' | 'online_order' | 'midtrans_gateway';
+export type AddonCode = 'ai_assistant' | 'online_order' | 'midtrans_gateway' | 'online_store';
 
 export const ALL_ADDON_CODES: readonly AddonCode[] = [
   'ai_assistant',
   'online_order',
   'midtrans_gateway',
+  'online_store',
 ] as const;
 
 export const ADDON_METADATA: Record<
@@ -203,6 +204,7 @@ export const ADDON_METADATA: Record<
     code: AddonCode;
     label: string;
     shortLabel: string;
+    roleTag: string;
     description: string;
   }
 > = {
@@ -210,19 +212,29 @@ export const ADDON_METADATA: Record<
     code: 'ai_assistant',
     label: 'AI Assistant',
     shortLabel: 'AI Assistant',
-    description: 'Asisten AI Chat Tim, jadwal mode AI natural, Analistic Inteligent, & Price Inteligent.',
+    roleTag: 'Internal Tim & Owner',
+    description: 'Asisten AI Chat Tim, jadwal pengingat otomatis, Analistic Inteligent, & Price Inteligent.',
   },
   online_order: {
     code: 'online_order',
-    label: 'Online Order',
+    label: 'Online Order (Parser POS)',
     shortLabel: 'Online Order',
-    description: 'Konversi pesan teks pesanan online ke draf order di menu Simulasi Harga.',
+    roleTag: 'Internal Kasir — Menu Penjualan',
+    description: 'Konversi pesan teks pesanan (WA/DM) menjadi draf order di menu Penjualan & Simulasi Harga.',
   },
   midtrans_gateway: {
     code: 'midtrans_gateway',
     label: 'Midtrans Payment Gateway',
     shortLabel: 'Midtrans',
-    description: 'Integrasi pembayaran pesanan pelanggan per tenant via akun Midtrans toko (konfigurasi kredensial di Fase B).',
+    roleTag: 'Pembayaran Online Toko',
+    description: 'Integrasi pembayaran online pelanggan (QRIS, VA, E-Wallet) langsung via akun Midtrans toko.',
+  },
+  online_store: {
+    code: 'online_store',
+    label: 'Online Store (Toko Publik)',
+    shortLabel: 'Online Store',
+    roleTag: 'Website Publik — order.nalamedia.com',
+    description: 'Etalase katalog & pemesanan online mandiri untuk pembeli umum dengan template resmi ringan.',
   },
 };
 

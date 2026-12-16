@@ -1,0 +1,515 @@
+// ============================================================================
+// SHARED CONTRACTS & UTILITIES: ADD-ON ONLINE STORE (order.nalamedia.com)
+// ============================================================================
+
+export const ONLINE_STORE_BASE_DOMAIN = 'order.nalamedia.com';
+export const ONLINE_STORE_STORAGE_BUCKET = 'store-logos';
+export const ONLINE_STORE_STORAGE_ROOT_PREFIX = 'online-stores';
+
+export const ONLINE_STORE_MAX_BANNER_BYTES = 500 * 1024; // 500 KB
+export const ONLINE_STORE_MAX_PRODUCT_IMAGE_BYTES = 250 * 1024; // 250 KB
+export const ONLINE_STORE_MAX_LOGO_BYTES = 250 * 1024; // 250 KB
+
+export type OnlineStoreThemePresetId =
+  | 'slate'
+  | 'emerald'
+  | 'cobalt'
+  | 'crimson'
+  | 'amber'
+  | 'plum';
+
+export interface OnlineStoreThemePreset {
+  id: OnlineStoreThemePresetId;
+  label: string;
+  accentHex: string;
+  accentHoverHex: string;
+  accentSoftHex: string;
+  accentTextHex: string;
+  onAccentHex: string;
+}
+
+export const ONLINE_STORE_THEME_PRESETS: readonly OnlineStoreThemePreset[] = [
+  {
+    id: 'slate',
+    label: 'Graphite Slate',
+    accentHex: '#0f172a',
+    accentHoverHex: '#1e293b',
+    accentSoftHex: '#f1f5f9',
+    accentTextHex: '#0f172a',
+    onAccentHex: '#ffffff',
+  },
+  {
+    id: 'emerald',
+    label: 'Emerald Print',
+    accentHex: '#047857',
+    accentHoverHex: '#065f46',
+    accentSoftHex: '#ecfdf5',
+    accentTextHex: '#065f46',
+    onAccentHex: '#ffffff',
+  },
+  {
+    id: 'cobalt',
+    label: 'Cobalt Studio',
+    accentHex: '#1d4ed8',
+    accentHoverHex: '#1e40af',
+    accentSoftHex: '#eff6ff',
+    accentTextHex: '#1e40af',
+    onAccentHex: '#ffffff',
+  },
+  {
+    id: 'crimson',
+    label: 'Crimson Press',
+    accentHex: '#be123c',
+    accentHoverHex: '#9f1239',
+    accentSoftHex: '#fff1f2',
+    accentTextHex: '#9f1239',
+    onAccentHex: '#ffffff',
+  },
+  {
+    id: 'amber',
+    label: 'Warm Amber',
+    accentHex: '#b45309',
+    accentHoverHex: '#92400e',
+    accentSoftHex: '#fffbeb',
+    accentTextHex: '#92400e',
+    onAccentHex: '#ffffff',
+  },
+  {
+    id: 'plum',
+    label: 'Editorial Plum',
+    accentHex: '#7e22ce',
+    accentHoverHex: '#6b21a8',
+    accentSoftHex: '#faf5ff',
+    accentTextHex: '#6b21a8',
+    onAccentHex: '#ffffff',
+  },
+] as const;
+
+export const ONLINE_STORE_THEME_PRESET_MAP: Record<
+  OnlineStoreThemePresetId,
+  OnlineStoreThemePreset
+> = ONLINE_STORE_THEME_PRESETS.reduce(
+  (acc, item) => {
+    acc[item.id] = item;
+    return acc;
+  },
+  {} as Record<OnlineStoreThemePresetId, OnlineStoreThemePreset>
+);
+
+export function normalizeOnlineStoreThemePreset(raw: unknown): OnlineStoreThemePresetId {
+  const cleaned = String(raw ?? '').trim().toLowerCase() as OnlineStoreThemePresetId;
+  return cleaned in ONLINE_STORE_THEME_PRESET_MAP ? cleaned : 'slate';
+}
+
+export type OnlineStoreTemplateCode = 'katalog-bersih' | 'studio-cetak' | 'etalase-cepat' | string;
+
+export interface OnlineStoreTemplateMeta {
+  code: OnlineStoreTemplateCode;
+  name: string;
+  description: string;
+  category: string;
+  version: string;
+  isActive: boolean;
+  isDefault: boolean;
+  sortOrder: number;
+  supportedPresets: OnlineStoreThemePresetId[];
+  previewConfig: Record<string, unknown>;
+  activeStoreCount?: number;
+}
+
+export const BUILTIN_ONLINE_STORE_TEMPLATES: readonly OnlineStoreTemplateMeta[] = [
+  {
+    code: 'katalog-bersih',
+    name: 'Katalog Bersih',
+    description:
+      'Grid etalase modern yang bersih dan cepat dimuat, ideal untuk percetakan digital umum dan katalog produk bergambar.',
+    category: 'editorial',
+    version: '1.0.0',
+    isActive: true,
+    isDefault: true,
+    sortOrder: 10,
+    supportedPresets: ['slate', 'emerald', 'cobalt', 'crimson', 'amber', 'plum'],
+    previewConfig: {
+      layout: 'grid',
+      heroStyle: 'compact-banner',
+      cardRatio: '4:3',
+      density: 'balanced',
+    },
+  },
+  {
+    code: 'studio-cetak',
+    name: 'Studio Cetak',
+    description:
+      'Tampilan teknis yang menonjolkan spesifikasi ukuran (cm/m2), bahan, dan finishing untuk layanan cetak komersial & B2B.',
+    category: 'studio',
+    version: '1.0.0',
+    isActive: true,
+    isDefault: false,
+    sortOrder: 20,
+    supportedPresets: ['slate', 'cobalt', 'emerald', 'amber', 'crimson', 'plum'],
+    previewConfig: {
+      layout: 'spec-grid',
+      heroStyle: 'split-info',
+      cardRatio: '4:3',
+      density: 'structured',
+    },
+  },
+  {
+    code: 'etalase-cepat',
+    name: 'Etalase Cepat',
+    description:
+      'Daftar produk ringkas mobile-first tanpa banner besar agar pembeli dari link bio WA/Instagram langsung pesan dalam hitungan detik.',
+    category: 'express',
+    version: '1.0.0',
+    isActive: true,
+    isDefault: false,
+    sortOrder: 30,
+    supportedPresets: ['emerald', 'slate', 'cobalt', 'crimson', 'amber', 'plum'],
+    previewConfig: {
+      layout: 'express-list',
+      heroStyle: 'minimal-bar',
+      cardRatio: '1:1',
+      density: 'compact',
+    },
+  },
+] as const;
+
+export interface TenantOnlineStoreConfig {
+  id: string;
+  tenantId: string;
+  targetBranchId: string;
+  slug: string;
+  slugLocked: boolean;
+  templateCode: OnlineStoreTemplateCode;
+  themePreset: OnlineStoreThemePresetId;
+  storeDisplayName: string;
+  tagline: string;
+  logoUrl: string;
+  logoStoragePath: string | null;
+  bannerUrl: string;
+  bannerStoragePath: string | null;
+  whatsappNumber: string;
+  pickupAddress: string;
+  openHours: string;
+  isPublished: boolean;
+  isOpen: boolean;
+  closedMessage: string;
+  allowPickup: boolean;
+  allowDelivery: boolean;
+  checkoutNote: string;
+  updatedByEmail: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface TenantOnlineStoreProductAdminRow {
+  productId: number;
+  productName: string;
+  category: string;
+  unitType: string;
+  endCustomerPrice: number;
+  isPublished: boolean;
+  displayOrder: number;
+  publicTitle: string;
+  publicDescription: string;
+  imageUrl: string;
+  imageStoragePath: string | null;
+  allowCustomSize: boolean;
+  minQty: number;
+}
+
+export interface PublicStorefrontFinishing {
+  id: number;
+  name: string;
+  price: number;
+  categoryIds: number[];
+}
+
+export interface PublicStorefrontProduct {
+  productId: number;
+  title: string;
+  originalName: string;
+  category: string;
+  categoryId: number | null;
+  unitType: string;
+  isAreaBased: boolean;
+  unitPrice: number;
+  description: string;
+  imageUrl: string;
+  allowCustomSize: boolean;
+  minQty: number;
+  displayOrder: number;
+}
+
+export interface PublicStorefrontPayload {
+  store: {
+    slug: string;
+    displayName: string;
+    tagline: string;
+    templateCode: OnlineStoreTemplateCode;
+    themePreset: OnlineStoreThemePresetId;
+    logoUrl: string;
+    bannerUrl: string;
+    whatsappNumber: string;
+    pickupAddress: string;
+    openHours: string;
+    isOpen: boolean;
+    closedMessage: string;
+    allowPickup: boolean;
+    allowDelivery: boolean;
+    checkoutNote: string;
+    branchName: string;
+  };
+  categories: string[];
+  products: PublicStorefrontProduct[];
+  finishings: PublicStorefrontFinishing[];
+}
+
+export type OnlineStoreOrderStatus =
+  | 'pending_review'
+  | 'confirmed'
+  | 'converted_to_pos'
+  | 'cancelled';
+
+export interface OnlineStoreOrderItemSnapshot {
+  productId: number;
+  productName: string;
+  publicTitle: string;
+  category: string;
+  unitType: string;
+  isAreaBased: boolean;
+  qty: number;
+  lengthCm: number | null;
+  widthCm: number | null;
+  finishingId: number | null;
+  finishingName: string;
+  finishingPrice: number;
+  unitPrice: number;
+  lineSubtotal: number;
+  itemNote: string;
+}
+
+export interface OnlineStoreOrderRecord {
+  id: string;
+  orderCode: string;
+  tenantId: string;
+  branchId: string;
+  storeId: string;
+  storeSlugSnapshot: string;
+  customerName: string;
+  customerPhone: string;
+  deliveryMethod: 'pickup' | 'delivery';
+  deliveryAddress: string;
+  designLink: string;
+  generalNote: string;
+  items: OnlineStoreOrderItemSnapshot[];
+  estimatedTotal: number;
+  status: OnlineStoreOrderStatus;
+  linkedPosOrderId: string | null;
+  handledByEmail: string | null;
+  handledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ============================================================================
+// SLUG UTILITIES (<nama-tenant>-<4-karakter-acak> anti-ambigu)
+// ============================================================================
+
+export const ONLINE_STORE_SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*-[a-z0-9]{4}$/;
+export const ONLINE_STORE_RANDOM_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+
+export const RESERVED_ONLINE_STORE_PREFIXES = new Set<string>([
+  'admin',
+  'api',
+  'app',
+  'assets',
+  'auth',
+  'cek-order',
+  'demo',
+  'dev',
+  'help',
+  'login',
+  'logout',
+  'nalamedia',
+  'order',
+  'public',
+  'register',
+  'settings',
+  'static',
+  'store',
+  'support',
+  'system',
+  'www',
+]);
+
+export function normalizeOnlineStorePrefix(rawName: unknown): string {
+  const cleaned = String(rawName ?? '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-')
+    .slice(0, 48)
+    .replace(/-+$/g, '');
+
+  if (!cleaned || cleaned.length < 2 || RESERVED_ONLINE_STORE_PREFIXES.has(cleaned)) {
+    return 'toko-cetak';
+  }
+  return cleaned;
+}
+
+export function isValidOnlineStoreSlug(raw: unknown): boolean {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (!value || value.length < 6 || value.length > 64) return false;
+  return ONLINE_STORE_SLUG_REGEX.test(value);
+}
+
+export function buildOnlineStorePublicUrl(slug: string): string {
+  const clean = String(slug || '').trim().toLowerCase();
+  return `https://${ONLINE_STORE_BASE_DOMAIN}/${clean}`;
+}
+
+export function isSafeOnlineStoreStoragePath(
+  storagePath: unknown,
+  tenantId: string,
+  storeId?: string
+): boolean {
+  if (typeof storagePath !== 'string') return false;
+  const trimmed = storagePath.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('\\') || trimmed.startsWith('/')) {
+    return false;
+  }
+  const expectedPrefix = storeId
+    ? `${tenantId}/online-store/${storeId}/`
+    : `${tenantId}/online-store/`;
+  return trimmed.startsWith(expectedPrefix);
+}
+
+export function sanitizeSafeHttpUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizeSafeHttpsDesignUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+export function isCategoryAreaBased(unitType: unknown): boolean {
+  const normalized = String(unitType ?? '').trim().toLowerCase();
+  return (
+    normalized.includes('luas') ||
+    normalized.includes('meter') ||
+    normalized.includes('m2') ||
+    normalized.includes('m²') ||
+    normalized.includes('cm')
+  );
+}
+
+export function computeStorefrontItemEstimate(params: {
+  unitPrice: number;
+  isAreaBased: boolean;
+  qty: number;
+  lengthCm?: number | null;
+  widthCm?: number | null;
+  finishingPrice?: number;
+}): number {
+  const safePrice = Number.isFinite(params.unitPrice) && params.unitPrice > 0 ? params.unitPrice : 0;
+  const safeQty = Number.isFinite(params.qty) && params.qty > 0 ? params.qty : 1;
+  const safeFinishing =
+    Number.isFinite(params.finishingPrice) && (params.finishingPrice || 0) > 0
+      ? Number(params.finishingPrice)
+      : 0;
+
+  let areaFactor = 1;
+  if (params.isAreaBased) {
+    const lenM =
+      params.lengthCm && Number.isFinite(params.lengthCm) && params.lengthCm > 0
+        ? params.lengthCm / 100
+        : 1;
+    const widM =
+      params.widthCm && Number.isFinite(params.widthCm) && params.widthCm > 0
+        ? params.widthCm / 100
+        : 1;
+    areaFactor = Math.max(0.01, lenM * widM);
+  }
+
+  return Math.round((safePrice * areaFactor + safeFinishing) * safeQty);
+}
+
+/**
+ * Formats an Online Store order into the structured `[ONLINE ORDER - ...]` text
+ * that is 100% compatible with the existing `SalesOnlineOrderPanel` parser.
+ */
+export function formatOnlineStoreOrderForWhatsapp(params: {
+  storeName: string;
+  orderCode: string;
+  customerName: string;
+  customerPhone: string;
+  deliveryMethod: 'pickup' | 'delivery';
+  deliveryAddress?: string;
+  designLink?: string;
+  generalNote?: string;
+  items: OnlineStoreOrderItemSnapshot[];
+  estimatedTotal: number;
+}): string {
+  const headerStore = (params.storeName || 'TOKO').trim().toUpperCase();
+  const deliveryLabel =
+    params.deliveryMethod === 'delivery'
+      ? `Kirim Kurir${params.deliveryAddress ? ` (${params.deliveryAddress})` : ''}`
+      : 'Ambil di Workshop';
+
+  const lines: string[] = [
+    `[ONLINE ORDER - ${headerStore}]`,
+    `Ref: #${params.orderCode}`,
+    `Nama: ${params.customerName}`,
+    `WA: ${params.customerPhone}`,
+    `Pengambilan: ${deliveryLabel}`,
+  ];
+  if (params.designLink) {
+    lines.push(`Link Desain: ${params.designLink}`);
+  }
+  lines.push('');
+  lines.push('[ITEM]');
+
+  params.items.forEach((item, idx) => {
+    lines.push(`${idx + 1}. ${item.productName || item.publicTitle}`);
+    lines.push(`Deskripsi: #${params.orderCode} - ${item.publicTitle || item.productName}`);
+    if (item.isAreaBased && item.lengthCm && item.widthCm) {
+      lines.push(`Ukuran: ${item.lengthCm} x ${item.widthCm} cm`);
+    }
+    lines.push(`Jumlah: ${item.qty} pcs`);
+    if (item.finishingName && item.finishingName !== 'Tanpa Finishing') {
+      lines.push(`Bahan/Finishing: ${item.finishingName}`);
+    }
+    if (item.itemNote) {
+      lines.push(`Catatan: ${item.itemNote}`);
+    }
+  });
+
+  if (params.generalNote) {
+    lines.push('');
+    lines.push(`Catatan Umum: ${params.generalNote}`);
+  }
+  lines.push(`Estimasi Total: Rp ${Math.round(params.estimatedTotal).toLocaleString('id-ID')}`);
+
+  return lines.join('\n');
+}

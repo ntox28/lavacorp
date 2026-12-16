@@ -30,6 +30,7 @@ import RegisterPage from './components/RegisterPage';
 import PrintLayout from './components/PrintLayout';
 import AllBranchesReport from './components/AllBranchesReport';
 import { PublicOrderTrackingView } from './components/PublicOrderTrackingView';
+const PublicOnlineStoreApp = React.lazy(() => import('./components/storefront/PublicOnlineStoreApp'));
 import {
   INITIAL_WORKSPACE_PROGRESS,
   ModuleLazyLoadingCard,
@@ -679,19 +680,23 @@ const App: React.FC = () => {
     typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
   const isAdminDomain = currentHostname === 'admin.nalamedia.com';
   const isAppDomain = currentHostname === 'app.nalamedia.com';
+  const isOrderDomain = currentHostname === 'order.nalamedia.com';
 
   const isDevPath =
     currentPathname === '/dev' ||
     currentPathname === '/dev/admin' ||
     currentPathname.startsWith('/dev/');
   const isBlockedDevPathOnAppDomain = isAppDomain && isDevPath;
-  const isDevRoute = isAdminDomain || (!isAppDomain && isDevPath);
-  const isRegisterRoute = !isAdminDomain && currentPathname === '/register';
-  const isDemoRoute = !isAdminDomain && currentPathname === '/demo';
-  const isCekOrderRoute = currentPathname === '/cek-order' || currentPathname.startsWith('/cek-order/');
+  const isDevRoute = isAdminDomain || (!isAppDomain && !isOrderDomain && isDevPath);
+  const isRegisterRoute = !isAdminDomain && !isOrderDomain && currentPathname === '/register';
+  const isDemoRoute = !isAdminDomain && !isOrderDomain && currentPathname === '/demo';
+  const isCekOrderRoute =
+    !isOrderDomain && (currentPathname === '/cek-order' || currentPathname.startsWith('/cek-order/'));
+  const isStorePreviewRoute = !isAdminDomain && currentPathname.startsWith('/store/');
+  const isOnlineStoreRoute = isOrderDomain || isStorePreviewRoute;
 
   const [isDemoMode, setIsDemoMode] = useState<boolean>(() => {
-    if (isDevRoute || isRegisterRoute || isCekOrderRoute) {
+    if (isDevRoute || isRegisterRoute || isCekOrderRoute || isOnlineStoreRoute) {
       demoModeClientFlag = false;
       return false;
     }
@@ -798,7 +803,7 @@ const App: React.FC = () => {
       setCurrentPathname('/');
       return;
     }
-    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isDemoRoute && !isCekOrderRoute && !isDemoMode && !isLoading) {
+    if (!isAdminDomain && !isDevRoute && !isRegisterRoute && !isDemoRoute && !isCekOrderRoute && !isOnlineStoreRoute && !isDemoMode && !isLoading) {
       if (session) {
         if (currentPathname === '/login') {
           window.history.replaceState({}, '', '/');
@@ -820,7 +825,7 @@ const App: React.FC = () => {
         setCurrentPathname('/');
       }
     }
-  }, [isAdminDomain, isBlockedDevPathOnAppDomain, isDevRoute, isRegisterRoute, isDemoRoute, isDemoMode, isLoading, session, currentPathname, selectedTenant]);
+  }, [isAdminDomain, isBlockedDevPathOnAppDomain, isDevRoute, isRegisterRoute, isDemoRoute, isCekOrderRoute, isOnlineStoreRoute, isDemoMode, isLoading, session, currentPathname, selectedTenant]);
   const [noteCounter, setNoteCounter] = useState(1);
   const [notePrefix, setNotePrefix] = useState('INV-');
   const [initialCash, setInitialCash] = useState<number>(0);
@@ -867,7 +872,7 @@ const App: React.FC = () => {
           },
         };
         setPlatformBranding(merged);
-        if (typeof document !== 'undefined' && !isCekOrderRoute) {
+        if (typeof document !== 'undefined' && !isCekOrderRoute && !isOnlineStoreRoute) {
           document.title = formatPlatformDocumentTitle(merged);
         }
       } catch {
@@ -877,7 +882,7 @@ const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [isDemoMode, isCekOrderRoute]);
+  }, [isDemoMode, isCekOrderRoute, isOnlineStoreRoute]);
 
   useEffect(() => {
     let cancelled = false;
@@ -3592,7 +3597,7 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (isAdminDomain || isDevRoute || isRegisterRoute) {
+    if (isAdminDomain || isDevRoute || isRegisterRoute || isOnlineStoreRoute) {
       setIsInitializingWorkspace(false);
       setIsLoadingInitialData(false);
       return;
@@ -4064,7 +4069,7 @@ const App: React.FC = () => {
       initializeSessionRef.current = null;
       subscription.unsubscribe();
     };
-  }, [fetchCoreData, fetchBranches, clearAllData, handleExitDemoMode, handleRemoteSessionInvalidated, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute, isDemoMode]);
+  }, [fetchCoreData, fetchBranches, clearAllData, handleExitDemoMode, handleRemoteSessionInvalidated, isAdminDomain, isAppDomain, isDevRoute, isRegisterRoute, isOnlineStoreRoute, isDemoMode]);
 
   // Heartbeat & validasi status perangkat tertaut secara berkala (fokus tab, kembali aktif, & tiap 3 menit)
   // Terisolasi penuh dari Mode Demo dan Portal Developer (/dev/admin, admin.nalamedia.com)
@@ -4075,6 +4080,7 @@ const App: React.FC = () => {
       isAdminDomain ||
       isRegisterRoute ||
       isCekOrderRoute ||
+      isOnlineStoreRoute ||
       !session?.user?.id ||
       !profile?.tenantId
     ) {
@@ -4150,6 +4156,7 @@ const App: React.FC = () => {
     handleRemoteSessionInvalidated,
     isAdminDomain,
     isCekOrderRoute,
+    isOnlineStoreRoute,
     isDemoMode,
     isDevRoute,
     isRegisterRoute,
@@ -12233,6 +12240,23 @@ const App: React.FC = () => {
       default: return dashboardElement;
     }
   };
+
+  if (isOnlineStoreRoute) {
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-stone-50 flex items-center justify-center p-6">
+            <div className="text-center space-y-3">
+              <div className="w-8 h-8 rounded-full border-2 border-stone-300 border-t-slate-800 animate-spin mx-auto" />
+              <p className="text-xs font-medium text-slate-500">Memuat etalase toko...</p>
+            </div>
+          </div>
+        }
+      >
+        <PublicOnlineStoreApp />
+      </Suspense>
+    );
+  }
 
   if (isCekOrderRoute) {
     return <PublicOrderTrackingView loginBackground={platformBranding?.loginBackground} />;

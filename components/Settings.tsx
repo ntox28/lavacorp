@@ -23,6 +23,8 @@ import ActivityLogPanel from './ActivityLogPanel';
 import DeviceNotificationPanel from './DeviceNotificationPanel';
 import LinkedDevicesPanel from './LinkedDevicesPanel';
 import OwnerMidtransSettingsPanel from './OwnerMidtransSettingsPanel';
+import TenantAddonsHubPanel from './TenantAddonsHubPanel';
+import type { AddonCode } from '../shared/tenantAiTypes';
 import { getCurrentDeviceSessionHeader } from '../src/utils/linkedDevicesClient';
 import { ALL_MENU_ITEMS } from '../constants';
 import { isTabAllowed, isMenuHiddenByDeveloper, getLockedBadgeLabel, getLockedTooltip } from '../src/utils/planAccess';
@@ -766,6 +768,8 @@ const NotificationSettingsManager: React.FC<{
     currentUserId?: string | null;
     currentUserLevel?: UserLevel;
     userMenuPermissions?: string[];
+    sectionMode?: 'all' | 'notifications_only' | 'ai_only';
+    onOpenAiAddonHub?: () => void;
 }> = ({
     settings,
     onSave,
@@ -782,6 +786,8 @@ const NotificationSettingsManager: React.FC<{
     currentUserId,
     currentUserLevel,
     userMenuPermissions = [],
+    sectionMode = 'all',
+    onOpenAiAddonHub,
 }) => {
     const [localSettings, setLocalSettings] = useState(settings);
     const [chatSettings, setChatSettings] = useState<BranchChatSettings>(DEFAULT_BRANCH_CHAT_SETTINGS);
@@ -1484,6 +1490,8 @@ const NotificationSettingsManager: React.FC<{
 
     return (
         <div className="space-y-6">
+        {sectionMode !== 'ai_only' && (
+        <>
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
             {/* Kolom Kiri: Pengaturan Notifikasi & Piutang */}
             <div className="bg-white border border-gray-200 rounded-xl p-5">
@@ -1755,6 +1763,25 @@ const NotificationSettingsManager: React.FC<{
             isDemoMode={isDemoMode}
         />
 
+        {sectionMode === 'notifications_only' && onOpenAiAddonHub && (
+            <div className="bg-indigo-50/60 border border-indigo-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-indigo-950">
+                    Pengaturan <strong>Asisten AI</strong>, <strong>Online Order</strong>, <strong>Midtrans</strong>, dan <strong>Online Store</strong> kini terpusat di tab <strong>Add-on</strong>.
+                </p>
+                <button
+                    type="button"
+                    onClick={onOpenAiAddonHub}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 whitespace-nowrap"
+                >
+                    Buka Hub Add-on
+                </button>
+            </div>
+        )}
+        </>
+        )}
+
+        {sectionMode !== 'notifications_only' && (
+        <>
         {/* Blok Tenant Artificial Intelligence Assistant (Tepat di atas Pengingat Otomatis & Asisten AI Chat Tim) */}
         <div className="bg-white border border-indigo-200 rounded-xl p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-gray-100">
@@ -3128,6 +3155,8 @@ const NotificationSettingsManager: React.FC<{
                 </>
             )}
         </div>
+        </>
+        )}
         </div>
     );
 };
@@ -3187,7 +3216,7 @@ interface SettingsProps {
 const TABS_ADMIN = [
     { key: 'storeInfo', label: 'Toko & Tema Warna' },
     { key: 'paymentMethods', label: 'Metode Pembayaran' },
-    { key: 'midtransGateway', label: 'Integrasi Midtrans' },
+    { key: 'addons', label: 'Add-on' },
     { key: 'userManagement', label: 'Manajemen Tim & Akses' },
     { key: 'linkedDevices', label: 'Perangkat Tertaut' },
     { key: 'branches', label: 'Manajemen Cabang' },
@@ -3200,6 +3229,7 @@ const TABS_ADMIN = [
 const TABS_BRANCH_ADMIN = [
     { key: 'storeInfo', label: 'Identitas & Kontak Cabang' },
     { key: 'paymentMethods', label: 'Metode Pembayaran' },
+    { key: 'addons', label: 'Add-on' },
     { key: 'userManagement', label: 'Manajemen Tim Cabang' },
     { key: 'linkedDevices', label: 'Perangkat Tertaut' },
     { key: 'notifications', label: 'Notifikasi' },
@@ -3602,16 +3632,23 @@ const Settings: React.FC<SettingsProps> = ({
         () => (isDemoMode ? TABS_ADMIN : rawTabs),
         [isDemoMode, rawTabs]
     );
+    const normalizedInitialTab = initialTab === 'midtransGateway' ? 'addons' : initialTab;
+    const [selectedAddonHubCode, setSelectedAddonHubCode] = useState<AddonCode>(
+        initialTab === 'midtransGateway' ? 'midtrans_gateway' : 'ai_assistant'
+    );
     const [activeTab, setActiveTab] = useState(
-        initialTab && accessibleTabs.some((t) => t.key === initialTab)
-            ? initialTab
+        normalizedInitialTab && accessibleTabs.some((t) => t.key === normalizedInitialTab)
+            ? normalizedInitialTab
             : accessibleTabs[0]?.key || ''
     );
     useEffect(() => {
-        if (initialTab && accessibleTabs.some((t) => t.key === initialTab)) {
-            setActiveTab(initialTab);
+        if (initialTab === 'midtransGateway') {
+            setSelectedAddonHubCode('midtrans_gateway');
         }
-    }, [initialTab, accessibleTabs]);
+        if (normalizedInitialTab && accessibleTabs.some((t) => t.key === normalizedInitialTab)) {
+            setActiveTab(normalizedInitialTab);
+        }
+    }, [initialTab, normalizedInitialTab, accessibleTabs]);
     const [modalState, setModalState] = useState<{ isOpen: boolean; user?: Profile | null }>({ isOpen: false });
     const [isAddModalOpen, setIsAddModalOpen] = useState(false);
     const [resetPasswordUser, setResetPasswordUser] = useState<Profile | null>(null);
@@ -4693,15 +4730,46 @@ const Settings: React.FC<SettingsProps> = ({
                         />
                     )}
 
-                    {activeTab === 'midtransGateway' && effectiveIsOwner && currentUserLevel === 'Admin' && isTabAllowed('settings/midtransGateway', accessCtx) && (
-                        <OwnerMidtransSettingsPanel
-                            getAccessToken={getAccessToken}
+                    {activeTab === 'addons' && currentUserLevel === 'Admin' && isTabAllowed('settings/addons', accessCtx) && (
+                        <TenantAddonsHubPanel
+                            initialAddonCode={selectedAddonHubCode}
+                            branches={branches}
+                            storeName={localStoreInfo.name || storeInfo?.name || tenantInfo?.name || 'Toko'}
+                            storePhone={localStoreInfo.phone || storeInfo?.phone || ''}
+                            storeAddress={localStoreInfo.address || storeInfo?.address || ''}
+                            storeOpenHours={localStoreInfo.openHours || storeInfo?.openHours || ''}
+                            isTenantOwner={effectiveIsOwner}
                             isDemoMode={isDemoMode}
+                            getAccessToken={getAccessToken}
                             supportContact={
                                 platformBranding?.visibility?.showSupportContact !== false
                                     ? platformBranding?.supportContact
                                     : ''
                             }
+                            renderAiSettingsPanel={() => (
+                                <NotificationSettingsManager
+                                    settings={notificationSettings}
+                                    onSave={onUpdateNotificationSettings}
+                                    tenantAiSettings={tenantAiSettings}
+                                    onTenantAiSettingsUpdated={onTenantAiSettingsUpdated}
+                                    canEditNotifications={effectiveIsOwner}
+                                    tenantId={tenantInfo?.id || currentUser?.tenantId || ''}
+                                    activeBranch={activeBranch}
+                                    isDemoMode={isDemoMode}
+                                    isTenantSuspended={isSuspended}
+                                    getAccessToken={getAccessToken}
+                                    tenantPlan={tenantInfo?.plan}
+                                    supportContact={
+                                        platformBranding?.visibility?.showSupportContact !== false
+                                            ? platformBranding?.supportContact
+                                            : ''
+                                    }
+                                    currentUserId={currentUser?.id || null}
+                                    currentUserLevel={currentUserLevel}
+                                    userMenuPermissions={menuPermissions[currentUserLevel] || []}
+                                    sectionMode="ai_only"
+                                />
+                            )}
                         />
                     )}
 
@@ -4741,6 +4809,11 @@ const Settings: React.FC<SettingsProps> = ({
                             currentUserId={currentUser?.id || null}
                             currentUserLevel={currentUserLevel}
                             userMenuPermissions={menuPermissions[currentUserLevel] || []}
+                            sectionMode="notifications_only"
+                            onOpenAiAddonHub={() => {
+                                setSelectedAddonHubCode('ai_assistant');
+                                setActiveTab('addons');
+                            }}
                         />
                     )}
 

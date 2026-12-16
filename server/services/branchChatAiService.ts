@@ -634,6 +634,7 @@ export async function loadTenantEffectiveAddonsBundle(params: {
         })
       : addonsRes.records.online_order,
     midtrans_gateway: addonsRes.records.midtrans_gateway,
+    online_store: addonsRes.records.online_store,
   };
 
   const accessMap = evaluateAllTenantAddons({
@@ -4986,6 +4987,8 @@ export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClien
         : storedAddons.online_order || normalizeTenantAddonRecord(tenantId, 'online_order', null),
       midtrans_gateway:
         storedAddons.midtrans_gateway || normalizeTenantAddonRecord(tenantId, 'midtrans_gateway', null),
+      online_store:
+        storedAddons.online_store || normalizeTenantAddonRecord(tenantId, 'online_store', null),
     };
 
     const addonsAccess = evaluateAllTenantAddons({
@@ -5036,6 +5039,7 @@ export async function getSuperAdminAiControlsOverview(adminClient: SupabaseClien
       ai_assistant: { record: addonRecords.ai_assistant, effective: addonsAccess.ai_assistant },
       online_order: { record: addonRecords.online_order, effective: addonsAccess.online_order },
       midtrans_gateway: { record: addonRecords.midtrans_gateway, effective: addonsAccess.midtrans_gateway },
+      online_store: { record: addonRecords.online_store, effective: addonsAccess.online_store },
     };
 
     return {

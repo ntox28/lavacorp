@@ -32,7 +32,12 @@ export interface ResolvedTenantSubscriptionWindow {
 }
 
 export function isValidAddonCode(raw: unknown): raw is AddonCode {
-  return raw === 'ai_assistant' || raw === 'online_order' || raw === 'midtrans_gateway';
+  return (
+    raw === 'ai_assistant' ||
+    raw === 'online_order' ||
+    raw === 'midtrans_gateway' ||
+    raw === 'online_store'
+  );
 }
 
 export function isMissingTenantAddonsSchemaError(error: unknown): boolean {
@@ -443,6 +448,7 @@ export async function loadTenantAddonsRows(
     ai_assistant: normalizeTenantAddonRecord(tenantId, 'ai_assistant', null),
     online_order: normalizeTenantAddonRecord(tenantId, 'online_order', null),
     midtrans_gateway: normalizeTenantAddonRecord(tenantId, 'midtrans_gateway', null),
+    online_store: normalizeTenantAddonRecord(tenantId, 'online_store', null),
   };
   const presentCodes = new Set<AddonCode>();
 
@@ -705,6 +711,19 @@ export async function upsertTenantAddonRow(params: {
     .single();
 
   if (upsertErr) {
+    const errCode = String((upsertErr as { code?: string })?.code || '').toUpperCase();
+    const errMsg = String(upsertErr.message || '');
+    if (
+      params.addonCode === 'online_store' &&
+      (errCode === '23514' || errMsg.toLowerCase().includes('addon_code'))
+    ) {
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'Skema Add-on Online Store belum diterapkan. Jalankan migrasi SQL supabase_stage3_26_online_store_addon.sql di Supabase SQL Editor terlebih dahulu.',
+      };
+    }
     return {
       ok: false,
       status: 500,

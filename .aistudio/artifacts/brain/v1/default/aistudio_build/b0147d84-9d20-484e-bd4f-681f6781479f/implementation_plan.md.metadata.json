@@ -1,0 +1,6 @@
+{
+  "summary":  "Pembaruan rancangan teknis dan arsitektur Add-on Online Store per Tenant dengan penyatuan & perapihan pengaturan seluruh 4 Add-on (AI Assistant, Online Order, Midtrans, Online Store) ke dalam satu Hub Pengaturan Add-on terstruktur di Workspace Tenant dan Portal Developer, lengkap dengan pembeda fungsi yang jelas antara Online Order vs Online Store serta seluruh jaminan aditif dan keamanan publik.",
+  "updatedAt":  "2026-12-16T17:49:57.863682938Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

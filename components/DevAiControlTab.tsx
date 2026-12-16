@@ -21,6 +21,7 @@ import DevConfirmDialog, {
   type DevConfirmDetailItem,
   type DevConfirmTone,
 } from './DevConfirmDialog';
+import DevOnlineStoreTemplatesPanel from './DevOnlineStoreTemplatesPanel';
 
 const AI_CONTROLS_SWR_TTL_MS = 30_000;
 const FALLBACK_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
@@ -397,7 +398,13 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
   const [tenants, setTenants] = useState<TenantAddonManagementItem[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [addonFilter, setAddonFilter] = useState<
-    'all' | 'ai_active' | 'online_order_active' | 'midtrans_active' | 'revoked' | 'tenant_inactive'
+    | 'all'
+    | 'ai_active'
+    | 'online_order_active'
+    | 'midtrans_active'
+    | 'online_store_active'
+    | 'revoked'
+    | 'tenant_inactive'
   >('all');
   const [planFilter, setPlanFilter] = useState<'all' | 'enterprise' | 'pro' | 'basic' | 'trial'>('all');
 
@@ -501,6 +508,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                 midtrans_gateway:
                   rawAddons.midtrans_gateway ||
                   buildFallbackAddonEntry(tenantId, 'midtrans_gateway', tenantStatus, tenantExpiry, tenantActive),
+                online_store:
+                  rawAddons.online_store ||
+                  buildFallbackAddonEntry(tenantId, 'online_store', tenantStatus, tenantExpiry, tenantActive),
               };
 
               return {
@@ -619,12 +629,14 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
     let aiActiveCount = 0;
     let onlineOrderActiveCount = 0;
     let midtransActiveCount = 0;
+    let onlineStoreActiveCount = 0;
     let totalCallsToday = 0;
 
     for (const t of tenants) {
       if (t.addons.ai_assistant.effective.canAccess) aiActiveCount += 1;
       if (t.addons.online_order.effective.canAccess) onlineOrderActiveCount += 1;
       if (t.addons.midtrans_gateway.effective.canAccess) midtransActiveCount += 1;
+      if (t.addons.online_store.effective.canAccess) onlineStoreActiveCount += 1;
       totalCallsToday += Number(t.todayAiCalls || 0);
     }
 
@@ -633,6 +645,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
       aiActiveCount,
       onlineOrderActiveCount,
       midtransActiveCount,
+      onlineStoreActiveCount,
       totalCallsToday,
     };
   }, [tenants]);
@@ -648,6 +661,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         return false;
       }
       if (addonFilter === 'midtrans_active' && !item.addons.midtrans_gateway.effective.canAccess) {
+        return false;
+      }
+      if (addonFilter === 'online_store_active' && !item.addons.online_store.effective.canAccess) {
         return false;
       }
       if (
@@ -1082,8 +1098,8 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
         </div>
       )}
 
-      {/* KPI Strip: Ringkasan Add-on Management */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      {/* KPI Strip: Ringkasan 4 Add-on Management */}
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
         <div className="bg-white rounded-xl border border-gray-200 p-4">
           <p className="text-xs font-medium text-gray-500">Status Global AI</p>
           <p
@@ -1107,28 +1123,37 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
             {summaryStats.aiActiveCount}
             <span className="text-xs font-normal text-gray-400"> / {summaryStats.totalTenants}</span>
           </p>
-          <p className="text-[11px] text-gray-500 mt-1">Tenant aktif &amp; berlaku</p>
+          <p className="text-[11px] text-gray-500 mt-1">Chat Tim, Analis &amp; Harga</p>
         </div>
 
         <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-gray-500">Online Order Aktif</p>
+          <p className="text-xs font-medium text-gray-500">Online Order (Parser)</p>
           <p className="text-2xl font-bold text-teal-700 mt-1 tabular-nums">
             {summaryStats.onlineOrderActiveCount}
             <span className="text-xs font-normal text-gray-400"> / {summaryStats.totalTenants}</span>
           </p>
-          <p className="text-[11px] text-gray-500 mt-1">Lintas paket (manual)</p>
+          <p className="text-[11px] text-gray-500 mt-1">Parser teks menu Penjualan</p>
         </div>
 
         <div className="bg-white rounded-xl border border-gray-200 p-4">
-          <p className="text-xs font-medium text-gray-500">Midtrans Gateway Aktif</p>
+          <p className="text-xs font-medium text-gray-500">Midtrans Gateway</p>
           <p className="text-2xl font-bold text-indigo-700 mt-1 tabular-nums">
             {summaryStats.midtransActiveCount}
             <span className="text-xs font-normal text-gray-400"> / {summaryStats.totalTenants}</span>
           </p>
-          <p className="text-[11px] text-gray-500 mt-1">Entitlement Fase A</p>
+          <p className="text-[11px] text-gray-500 mt-1">Pembayaran online toko</p>
         </div>
 
-        <div className="bg-white rounded-xl border border-gray-200 p-4 col-span-2 lg:col-span-1">
+        <div className="bg-white rounded-xl border border-gray-200 p-4">
+          <p className="text-xs font-medium text-gray-500">Online Store (Publik)</p>
+          <p className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">
+            {summaryStats.onlineStoreActiveCount}
+            <span className="text-xs font-normal text-gray-400"> / {summaryStats.totalTenants}</span>
+          </p>
+          <p className="text-[11px] text-gray-500 mt-1">order.nalamedia.com</p>
+        </div>
+
+        <div className="bg-white rounded-xl border border-gray-200 p-4">
           <p className="text-xs font-medium text-gray-500">Panggilan AI Hari Ini</p>
           <p className="text-2xl font-bold text-pink-600 mt-1 tabular-nums">
             {summaryStats.totalCallsToday}
@@ -1329,7 +1354,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                 <span>Add-on Management per Tenant</span>
               </h2>
               <p className="text-xs text-gray-500 mt-0.5">
-                Aktivasi manual &amp; masa berlaku Add-on (AI Assistant, Online Order, Midtrans Gateway). Masa aktif Add-on wajib &le; masa aktif tenant dan terkunci otomatis saat tenant past_due/suspended/expired.
+                Aktivasi manual &amp; masa berlaku 4 Add-on (AI Assistant, Online Order Parser, Midtrans Gateway, Online Store Publik). Masa aktif Add-on wajib &le; masa aktif tenant dan terkunci otomatis saat tenant past_due/suspended/expired.
               </p>
             </div>
             <p className="text-xs text-gray-500 tabular-nums">
@@ -1360,6 +1385,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
                       | 'ai_active'
                       | 'online_order_active'
                       | 'midtrans_active'
+                      | 'online_store_active'
                       | 'revoked'
                       | 'tenant_inactive'
                   )
@@ -1369,8 +1395,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
               >
                 <option value="all">Semua Status Add-on</option>
                 <option value="ai_active">AI Assistant Aktif</option>
-                <option value="online_order_active">Online Order Aktif</option>
+                <option value="online_order_active">Online Order (Parser) Aktif</option>
                 <option value="midtrans_active">Midtrans Aktif</option>
+                <option value="online_store_active">Online Store (Publik) Aktif</option>
                 <option value="revoked">Ada Add-on Dicabut</option>
                 <option value="tenant_inactive">Langganan Tidak Aktif</option>
               </select>
@@ -1629,6 +1656,9 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* PANEL 3: KATALOG TEMPLATE RESMI & PANTAUAN ONLINE STORE */}
+      <DevOnlineStoreTemplatesPanel getAccessToken={getAccessToken} isActive={isActive} />
 
       {/* MODAL ADD-ON MANAGEMENT PER TENANT */}
       {editingTenant && (

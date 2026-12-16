@@ -58,6 +58,8 @@ import {
   type EffectiveOnlineOrderAccess,
 } from '../src/utils/branchChatAi';
 import SalesOnlineOrderPanel from './SalesOnlineOrderPanel';
+import SalesOnlineStoreInboxPanel from './SalesOnlineStoreInboxPanel';
+import type { OnlineStoreOrderRecord } from '../shared/onlineStoreTypes';
 import {
   ONLINE_ORDER_SIM_VALUE,
   convertOnlineOrderDraftToOrderItems,
@@ -1693,6 +1695,74 @@ const Sales: React.FC<SalesProps> = ({
     setTransferredQuoteBanner(null);
   };
 
+  const handleApplyOnlineStoreInboxOrder = (incoming: OnlineStoreOrderRecord) => {
+    const baseId = Date.now();
+    const mappedItems: OrderItemData[] = (incoming.items || []).map((it, idx) => {
+      const matchedProduct =
+        products.find((p) => p.id === it.productId) ||
+        products.find(
+          (p) => p.name.trim().toLowerCase() === (it.productName || '').trim().toLowerCase()
+        );
+      const matchedFinishing =
+        it.finishingName &&
+        finishings.some(
+          (f) => f.name.trim().toLowerCase() === it.finishingName.trim().toLowerCase()
+        )
+          ? finishings.find(
+              (f) => f.name.trim().toLowerCase() === it.finishingName.trim().toLowerCase()
+            )!.name
+          : 'Tanpa Finishing';
+      const lenMeters =
+        it.isAreaBased && it.lengthCm && it.lengthCm > 0
+          ? String(Number((it.lengthCm / 100).toFixed(2)))
+          : '1';
+      const widMeters =
+        it.isAreaBased && it.widthCm && it.widthCm > 0
+          ? String(Number((it.widthCm / 100).toFixed(2)))
+          : '1';
+      const descParts = [
+        `#${incoming.orderCode}`,
+        it.publicTitle || it.productName || 'Pesanan Online',
+        it.itemNote ? `(${it.itemNote})` : '',
+      ].filter(Boolean);
+
+      return {
+        id: baseId + idx + 1,
+        productId: matchedProduct ? matchedProduct.id : null,
+        finishing: matchedFinishing,
+        description: descParts.join(' - '),
+        length: lenMeters,
+        width: widMeters,
+        qty: Math.max(1, Math.floor(Number(it.qty) || 1)),
+      };
+    });
+
+    if (mappedItems.length === 0) return;
+
+    const normalizedWa = normalizeIndonesianPhone(incoming.customerPhone);
+    const matchedCustomer = customers.find((c) => {
+      const nameMatch =
+        c.name.trim().toLowerCase() === incoming.customerName.trim().toLowerCase();
+      const phoneMatch =
+        normalizedWa &&
+        normalizeIndonesianPhone(c.contact || '') === normalizedWa;
+      return nameMatch || phoneMatch;
+    });
+
+    const targetCustomerLabel = matchedCustomer
+      ? matchedCustomer.name
+      : `${incoming.customerName} (${incoming.customerPhone})`;
+
+    setOrderItems(mappedItems);
+    setCustomer(targetCustomerLabel);
+    setCustomerInputValue(targetCustomerLabel);
+    setEditingOrderId(null);
+    setEditingOriginalOrder(null);
+    setHasPricingChanges(false);
+    setTransferredQuoteBanner(null);
+    setMode('order');
+  };
+
   const handleNewOrder = () => { resetForm(); alert("Formulir dibersihkan."); };
 
   const [isSavingOrder, setIsSavingOrder] = useState(false);
@@ -2724,6 +2794,13 @@ const Sales: React.FC<SalesProps> = ({
         <div className="lg:col-span-2 bg-white p-6 rounded-xl shadow-md">
           {mode === 'order' ? (
             <>
+              <SalesOnlineStoreInboxPanel
+                activeBranchId={activeBranchId}
+                storeName={storeInfo?.name || 'Toko'}
+                isDemoMode={Boolean(isDemoMode)}
+                getAccessToken={getAccessToken}
+                onApplyToPosOrder={handleApplyOnlineStoreInboxOrder}
+              />
               <h2 className="text-xl font-bold mb-4 border-b pb-4">Order Hari Ini</h2>
               <div className="relative mb-3">
                 <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
