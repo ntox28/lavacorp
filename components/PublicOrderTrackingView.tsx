@@ -1039,9 +1039,12 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                       <tbody className="divide-y divide-slate-100 text-xs">
                         {orderItems.length > 0 ? (
                           orderItems.map((item, idx) => {
+                            const descriptionText = item.description?.trim() || '';
+                            const productNameText = item.product_name?.trim() || '';
+                            const categoryText = item.category?.trim() || '';
                             const title =
-                              item.product_name?.trim() ||
-                              item.description?.trim() ||
+                              descriptionText ||
+                              productNameText ||
                               `Item ${idx + 1}`;
                             const hasDimensions =
                               typeof item.length === 'number' &&
@@ -1057,15 +1060,21 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                               item.finishing.trim().toLowerCase() !== 'tanpa finishing'
                                 ? item.finishing.trim()
                                 : '';
-                            const extraNote =
-                              item.description?.trim() &&
-                              item.description.trim() !== title
-                                ? item.description.trim()
+                            const materialLabel =
+                              productNameText &&
+                              productNameText.toLowerCase() !== title.toLowerCase()
+                                ? productNameText
+                                : '';
+                            const categoryLabel =
+                              categoryText &&
+                              categoryText.toLowerCase() !== title.toLowerCase() &&
+                              categoryText.toLowerCase() !== materialLabel.toLowerCase()
+                                ? categoryText
                                 : '';
                             const subMeta = [
-                              item.category?.trim() || null,
+                              materialLabel || null,
+                              categoryLabel || null,
                               finishingLabel ? `Finishing: ${finishingLabel}` : null,
-                              extraNote || null,
                             ]
                               .filter(Boolean)
                               .join(' • ');
