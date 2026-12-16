@@ -684,6 +684,11 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
                           {channelDisplay}
                         </span>
                       )}
+                      {tx.channelSource === 'public_cek_order' && (
+                        <span className="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-[10px] font-semibold text-sky-800">
+                          Cek Order
+                        </span>
+                      )}
                       <span
                         className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${badge.className}`}
                       >

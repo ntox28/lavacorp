@@ -737,3 +737,62 @@ export interface TenantOrderPaymentSyncResponse {
   error?: string;
 }
 
+// ============================================================================
+// PUBLIC /cek-order MIDTRANS PAYMENT TYPES (JALUR 1 — PELANGGAN JARAK JAUH)
+// ============================================================================
+
+export interface PublicCekOrderPaymentTransaction {
+  externalOrderId: string;
+  environment: TenantMidtransEnvironment;
+  paymentStage: TenantOrderPaymentStage;
+  selectedChannel: TenantMidtransPaymentMethodCode | null;
+  amount: number;
+  principalAmount: number;
+  customerFeeAmount: number;
+  feeBorneBy: TenantMidtransFeeBorneBy;
+  paymentType: string | null;
+  status: TenantOrderPaymentStatus;
+  snapToken: string | null;
+  redirectUrl: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface PublicCekOrderOnlinePaymentInfo {
+  available: boolean;
+  environment: TenantMidtransEnvironment;
+  clientKey: string;
+  allowedPaymentMethods: TenantMidtransPaymentMethodCode[];
+  feeConfig: TenantMidtransFeeConfig;
+  activeTransaction: PublicCekOrderPaymentTransaction | null;
+}
+
+export interface PublicCekOrderOrderPaymentSummary {
+  invoiceNumber: string;
+  totalAmount: number;
+  paidAmount: number;
+  remainingAmount: number;
+  paymentStatus: 'paid' | 'partial' | 'unpaid';
+  paymentStatusLabel: string;
+}
+
+export interface PublicCekOrderPaymentCheckoutResponse {
+  ok: boolean;
+  reused?: boolean;
+  environment: TenantMidtransEnvironment;
+  clientKey: string;
+  transaction: PublicCekOrderPaymentTransaction;
+  orderSummary: PublicCekOrderOrderPaymentSummary;
+  error?: string;
+}
+
+export interface PublicCekOrderPaymentSyncResponse {
+  ok: boolean;
+  settled: boolean;
+  idempotent?: boolean;
+  transaction: PublicCekOrderPaymentTransaction;
+  orderSummary?: PublicCekOrderOrderPaymentSummary;
+  message: string;
+  error?: string;
+}
+

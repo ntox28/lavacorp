@@ -6,6 +6,11 @@ import {
   DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS,
   sanitizeTenantMidtransFeeConfig,
   TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS,
+  type PublicCekOrderOnlinePaymentInfo,
+  type PublicCekOrderOrderPaymentSummary,
+  type PublicCekOrderPaymentCheckoutResponse,
+  type PublicCekOrderPaymentSyncResponse,
+  type PublicCekOrderPaymentTransaction,
   type TenantMidtransEnvironment,
   type TenantMidtransFeeBorneBy,
   type TenantMidtransFeeConfig,
@@ -1717,3 +1722,451 @@ export async function processTenantMidtransOrderWebhook(params: {
     },
   };
 }
+
+// ============================================================================
+// PUBLIC /cek-order MIDTRANS HELPERS (JALUR 1 — PELANGGAN JARAK JAUH)
+// - Hanya bayar penuh sesuai sisa tagihan nota (principal_amount = remainingAmount)
+// - Skema surcharge identik dengan Piutang & Arus Kas
+// - Isolasi ketat antar-toko, antar-nota, dan Sandbox vs Production
+// - Sanitasi pesan error penuh untuk pelanggan publik
+// ============================================================================
+
+const PUBLIC_FORBIDDEN_ERROR_PATTERNS = [
+  /developer/i,
+  /pengembang/i,
+  /database/i,
+  /\bsql\b/i,
+  /supabase/i,
+  /postgrest/i,
+  /\bpgrst\d*/i,
+  /\bschema\b/i,
+  /\btable\b/i,
+  /\brelation\b/i,
+  /\brpc\b/i,
+  /server\s*key/i,
+  /client\s*key/i,
+  /master\s*key/i,
+  /addon_credentials/i,
+  /dashboard\s+midtrans/i,
+  /add-?on/i,
+  /\bowner\b/i,
+  /kredensial/i,
+  /piutang/i,
+  /\b(401|403|404|409|422|500|502|503|504)\b/,
+  /failed\s+to\s+fetch/i,
+  /network\s*error/i,
+  /typeerror|syntaxerror|referenceerror/i,
+  /tenant_order_payment/i,
+  /tenant_payment_gateways/i,
+  /apply_verified_tenant/i,
+];
+
+export function sanitizePublicCustomerErrorMessage(
+  rawMessage: unknown,
+  fallback = 'Layanan pembayaran online sedang tidak tersedia sementara. Silakan coba beberapa saat lagi atau hubungi toko.'
+): string {
+  const clean = typeof rawMessage === 'string' ? rawMessage.trim() : '';
+  if (!clean || clean.length > 260) {
+    return fallback;
+  }
+  if (PUBLIC_FORBIDDEN_ERROR_PATTERNS.some((pattern) => pattern.test(clean))) {
+    return fallback;
+  }
+  return clean;
+}
+
+function mapOrderPaymentTxPublicToCekOrder(
+  tx: TenantOrderPaymentTransactionPublic
+): PublicCekOrderPaymentTransaction {
+  return {
+    externalOrderId: tx.externalOrderId,
+    environment: tx.environment,
+    paymentStage: tx.paymentStage,
+    selectedChannel: tx.selectedChannel,
+    amount: tx.amount,
+    principalAmount: tx.principalAmount,
+    customerFeeAmount: tx.customerFeeAmount,
+    feeBorneBy: tx.feeBorneBy,
+    paymentType: tx.paymentType,
+    status: tx.status,
+    snapToken: tx.snapToken,
+    redirectUrl: tx.redirectUrl,
+    expiresAt: tx.expiresAt,
+    createdAt: tx.createdAt,
+  };
+}
+
+function buildPublicCekOrderSummary(params: {
+  orderId: string;
+  totalAmount: number;
+  discount: number;
+  totalPaid: number;
+  remainingAmount: number;
+  paymentStatus: 'Belum Lunas' | 'Lunas';
+}): PublicCekOrderOrderPaymentSummary {
+  const netTotal = Math.max(0, Math.round(params.totalAmount - params.discount));
+  const paid = Math.max(0, Math.round(params.totalPaid));
+  const remaining = Math.max(0, Math.round(params.remainingAmount));
+  const isPaid = params.paymentStatus === 'Lunas' || (remaining <= 0 && (netTotal > 0 || paid > 0));
+  const paymentStatus: 'paid' | 'partial' | 'unpaid' = isPaid
+    ? 'paid'
+    : paid > 0
+      ? 'partial'
+      : 'unpaid';
+  const paymentStatusLabel = isPaid ? 'Lunas' : paid > 0 ? 'DP' : 'Belum Lunas';
+
+  return {
+    invoiceNumber: params.orderId,
+    totalAmount: netTotal,
+    paidAmount: paid,
+    remainingAmount: isPaid ? 0 : remaining,
+    paymentStatus,
+    paymentStatusLabel,
+  };
+}
+
+export async function getPublicCekOrderOnlinePaymentInfo(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+  orderId: string;
+  remainingAmount: number;
+  isLegacyOrder?: boolean;
+}): Promise<PublicCekOrderOnlinePaymentInfo> {
+  const emptyInfo: PublicCekOrderOnlinePaymentInfo = {
+    available: false,
+    environment: 'production',
+    clientKey: '',
+    allowedPaymentMethods: [],
+    feeConfig: sanitizeTenantMidtransFeeConfig(null),
+    activeTransaction: null,
+  };
+
+  if (params.isLegacyOrder || !Number.isFinite(params.remainingAmount) || Math.round(params.remainingAmount) <= 0) {
+    return emptyInfo;
+  }
+
+  const availability = await getTenantOrderMidtransAvailability({
+    adminClient: params.adminClient,
+    tenant: params.tenant,
+  });
+
+  if (!availability.available || !availability.clientKey) {
+    return emptyInfo;
+  }
+
+  const expectedPrincipal = Math.round(params.remainingAmount);
+  let activeTransaction: PublicCekOrderPaymentTransaction | null = null;
+
+  try {
+    const { data: rows, error } = await params.adminClient
+      .from('tenant_order_payment_transactions')
+      .select('*')
+      .eq('tenant_id', params.tenant.id)
+      .eq('order_id', params.orderId)
+      .eq('environment', availability.environment)
+      .in('status', ['pending', 'initiated'])
+      .order('created_at', { ascending: false })
+      .limit(10);
+
+    if (!error && Array.isArray(rows)) {
+      const nowMs = Date.now();
+      for (const rawRow of rows) {
+        const mapped = mapOrderPaymentTxRowToPublic(rawRow as Record<string, unknown>);
+        const expiresMs = mapped.expiresAt ? new Date(mapped.expiresAt).getTime() : NaN;
+        const isNotExpired = !Number.isFinite(expiresMs) || expiresMs > nowMs + 60_000;
+        const matchesPrincipal =
+          mapped.feeBorneBy === 'customer' && mapped.principalAmount === expectedPrincipal;
+        const hasCheckoutAction = Boolean(mapped.snapToken || mapped.redirectUrl);
+        if (isNotExpired && matchesPrincipal && hasCheckoutAction) {
+          activeTransaction = mapOrderPaymentTxPublicToCekOrder(mapped);
+          break;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[getPublicCekOrderOnlinePaymentInfo] Failed loading active tx:', err);
+  }
+
+  return {
+    available: true,
+    environment: availability.environment,
+    clientKey: availability.clientKey,
+    allowedPaymentMethods: availability.allowedPaymentMethods,
+    feeConfig: sanitizeTenantMidtransFeeConfig(availability.feeConfig),
+    activeTransaction,
+  };
+}
+
+export async function createPublicCekOrderMidtransCheckout(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+  orderId: string;
+  selectedChannel: unknown;
+  idempotencyKey?: unknown;
+  isLegacyOrder?: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<
+  | (Omit<PublicCekOrderPaymentCheckoutResponse, 'ok'> & { ok: true })
+  | { ok: false; status: number; error: string }
+> {
+  if (params.isLegacyOrder) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Pesanan ini tidak mendukung pembayaran online otomatis. Silakan hubungi toko.',
+    };
+  }
+
+  const runtime = await resolveActiveTenantMidtransRuntime({
+    adminClient: params.adminClient,
+    tenant: params.tenant,
+    requireAddonActive: true,
+    requireOwnerEnabled: true,
+  });
+
+  if (runtime.ok === false) {
+    return {
+      ok: false,
+      status: runtime.status === 503 ? 503 : 400,
+      error:
+        'Pembayaran online otomatis untuk toko ini sedang tidak tersedia. Silakan hubungi toko untuk bantuan pembayaran.',
+    };
+  }
+
+  const orderRes = await loadAuthoritativeOrderState({
+    adminClient: params.adminClient,
+    tenantId: params.tenant.id,
+    orderId: params.orderId,
+    isOwner: true,
+  });
+
+  if (orderRes.ok === false) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Data pesanan tidak ditemukan. Silakan periksa kembali tautan pesanan Anda.',
+    };
+  }
+
+  const order = orderRes.state;
+  if (order.paymentStatus === 'Lunas' || order.remainingAmount <= 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Tagihan pesanan ini sudah lunas dan tidak memerlukan pembayaran baru.',
+    };
+  }
+
+  const requestedChannel = normalizeSelectedPaymentChannel(params.selectedChannel);
+  const selectedChannel: TenantMidtransPaymentMethodCode | null =
+    requestedChannel && runtime.allowedPaymentMethods.includes(requestedChannel)
+      ? requestedChannel
+      : !requestedChannel && runtime.allowedPaymentMethods.length === 1
+        ? runtime.allowedPaymentMethods[0]
+        : null;
+
+  if (!selectedChannel) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Silakan pilih metode pembayaran yang tersedia terlebih dahulu.',
+    };
+  }
+
+  // Reuse unexpired pending transaction for the exact same order, environment, channel, and full remaining principal
+  try {
+    const { data: pendingRows } = await params.adminClient
+      .from('tenant_order_payment_transactions')
+      .select('*')
+      .eq('tenant_id', params.tenant.id)
+      .eq('order_id', order.orderId)
+      .eq('environment', runtime.environment)
+      .eq('selected_channel', selectedChannel)
+      .eq('fee_borne_by', 'customer')
+      .eq('principal_amount', order.remainingAmount)
+      .in('status', ['pending', 'initiated'])
+      .order('created_at', { ascending: false })
+      .limit(5);
+
+    if (Array.isArray(pendingRows) && pendingRows.length > 0) {
+      const nowMs = Date.now();
+      for (const rawRow of pendingRows) {
+        const mapped = mapOrderPaymentTxRowToPublic(rawRow as Record<string, unknown>);
+        const expiresMs = mapped.expiresAt ? new Date(mapped.expiresAt).getTime() : NaN;
+        const isFresh = !Number.isFinite(expiresMs) || expiresMs > nowMs + 5 * 60_000;
+        if (isFresh && mapped.snapToken) {
+          return {
+            ok: true,
+            reused: true,
+            environment: mapped.environment,
+            clientKey: mapped.clientKey || runtime.clientKey,
+            transaction: mapOrderPaymentTxPublicToCekOrder(mapped),
+            orderSummary: buildPublicCekOrderSummary({
+              orderId: order.orderId,
+              totalAmount: order.totalAmount,
+              discount: order.discount,
+              totalPaid: order.totalPaid,
+              remainingAmount: order.remainingAmount,
+              paymentStatus: order.paymentStatus,
+            }),
+          };
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[createPublicCekOrderMidtransCheckout] Pending tx lookup skipped:', err);
+  }
+
+  // Strictly enforce FULL remaining balance on /cek-order (no arbitrary partial input from public client)
+  const result = await createTenantOrderMidtransCheckout({
+    adminClient: params.adminClient,
+    tenant: params.tenant,
+    callerUserId: null,
+    callerLabel: 'Pelanggan (Cek Order)',
+    isOwner: true,
+    input: {
+      orderId: order.orderId,
+      amount: order.remainingAmount,
+      selectedChannel,
+      paymentStage: order.totalPaid > 0 ? 'settlement' : 'full',
+      channelSource: 'public_cek_order',
+      idempotencyKey: params.idempotencyKey,
+    },
+    fetchImpl: params.fetchImpl,
+  });
+
+  if (result.ok === false) {
+    return {
+      ok: false,
+      status: result.status >= 500 ? 503 : result.status,
+      error: sanitizePublicCustomerErrorMessage(
+        result.error,
+        'Pembayaran online belum dapat diproses saat ini. Silakan coba beberapa saat lagi atau hubungi toko.'
+      ),
+    };
+  }
+
+  return {
+    ok: true,
+    reused: Boolean(result.reused),
+    environment: result.environment,
+    clientKey: result.clientKey,
+    transaction: mapOrderPaymentTxPublicToCekOrder(result.transaction),
+    orderSummary: buildPublicCekOrderSummary({
+      orderId: result.orderSummary.orderId,
+      totalAmount: result.orderSummary.totalAmount,
+      discount: result.orderSummary.discount,
+      totalPaid: result.orderSummary.totalPaid,
+      remainingAmount: result.orderSummary.remainingAmount,
+      paymentStatus: result.orderSummary.paymentStatus,
+    }),
+  };
+}
+
+export async function syncPublicCekOrderPaymentStatus(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+  orderId: string;
+  externalOrderId: string;
+  fetchImpl?: typeof fetch;
+}): Promise<
+  | (Omit<PublicCekOrderPaymentSyncResponse, 'ok'> & { ok: true })
+  | { ok: false; status: number; error: string }
+> {
+  const cleanExtId = String(params.externalOrderId || '').trim();
+  const cleanOrderId = String(params.orderId || '').trim();
+  if (!cleanExtId || !cleanOrderId) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Data transaksi pembayaran tidak ditemukan. Silakan muat ulang halaman.',
+    };
+  }
+
+  // Strict ownership verification: externalOrderId MUST belong to this exact tenant AND verified orderId
+  const { data: txOwnershipRow, error: ownerErr } = await params.adminClient
+    .from('tenant_order_payment_transactions')
+    .select('id, order_id, tenant_id')
+    .eq('tenant_id', params.tenant.id)
+    .eq('order_id', cleanOrderId)
+    .eq('external_order_id', cleanExtId)
+    .maybeSingle();
+
+  if (ownerErr) {
+    console.error('[syncPublicCekOrderPaymentStatus] ownership lookup error:', ownerErr.message);
+    return {
+      ok: false,
+      status: 503,
+      error: 'Status pembayaran belum dapat diperiksa saat ini. Silakan coba beberapa saat lagi.',
+    };
+  }
+
+  if (!txOwnershipRow) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Transaksi pembayaran tidak ditemukan untuk pesanan ini.',
+    };
+  }
+
+  const syncRes = await syncTenantOrderPaymentStatus({
+    adminClient: params.adminClient,
+    tenant: params.tenant,
+    isOwner: true,
+    externalOrderId: cleanExtId,
+    fetchImpl: params.fetchImpl,
+  });
+
+  if (syncRes.ok === false) {
+    return {
+      ok: false,
+      status: syncRes.status >= 500 ? 503 : syncRes.status,
+      error: sanitizePublicCustomerErrorMessage(
+        syncRes.error,
+        'Status pembayaran belum dapat diperiksa saat ini. Silakan coba beberapa saat lagi.'
+      ),
+    };
+  }
+
+  // Reload authoritative order summary (including discount) so client total_amount matches public_track_order
+  const orderRes = await loadAuthoritativeOrderState({
+    adminClient: params.adminClient,
+    tenantId: params.tenant.id,
+    orderId: cleanOrderId,
+    isOwner: true,
+  });
+
+  const customerStatusMessages: Record<TenantOrderPaymentStatus, string> = {
+    initiated: 'Instruksi pembayaran telah dibuat. Silakan selesaikan pembayaran Anda.',
+    pending: 'Pembayaran Anda masih menunggu penyelesaian. Klik Cek Status setelah membayar.',
+    settled: 'Pembayaran Anda telah terverifikasi lunas secara otomatis.',
+    expired: 'Tautan pembayaran sebelumnya telah kedaluwarsa. Silakan buat pembayaran baru.',
+    cancelled: 'Transaksi pembayaran dibatalkan. Anda dapat memulai pembayaran baru.',
+    failed: 'Transaksi pembayaran tidak berhasil. Silakan coba lagi atau pilih metode lain.',
+    refunded: 'Transaksi pembayaran ini telah dikembalikan (refund).',
+  };
+
+  return {
+    ok: true,
+    settled: syncRes.settled,
+    idempotent: syncRes.idempotent,
+    transaction: mapOrderPaymentTxPublicToCekOrder(syncRes.transaction),
+    ...(orderRes.ok
+      ? {
+          orderSummary: buildPublicCekOrderSummary({
+            orderId: orderRes.state.orderId,
+            totalAmount: orderRes.state.totalAmount,
+            discount: orderRes.state.discount,
+            totalPaid: orderRes.state.totalPaid,
+            remainingAmount: orderRes.state.remainingAmount,
+            paymentStatus: orderRes.state.paymentStatus,
+          }),
+        }
+      : {}),
+    message: syncRes.settled
+      ? 'Pembayaran Anda telah terverifikasi lunas secara otomatis.'
+      : customerStatusMessages[syncRes.transaction.status] ||
+        'Status pembayaran berhasil diperbarui.',
+  };
+}
+

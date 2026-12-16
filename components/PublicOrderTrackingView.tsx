@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   MagnifyingGlassIcon,
   CalendarDaysIcon,
@@ -9,9 +9,96 @@ import {
   PrinterIcon,
   CubeIcon,
   TruckIcon,
+  CreditCardIcon,
+  ArrowPathIcon,
+  CheckCircleIcon,
+  ExclamationTriangleIcon,
+  LockClosedIcon,
 } from '@/components/Icons';
 import LoginBackgroundShell from '@/components/LoginBackgroundShell';
 import type { LoginBackgroundConfig } from '../shared/loginBackgroundConfig';
+import {
+  DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS,
+  TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS,
+  calculateCustomerMidtransSurcharge,
+  getTenantMidtransMethodLabel,
+  type PublicCekOrderOnlinePaymentInfo,
+  type PublicCekOrderOrderPaymentSummary,
+  type PublicCekOrderPaymentCheckoutResponse,
+  type PublicCekOrderPaymentSyncResponse,
+  type PublicCekOrderPaymentTransaction,
+  type TenantMidtransPaymentMethodCode,
+} from '../shared/tenantAiTypes';
+import {
+  isSafeMidtransRedirectUrl,
+  loadMidtransSnapScript,
+} from '../src/utils/midtransSnap';
+
+const PRIMARY_CEK_ORDER_REDIRECT_URL = 'https://nalamedia.com/cek-order';
+const FALLBACK_CEK_ORDER_REDIRECT_URL = 'https://app.nalamedia.com/register';
+
+const CLIENT_FORBIDDEN_ERROR_PATTERNS = [
+  /developer/i,
+  /pengembang/i,
+  /database/i,
+  /\bsql\b/i,
+  /supabase/i,
+  /postgrest/i,
+  /\bpgrst\d*/i,
+  /\bschema\b/i,
+  /\btable\b/i,
+  /\brpc\b/i,
+  /server\s*key/i,
+  /client\s*key/i,
+  /\b(401|403|404|409|422|500|502|503|504)\b/,
+  /failed\s+to\s+fetch/i,
+  /network\s*error/i,
+  /load\s+failed/i,
+  /typeerror|syntaxerror|referenceerror/i,
+  /unexpected\s+token/i,
+  /json/i,
+];
+
+const sanitizeCustomerUiError = (raw: unknown, fallback: string): string => {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text || text.length > 260) return fallback;
+  if (CLIENT_FORBIDDEN_ERROR_PATTERNS.some((pattern) => pattern.test(text))) {
+    return fallback;
+  }
+  return text;
+};
+
+const resolveStandaloneRedirectUrl = (): string | null => {
+  if (typeof window === 'undefined') return PRIMARY_CEK_ORDER_REDIRECT_URL;
+  const host = (window.location.hostname || '').toLowerCase();
+  const normalizedPath = (window.location.pathname || '/').replace(/\/+$/, '').toLowerCase() || '/';
+
+  const isPrimaryHost = host === 'nalamedia.com' || host === 'www.nalamedia.com';
+  const isPrimaryPath = normalizedPath === '/cek-order' || normalizedPath.startsWith('/cek-order/');
+  if (isPrimaryHost && isPrimaryPath) {
+    return FALLBACK_CEK_ORDER_REDIRECT_URL;
+  }
+
+  if (host === 'app.nalamedia.com' && normalizedPath === '/register') {
+    return null;
+  }
+
+  return PRIMARY_CEK_ORDER_REDIRECT_URL;
+};
+
+const readInitialLinkParams = (): { toko: string; inv: string; hasValidLink: boolean } => {
+  if (typeof window === 'undefined') {
+    return { toko: '', inv: '', hasValidLink: false };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const toko = (params.get('toko') || params.get('slug') || '').trim();
+  const inv = (params.get('inv') || params.get('nota') || '').trim();
+  return {
+    toko,
+    inv,
+    hasValidLink: Boolean(toko && inv),
+  };
+};
 
 interface TrackingStoreInfo {
   slug?: string;
@@ -68,6 +155,7 @@ interface TrackingResponse {
   message: string;
   order: TrackingOrderInfo | null;
   store: TrackingStoreInfo | null;
+  online_payment?: PublicCekOrderOnlinePaymentInfo | null;
 }
 
 interface PublicOrderTrackingViewProps {
@@ -153,54 +241,108 @@ const PRODUCTION_STEPS = [
 export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = ({
   loginBackground,
 }) => {
-  const [storeIdentifier, setStoreIdentifier] = useState('');
-  const [invoiceNumber, setInvoiceNumber] = useState('');
+  const initialLink = useMemo(() => readInitialLinkParams(), []);
+  const [storeIdentifier] = useState(initialLink.toko);
+  const [invoiceNumber] = useState(initialLink.inv);
+  const hasValidLink = initialLink.hasValidLink;
+  const standaloneRedirectTarget = useMemo(
+    () => (hasValidLink ? null : resolveStandaloneRedirectUrl()),
+    [hasValidLink]
+  );
+
   const [phoneLast4, setPhoneLast4] = useState('');
-  const [isPrefilledFromLink, setIsPrefilledFromLink] = useState(false);
+  const [verifiedPhoneLast4, setVerifiedPhoneLast4] = useState('');
   const [isPhoneLocked, setIsPhoneLocked] = useState(true);
 
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [trackingData, setTrackingData] = useState<TrackingResponse | null>(null);
 
+  // State khusus Jalur 1 — Pembayaran Otomatis Midtrans
+  const [onlinePayment, setOnlinePayment] = useState<PublicCekOrderOnlinePaymentInfo | null>(null);
+  const [selectedChannel, setSelectedChannel] = useState<TenantMidtransPaymentMethodCode>('qris');
+  const [isCreatingPayment, setIsCreatingPayment] = useState(false);
+  const [isSyncingPayment, setIsSyncingPayment] = useState(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [paymentInfo, setPaymentInfo] = useState<string | null>(null);
+  const [paymentSettledBanner, setPaymentSettledBanner] = useState<string | null>(null);
+
   const phoneInputRef = useRef<HTMLInputElement>(null);
 
+  // Jalur 2 (Mandiri = OFF): redirect anti-loop keluar ke nalamedia.com/cek-order (fallback app.nalamedia.com/register)
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    document.title = 'Cek Status & Riwayat Pesanan';
-    const params = new URLSearchParams(window.location.search);
-    const tokoParam = (params.get('toko') || params.get('slug') || '').trim();
-    const invParam = (params.get('inv') || params.get('nota') || '').trim();
-
-    if (tokoParam) setStoreIdentifier(tokoParam);
-    if (invParam) setInvoiceNumber(invParam);
-
-    const hasPrefill = Boolean(tokoParam && invParam);
-    setIsPrefilledFromLink(hasPrefill);
-
-    if (hasPrefill) {
-      setTimeout(() => {
-        setIsPhoneLocked(false);
-        phoneInputRef.current?.focus();
-      }, 150);
+    if (!hasValidLink) {
+      document.title = 'Mengalihkan...';
+      if (standaloneRedirectTarget) {
+        window.location.replace(standaloneRedirectTarget);
+      }
+      return;
     }
+
+    document.title = 'Cek Status & Riwayat Pesanan';
+    const focusTimer = window.setTimeout(() => {
+      setIsPhoneLocked(false);
+      phoneInputRef.current?.focus();
+    }, 150);
+
+    return () => window.clearTimeout(focusTimer);
+  }, [hasValidLink, standaloneRedirectTarget]);
+
+  const availableChannels = useMemo(() => {
+    const allowedCodes =
+      onlinePayment?.allowedPaymentMethods && onlinePayment.allowedPaymentMethods.length > 0
+        ? onlinePayment.allowedPaymentMethods
+        : DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS;
+    const allowedSet = new Set<TenantMidtransPaymentMethodCode>(allowedCodes);
+    const filtered = TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS.filter((opt) =>
+      allowedSet.has(opt.code)
+    );
+    return filtered.length > 0 ? filtered : [...TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS];
+  }, [onlinePayment?.allowedPaymentMethods]);
+
+  useEffect(() => {
+    if (!availableChannels.some((ch) => ch.code === selectedChannel)) {
+      setSelectedChannel(availableChannels[0]?.code || 'qris');
+    }
+  }, [availableChannels, selectedChannel]);
+
+  const applyOrderSummaryUpdate = useCallback((summary?: PublicCekOrderOrderPaymentSummary) => {
+    if (!summary) return;
+    setTrackingData((prev) => {
+      if (!prev || !prev.order) return prev;
+      return {
+        ...prev,
+        order: {
+          ...prev.order,
+          total_amount: summary.totalAmount,
+          paid_amount: summary.paidAmount,
+          remaining_amount: summary.remainingAmount,
+          payment_status: summary.paymentStatus,
+          payment_status_label: summary.paymentStatusLabel,
+        },
+      };
+    });
   }, []);
 
   const handleTrack = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (!hasValidLink) return;
+
     const cleanStore = storeIdentifier.trim();
     const cleanInv = invoiceNumber.trim();
     const cleanPhone = phoneLast4.trim();
 
     if (!cleanStore || !cleanInv || !/^\d{4}$/.test(cleanPhone)) {
-      setErrorMessage(
-        'Mohon lengkapi identitas toko, nomor nota, dan tepat 4 digit terakhir nomor HP pelanggan.'
-      );
+      setErrorMessage('Mohon masukkan tepat 4 digit terakhir nomor HP pelanggan yang terdaftar.');
       return;
     }
 
     setIsLoading(true);
     setErrorMessage(null);
+    setPaymentError(null);
+    setPaymentInfo(null);
+    setPaymentSettledBanner(null);
 
     try {
       const res = await fetch('/api/public/track-order', {
@@ -215,31 +357,256 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
 
       const data = (await res.json().catch(() => ({}))) as TrackingResponse;
       if (!res.ok) {
-        throw new Error(data?.message || 'Gagal menghubungi server pelacakan.');
+        setErrorMessage(
+          sanitizeCustomerUiError(
+            data?.message,
+            'Layanan pelacakan pesanan sedang sibuk. Silakan coba beberapa saat lagi.'
+          )
+        );
+        setTrackingData(null);
+        setOnlinePayment(null);
+        return;
       }
 
       setTrackingData(data);
       if (!data.found) {
-        setErrorMessage(data.message || 'Data pesanan tidak ditemukan.');
-      } else if (data.store?.name) {
-        document.title = `Cek Order - ${data.store.name}`;
+        setOnlinePayment(null);
+        setVerifiedPhoneLast4('');
+        setErrorMessage(
+          sanitizeCustomerUiError(
+            data.message,
+            'Data pesanan tidak ditemukan. Periksa kembali 4 digit terakhir nomor HP Anda.'
+          )
+        );
+      } else {
+        setVerifiedPhoneLast4(cleanPhone);
+        const payInfo = data.online_payment || null;
+        setOnlinePayment(payInfo);
+        if (payInfo?.available) {
+          const activeChannel = payInfo.activeTransaction?.selectedChannel;
+          if (activeChannel && payInfo.allowedPaymentMethods.includes(activeChannel)) {
+            setSelectedChannel(activeChannel);
+          } else if (payInfo.allowedPaymentMethods.length > 0) {
+            setSelectedChannel(payInfo.allowedPaymentMethods[0]);
+          }
+        }
+        if (data.store?.name) {
+          document.title = `Cek Order - ${data.store.name}`;
+        }
       }
-    } catch (err: any) {
-      setErrorMessage(err?.message || 'Terjadi kesalahan koneksi. Silakan coba lagi.');
+    } catch {
+      setErrorMessage('Koneksi internet sedang terganggu. Silakan periksa jaringan Anda dan coba lagi.');
       setTrackingData(null);
+      setOnlinePayment(null);
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleResetSearch = () => {
+  const handleSyncPublicPayment = useCallback(
+    async (externalOrderId: string, quiet = false) => {
+      if (!externalOrderId || !verifiedPhoneLast4) return;
+      setIsSyncingPayment(true);
+      if (!quiet) {
+        setPaymentError(null);
+        setPaymentInfo(null);
+      }
+      try {
+        const res = await fetch('/api/public/cek-order/payment-sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            storeIdentifier: storeIdentifier.trim(),
+            invoiceNumber: invoiceNumber.trim(),
+            phoneLast4: verifiedPhoneLast4,
+            externalOrderId,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as PublicCekOrderPaymentSyncResponse;
+        if (!res.ok || !json.ok) {
+          if (!quiet) {
+            setPaymentError(
+              sanitizeCustomerUiError(
+                json?.error,
+                'Status pembayaran belum dapat diperiksa saat ini. Silakan coba beberapa saat lagi.'
+              )
+            );
+          }
+          return;
+        }
+
+        if (json.orderSummary) {
+          applyOrderSummaryUpdate(json.orderSummary);
+        }
+
+        if (json.transaction) {
+          const isStillActionable =
+            json.transaction.status === 'pending' || json.transaction.status === 'initiated';
+          setOnlinePayment((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  activeTransaction: isStillActionable ? json.transaction : null,
+                }
+              : prev
+          );
+        }
+
+        if (json.settled) {
+          setPaymentError(null);
+          setPaymentInfo(null);
+          setPaymentSettledBanner(
+            sanitizeCustomerUiError(
+              json.message,
+              'Pembayaran Anda telah terverifikasi lunas secara otomatis.'
+            )
+          );
+        } else if (!quiet) {
+          setPaymentInfo(
+            sanitizeCustomerUiError(
+              json.message,
+              'Status pembayaran berhasil diperbarui.'
+            )
+          );
+        }
+      } catch {
+        if (!quiet) {
+          setPaymentError(
+            'Koneksi sedang terganggu saat memeriksa status pembayaran. Silakan coba lagi.'
+          );
+        }
+      } finally {
+        setIsSyncingPayment(false);
+      }
+    },
+    [applyOrderSummaryUpdate, invoiceNumber, storeIdentifier, verifiedPhoneLast4]
+  );
+
+  const openSnapCheckout = useCallback(
+    async (tx: PublicCekOrderPaymentTransaction, env: 'sandbox' | 'production', pubClientKey: string) => {
+      if (!tx.snapToken || !pubClientKey) {
+        setPaymentError(
+          'Jendela pembayaran otomatis belum dapat dibuka. Silakan gunakan tombol Buka Halaman Pembayaran di bawah.'
+        );
+        return;
+      }
+
+      try {
+        const snap = await loadMidtransSnapScript({
+          environment: env,
+          clientKey: pubClientKey,
+        });
+        snap.pay(tx.snapToken, {
+          onSuccess: () => {
+            setPaymentError(null);
+            setPaymentInfo('Pembayaran selesai. Sedang memverifikasi status nota secara otomatis...');
+            void handleSyncPublicPayment(tx.externalOrderId, false);
+          },
+          onPending: () => {
+            setPaymentError(null);
+            setPaymentInfo(
+              'Instruksi pembayaran sudah dibuat. Setelah menyelesaikan transfer/QRIS, klik "Cek Status Pembayaran".'
+            );
+            void handleSyncPublicPayment(tx.externalOrderId, true);
+          },
+          onError: () => {
+            setPaymentError(
+              'Pembayaran belum berhasil diproses. Anda dapat mencoba kembali atau memilih metode pembayaran lain.'
+            );
+            void handleSyncPublicPayment(tx.externalOrderId, true);
+          },
+          onClose: () => {
+            void handleSyncPublicPayment(tx.externalOrderId, true);
+          },
+        });
+      } catch {
+        setPaymentError(
+          'Jendela pembayaran sedang tidak dapat dibuka di browser ini. Silakan klik tombol Buka Halaman Pembayaran di bawah.'
+        );
+      }
+    },
+    [handleSyncPublicPayment]
+  );
+
+  const handleStartOnlinePayment = async () => {
+    if (!onlinePayment?.available || !trackingData?.order || !verifiedPhoneLast4) return;
+    const currentRemaining = Math.max(0, Math.round(Number(trackingData.order.remaining_amount || 0)));
+    if (currentRemaining <= 0) {
+      setPaymentInfo('Tagihan pesanan ini sudah lunas.');
+      return;
+    }
+
+    setIsCreatingPayment(true);
+    setPaymentError(null);
+    setPaymentInfo(null);
+
+    try {
+      const idemKey = `cek-${invoiceNumber.trim()}-${selectedChannel}-${currentRemaining}-${Date.now()}`;
+      const res = await fetch('/api/public/cek-order/payment-checkout', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-idempotency-key': idemKey,
+        },
+        body: JSON.stringify({
+          storeIdentifier: storeIdentifier.trim(),
+          invoiceNumber: invoiceNumber.trim(),
+          phoneLast4: verifiedPhoneLast4,
+          selectedChannel,
+          idempotencyKey: idemKey,
+        }),
+      });
+
+      const json = (await res.json().catch(() => ({}))) as PublicCekOrderPaymentCheckoutResponse;
+      if (!res.ok || !json.ok || !json.transaction) {
+        setPaymentError(
+          sanitizeCustomerUiError(
+            json?.error,
+            'Pembayaran online belum dapat diproses saat ini. Silakan coba beberapa saat lagi atau hubungi toko.'
+          )
+        );
+        return;
+      }
+
+      if (json.orderSummary) {
+        applyOrderSummaryUpdate(json.orderSummary);
+      }
+
+      setOnlinePayment((prev) =>
+        prev
+          ? {
+              ...prev,
+              environment: json.environment,
+              clientKey: json.clientKey,
+              activeTransaction: json.transaction,
+            }
+          : prev
+      );
+
+      setPaymentInfo('Membuka halaman pembayaran otomatis...');
+      await openSnapCheckout(json.transaction, json.environment, json.clientKey);
+    } catch {
+      setPaymentError(
+        'Koneksi sedang terganggu saat menyiapkan pembayaran. Silakan periksa jaringan Anda dan coba lagi.'
+      );
+    } finally {
+      setIsCreatingPayment(false);
+    }
+  };
+
+  const handleLockOrderDetail = () => {
     setTrackingData(null);
+    setOnlinePayment(null);
     setPhoneLast4('');
+    setVerifiedPhoneLast4('');
     setErrorMessage(null);
+    setPaymentError(null);
+    setPaymentInfo(null);
+    setPaymentSettledBanner(null);
     if (typeof document !== 'undefined') {
       document.title = 'Cek Status & Riwayat Pesanan';
     }
-    setTimeout(() => {
+    window.setTimeout(() => {
       setIsPhoneLocked(false);
       phoneInputRef.current?.focus();
     }, 100);
@@ -251,6 +618,63 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
   const currentStep = Math.min(Math.max(Number(order?.status_step || 1), 1), 5);
   const totalSteps = Number(order?.total_steps || 5);
   const orderItems = Array.isArray(order?.items) ? order.items : [];
+  const remainingAmountRounded = Math.max(0, Math.round(Number(order?.remaining_amount || 0)));
+
+  const surchargePreview = useMemo(
+    () =>
+      calculateCustomerMidtransSurcharge({
+        principalAmount: remainingAmountRounded,
+        selectedChannel,
+        feeConfig: onlinePayment?.feeConfig,
+      }),
+    [remainingAmountRounded, selectedChannel, onlinePayment?.feeConfig]
+  );
+
+  const activeTx = onlinePayment?.activeTransaction || null;
+  const isActiveTxMatchingCurrentSelection = Boolean(
+    activeTx &&
+      (activeTx.status === 'pending' || activeTx.status === 'initiated') &&
+      activeTx.selectedChannel === selectedChannel &&
+      activeTx.principalAmount === remainingAmountRounded
+  );
+  const safeActiveRedirectUrl =
+    activeTx && isSafeMidtransRedirectUrl(activeTx.redirectUrl) ? activeTx.redirectUrl : null;
+
+  // Jalur 2 (Mandiri = OFF): tampilkan layar pengalihan bersih tanpa form pencarian mandiri
+  if (!hasValidLink) {
+    const fallbackHref = standaloneRedirectTarget || FALLBACK_CEK_ORDER_REDIRECT_URL;
+    return (
+      <LoginBackgroundShell loginBackground={loginBackground}>
+        {({ hasBackgroundImage }) => (
+          <div className="w-full max-w-md mx-auto py-8 px-4">
+            <div
+              className={`bg-white text-slate-900 rounded-2xl p-6 sm:p-8 text-center space-y-4 ${
+                hasBackgroundImage
+                  ? 'shadow-2xl border border-white/80'
+                  : 'shadow-lg border border-slate-200'
+              }`}
+            >
+              <div className="h-11 w-11 rounded-full bg-pink-50 border border-pink-200 text-pink-600 flex items-center justify-center mx-auto">
+                <ArrowPathIcon className="h-5 w-5 animate-spin" />
+              </div>
+              <div className="space-y-1.5">
+                <h1 className="text-lg font-bold text-slate-900">Mengalihkan Halaman...</h1>
+                <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+                  Halaman cek pesanan hanya dapat dibuka melalui tautan resmi yang dikirim oleh toko.
+                </p>
+              </div>
+              <a
+                href={fallbackHref}
+                className="inline-flex items-center justify-center w-full py-2.5 px-4 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-xs sm:text-sm font-semibold transition-colors"
+              >
+                Lanjutkan Sekarang
+              </a>
+            </div>
+          </div>
+        )}
+      </LoginBackgroundShell>
+    );
+  }
 
   return (
     <LoginBackgroundShell loginBackground={loginBackground}>
@@ -299,10 +723,11 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                 </div>
                 <button
                   type="button"
-                  onClick={handleResetSearch}
-                  className="text-xs font-semibold text-pink-700 hover:text-pink-900 bg-pink-50 hover:bg-pink-100 border border-pink-200 px-3.5 py-2 rounded-xl transition-colors flex-shrink-0"
+                  onClick={handleLockOrderDetail}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-pink-700 hover:text-pink-900 bg-pink-50 hover:bg-pink-100 border border-pink-200 px-3.5 py-2 rounded-xl transition-colors flex-shrink-0"
                 >
-                  ← Cek Pesanan Lain
+                  <LockClosedIcon className="h-3.5 w-3.5" />
+                  <span>Tutup Detail</span>
                 </button>
               </div>
             )}
@@ -312,11 +737,11 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                 <div className="border-b border-slate-100 pb-4">
                   <h1 className="text-xl sm:text-2xl font-bold text-slate-900 flex items-center gap-2">
                     <ShieldCheckIcon className="h-6 w-6 text-pink-600 flex-shrink-0" />
-                    <span>Cek Status & Riwayat Pesanan</span>
+                    <span>Cek Status &amp; Pembayaran Pesanan</span>
                   </h1>
                   <p className="text-xs sm:text-sm text-slate-600 mt-1.5 leading-relaxed">
-                    Untuk melihat detail status pesanan Anda secara real-time masukkan 4 digit
-                    terakhir nomor HP saat pemesanan.
+                    Masukkan 4 digit terakhir nomor HP Anda untuk memverifikasi dan membuka status
+                    pesanan secara real-time.
                   </p>
                 </div>
 
@@ -326,58 +751,19 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                   autoComplete="off"
                   data-form-type="other"
                 >
-                  {isPrefilledFromLink ? (
-                    <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <span className="block text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
-                          Target Toko & Nota
-                        </span>
-                        <span className="text-xs sm:text-sm font-bold text-slate-800 block mt-0.5 truncate">
-                          {storeIdentifier} / <span className="uppercase">{invoiceNumber}</span>
-                        </span>
-                      </div>
-                      <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 flex-shrink-0">
-                        Tautan Aktif
+                  <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <span className="block text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                        Target Toko &amp; Nota
+                      </span>
+                      <span className="text-xs sm:text-sm font-bold text-slate-800 block mt-0.5 truncate">
+                        {storeIdentifier} / <span className="uppercase">{invoiceNumber}</span>
                       </span>
                     </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Nama / Kode Toko
-                        </label>
-                        <input
-                          type="text"
-                          autoComplete="off"
-                          data-lpignore="true"
-                          data-1p-ignore="true"
-                          name="store_slug_ref"
-                          value={storeIdentifier}
-                          onChange={(e) => setStoreIdentifier(e.target.value)}
-                          placeholder="Contoh: nala-media-digital-printing"
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-900 text-sm focus:outline-none focus:border-pink-600 focus:ring-1 focus:ring-pink-600"
-                          required
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Nomor Nota / Invoice
-                        </label>
-                        <input
-                          type="text"
-                          autoComplete="off"
-                          data-lpignore="true"
-                          data-1p-ignore="true"
-                          name="invoice_code_ref"
-                          value={invoiceNumber}
-                          onChange={(e) => setInvoiceNumber(e.target.value)}
-                          placeholder="Contoh: INV-33281"
-                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-300 text-slate-900 text-sm uppercase focus:outline-none focus:border-pink-600 focus:ring-1 focus:ring-pink-600"
-                          required
-                        />
-                      </div>
-                    </div>
-                  )}
+                    <span className="text-[11px] font-semibold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 flex-shrink-0">
+                      Tautan Aktif
+                    </span>
+                  </div>
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -409,16 +795,16 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                       required
                     />
                     <p className="text-[11px] text-slate-500 mt-1.5 text-center">
-                      Masukkan 4 digit nomor HP yang terdaftar pada nota pesanan.
+                      Masukkan 4 digit nomor HP yang terdaftar pada nota pesanan Anda.
                     </p>
                   </div>
 
                   {errorMessage && (
                     <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs space-y-1.5">
                       <p className="font-semibold">{errorMessage}</p>
-                      <p className="text-[11px] font-semibold text-rose-900 pt-1.5 border-t border-rose-200/70 leading-relaxed">
-                        Jika nomor gagal. Segera hubungi admin berapa nomor HP yang di daftarkan di
-                        Database
+                      <p className="text-[11px] font-medium text-rose-900 pt-1.5 border-t border-rose-200/70 leading-relaxed">
+                        Jika verifikasi gagal, silakan hubungi admin toko untuk memastikan 4 digit
+                        terakhir nomor HP yang terdaftar pada nota pesanan Anda.
                       </p>
                     </div>
                   )}
@@ -429,7 +815,7 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                     className="w-full py-3.5 rounded-xl bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold shadow-sm transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
                   >
                     <MagnifyingGlassIcon className="h-4 w-4" />
-                    <span>{isLoading ? 'Mencari Pesanan...' : 'Cek Status Pesanan'}</span>
+                    <span>{isLoading ? 'Memverifikasi Pesanan...' : 'Lihat Detail Pesanan'}</span>
                   </button>
                 </form>
               </div>
@@ -788,6 +1174,162 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                   </div>
                 </section>
 
+                {/* 2b. Bayar Otomatis (Midtrans) — Jalur 1 Pelanggan Jauh (Bayar Penuh Sisa Tagihan) */}
+                {paymentSettledBanner && (
+                  <section className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 flex items-start gap-3 text-emerald-900">
+                    <CheckCircleIcon className="h-5 w-5 text-emerald-600 flex-shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 text-xs">
+                      <p className="font-bold text-sm text-emerald-950">Pembayaran Terverifikasi Lunas</p>
+                      <p className="leading-relaxed">{paymentSettledBanner}</p>
+                    </div>
+                  </section>
+                )}
+
+                {remainingAmountRounded > 0 && onlinePayment?.available && (
+                  <section className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/70 via-white to-slate-50/70 p-4 sm:p-5 space-y-4 shadow-sm">
+                    <div className="flex flex-wrap items-start justify-between gap-2 border-b border-indigo-100 pb-3">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-sm sm:text-base font-extrabold text-slate-900 flex items-center gap-2">
+                            <CreditCardIcon className="h-5 w-5 text-indigo-600 flex-shrink-0" />
+                            <span>Bayar Otomatis (Midtrans)</span>
+                          </h3>
+                          {onlinePayment.environment === 'sandbox' && (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold">
+                              <ExclamationTriangleIcon className="h-3.5 w-3.5 text-amber-700" />
+                              <span>Mode Uji Coba (Sandbox)</span>
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-600 mt-1">
+                          Bayar penuh sesuai sisa tagihan — terverifikasi otomatis tanpa perlu kirim bukti transfer.
+                        </p>
+                      </div>
+                    </div>
+
+                    {onlinePayment.environment === 'sandbox' && (
+                      <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 flex items-start gap-2">
+                        <ExclamationTriangleIcon className="h-4 w-4 text-amber-700 flex-shrink-0 mt-0.5" />
+                        <span>
+                          <strong>Mode Uji Coba (Sandbox):</strong> Transaksi pada halaman ini hanya simulasi pengujian, bukan pembayaran uang sungguhan.
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Pilihan Kanal Pembayaran Aktif Toko */}
+                    <div className="space-y-2">
+                      <label className="block text-xs font-bold text-slate-700">
+                        Pilih Metode Pembayaran
+                      </label>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {availableChannels.map((ch) => {
+                          const isSelected = ch.code === selectedChannel;
+                          return (
+                            <button
+                              key={ch.code}
+                              type="button"
+                              disabled={isCreatingPayment || isSyncingPayment}
+                              onClick={() => {
+                                setSelectedChannel(ch.code);
+                                setPaymentError(null);
+                              }}
+                              className={`px-3 py-2.5 rounded-xl border text-left text-xs font-semibold transition-all disabled:opacity-50 ${
+                                isSelected
+                                  ? 'border-indigo-600 bg-indigo-600 text-white shadow-sm'
+                                  : 'border-slate-200 bg-white text-slate-800 hover:border-indigo-300 hover:bg-indigo-50/40'
+                              }`}
+                            >
+                              <span className="block truncate">{ch.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Rincian Pokok Tagihan + Biaya Layanan Pembayaran = Total Pembayaran */}
+                    <div className="rounded-xl border border-indigo-100 bg-white p-3.5 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2 text-slate-600">
+                        <span>Pokok Tagihan</span>
+                        <span className="font-bold text-slate-900">
+                          {formatCurrency(surchargePreview.principalAmount)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-slate-600">
+                        <span>
+                          Biaya Layanan Pembayaran ({getTenantMidtransMethodLabel(selectedChannel)})
+                        </span>
+                        <span className="font-semibold text-indigo-700">
+                          +{formatCurrency(surchargePreview.customerFeeAmount)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 border-t border-slate-200 pt-2 text-sm font-extrabold text-slate-900">
+                        <span>Total Pembayaran</span>
+                        <span className="text-indigo-700">
+                          {formatCurrency(surchargePreview.totalChargedAmount)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {paymentError && (
+                      <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
+                        {paymentError}
+                      </div>
+                    )}
+
+                    {paymentInfo && (
+                      <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs font-medium text-indigo-900">
+                        {paymentInfo}
+                      </div>
+                    )}
+
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        disabled={isCreatingPayment || isSyncingPayment}
+                        onClick={() => void handleStartOnlinePayment()}
+                        className="flex-1 py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-bold shadow-sm transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+                      >
+                        <CreditCardIcon className="h-4 w-4" />
+                        <span>
+                          {isCreatingPayment
+                            ? 'Menyiapkan Pembayaran...'
+                            : isActiveTxMatchingCurrentSelection
+                              ? `Lanjutkan Pembayaran (${formatCurrency(surchargePreview.totalChargedAmount)})`
+                              : `Bayar Sekarang (${formatCurrency(surchargePreview.totalChargedAmount)})`}
+                        </span>
+                      </button>
+
+                      {activeTx && (
+                        <button
+                          type="button"
+                          disabled={isSyncingPayment || isCreatingPayment}
+                          onClick={() => void handleSyncPublicPayment(activeTx.externalOrderId, false)}
+                          className="py-3 px-4 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          <ArrowPathIcon
+                            className={`h-4 w-4 ${isSyncingPayment ? 'animate-spin' : ''}`}
+                          />
+                          <span>{isSyncingPayment ? 'Mengecek...' : 'Cek Status Pembayaran'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {safeActiveRedirectUrl && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-600">
+                        <span>Popup pembayaran tidak muncul di perangkat Anda?</span>
+                        <a
+                          href={safeActiveRedirectUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-bold text-indigo-700 hover:text-indigo-900 underline"
+                        >
+                          Buka Halaman Pembayaran ↗
+                        </a>
+                      </div>
+                    )}
+                  </section>
+                )}
+
                 {/* 3. Informasi Kontak Toko & Tombol Aksi */}
                 {store && (
                   <section className="border-t border-slate-200/80 pt-4 space-y-3">
@@ -823,10 +1365,11 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
                       )}
                       <button
                         type="button"
-                        onClick={handleResetSearch}
-                        className="py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors flex items-center justify-center"
+                        onClick={handleLockOrderDetail}
+                        className="py-3 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold transition-colors flex items-center justify-center gap-1.5"
                       >
-                        Cek Pesanan Lain
+                        <LockClosedIcon className="h-3.5 w-3.5" />
+                        <span>Tutup &amp; Kunci Detail</span>
                       </button>
                     </div>
                   </section>
@@ -840,7 +1383,7 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
               hasBackgroundImage ? 'text-white/90 drop-shadow-sm' : 'text-slate-500'
             }`}
           >
-            <p>© {new Date().getFullYear()} Layanan Pelacakan Pesanan Mandiri.</p>
+            <p>© {new Date().getFullYear()} Layanan Pelacakan &amp; Pembayaran Pesanan.</p>
           </footer>
         </div>
       )}

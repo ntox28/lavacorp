@@ -87,10 +87,14 @@ import {
   toggleOwnerMidtransGateway,
 } from './server/services/tenantMidtransService.js';
 import {
+  createPublicCekOrderMidtransCheckout,
   createTenantOrderMidtransCheckout,
+  getPublicCekOrderOnlinePaymentInfo,
   getTenantOrderMidtransAvailability,
   listTenantOrderPaymentTransactions,
   processTenantMidtransOrderWebhook,
+  sanitizePublicCustomerErrorMessage,
+  syncPublicCekOrderPaymentStatus,
   syncTenantOrderPaymentStatus,
 } from './server/services/tenantOrderPaymentService.js';
 import { deriveTenantAiLabels } from './shared/tenantAiTypes.js';
@@ -1513,6 +1517,189 @@ export function createApiApp(): express.Express {
     }
   });
 
+  // Rate limiter in-memory berbatas (per IP & per target nota) khusus endpoint publik /cek-order
+  const publicCekOrderRateBuckets = new Map<string, number[]>();
+  const PUBLIC_RATE_BUCKET_MAX_KEYS = 5000;
+
+  const extractClientIp = (req: Request): string => {
+    const forwarded = req.headers['x-forwarded-for'];
+    if (typeof forwarded === 'string' && forwarded.trim()) {
+      const firstIp = forwarded.split(',')[0]?.trim();
+      if (firstIp) return firstIp.slice(0, 64);
+    }
+    return String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+  };
+
+  const pruneRateBucketsIfNeeded = (nowMs: number, maxWindowMs: number) => {
+    if (publicCekOrderRateBuckets.size < PUBLIC_RATE_BUCKET_MAX_KEYS) return;
+    for (const [key, timestamps] of publicCekOrderRateBuckets.entries()) {
+      const active = timestamps.filter((ts) => nowMs - ts < maxWindowMs);
+      if (active.length === 0) {
+        publicCekOrderRateBuckets.delete(key);
+      } else {
+        publicCekOrderRateBuckets.set(key, active);
+      }
+    }
+  };
+
+  const consumePublicRateSlot = (key: string, maxRequests: number, windowMs: number): boolean => {
+    const nowMs = Date.now();
+    pruneRateBucketsIfNeeded(nowMs, 15 * 60_000);
+    const prev = publicCekOrderRateBuckets.get(key) || [];
+    const active = prev.filter((ts) => nowMs - ts < windowMs);
+    if (active.length >= maxRequests) {
+      publicCekOrderRateBuckets.set(key, active);
+      return false;
+    }
+    active.push(nowMs);
+    publicCekOrderRateBuckets.set(key, active);
+    return true;
+  };
+
+  const isPublicFailureLocked = (key: string, maxFailures: number, windowMs: number): boolean => {
+    const nowMs = Date.now();
+    const prev = publicCekOrderRateBuckets.get(key) || [];
+    const active = prev.filter((ts) => nowMs - ts < windowMs);
+    if (active.length === 0) {
+      publicCekOrderRateBuckets.delete(key);
+      return false;
+    }
+    publicCekOrderRateBuckets.set(key, active);
+    return active.length >= maxFailures;
+  };
+
+  const recordPublicVerificationFailure = (key: string, windowMs: number) => {
+    const nowMs = Date.now();
+    pruneRateBucketsIfNeeded(nowMs, 15 * 60_000);
+    const prev = publicCekOrderRateBuckets.get(key) || [];
+    const active = prev.filter((ts) => nowMs - ts < windowMs);
+    active.push(nowMs);
+    publicCekOrderRateBuckets.set(key, active);
+  };
+
+  const buildPublicTargetKey = (storeIdentifier: string, invoiceNumber: string): string =>
+    `${storeIdentifier.trim().toLowerCase().slice(0, 80)}::${invoiceNumber.trim().toUpperCase().slice(0, 64)}`;
+
+  const loadPublicTenantSnapshot = async (
+    adminClient: SupabaseClient,
+    tenantId: string
+  ): Promise<{
+    id: string;
+    plan: string;
+    status: string;
+    trial_ends_at: string | null;
+    current_period_end: string | null;
+  } | null> => {
+    const { data: tenantRow, error } = await adminClient
+      .from('tenants')
+      .select('id, plan, status, trial_ends_at, current_period_end')
+      .eq('id', tenantId)
+      .maybeSingle();
+    if (error || !tenantRow || typeof tenantRow.id !== 'string') return null;
+    return {
+      id: tenantRow.id,
+      plan: String(tenantRow.plan || 'trial'),
+      status: String(tenantRow.status || 'active'),
+      trial_ends_at: typeof tenantRow.trial_ends_at === 'string' ? tenantRow.trial_ends_at : null,
+      current_period_end:
+        typeof tenantRow.current_period_end === 'string' ? tenantRow.current_period_end : null,
+    };
+  };
+
+  const verifyPublicCekOrderAccess = async (params: {
+    adminClient: SupabaseClient;
+    storeIdentifier: string;
+    invoiceNumber: string;
+    phoneLast4: string;
+  }): Promise<
+    | {
+        ok: true;
+        tenant: {
+          id: string;
+          plan: string;
+          status: string;
+          trial_ends_at: string | null;
+          current_period_end: string | null;
+        };
+        orderId: string;
+        remainingAmount: number;
+        isLegacyOrder: boolean;
+      }
+    | { ok: false; status: number; code: string; error: string }
+  > => {
+    const { adminClient, storeIdentifier, invoiceNumber, phoneLast4 } = params;
+
+    if (
+      storeIdentifier.length < 2 ||
+      storeIdentifier.length > 120 ||
+      invoiceNumber.length < 2 ||
+      invoiceNumber.length > 64 ||
+      !/^\d{4}$/.test(phoneLast4)
+    ) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_INPUT',
+        error: 'Mohon pastikan tautan pesanan valid dan masukkan tepat 4 digit terakhir nomor HP pelanggan.',
+      };
+    }
+
+    const { data: rpcResult, error: rpcErr } = await adminClient.rpc('public_track_order', {
+      p_store_identifier: storeIdentifier,
+      p_invoice_number: invoiceNumber,
+      p_phone_last4: phoneLast4,
+    });
+
+    const resultObj =
+      rpcResult && typeof rpcResult === 'object' ? (rpcResult as Record<string, any>) : null;
+
+    if (rpcErr || !resultObj || resultObj.found !== true || !resultObj.order) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'ORDER_NOT_FOUND',
+        error: 'Verifikasi pesanan tidak cocok. Pastikan 4 digit terakhir nomor HP sesuai dengan nota pesanan Anda.',
+      };
+    }
+
+    const { data: tenantIdFromRpc } = await adminClient.rpc('resolve_public_active_tenant_id', {
+      p_store_identifier: storeIdentifier,
+    });
+    const resolvedTenantId =
+      typeof tenantIdFromRpc === 'string' && tenantIdFromRpc.trim() ? tenantIdFromRpc.trim() : null;
+
+    if (!resolvedTenantId) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'ORDER_NOT_FOUND',
+        error: 'Data toko untuk pesanan ini tidak tersedia saat ini.',
+      };
+    }
+
+    const tenantSnapshot = await loadPublicTenantSnapshot(adminClient, resolvedTenantId);
+    if (!tenantSnapshot) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'ORDER_NOT_FOUND',
+        error: 'Data toko untuk pesanan ini tidak tersedia saat ini.',
+      };
+    }
+
+    const verifiedOrderId = String(resultObj.order.invoice_number || invoiceNumber).trim();
+    const remainingAmount = Math.max(0, Math.round(Number(resultObj.order.remaining_amount || 0)));
+    const isLegacyOrder = String(resultObj.order.status || '').toLowerCase() === 'legacy';
+
+    return {
+      ok: true,
+      tenant: tenantSnapshot,
+      orderId: verifiedOrderId,
+      remainingAmount,
+      isLegacyOrder,
+    };
+  };
+
   // Endpoint publik untuk melacak status pesanan via RPC `public.public_track_order`
   app.post('/api/public/track-order', async (req: Request, res: Response) => {
     try {
@@ -1524,18 +1711,36 @@ export function createApiApp(): express.Express {
         return res.status(400).json({
           found: false,
           code: 'INVALID_INPUT',
-          message: 'Mohon isi identitas toko, nomor nota, dan tepat 4 digit terakhir nomor HP pelanggan.',
+          message: 'Mohon lengkapi tautan pesanan dan masukkan tepat 4 digit terakhir nomor HP pelanggan.',
           order: null,
           store: null,
         });
       }
 
-      const { client: adminClient, reason } = getSupabaseAdmin();
+      const clientIp = extractClientIp(req);
+      const targetKey = buildPublicTargetKey(storeIdentifier, invoiceNumber);
+      const failBucketKey = `track-fail:${clientIp}:${targetKey}`;
+
+      if (
+        isPublicFailureLocked(failBucketKey, 6, 10 * 60_000) ||
+        !consumePublicRateSlot(`track-ip:${clientIp}`, 20, 5 * 60_000) ||
+        !consumePublicRateSlot(`track-target:${targetKey}`, 12, 5 * 60_000)
+      ) {
+        return res.status(429).json({
+          found: false,
+          code: 'RATE_LIMITED',
+          message: 'Terlalu banyak percobaan dalam waktu singkat. Silakan tunggu beberapa menit lalu coba lagi.',
+          order: null,
+          store: null,
+        });
+      }
+
+      const { client: adminClient } = getSupabaseAdmin();
       if (!adminClient) {
         return res.status(503).json({
           found: false,
           code: 'SERVICE_UNAVAILABLE',
-          message: reason || 'Layanan pelacakan pesanan belum terkonfigurasi di server.',
+          message: 'Layanan pelacakan pesanan sedang tidak tersedia sementara. Silakan coba beberapa saat lagi.',
           order: null,
           store: null,
         });
@@ -1548,10 +1753,11 @@ export function createApiApp(): express.Express {
       });
 
       if (rpcErr || !rpcResult) {
+        recordPublicVerificationFailure(failBucketKey, 10 * 60_000);
         return res.json({
           found: false,
           code: 'ORDER_NOT_FOUND',
-          message: 'Data pesanan tidak ditemukan. Periksa kembali kode/nama toko, nomor nota, dan 4 digit terakhir nomor HP pelanggan.',
+          message: 'Data pesanan tidak ditemukan. Periksa kembali 4 digit terakhir nomor HP pelanggan.',
           order: null,
           store: null,
         });
@@ -1560,21 +1766,33 @@ export function createApiApp(): express.Express {
       const resultObj = typeof rpcResult === 'object' ? (rpcResult as Record<string, any>) : {};
       const storeData = resultObj.store && typeof resultObj.store === 'object' ? (resultObj.store as Record<string, any>) : null;
 
+      if (resultObj.found !== true) {
+        recordPublicVerificationFailure(failBucketKey, 10 * 60_000);
+        return res.json({
+          found: false,
+          code: String(resultObj.code || 'ORDER_NOT_FOUND'),
+          message: sanitizePublicCustomerErrorMessage(
+            resultObj.message,
+            'Data pesanan tidak ditemukan. Periksa kembali 4 digit terakhir nomor HP pelanggan.'
+          ),
+          order: null,
+          store: null,
+        });
+      }
+
       if (resultObj.found === true && storeData) {
         let rawLogo = typeof storeData.logo_url === 'string' ? storeData.logo_url.trim() : '';
         let resolvedTenantId: string | null = null;
 
-        if (!rawLogo || rawLogo.startsWith('storage:')) {
-          try {
-            const { data: tenantIdFromRpc } = await adminClient.rpc('resolve_public_active_tenant_id', {
-              p_store_identifier: storeIdentifier,
-            });
-            if (typeof tenantIdFromRpc === 'string' && tenantIdFromRpc.trim()) {
-              resolvedTenantId = tenantIdFromRpc.trim();
-            }
-          } catch {
-            resolvedTenantId = null;
+        try {
+          const { data: tenantIdFromRpc } = await adminClient.rpc('resolve_public_active_tenant_id', {
+            p_store_identifier: storeIdentifier,
+          });
+          if (typeof tenantIdFromRpc === 'string' && tenantIdFromRpc.trim()) {
+            resolvedTenantId = tenantIdFromRpc.trim();
           }
+        } catch {
+          resolvedTenantId = null;
         }
 
         if (!rawLogo && resolvedTenantId) {
@@ -1620,6 +1838,27 @@ export function createApiApp(): express.Express {
         } else if (rawLogo && isSafePlatformLogoUrl(rawLogo)) {
           storeData.logo_url = rawLogo;
         }
+
+        // Sertakan informasi kesiapan pembayaran otomatis Midtrans (read-only, tanpa Server Key)
+        if (resolvedTenantId && resultObj.order && typeof resultObj.order === 'object') {
+          try {
+            const tenantSnapshot = await loadPublicTenantSnapshot(adminClient, resolvedTenantId);
+            if (tenantSnapshot) {
+              const verifiedOrderId = String(resultObj.order.invoice_number || invoiceNumber).trim();
+              const remainingAmount = Math.max(0, Math.round(Number(resultObj.order.remaining_amount || 0)));
+              const isLegacyOrder = String(resultObj.order.status || '').toLowerCase() === 'legacy';
+              resultObj.online_payment = await getPublicCekOrderOnlinePaymentInfo({
+                adminClient,
+                tenant: tenantSnapshot,
+                orderId: verifiedOrderId,
+                remainingAmount,
+                isLegacyOrder,
+              });
+            }
+          } catch {
+            // Non-fatal: pelacakan pesanan tetap tampil normal meski info bayar online gagal dimuat
+          }
+        }
       }
 
       return res.json(resultObj);
@@ -1627,9 +1866,178 @@ export function createApiApp(): express.Express {
       return res.status(500).json({
         found: false,
         code: 'SERVER_ERROR',
-        message: 'Terjadi gangguan pada server saat melacak pesanan.',
+        message: 'Layanan pelacakan pesanan sedang mengalami gangguan sementara. Silakan coba beberapa saat lagi.',
         order: null,
         store: null,
+      });
+    }
+  });
+
+  // Endpoint publik Jalur 1 (/cek-order): membuat / melanjutkan transaksi Midtrans bayar penuh sesuai sisa tagihan
+  app.post('/api/public/cek-order/payment-checkout', async (req: Request, res: Response) => {
+    try {
+      const storeIdentifier = typeof req.body?.storeIdentifier === 'string' ? req.body.storeIdentifier.trim() : '';
+      const invoiceNumber = typeof req.body?.invoiceNumber === 'string' ? req.body.invoiceNumber.trim() : '';
+      const phoneLast4 = typeof req.body?.phoneLast4 === 'string' ? req.body.phoneLast4.trim() : '';
+      const selectedChannel = req.body?.selectedChannel;
+      const headerIdempotency =
+        typeof req.headers['x-idempotency-key'] === 'string'
+          ? req.headers['x-idempotency-key'].trim()
+          : '';
+      const idempotencyKey =
+        typeof req.body?.idempotencyKey === 'string' && req.body.idempotencyKey.trim()
+          ? req.body.idempotencyKey.trim()
+          : headerIdempotency;
+
+      const clientIp = extractClientIp(req);
+      const targetKey = buildPublicTargetKey(storeIdentifier, invoiceNumber);
+      const failBucketKey = `track-fail:${clientIp}:${targetKey}`;
+
+      if (
+        isPublicFailureLocked(failBucketKey, 6, 10 * 60_000) ||
+        !consumePublicRateSlot(`pub-pay-ip:${clientIp}`, 12, 5 * 60_000) ||
+        !consumePublicRateSlot(`pub-pay-target:${targetKey}`, 8, 5 * 60_000)
+      ) {
+        return res.status(429).json({
+          ok: false,
+          error: 'Terlalu banyak permintaan pembayaran dalam waktu singkat. Silakan tunggu beberapa menit lalu coba lagi.',
+        });
+      }
+
+      const { client: adminClient } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Layanan pembayaran online sedang tidak tersedia sementara. Silakan coba beberapa saat lagi.',
+        });
+      }
+
+      // Wajib validasi ulang keaslian pesanan & 4 digit HP pelanggan di server
+      const verified = await verifyPublicCekOrderAccess({
+        adminClient,
+        storeIdentifier,
+        invoiceNumber,
+        phoneLast4,
+      });
+
+      if (verified.ok === false) {
+        if (verified.code === 'ORDER_NOT_FOUND') {
+          recordPublicVerificationFailure(failBucketKey, 10 * 60_000);
+        }
+        return res.status(verified.status).json({
+          ok: false,
+          error: verified.error,
+        });
+      }
+
+      const checkoutRes = await createPublicCekOrderMidtransCheckout({
+        adminClient,
+        tenant: verified.tenant,
+        orderId: verified.orderId,
+        selectedChannel,
+        idempotencyKey,
+        isLegacyOrder: verified.isLegacyOrder,
+      });
+
+      if (checkoutRes.ok === false) {
+        return res.status(checkoutRes.status).json({
+          ok: false,
+          error: sanitizePublicCustomerErrorMessage(
+            checkoutRes.error,
+            'Pembayaran online belum dapat diproses saat ini. Silakan coba beberapa saat lagi atau hubungi toko.'
+          ),
+        });
+      }
+
+      return res.json(checkoutRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/public/cek-order/payment-checkout] error:', err);
+      return res.status(503).json({
+        ok: false,
+        error: 'Layanan pembayaran sedang mengalami gangguan sementara. Silakan coba beberapa saat lagi.',
+      });
+    }
+  });
+
+  // Endpoint publik Jalur 1 (/cek-order): menyinkronkan status transaksi Midtrans milik pesanan terverifikasi
+  app.post('/api/public/cek-order/payment-sync', async (req: Request, res: Response) => {
+    try {
+      const storeIdentifier = typeof req.body?.storeIdentifier === 'string' ? req.body.storeIdentifier.trim() : '';
+      const invoiceNumber = typeof req.body?.invoiceNumber === 'string' ? req.body.invoiceNumber.trim() : '';
+      const phoneLast4 = typeof req.body?.phoneLast4 === 'string' ? req.body.phoneLast4.trim() : '';
+      const externalOrderId = typeof req.body?.externalOrderId === 'string' ? req.body.externalOrderId.trim() : '';
+
+      if (!externalOrderId || externalOrderId.length > 80) {
+        return res.status(400).json({
+          ok: false,
+          error: 'Data transaksi pembayaran tidak valid. Silakan muat ulang halaman.',
+        });
+      }
+
+      const clientIp = extractClientIp(req);
+      const targetKey = buildPublicTargetKey(storeIdentifier, invoiceNumber);
+      const failBucketKey = `track-fail:${clientIp}:${targetKey}`;
+
+      if (
+        isPublicFailureLocked(failBucketKey, 6, 10 * 60_000) ||
+        !consumePublicRateSlot(`pub-sync-ip:${clientIp}`, 24, 5 * 60_000) ||
+        !consumePublicRateSlot(`pub-sync-target:${targetKey}`, 15, 5 * 60_000)
+      ) {
+        return res.status(429).json({
+          ok: false,
+          error: 'Terlalu banyak permintaan pengecekan status. Silakan tunggu sebentar lalu coba lagi.',
+        });
+      }
+
+      const { client: adminClient } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({
+          ok: false,
+          error: 'Status pembayaran belum dapat diperiksa saat ini. Silakan coba beberapa saat lagi.',
+        });
+      }
+
+      // Wajib validasi ulang keaslian pesanan & 4 digit HP pelanggan di server
+      const verified = await verifyPublicCekOrderAccess({
+        adminClient,
+        storeIdentifier,
+        invoiceNumber,
+        phoneLast4,
+      });
+
+      if (verified.ok === false) {
+        if (verified.code === 'ORDER_NOT_FOUND') {
+          recordPublicVerificationFailure(failBucketKey, 10 * 60_000);
+        }
+        return res.status(verified.status).json({
+          ok: false,
+          error: verified.error,
+        });
+      }
+
+      const syncRes = await syncPublicCekOrderPaymentStatus({
+        adminClient,
+        tenant: verified.tenant,
+        orderId: verified.orderId,
+        externalOrderId,
+      });
+
+      if (syncRes.ok === false) {
+        return res.status(syncRes.status).json({
+          ok: false,
+          error: sanitizePublicCustomerErrorMessage(
+            syncRes.error,
+            'Status pembayaran belum dapat diperiksa saat ini. Silakan coba beberapa saat lagi.'
+          ),
+        });
+      }
+
+      return res.json(syncRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/public/cek-order/payment-sync] error:', err);
+      return res.status(503).json({
+        ok: false,
+        error: 'Status pembayaran belum dapat diperiksa saat ini. Silakan coba beberapa saat lagi.',
       });
     }
   });
@@ -7804,13 +8212,19 @@ export function createApiApp(): express.Express {
   const canMemberManageOrderPayments = (isOwner: boolean, level: unknown): boolean => {
     if (isOwner) return true;
     const norm = String(level || '').trim();
-    return norm === 'Admin' || norm === 'Kasir' || norm === 'Office';
+    return norm === 'Admin' || norm === 'Kasir';
   };
 
   app.get('/api/tenant/order-payments/availability', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
       if (!ctx) return;
+
+      if (!canMemberManageOrderPayments(ctx.isOwner, ctx.callerProfile.level)) {
+        return res.status(403).json({
+          error: 'Peran Anda tidak memiliki akses ke fitur pembayaran online Midtrans.',
+        });
+      }
 
       const payload = await getTenantOrderMidtransAvailability({
         adminClient: ctx.adminClient,
