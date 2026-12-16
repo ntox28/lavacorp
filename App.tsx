@@ -666,6 +666,7 @@ const App: React.FC = () => {
   const lastHeartbeatAtRef = React.useRef<number>(0);
   const isHeartbeatInFlightRef = React.useRef<boolean>(false);
   const isHandlingRemoteRevokeRef = React.useRef<boolean>(false);
+  const isCleaningDeveloperPosSessionRef = React.useRef<boolean>(false);
   const [isExpiryBannerDismissed, setIsExpiryBannerDismissed] = useState<boolean>(false);
   const [forcedNewPassword, setForcedNewPassword] = useState('');
   const [forcedConfirmPassword, setForcedConfirmPassword] = useState('');
@@ -3709,8 +3710,10 @@ const App: React.FC = () => {
         
         if (sessionError) {
           console.error("Error getting session, possibly invalid token. Signing out.", sessionError);
-          await prodSupabase.auth.signOut();
+          clearDeviceAuthSession();
+          await prodSupabase.auth.signOut({ scope: 'local' }).catch(() => {});
           clearAllData();
+          setSession(null);
           setHasLoadedInitialData(false);
           return;
         }
@@ -3725,24 +3728,6 @@ const App: React.FC = () => {
         setSession(session);
         
         if (session?.user) {
-          // Validasi status perangkat tertaut jika ada token perangkat lokal
-          const localDeviceSession = getStoredDeviceSession();
-          if (localDeviceSession && localDeviceSession.userId === session.user.id && session.access_token) {
-            const hb = await sendDeviceHeartbeat({
-              accessToken: session.access_token,
-              userId: session.user.id,
-              branchId: activeBranchIdRef.current,
-            });
-            if (runId !== sessionInitRunIdRef.current) return;
-            if (hb.status === 'revoked' || hb.status === 'expired') {
-              await handleRemoteSessionInvalidated(hb.message);
-              return;
-            }
-            if (hb.status === 'valid') {
-              lastHeartbeatAtRef.current = Date.now();
-            }
-          }
-
           setUnprovisionedNotice('');
           setIsLoadingInitialData(true);
           setWorkspaceLoadProgress({
@@ -3812,22 +3797,63 @@ const App: React.FC = () => {
                 }
               }
             } else if (isDeveloperOnly) {
-              setUnprovisionedNotice(
-                'Akun ini terdaftar sebagai Tim Developer tanpa workspace toko POS. Gunakan tautan portal developer untuk mengelola sistem.'
-              );
+              // Sesi akun Tim Developer pada rute POS tidak boleh memblokir pengguna:
+              // bersihkan sesi POS secara lokal lalu arahkan langsung ke pemilihan toko (TenantSelector).
+              isCleaningDeveloperPosSessionRef.current = true;
+              try {
+                clearWorkspaceSessionCache();
+                clearDeviceAuthSession();
+                await prodSupabase.auth.signOut({ scope: 'local' }).catch(() => {});
+                activeUserIdRef.current = null;
+                tenantIdRef.current = null;
+                clearAllData();
+                setSession(null);
+                setUnprovisionedNotice('');
+                setHasLoadedInitialData(false);
+                setWorkspaceLoadError(null);
+                setIsInitializingWorkspace(false);
+                setIsLoadingInitialData(false);
+                setAuthSessionNotice(
+                  'Sesi akun Tim Developer dibersihkan secara lokal agar Anda dapat langsung masuk ke aplikasi POS toko.'
+                );
+                if (typeof window !== 'undefined') {
+                  window.history.replaceState({}, '', '/');
+                  setCurrentPathname('/');
+                }
+              } finally {
+                isCleaningDeveloperPosSessionRef.current = false;
+              }
               return;
             }
           }
 
           if (runId !== sessionInitRunIdRef.current) return;
 
-          if (profileError || !userProfile) {
+          if (profileError || !userProfile || !userProfile.tenant_id) {
             activeUserIdRef.current = null;
             setUnprovisionedNotice(
               'Akun Anda belum terhubung ke workspace toko POS manapun. Hubungi pemilik toko atau tim support.'
             );
             return;
           } else {
+            // Validasi status perangkat tertaut hanya setelah profil workspace POS & tenant_id valid
+            const localDeviceSession = getStoredDeviceSession();
+            if (localDeviceSession && localDeviceSession.userId === session.user.id && session.access_token) {
+              const hb = await sendDeviceHeartbeat({
+                accessToken: session.access_token,
+                userId: session.user.id,
+                branchId: userProfile.branch_id || activeBranchIdRef.current,
+              });
+              if (runId !== sessionInitRunIdRef.current) return;
+              if (hb.status === 'revoked' || hb.status === 'expired') {
+                await handleRemoteSessionInvalidated(hb.message);
+                return;
+              }
+              if (hb.status === 'valid') {
+                lastHeartbeatAtRef.current = Date.now();
+              }
+            }
+
             activeUserIdRef.current = session.user.id;
             tenantIdRef.current = userProfile.tenant_id || null;
             const mappedProfile: Profile = {
@@ -4000,7 +4026,7 @@ const App: React.FC = () => {
         setIsInitializingWorkspace(false);
         setIsLoadingInitialData(false);
         setIsSyncingWorkspace(false);
-        if (typeof window !== 'undefined' && !isAdminDomain) {
+        if (typeof window !== 'undefined' && !isAdminDomain && !isCleaningDeveloperPosSessionRef.current) {
           const activePath = normalizePathname(window.location.pathname);
           const isAllowedLocalDevPath =
             !isAppDomain &&
@@ -4043,7 +4069,15 @@ const App: React.FC = () => {
   // Heartbeat & validasi status perangkat tertaut secara berkala (fokus tab, kembali aktif, & tiap 3 menit)
   // Terisolasi penuh dari Mode Demo dan Portal Developer (/dev/admin, admin.nalamedia.com)
   useEffect(() => {
-    if (isDemoMode || isDevRoute || isAdminDomain || isRegisterRoute || isCekOrderRoute || !session?.user?.id) {
+    if (
+      isDemoMode ||
+      isDevRoute ||
+      isAdminDomain ||
+      isRegisterRoute ||
+      isCekOrderRoute ||
+      !session?.user?.id ||
+      !profile?.tenantId
+    ) {
       return;
     }
 
@@ -4119,6 +4153,7 @@ const App: React.FC = () => {
     isDemoMode,
     isDevRoute,
     isRegisterRoute,
+    profile?.tenantId,
     session?.user?.id,
   ]);
 

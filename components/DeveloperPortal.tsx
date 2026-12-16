@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { supabase, isSupabaseConfigured } from '../supabaseClient';
+import { devSupabase, isSupabaseConfigured } from '../supabaseClient';
 import {
   type DeveloperPermissions,
   type DeveloperRole,
@@ -44,14 +44,14 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const getAccessToken = useCallback(async (): Promise<string | null> => {
-    if (!supabase) return null;
-    const { data } = await supabase.auth.getSession();
+    if (!devSupabase) return null;
+    const { data } = await devSupabase.auth.getSession();
     return data?.session?.access_token || null;
   }, []);
 
   const verifyDeveloperSession = useCallback(async (silent = false) => {
     const seq = ++verifySeqRef.current;
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isSupabaseConfigured || !devSupabase) {
       hasInitialCheckDoneRef.current = true;
       setIsChecking(false);
       return;
@@ -63,7 +63,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
     setVerifyError('');
     setDeniedReason('');
     try {
-      const { data, error } = await supabase.auth.getSession();
+      const { data, error } = await devSupabase.auth.getSession();
       if (seq !== verifySeqRef.current) return;
       if (error || !data?.session?.user) {
         verifiedEmailRef.current = null;
@@ -131,8 +131,8 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
 
   useEffect(() => {
     void verifyDeveloperSession(false);
-    if (!isSupabaseConfigured || !supabase) return;
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+    if (!isSupabaseConfigured || !devSupabase) return;
+    const { data: { subscription } } = devSupabase.auth.onAuthStateChange((event, nextSession) => {
       if (event === 'SIGNED_OUT' || !nextSession?.user) {
         verifySeqRef.current += 1;
         verifiedEmailRef.current = null;
@@ -161,13 +161,13 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   const handleDeveloperLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
-    if (!isSupabaseConfigured || !supabase) {
+    if (!isSupabaseConfigured || !devSupabase) {
       setLoginError('Konfigurasi layanan autentikasi belum tersedia.');
       return;
     }
     setIsSubmitting(true);
     try {
-      const { error } = await supabase.auth.signInWithPassword({
+      const { error } = await devSupabase.auth.signInWithPassword({
         email: email.trim(),
         password,
       });
@@ -182,10 +182,10 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   };
 
   const handleLogout = async () => {
-    if (!supabase) return;
+    if (!devSupabase) return;
     verifiedEmailRef.current = null;
     isSuperAdminRef.current = false;
-    await supabase.auth.signOut();
+    await devSupabase.auth.signOut({ scope: 'local' });
     setSessionEmail(null);
     setIsSuperAdmin(false);
     setDeveloperPermissions(undefined);

@@ -4,6 +4,7 @@ export const REMEMBER_DEVICE_KEY = 'nalamedia_remember_device';
 export const CLIENT_DEVICE_ID_KEY = 'nalamedia_device_id';
 export const DEVICE_SESSION_KEY = 'nalamedia_device_session';
 export const TWA_PACKAGE_CACHE_KEY = 'nalamedia_twa_package';
+export const DEV_PORTAL_AUTH_STORAGE_KEY = 'nalamedia_dev_portal_auth';
 
 export interface StoredDeviceSession {
   sessionId: string;
@@ -14,6 +15,7 @@ export interface StoredDeviceSession {
 }
 
 const memoryFallback = new Map<string, string>();
+const devMemoryFallback = new Map<string, string>();
 let memoryDeviceId: string | null = null;
 
 function safeGetStorage(kind: 'local' | 'session'): Storage | null {
@@ -56,13 +58,60 @@ function safeRemove(storage: Storage | null, key: string): void {
   }
 }
 
+function isDeveloperPortalAuthKey(key: string): boolean {
+  return (
+    key === DEV_PORTAL_AUTH_STORAGE_KEY ||
+    key.startsWith(`${DEV_PORTAL_AUTH_STORAGE_KEY}-`)
+  );
+}
+
+/**
+ * Adapter storage khusus Developer Portal (`devSupabase`):
+ * - Terisolasi penuh di `sessionStorage` saja (tidak pernah membaca/menulis `localStorage`).
+ * - Menggunakan key namespace terpisah (`nalamedia_dev_portal_auth`) sehingga tidak pernah
+ *   bertabrakan dengan token POS (`sb-*`), `nalamedia_device_session`, atau `nalamedia_device_id`.
+ */
+export const devAuthStorageAdapter: SupportedStorage = {
+  getItem(key: string): string | null {
+    const session = safeGetStorage('session');
+    if (!session) return devMemoryFallback.get(key) ?? null;
+    try {
+      return session.getItem(key);
+    } catch {
+      return devMemoryFallback.get(key) ?? null;
+    }
+  },
+  setItem(key: string, value: string): void {
+    const session = safeGetStorage('session');
+    if (!session) {
+      devMemoryFallback.set(key, value);
+      return;
+    }
+    try {
+      session.setItem(key, value);
+    } catch {
+      devMemoryFallback.set(key, value);
+    }
+  },
+  removeItem(key: string): void {
+    devMemoryFallback.delete(key);
+    const session = safeGetStorage('session');
+    if (!session) return;
+    try {
+      session.removeItem(key);
+    } catch {
+      // Ignore storage access errors
+    }
+  },
+};
+
 function clearSupabaseAuthKeysFrom(storage: Storage | null): void {
   if (!storage) return;
   try {
     const keysToRemove: string[] = [];
     for (let i = 0; i < storage.length; i += 1) {
       const key = storage.key(i);
-      if (key && key.startsWith('sb-')) {
+      if (key && key.startsWith('sb-') && !isDeveloperPortalAuthKey(key)) {
         keysToRemove.push(key);
       }
     }

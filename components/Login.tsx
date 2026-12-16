@@ -118,7 +118,7 @@ const Login: React.FC<LoginProps> = ({
         !userProfile.tenant_id ||
         userProfile.tenant_id !== selectedTenant.id
       ) {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: 'local' });
         clearDeviceAuthSession();
         onSignInComplete?.(false);
         setError(
@@ -144,7 +144,7 @@ const Login: React.FC<LoginProps> = ({
       onSignInComplete?.(true, authData.session);
     } catch {
       try {
-        await supabase.auth.signOut();
+        await supabase.auth.signOut({ scope: 'local' });
       } catch {
         // Abaikan error signOut saat koneksi terputus
       }
