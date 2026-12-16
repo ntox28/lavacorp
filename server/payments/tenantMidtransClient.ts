@@ -498,11 +498,18 @@ function safeCompareHex(a: string, b: string): boolean {
   }
 }
 
+export type TenantMidtransWebhookFailureCode =
+  | 'missing_server_key'
+  | 'invalid_payload'
+  | 'signature_mismatch';
+
 export interface TenantMidtransWebhookVerificationResult {
   valid: boolean;
+  failureCode?: TenantMidtransWebhookFailureCode;
   reason?: string;
   externalOrderId: string;
   externalTransactionId: string | null;
+  merchantId: string | null;
   statusCode: string;
   grossAmountRaw: string;
   grossAmount: number | null;
@@ -542,6 +549,10 @@ export function verifyTenantMidtransWebhookSignature(params: {
     typeof payload.transaction_id === 'string' && payload.transaction_id.trim()
       ? payload.transaction_id.trim()
       : null;
+  const merchantId =
+    typeof payload.merchant_id === 'string' && payload.merchant_id.trim()
+      ? payload.merchant_id.trim()
+      : null;
   const txStatus =
     typeof payload.transaction_status === 'string' ? payload.transaction_status.trim() : '';
   const fraudStatus =
@@ -562,9 +573,11 @@ export function verifyTenantMidtransWebhookSignature(params: {
   if (!serverKey) {
     return {
       valid: false,
+      failureCode: 'missing_server_key',
       reason: 'Server Key Midtrans tenant belum tersedia.',
       externalOrderId,
       externalTransactionId,
+      merchantId,
       statusCode,
       grossAmountRaw,
       grossAmount,
@@ -578,9 +591,11 @@ export function verifyTenantMidtransWebhookSignature(params: {
   if (!externalOrderId || !statusCode || !grossAmountRaw || !signatureKey) {
     return {
       valid: false,
+      failureCode: 'invalid_payload',
       reason: 'Payload webhook Midtrans tidak lengkap.',
       externalOrderId,
       externalTransactionId,
+      merchantId,
       statusCode,
       grossAmountRaw,
       grossAmount,
@@ -599,9 +614,11 @@ export function verifyTenantMidtransWebhookSignature(params: {
   if (!safeCompareHex(signatureKey, expectedSignature)) {
     return {
       valid: false,
+      failureCode: 'signature_mismatch',
       reason: 'Signature SHA-512 Midtrans tidak valid.',
       externalOrderId,
       externalTransactionId,
+      merchantId,
       statusCode,
       grossAmountRaw,
       grossAmount,
@@ -616,6 +633,7 @@ export function verifyTenantMidtransWebhookSignature(params: {
     valid: true,
     externalOrderId,
     externalTransactionId,
+    merchantId,
     statusCode,
     grossAmountRaw,
     grossAmount,
@@ -823,6 +841,9 @@ export async function createTenantMidtransSnapTransaction(
 export interface TenantMidtransStatusQueryResult {
   found: boolean;
   status: TenantOrderPaymentStatus;
+  externalOrderId?: string | null;
+  merchantId?: string | null;
+  transactionStatus?: string | null;
   externalTransactionId: string | null;
   paymentType: string | null;
   grossAmount: number | null;
@@ -916,6 +937,9 @@ export async function checkTenantMidtransTransactionStatus(params: {
     return {
       found: false,
       status: 'pending',
+      externalOrderId: null,
+      merchantId: null,
+      transactionStatus: null,
       externalTransactionId: null,
       paymentType: null,
       grossAmount: null,
@@ -966,13 +990,22 @@ export async function checkTenantMidtransTransactionStatus(params: {
     });
   }
 
-  const txStatus = typeof json.transaction_status === 'string' ? json.transaction_status : '';
-  const fraudStatus = typeof json.fraud_status === 'string' ? json.fraud_status : '';
+  const txStatus = typeof json.transaction_status === 'string' ? json.transaction_status.trim() : '';
+  const fraudStatus = typeof json.fraud_status === 'string' ? json.fraud_status.trim() : '';
   const parsedGross = Number(json.gross_amount);
 
   return {
     found: true,
     status: mapMidtransPaymentStatus(txStatus, fraudStatus),
+    externalOrderId:
+      typeof json.order_id === 'string' && json.order_id.trim()
+        ? json.order_id.trim()
+        : null,
+    merchantId:
+      typeof json.merchant_id === 'string' && json.merchant_id.trim()
+        ? json.merchant_id.trim()
+        : null,
+    transactionStatus: txStatus || null,
     externalTransactionId:
       typeof json.transaction_id === 'string' && json.transaction_id.trim()
         ? json.transaction_id.trim()

@@ -1348,6 +1348,7 @@ export async function syncTenantOrderPaymentStatus(params: {
 export async function processTenantMidtransOrderWebhook(params: {
   adminClient: SupabaseClient;
   body: unknown;
+  fetchImpl?: typeof fetch;
 }): Promise<
   | { ok: true; result: Record<string, unknown> }
   | { ok: false; statusCode: number; error: string }
@@ -1551,45 +1552,253 @@ export async function processTenantMidtransOrderWebhook(params: {
     };
   }
 
+  const gatewayMerchantId =
+    typeof gatewayRes.row.merchant_id === 'string' ? gatewayRes.row.merchant_id.trim() : '';
+  const gatewayClientKey =
+    typeof gatewayRes.row.client_key === 'string' ? gatewayRes.row.client_key.trim() : '';
+
   // 3. Verify SHA-512 signature strictly with this tenant's own decrypted Server Key
   const verified = verifyTenantMidtransWebhookSignature({
     payload,
     serverKey: decryptedServerKey,
   });
 
+  let verificationMethod: 'signature' | 'api_status_fallback' = 'signature';
+  let effectiveStatus: TenantOrderPaymentStatus = verified.status;
+  let effectiveEventType: string = verified.eventType;
+  let effectiveExternalTransactionId: string | null = verified.externalTransactionId;
+  let effectivePaymentType: string = verified.paymentType;
+  let effectiveGrossAmount: number | null = verified.grossAmount;
+  let effectiveGrossAmountRaw: string = verified.grossAmountRaw;
+  let effectiveSettlementTime: string | null = verified.settlementTime;
+  let effectiveRawPayload: Record<string, unknown> = payload;
+
   if (!verified.valid) {
-    await recordOrderPaymentEventLog({
-      adminClient: params.adminClient,
-      tenantId: tx.tenantId,
-      transactionId: tx.id,
-      environment: tx.environment,
-      eventType: verified.eventType,
-      externalOrderId,
-      externalTransactionId: verified.externalTransactionId,
-      signatureValid: false,
-      processingStatus: 'rejected_signature',
-      errorMessage: verified.reason || 'Signature webhook tidak valid.',
-      payload,
-    });
-    return {
-      ok: false,
-      statusCode: 401,
-      error: verified.reason || 'Signature SHA-512 webhook Midtrans tidak valid.',
-    };
+    // 3a. Incomplete payload -> HTTP 400 (never 401 and never bypassed)
+    if (
+      verified.failureCode === 'invalid_payload' ||
+      verified.eventType === 'midtrans_invalid_payload'
+    ) {
+      await recordOrderPaymentEventLog({
+        adminClient: params.adminClient,
+        tenantId: tx.tenantId,
+        transactionId: tx.id,
+        environment: tx.environment,
+        eventType: verified.eventType,
+        externalOrderId,
+        externalTransactionId: verified.externalTransactionId,
+        signatureValid: false,
+        processingStatus: 'rejected_invalid_payload',
+        errorMessage: verified.reason || 'Payload webhook Midtrans tidak lengkap.',
+        payload,
+      });
+      return {
+        ok: false,
+        statusCode: 400,
+        error: verified.reason || 'Payload webhook Midtrans tidak lengkap.',
+      };
+    }
+
+    // 3b. Missing decrypted server key -> HTTP 503
+    if (
+      verified.failureCode === 'missing_server_key' ||
+      verified.eventType === 'midtrans_missing_server_key'
+    ) {
+      await recordOrderPaymentEventLog({
+        adminClient: params.adminClient,
+        tenantId: tx.tenantId,
+        transactionId: tx.id,
+        environment: tx.environment,
+        eventType: verified.eventType,
+        externalOrderId,
+        externalTransactionId: verified.externalTransactionId,
+        signatureValid: false,
+        processingStatus: 'error_crypto_unavailable',
+        errorMessage: 'Server Key Midtrans tenant belum tersedia.',
+        payload,
+      });
+      return {
+        ok: false,
+        statusCode: 503,
+        error: 'Kredensial Midtrans tenant belum siap di server.',
+      };
+    }
+
+    // 3c. Signature mismatch -> check rotation signals & run authoritative server-to-server fallback
+    const payloadMerchantId = verified.merchantId || '';
+    const merchantIdMismatch = Boolean(
+      gatewayMerchantId &&
+        payloadMerchantId &&
+        gatewayMerchantId.toLowerCase() !== payloadMerchantId.toLowerCase()
+    );
+    const clientKeyRotated = Boolean(
+      tx.clientKey && gatewayClientKey && tx.clientKey !== gatewayClientKey
+    );
+    const isAlreadySettled =
+      tx.status === 'settled' && Boolean(tx.appliedToReceivableAt);
+
+    let fallbackVerified = false;
+    let apiIndicatesRotatedKey = false;
+    let fallbackDiagnostic = '';
+
+    // Skip outbound status probe only when merchant_id already conflicts or an already-settled tx clearly belongs to rotated clientKey
+    if (!merchantIdMismatch && !(isAlreadySettled && clientKeyRotated)) {
+      try {
+        const apiStatus = await checkTenantMidtransTransactionStatus({
+          environment: tx.environment,
+          serverKey: decryptedServerKey,
+          externalOrderId,
+          fetchImpl: params.fetchImpl,
+        });
+
+        if (!apiStatus.found) {
+          apiIndicatesRotatedKey = true;
+          fallbackDiagnostic = 'status_api_not_found';
+        } else {
+          const apiOrderMatches =
+            !apiStatus.externalOrderId || apiStatus.externalOrderId === externalOrderId;
+          const apiAmountMatchesTx =
+            apiStatus.grossAmount !== null && apiStatus.grossAmount === tx.amount;
+          const apiAmountMatchesPayload =
+            verified.grossAmount === null || apiStatus.grossAmount === verified.grossAmount;
+          const apiMerchantMatchesGateway =
+            !gatewayMerchantId ||
+            !apiStatus.merchantId ||
+            gatewayMerchantId.toLowerCase() === apiStatus.merchantId.toLowerCase();
+          const apiMerchantMatchesPayload =
+            !payloadMerchantId ||
+            !apiStatus.merchantId ||
+            payloadMerchantId.toLowerCase() === apiStatus.merchantId.toLowerCase();
+          const apiTxIdMatchesPayload =
+            !verified.externalTransactionId ||
+            !apiStatus.externalTransactionId ||
+            verified.externalTransactionId === apiStatus.externalTransactionId;
+
+          if (
+            apiOrderMatches &&
+            apiAmountMatchesTx &&
+            apiAmountMatchesPayload &&
+            apiMerchantMatchesGateway &&
+            apiMerchantMatchesPayload &&
+            apiTxIdMatchesPayload
+          ) {
+            // Strictly adopt authoritative values returned directly by Midtrans Get Status API
+            fallbackVerified = true;
+            verificationMethod = 'api_status_fallback';
+            effectiveStatus = apiStatus.status;
+            effectiveEventType = apiStatus.transactionStatus
+              ? `midtrans.${apiStatus.transactionStatus}`
+              : `midtrans.${apiStatus.status}`;
+            effectiveExternalTransactionId = apiStatus.externalTransactionId;
+            effectivePaymentType = apiStatus.paymentType || 'midtrans';
+            effectiveGrossAmount = apiStatus.grossAmount;
+            effectiveGrossAmountRaw = String(apiStatus.grossAmount);
+            effectiveSettlementTime = apiStatus.settlementTime;
+            effectiveRawPayload = apiStatus.rawResponse;
+          } else {
+            if (!apiMerchantMatchesGateway || !apiMerchantMatchesPayload) {
+              apiIndicatesRotatedKey = true;
+              fallbackDiagnostic = 'status_api_merchant_mismatch';
+            } else {
+              fallbackDiagnostic = 'status_api_field_mismatch';
+            }
+          }
+        }
+      } catch (fallbackErr: unknown) {
+        if (
+          fallbackErr instanceof TenantMidtransApiError &&
+          (fallbackErr.httpStatus === 401 ||
+            fallbackErr.httpStatus === 403 ||
+            fallbackErr.httpStatus === 404)
+        ) {
+          apiIndicatesRotatedKey = true;
+          fallbackDiagnostic = `status_api_http_${fallbackErr.httpStatus}`;
+        } else {
+          console.warn(
+            '[tenantOrderPaymentService] Midtrans webhook status-API fallback error:',
+            fallbackErr instanceof Error ? fallbackErr.message : 'unexpected_error'
+          );
+          fallbackDiagnostic = 'status_api_unavailable';
+        }
+      }
+    } else {
+      fallbackDiagnostic = merchantIdMismatch
+        ? 'merchant_id_mismatch'
+        : 'client_key_rotated_already_settled';
+    }
+
+    if (!fallbackVerified) {
+      const isRotatedKeyEvidence =
+        clientKeyRotated || merchantIdMismatch || apiIndicatesRotatedKey;
+
+      // Safe idempotent stop for already-settled transactions whose credentials were rotated:
+      // Zero DB mutations on transactions/receivables; returns HTTP 200 to stop Midtrans retry emails.
+      if (isAlreadySettled && isRotatedKeyEvidence) {
+        await recordOrderPaymentEventLog({
+          adminClient: params.adminClient,
+          tenantId: tx.tenantId,
+          transactionId: tx.id,
+          environment: tx.environment,
+          eventType: verified.eventType,
+          externalOrderId,
+          externalTransactionId: verified.externalTransactionId,
+          signatureValid: false,
+          processingStatus: 'ignored_already_settled_rotated_key',
+          errorMessage: `Notifikasi ulang untuk transaksi yang sudah settled pada kredensial terotasi diabaikan secara idempoten (${fallbackDiagnostic || 'key_rotated'}).`,
+          payload,
+        });
+        return {
+          ok: true,
+          result: {
+            status: 'settled',
+            idempotent: true,
+            ignored: true,
+            externalOrderId,
+          },
+        };
+      }
+
+      const diagnosticNote = fallbackDiagnostic
+        ? ` (verifikasi silang: ${fallbackDiagnostic})`
+        : '';
+      await recordOrderPaymentEventLog({
+        adminClient: params.adminClient,
+        tenantId: tx.tenantId,
+        transactionId: tx.id,
+        environment: tx.environment,
+        eventType: verified.eventType,
+        externalOrderId,
+        externalTransactionId: verified.externalTransactionId,
+        signatureValid: false,
+        processingStatus: 'rejected_signature',
+        errorMessage: `${verified.reason || 'Signature webhook tidak valid.'}${diagnosticNote}`,
+        payload,
+      });
+      return {
+        ok: false,
+        statusCode: 401,
+        error: verified.reason || 'Signature SHA-512 webhook Midtrans tidak valid.',
+      };
+    }
   }
 
+  const isFallbackVerified = verificationMethod === 'api_status_fallback';
+  const fallbackAuditNote = isFallbackVerified
+    ? 'Signature awal mismatch; terverifikasi otoritatif melalui Midtrans Status API.'
+    : null;
+
   // 4. Verify gross_amount matches transaction amount
-  if (verified.grossAmount === null || verified.grossAmount !== tx.amount) {
-    const msg = `Nominal webhook (${verified.grossAmountRaw}) tidak cocok dengan transaksi (${tx.amount}).`;
+  if (effectiveGrossAmount === null || effectiveGrossAmount !== tx.amount) {
+    const msg = `Nominal webhook (${effectiveGrossAmountRaw}) tidak cocok dengan transaksi (${tx.amount}).`;
     await recordOrderPaymentEventLog({
       adminClient: params.adminClient,
       tenantId: tx.tenantId,
       transactionId: tx.id,
       environment: tx.environment,
-      eventType: verified.eventType,
+      eventType: effectiveEventType,
       externalOrderId,
-      externalTransactionId: verified.externalTransactionId,
-      signatureValid: true,
+      externalTransactionId: effectiveExternalTransactionId,
+      signatureValid: !isFallbackVerified,
       processingStatus: 'rejected_amount_mismatch',
       errorMessage: msg,
       payload,
@@ -1602,7 +1811,7 @@ export async function processTenantMidtransOrderWebhook(params: {
   }
 
   // 5. Settlement path -> atomic & idempotent DB RPC with FOR UPDATE locks
-  if (verified.status === 'settled') {
+  if (effectiveStatus === 'settled') {
     const gatewayFeeConfig = sanitizeTenantMidtransFeeConfig(gatewayRes.row.fee_config);
     const {
       data: rpcData,
@@ -1612,11 +1821,11 @@ export async function processTenantMidtransOrderWebhook(params: {
     } = await invokeApplyVerifiedTenantOrderPaymentRpc({
       adminClient: params.adminClient,
       externalOrderId,
-      externalTransactionId: verified.externalTransactionId,
-      paymentType: verified.paymentType,
-      grossAmount: verified.grossAmount,
-      paymentDate: formatWibYmd(verified.settlementTime),
-      rawPayload: payload,
+      externalTransactionId: effectiveExternalTransactionId,
+      paymentType: effectivePaymentType,
+      grossAmount: effectiveGrossAmount,
+      paymentDate: formatWibYmd(effectiveSettlementTime),
+      rawPayload: effectiveRawPayload,
       feeConfig: gatewayFeeConfig,
       txContext: {
         feeBorneBy: tx.feeBorneBy,
@@ -1633,10 +1842,10 @@ export async function processTenantMidtransOrderWebhook(params: {
         tenantId: tx.tenantId,
         transactionId: tx.id,
         environment: tx.environment,
-        eventType: verified.eventType,
+        eventType: effectiveEventType,
         externalOrderId,
-        externalTransactionId: verified.externalTransactionId,
-        signatureValid: true,
+        externalTransactionId: effectiveExternalTransactionId,
+        signatureValid: !isFallbackVerified,
         processingStatus: 'error_apply_rpc',
         errorMessage: rpcErr.message || 'Gagal menerapkan settlement ke receivables.',
         payload,
@@ -1653,16 +1862,25 @@ export async function processTenantMidtransOrderWebhook(params: {
       unknown
     >;
 
+    const settledProcessingStatus = isFallbackVerified
+      ? rpcObj.idempotent
+        ? 'idempotent_duplicate_api_fallback'
+        : 'settled_via_api_fallback'
+      : rpcObj.idempotent
+        ? 'idempotent_duplicate'
+        : 'settled';
+
     await recordOrderPaymentEventLog({
       adminClient: params.adminClient,
       tenantId: tx.tenantId,
       transactionId: tx.id,
       environment: tx.environment,
-      eventType: verified.eventType,
+      eventType: effectiveEventType,
       externalOrderId,
-      externalTransactionId: verified.externalTransactionId,
-      signatureValid: true,
-      processingStatus: rpcObj.idempotent ? 'idempotent_duplicate' : 'settled',
+      externalTransactionId: effectiveExternalTransactionId,
+      signatureValid: !isFallbackVerified,
+      processingStatus: settledProcessingStatus,
+      errorMessage: fallbackAuditNote,
       payload,
     });
 
@@ -1671,9 +1889,10 @@ export async function processTenantMidtransOrderWebhook(params: {
       result: {
         status: 'settled',
         idempotent: Boolean(rpcObj.idempotent),
+        verificationMethod,
         externalOrderId,
         orderId: tx.orderId,
-        grossAmount: verified.grossAmount,
+        grossAmount: effectiveGrossAmount,
         principalAmount: Number(rpcObj.principal_amount ?? tx.principalAmount),
         customerFeeAmount: Number(rpcObj.customer_fee_amount ?? tx.customerFeeAmount),
         feeBorneBy: String(rpcObj.fee_borne_by ?? tx.feeBorneBy),
@@ -1686,37 +1905,47 @@ export async function processTenantMidtransOrderWebhook(params: {
 
   // 6. Non-settled status transition (never downgrade an already settled transaction unless refunded)
   const canUpdateStatus =
-    tx.status !== 'settled' || verified.status === 'refunded';
+    tx.status !== 'settled' || effectiveStatus === 'refunded';
 
   if (canUpdateStatus) {
     await params.adminClient
       .from('tenant_order_payment_transactions')
       .update({
-        status: verified.status,
-        external_transaction_id: verified.externalTransactionId || tx.externalTransactionId,
-        payment_type: verified.paymentType || tx.paymentType,
-        raw_response: payload,
+        status: effectiveStatus,
+        external_transaction_id: effectiveExternalTransactionId || tx.externalTransactionId,
+        payment_type: effectivePaymentType || tx.paymentType,
+        raw_response: effectiveRawPayload,
       })
       .eq('id', tx.id);
   }
+
+  const nonSettledProcessingStatus = isFallbackVerified
+    ? canUpdateStatus
+      ? 'status_updated_via_api_fallback'
+      : 'ignored_already_settled_api_fallback'
+    : canUpdateStatus
+      ? 'status_updated'
+      : 'ignored_already_settled';
 
   await recordOrderPaymentEventLog({
     adminClient: params.adminClient,
     tenantId: tx.tenantId,
     transactionId: tx.id,
     environment: tx.environment,
-    eventType: verified.eventType,
+    eventType: effectiveEventType,
     externalOrderId,
-    externalTransactionId: verified.externalTransactionId,
-    signatureValid: true,
-    processingStatus: canUpdateStatus ? 'status_updated' : 'ignored_already_settled',
+    externalTransactionId: effectiveExternalTransactionId,
+    signatureValid: !isFallbackVerified,
+    processingStatus: nonSettledProcessingStatus,
+    errorMessage: fallbackAuditNote,
     payload,
   });
 
   return {
     ok: true,
     result: {
-      status: canUpdateStatus ? verified.status : tx.status,
+      status: canUpdateStatus ? effectiveStatus : tx.status,
+      verificationMethod,
       externalOrderId,
       orderId: tx.orderId,
     },
