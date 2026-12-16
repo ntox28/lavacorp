@@ -484,6 +484,8 @@ const PaymentModal: React.FC<{
                             totalPaid={totalPaid}
                             environment={midtransAvailability.environment}
                             clientKey={midtransAvailability.clientKey}
+                            allowedPaymentMethods={midtransAvailability.allowedPaymentMethods}
+                            feeConfig={midtransAvailability.feeConfig}
                             hasUnsavedPriceEdits={hasModifiedItems}
                             getAccessToken={getAccessToken}
                             onPaymentSettled={onPaymentSettled}

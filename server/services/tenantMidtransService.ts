@@ -1,6 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  DEFAULT_TENANT_MIDTRANS_FEE_CONFIG,
   DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS,
+  sanitizeTenantMidtransFeeConfig,
   TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS,
   type EffectiveAddonAccess,
   type TenantMidtransConfigPublic,
@@ -73,6 +75,17 @@ function normalizeConnectionStatus(raw: unknown): TenantMidtransConnectionStatus
   return 'untested';
 }
 
+export function isMissingFeeConfigColumnError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errObj = error as { code?: string; message?: string; details?: string };
+  const code = String(errObj.code || '').toUpperCase();
+  const text = `${errObj.message || ''} ${errObj.details || ''}`.toLowerCase();
+  return (
+    (code === '42703' || code === 'PGRST204' || text.includes('column') || text.includes('schema cache')) &&
+    text.includes('fee_config')
+  );
+}
+
 export function mapGatewayRowToPublicConfig(
   tenantId: string,
   row: Record<string, unknown> | null | undefined
@@ -88,6 +101,7 @@ export function mapGatewayRowToPublicConfig(
       serverKeyMasked: '',
       isEnabledByOwner: false,
       allowedPaymentMethods: [...DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS],
+      feeConfig: sanitizeTenantMidtransFeeConfig(DEFAULT_TENANT_MIDTRANS_FEE_CONFIG),
       connectionStatus: 'untested',
       connectionMessage: '',
       lastTestedAt: null,
@@ -115,6 +129,7 @@ export function mapGatewayRowToPublicConfig(
     serverKeyMasked: masked,
     isEnabledByOwner: Boolean(row.is_enabled_by_owner),
     allowedPaymentMethods: sanitizeAllowedPaymentMethods(row.allowed_payment_methods),
+    feeConfig: sanitizeTenantMidtransFeeConfig(row.fee_config),
     connectionStatus: normalizeConnectionStatus(row.connection_status),
     connectionMessage: typeof row.connection_message === 'string' ? row.connection_message : '',
     lastTestedAt: typeof row.last_tested_at === 'string' ? row.last_tested_at : null,
@@ -165,7 +180,8 @@ async function loadRawGatewayRow(
     if (isMissingTenantPaymentGatewaysSchemaError(error)) {
       return { schemaNotReady: true, row: null };
     }
-    throw new Error(error.message || 'Gagal memuat konfigurasi Midtrans tenant.');
+    console.error('[tenantMidtransService] loadRawGatewayRow error:', error.message);
+    throw new Error('Gagal memuat konfigurasi Midtrans toko saat ini. Silakan coba beberapa saat lagi.');
   }
 
   return {
@@ -227,6 +243,7 @@ export async function saveOwnerMidtransGatewayConfig(params: {
     serverKey?: unknown;
     isEnabledByOwner?: unknown;
     allowedPaymentMethods?: unknown;
+    feeConfig?: unknown;
   };
 }): Promise<
   | (Omit<TenantMidtransConfigResponse, 'ok'> & { ok: true; serverKeyUpdated: boolean })
@@ -245,11 +262,12 @@ export async function saveOwnerMidtransGatewayConfig(params: {
 
   const existingRes = await loadRawGatewayRow(params.adminClient, params.tenant.id);
   if (existingRes.schemaNotReady) {
+    console.error('[tenantMidtransService] Schema tenant_payment_gateways not ready (run stage 3.22 migration).');
     return {
       ok: false,
       status: 503,
       error:
-        'Tabel public.tenant_payment_gateways belum tersedia. Jalankan migrasi supabase_stage3_22_tenant_payment_gateways_phase_b.sql di Supabase SQL Editor.',
+        'Pengaturan pembayaran Midtrans sedang dalam penyiapan sistem. Silakan hubungi pengembang untuk menyelesaikan aktivasi.',
     };
   }
 
@@ -278,6 +296,11 @@ export async function saveOwnerMidtransGatewayConfig(params: {
     params.input.allowedPaymentMethods !== undefined
       ? sanitizeAllowedPaymentMethods(params.input.allowedPaymentMethods)
       : existingPublic.allowedPaymentMethods;
+
+  const hasExplicitFeeConfig = params.input.feeConfig !== undefined;
+  const nextFeeConfig = hasExplicitFeeConfig
+    ? sanitizeTenantMidtransFeeConfig(params.input.feeConfig)
+    : existingPublic.feeConfig;
 
   const nextIsEnabledByOwner =
     typeof params.input.isEnabledByOwner === 'boolean'
@@ -314,17 +337,19 @@ export async function saveOwnerMidtransGatewayConfig(params: {
       nextServerKeyMasked = maskGatewaySecretKey(submittedServerKey);
       serverKeyUpdated = true;
     } catch (err: unknown) {
+      console.error('[tenantMidtransService] Encrypt Server Key failed:', err instanceof Error ? err.message : err);
       if (err instanceof SecretCryptoConfigError) {
         return {
           ok: false,
           status: 503,
-          error: err.message,
+          error:
+            'Layanan keamanan penyimpanan kunci sedang dalam penyiapan sistem. Silakan hubungi pengembang.',
         };
       }
       return {
         ok: false,
         status: 500,
-        error: 'Gagal mengenkripsi Server Key Midtrans di server.',
+        error: 'Gagal mengamankan Server Key Midtrans saat ini. Silakan coba beberapa saat lagi.',
       };
     }
   }
@@ -351,36 +376,55 @@ export async function saveOwnerMidtransGatewayConfig(params: {
   const nextConnectionMessage = credentialsChanged ? '' : existingPublic.connectionMessage;
   const nextLastTestedAt = credentialsChanged ? null : existingPublic.lastTestedAt;
 
-  const { data: savedRow, error: upsertErr } = await params.adminClient
+  const basePayload = {
+    tenant_id: params.tenant.id,
+    provider: 'midtrans',
+    environment: nextEnvironment,
+    merchant_id: nextMerchantId,
+    client_key: nextClientKey,
+    server_key_encrypted: nextServerKeyEncrypted,
+    server_key_masked: nextServerKeyMasked,
+    is_enabled_by_owner: nextIsEnabledByOwner,
+    allowed_payment_methods: nextAllowedMethods,
+    connection_status: nextConnectionStatus,
+    connection_message: nextConnectionMessage,
+    last_tested_at: nextLastTestedAt,
+    updated_by_user_id: params.actorUserId,
+    updated_by_email: params.actorEmail,
+    updated_at: new Date().toISOString(),
+  };
+
+  let { data: savedRow, error: upsertErr } = await params.adminClient
     .from('tenant_payment_gateways')
-    .upsert(
-      {
-        tenant_id: params.tenant.id,
-        provider: 'midtrans',
-        environment: nextEnvironment,
-        merchant_id: nextMerchantId,
-        client_key: nextClientKey,
-        server_key_encrypted: nextServerKeyEncrypted,
-        server_key_masked: nextServerKeyMasked,
-        is_enabled_by_owner: nextIsEnabledByOwner,
-        allowed_payment_methods: nextAllowedMethods,
-        connection_status: nextConnectionStatus,
-        connection_message: nextConnectionMessage,
-        last_tested_at: nextLastTestedAt,
-        updated_by_user_id: params.actorUserId,
-        updated_by_email: params.actorEmail,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'tenant_id,provider' }
-    )
+    .upsert({ ...basePayload, fee_config: nextFeeConfig }, { onConflict: 'tenant_id,provider' })
     .select('*')
     .single();
 
+  if (upsertErr && isMissingFeeConfigColumnError(upsertErr)) {
+    if (hasExplicitFeeConfig) {
+      console.error('[tenantMidtransService] Column fee_config missing (run stage 3.24 migration).');
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'Pengaturan tarif biaya layanan Midtrans sedang dalam pembaruan sistem. Silakan hubungi pengembang.',
+      };
+    }
+    const retryRes = await params.adminClient
+      .from('tenant_payment_gateways')
+      .upsert(basePayload, { onConflict: 'tenant_id,provider' })
+      .select('*')
+      .single();
+    savedRow = retryRes.data;
+    upsertErr = retryRes.error;
+  }
+
   if (upsertErr || !savedRow) {
+    console.error('[tenantMidtransService] Upsert config error:', upsertErr?.message || 'no row');
     return {
       ok: false,
       status: 500,
-      error: upsertErr?.message || 'Gagal menyimpan konfigurasi Midtrans tenant.',
+      error: 'Gagal menyimpan konfigurasi Midtrans saat ini. Silakan coba beberapa saat lagi.',
     };
   }
 
@@ -427,11 +471,12 @@ export async function toggleOwnerMidtransGateway(params: {
 
   const existingRes = await loadRawGatewayRow(params.adminClient, params.tenant.id);
   if (existingRes.schemaNotReady) {
+    console.error('[tenantMidtransService] Schema tenant_payment_gateways not ready on toggle.');
     return {
       ok: false,
       status: 503,
       error:
-        'Tabel public.tenant_payment_gateways belum tersedia. Jalankan migrasi supabase_stage3_22_tenant_payment_gateways_phase_b.sql terlebih dahulu.',
+        'Pengaturan pembayaran Midtrans sedang dalam penyiapan sistem. Silakan hubungi pengembang.',
     };
   }
 
@@ -445,39 +490,42 @@ export async function toggleOwnerMidtransGateway(params: {
     };
   }
 
+  const togglePayload: Record<string, unknown> = {
+    tenant_id: params.tenant.id,
+    provider: 'midtrans',
+    environment: existingPublic.environment,
+    merchant_id: existingPublic.merchantId,
+    client_key: existingPublic.clientKey,
+    server_key_encrypted:
+      typeof existingRes.row?.server_key_encrypted === 'string'
+        ? existingRes.row.server_key_encrypted
+        : null,
+    server_key_masked: existingPublic.serverKeyMasked,
+    is_enabled_by_owner: params.isEnabledByOwner,
+    allowed_payment_methods: existingPublic.allowedPaymentMethods,
+    connection_status: existingPublic.connectionStatus,
+    connection_message: existingPublic.connectionMessage,
+    last_tested_at: existingPublic.lastTestedAt,
+    updated_by_user_id: params.actorUserId,
+    updated_by_email: params.actorEmail,
+    updated_at: new Date().toISOString(),
+  };
+  if (existingRes.row && Object.prototype.hasOwnProperty.call(existingRes.row, 'fee_config')) {
+    togglePayload.fee_config = existingPublic.feeConfig;
+  }
+
   const { data: savedRow, error: upsertErr } = await params.adminClient
     .from('tenant_payment_gateways')
-    .upsert(
-      {
-        tenant_id: params.tenant.id,
-        provider: 'midtrans',
-        environment: existingPublic.environment,
-        merchant_id: existingPublic.merchantId,
-        client_key: existingPublic.clientKey,
-        server_key_encrypted:
-          typeof existingRes.row?.server_key_encrypted === 'string'
-            ? existingRes.row.server_key_encrypted
-            : null,
-        server_key_masked: existingPublic.serverKeyMasked,
-        is_enabled_by_owner: params.isEnabledByOwner,
-        allowed_payment_methods: existingPublic.allowedPaymentMethods,
-        connection_status: existingPublic.connectionStatus,
-        connection_message: existingPublic.connectionMessage,
-        last_tested_at: existingPublic.lastTestedAt,
-        updated_by_user_id: params.actorUserId,
-        updated_by_email: params.actorEmail,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'tenant_id,provider' }
-    )
+    .upsert(togglePayload, { onConflict: 'tenant_id,provider' })
     .select('*')
     .single();
 
   if (upsertErr || !savedRow) {
+    console.error('[tenantMidtransService] Toggle upsert error:', upsertErr?.message || 'no row');
     return {
       ok: false,
       status: 500,
-      error: upsertErr?.message || 'Gagal memperbarui status aktif Midtrans.',
+      error: 'Gagal memperbarui status aktif Midtrans saat ini. Silakan coba beberapa saat lagi.',
     };
   }
 
@@ -532,11 +580,12 @@ export async function runOwnerMidtransConnectionTest(params: {
 
   const existingRes = await loadRawGatewayRow(params.adminClient, params.tenant.id);
   if (existingRes.schemaNotReady) {
+    console.error('[tenantMidtransService] Schema tenant_payment_gateways not ready on connection test.');
     return {
       ok: false,
       status: 503,
       error:
-        'Tabel public.tenant_payment_gateways belum tersedia. Jalankan migrasi supabase_stage3_22_tenant_payment_gateways_phase_b.sql terlebih dahulu.',
+        'Pengaturan pembayaran Midtrans sedang dalam penyiapan sistem. Silakan hubungi pengembang.',
     };
   }
 
@@ -580,17 +629,28 @@ export async function runOwnerMidtransConnectionTest(params: {
         aadContext: buildMidtransServerKeyAad(params.tenant.id),
       });
     } catch (err: unknown) {
+      console.error('[tenantMidtransService] Decrypt Server Key failed:', err instanceof Error ? err.message : err);
       if (err instanceof SecretCryptoConfigError) {
-        return { ok: false, status: 503, error: err.message };
+        return {
+          ok: false,
+          status: 503,
+          error:
+            'Layanan keamanan penyimpanan kunci sedang dalam penyiapan sistem. Silakan hubungi pengembang.',
+        };
       }
       if (err instanceof SecretCryptoDecryptError) {
         return {
           ok: false,
           status: 500,
-          error: `${err.message} Silakan masukkan ulang Server Key Midtrans Anda lalu simpan kembali.`,
+          error:
+            'Server Key tersimpan perlu diperbarui. Silakan masukkan ulang Server Key Midtrans Anda lalu simpan kembali.',
         };
       }
-      return { ok: false, status: 500, error: 'Gagal mendekripsi Server Key Midtrans tersimpan.' };
+      return {
+        ok: false,
+        status: 500,
+        error: 'Gagal membaca Server Key Midtrans tersimpan. Silakan coba lagi atau simpan ulang kunci Anda.',
+      };
     }
   }
 

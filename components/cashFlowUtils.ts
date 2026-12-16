@@ -19,8 +19,31 @@ import {
 
 export const OWNER_HOLD_ACCOUNT_ID = 'owner-hold-cash';
 export const OWNER_HOLD_ACCOUNT_NAME = 'Kas Dipegang Owner (Titipan Toko)';
+export const MIDTRANS_GATEWAY_ACCOUNT_ID = 'midtrans-gateway';
+export const MIDTRANS_GATEWAY_ACCOUNT_NAME = 'Saldo Midtrans (Gateway)';
 export const CAPEX_EXPENSE_CATEGORY = 'Investasi Aset (CapEx)';
 export const MANUAL_MATERIAL_EXPENSE_CATEGORY = 'Bahan Cetak, Kertas, Tinta, Dll';
+
+export const isMidtransPayment = (
+    p?: { methodId?: string; methodName?: string; gateway?: string } | null
+): boolean => {
+    if (!p) return false;
+    if (p.methodId === MIDTRANS_GATEWAY_ACCOUNT_ID) return true;
+    if (String(p.gateway || '').toLowerCase() === 'midtrans') return true;
+    if (String(p.methodName || '').toLowerCase().startsWith('midtrans')) return true;
+    return false;
+};
+
+export const getPaymentGatewayFee = (
+    p?: { amount?: number; gatewayFee?: number; feeBorneBy?: string } | null
+): number => {
+    if (!p) return 0;
+    if (String(p.feeBorneBy || '').toLowerCase() === 'customer') return 0;
+    const gross = Number(p.amount || 0);
+    const fee = Number(p.gatewayFee || 0);
+    if (!Number.isFinite(gross) || gross <= 0 || !Number.isFinite(fee) || fee <= 0) return 0;
+    return Math.min(gross, fee);
+};
 
 export const isCapexExpense = (e?: Pick<ExpenseItem, 'category'> | null): boolean =>
     Boolean(e && e.category === CAPEX_EXPENSE_CATEGORY);
@@ -77,6 +100,7 @@ export interface GlobalFinancialRecapResult {
     setorOwnerOut: number;
     tarikOwnerOut: number;
     transferAdminFeeOut: number;
+    gatewayFeeOut: number;
     totalNonOperationalAndOwnerOut: number;
     totalIncomeAll: number;
     totalExpenseAll: number;
@@ -104,6 +128,11 @@ export const calculateGlobalFinancialRecap = ({
     const orderIncome = receivables.reduce((sum, r) => {
         const totalPaid = r.payments?.reduce((pSum, p) => pSum + Number(p.amount || 0), 0) || 0;
         return sum + totalPaid;
+    }, 0);
+
+    const gatewayFeeOut = receivables.reduce((sum, r) => {
+        const feeSum = r.payments?.reduce((pSum, p) => pSum + getPaymentGatewayFee(p), 0) || 0;
+        return sum + feeSum;
     }, 0);
 
     const operationalExpense = expenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
@@ -152,7 +181,13 @@ export const calculateGlobalFinancialRecap = ({
 
     const totalIncomeAll = legacyIncome + orderIncome + suntikModalIn;
     const totalNonOperationalAndOwnerOut =
-        supplierStorePaid + bankStorePaid + privateStorePaid + setorOwnerOut + tarikOwnerOut + transferAdminFeeOut;
+        supplierStorePaid +
+        bankStorePaid +
+        privateStorePaid +
+        setorOwnerOut +
+        tarikOwnerOut +
+        transferAdminFeeOut +
+        gatewayFeeOut;
     const totalExpenseAll = legacyExpense + operationalExpense + totalNonOperationalAndOwnerOut;
     const netEstimatedEndingCash = totalIncomeAll - totalExpenseAll;
 
@@ -169,6 +204,7 @@ export const calculateGlobalFinancialRecap = ({
         setorOwnerOut,
         tarikOwnerOut,
         transferAdminFeeOut,
+        gatewayFeeOut,
         totalNonOperationalAndOwnerOut,
         totalIncomeAll,
         totalExpenseAll,
@@ -225,7 +261,8 @@ export const computeStoreCashSnapshot = ({
         ? paymentMethods
         : [{ id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }];
     const cashMethodIds = new Set(effectiveMethods.filter(m => m.type === 'Tunai').map(m => m.id));
-    const isCashMethod = (id?: string, name?: string) => {
+    const isCashMethod = (id?: string, name?: string, gateway?: string) => {
+        if (isMidtransPayment({ methodId: id, methodName: name, gateway })) return false;
         if (id && (cashMethodIds.has(id) || id === 'cash-drawer')) return true;
         if (name) {
             const lower = name.toLowerCase();
@@ -233,7 +270,8 @@ export const computeStoreCashSnapshot = ({
         }
         return !id && !name;
     };
-    const matchPaymentMethodId = (methodId?: string, methodName?: string): string | undefined => {
+    const matchPaymentMethodId = (methodId?: string, methodName?: string, gateway?: string): string | undefined => {
+        if (isMidtransPayment({ methodId, methodName, gateway })) return MIDTRANS_GATEWAY_ACCOUNT_ID;
         if (methodId && effectiveMethods.some(m => m.id === methodId)) return methodId;
         if (methodName) {
             const found = effectiveMethods.find(m => m.name.toLowerCase() === methodName.toLowerCase());
@@ -247,7 +285,7 @@ export const computeStoreCashSnapshot = ({
     let rawCashIn = 0;
     receivables.forEach(r => {
         r.payments?.forEach(p => {
-            if (p.date >= startDate && p.date <= todayLocal && isCashMethod(p.methodId, p.methodName)) {
+            if (p.date >= startDate && p.date <= todayLocal && isCashMethod(p.methodId, p.methodName, p.gateway)) {
                 rawCashIn += Number(p.amount || 0);
             }
         });
@@ -284,8 +322,25 @@ export const computeStoreCashSnapshot = ({
     const transferOut = Math.max(0, rawTransferOut - (cashDrawerState?.settledCashTransferOutOnStartDate || 0));
     const cashDrawerBalance = (cashDrawerState?.openingCash || 0) + cashIn - cashOut + transferIn - transferOut;
 
-    // 2. Non-cash bank accounts + Kas Dipegang Owner
-    const nonCashMethods = effectiveMethods.filter(m => m.type !== 'Tunai');
+    // 2. Non-cash bank accounts + Saldo Midtrans (Gateway) + Kas Dipegang Owner
+    const hasMidtransActivity =
+        Boolean(accountBalancesMeta[MIDTRANS_GATEWAY_ACCOUNT_ID]) ||
+        receivables.some(r => r.payments?.some(p => isMidtransPayment(p))) ||
+        cashTransfers.some(
+            t => t.fromAccountId === MIDTRANS_GATEWAY_ACCOUNT_ID || t.toAccountId === MIDTRANS_GATEWAY_ACCOUNT_ID
+        );
+
+    const nonCashMethods: Array<{ id: string; name: string; type: string }> = effectiveMethods
+        .filter(m => m.type !== 'Tunai')
+        .map(m => ({ id: m.id, name: m.name, type: m.type }));
+    if (hasMidtransActivity && !nonCashMethods.some(m => m.id === MIDTRANS_GATEWAY_ACCOUNT_ID)) {
+        nonCashMethods.push({
+            id: MIDTRANS_GATEWAY_ACCOUNT_ID,
+            name: MIDTRANS_GATEWAY_ACCOUNT_NAME,
+            type: 'Payment Gateway',
+        });
+    }
+
     const trackedIds = [...nonCashMethods.map(m => m.id), OWNER_HOLD_ACCOUNT_ID];
     const balanceMap = new Map<string, number>();
     trackedIds.forEach(id => {
@@ -301,9 +356,10 @@ export const computeStoreCashSnapshot = ({
     receivables.forEach(r => {
         r.payments?.forEach(p => {
             if (!p.date || !p.amount || p.date > todayLocal) return;
-            const matchedId = matchPaymentMethodId(p.methodId, p.methodName);
+            const matchedId = matchPaymentMethodId(p.methodId, p.methodName, p.gateway);
             if (matchedId && balanceMap.has(matchedId) && isAfterCutoff(matchedId, p.date)) {
-                balanceMap.set(matchedId, (balanceMap.get(matchedId) || 0) + Number(p.amount || 0));
+                const netAmount = Number(p.amount || 0) - getPaymentGatewayFee(p);
+                balanceMap.set(matchedId, (balanceMap.get(matchedId) || 0) + netAmount);
             }
         });
     });
@@ -440,6 +496,7 @@ export interface MonthlyAccrualPerformance {
     ownerSalaryUnpaidAccrued: number;
     recognizedOwnerSalary: number;
     bankInterestInMonth: number;
+    gatewayFeeInMonth?: number;
     accrualNetProfit: number;
     cashNetInMonth: number;
 }
@@ -484,11 +541,15 @@ export const computeMonthlyAccrualPerformance = ({
         .filter(o => inMonth(o.orderDate))
         .reduce((s, o) => s + Math.max(0, Number(o.totalPrice || 0) - (discountByOrderId.get(o.id) || 0)), 0);
 
-    // Kas Masuk Order di bulan ini (untuk perbandingan Basis Kas vs Akrual)
+    // Kas Masuk Order di bulan ini (tetap nilai kotor) + potongan fee gateway Midtrans
     let cashOrderPayments = 0;
+    let gatewayFeeInMonth = 0;
     receivables.forEach(r => {
         r.payments?.forEach(p => {
-            if (inMonth(p.date)) cashOrderPayments += Number(p.amount || 0);
+            if (inMonth(p.date)) {
+                cashOrderPayments += Number(p.amount || 0);
+                gatewayFeeInMonth += getPaymentGatewayFee(p);
+            }
         });
     });
 
@@ -573,7 +634,8 @@ export const computeMonthlyAccrualPerformance = ({
         creditSupplierInvoices +
         otherOperationalExpenses +
         recognizedOwnerSalary +
-        bankInterestInMonth;
+        bankInterestInMonth +
+        gatewayFeeInMonth;
 
     const accrualNetProfit = accrualSales - totalAccrualCosts;
 
@@ -583,7 +645,8 @@ export const computeMonthlyAccrualPerformance = ({
         capexAssetPurchases +
         ownerSalaryPaidInExpenses +
         supplierCashPaidInMonth +
-        bankCashPaidInMonth;
+        bankCashPaidInMonth +
+        gatewayFeeInMonth;
 
     const cashNetInMonth = cashOrderPayments - totalCashOutInMonth;
 
@@ -600,6 +663,7 @@ export const computeMonthlyAccrualPerformance = ({
         ownerSalaryUnpaidAccrued,
         recognizedOwnerSalary,
         bankInterestInMonth,
+        gatewayFeeInMonth,
         accrualNetProfit,
         cashNetInMonth,
     };
@@ -1114,7 +1178,9 @@ export const checkBackdateAgainstOpening = ({
     const accountLabel =
         targetAccountId === OWNER_HOLD_ACCOUNT_ID
             ? OWNER_HOLD_ACCOUNT_NAME
-            : matchedMethod?.name || fundingAccountName || 'Rekening Bank / E-Wallet';
+            : targetAccountId === MIDTRANS_GATEWAY_ACCOUNT_ID
+                ? MIDTRANS_GATEWAY_ACCOUNT_NAME
+                : matchedMethod?.name || fundingAccountName || 'Rekening Bank / E-Wallet';
 
     if (txDate < refDate) {
         return {

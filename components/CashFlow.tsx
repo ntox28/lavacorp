@@ -39,8 +39,12 @@ import {
     getUtcDateStr,
     getUtcMonthDateRange,
     isCapexExpense,
+    isMidtransPayment,
+    getPaymentGatewayFee,
     OWNER_HOLD_ACCOUNT_ID,
     OWNER_HOLD_ACCOUNT_NAME,
+    MIDTRANS_GATEWAY_ACCOUNT_ID,
+    MIDTRANS_GATEWAY_ACCOUNT_NAME,
     type StoreCashSnapshot,
 } from './cashFlowUtils';
 import Pagination from './Pagination';
@@ -571,7 +575,7 @@ const CashTransferModal: React.FC<{
                                     <option value="">-- Pilih Akun Asal --</option>
                                     {paymentMethods.map(m => (
                                         <option key={m.id} value={m.id}>
-                                            {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})
+                                            {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.id === MIDTRANS_GATEWAY_ACCOUNT_ID ? 'Payment Gateway' : m.type})
                                         </option>
                                     ))}
                                 </select>
@@ -598,7 +602,7 @@ const CashTransferModal: React.FC<{
                                     <option value="">-- Pilih Akun Tujuan --</option>
                                     {paymentMethods.map(m => (
                                         <option key={m.id} value={m.id}>
-                                            {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})
+                                            {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.id === MIDTRANS_GATEWAY_ACCOUNT_ID ? 'Payment Gateway' : m.type})
                                         </option>
                                     ))}
                                 </select>
@@ -644,6 +648,12 @@ const CashTransferModal: React.FC<{
                             </div>
                         )}
                     </div>
+
+                    {effectiveTransferType === 'Pindah Akun' && fromAccountId === MIDTRANS_GATEWAY_ACCOUNT_ID && (
+                        <div className="bg-indigo-50 border border-indigo-200 rounded-lg px-3 py-2 text-[11px] text-indigo-900">
+                            Saldo pada <strong>Saldo Midtrans (Gateway)</strong> sudah mencerminkan dana usaha siap cair; biarkan Potongan Admin <strong>0</strong> kecuali ada biaya transfer pencairan tambahan dari bank/gateway.
+                        </div>
+                    )}
 
                     {effectiveTransferType === 'Pindah Akun' && numAmount > 0 && (
                         <div className="bg-sky-50 border border-sky-200 rounded-lg p-3 text-xs text-sky-900 flex justify-between items-center">
@@ -797,7 +807,7 @@ const AccountReconcileModal: React.FC<{
                 <div className="flex justify-between items-center border-b pb-3 mb-4">
                     <div>
                         <h3 className="text-lg font-bold text-gray-800">Cek Saldo Real &amp; Saldo Awal</h3>
-                        <p className="text-xs text-gray-500">{account.name} ({account.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : account.type})</p>
+                        <p className="text-xs text-gray-500">{account.name} ({account.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : account.id === MIDTRANS_GATEWAY_ACCOUNT_ID ? 'Payment Gateway' : account.type})</p>
                     </div>
                     <button onClick={onClose} className="text-gray-400 hover:text-gray-700 text-2xl leading-none">&times;</button>
                 </div>
@@ -926,6 +936,8 @@ interface CashFlowEntry {
     wallet: CashFlowWallet;
     amount: number;
     adminFee?: number;
+    gatewayFee?: number;
+    isGatewayFee?: boolean;
     netAmount?: number;
     accountId?: string;
     fromAccountId?: string;
@@ -935,6 +947,13 @@ interface CashFlowEntry {
     note?: string;
     dpBadge?: string;
 }
+
+const MIDTRANS_GATEWAY_DESCRIPTOR: PaymentMethod = {
+    id: MIDTRANS_GATEWAY_ACCOUNT_ID,
+    name: MIDTRANS_GATEWAY_ACCOUNT_NAME,
+    type: 'E-Wallet',
+    details: 'Saldo penampungan pembayaran online Midtrans (sesuai pokok tagihan nota) sebelum dicairkan ke Bank toko',
+};
 
 const OWNER_HOLD_DESCRIPTOR: PaymentMethod = {
     id: OWNER_HOLD_ACCOUNT_ID,
@@ -1078,9 +1097,23 @@ const CashFlow: React.FC<CashFlowProps> = ({
             : [{ id: 'cash-default', name: 'Tunai', type: 'Tunai', details: 'Pembayaran tunai di kasir' }];
     }, [paymentMethods]);
 
+    const hasMidtransActivity = useMemo(
+        () =>
+            Boolean(accountBalancesMeta[MIDTRANS_GATEWAY_ACCOUNT_ID]) ||
+            Boolean(serverCashBalances?.nonCashAccounts?.some(a => a.id === MIDTRANS_GATEWAY_ACCOUNT_ID)) ||
+            receivables.some(r => r.payments?.some(p => isMidtransPayment(p))) ||
+            cashTransfers.some(
+                t => t.fromAccountId === MIDTRANS_GATEWAY_ACCOUNT_ID || t.toAccountId === MIDTRANS_GATEWAY_ACCOUNT_ID
+            ),
+        [accountBalancesMeta, serverCashBalances, receivables, cashTransfers]
+    );
+
     const allTrackedAccounts = useMemo<PaymentMethod[]>(
-        () => [...effectivePaymentMethods, OWNER_HOLD_DESCRIPTOR],
-        [effectivePaymentMethods]
+        () =>
+            hasMidtransActivity
+                ? [...effectivePaymentMethods, MIDTRANS_GATEWAY_DESCRIPTOR, OWNER_HOLD_DESCRIPTOR]
+                : [...effectivePaymentMethods, OWNER_HOLD_DESCRIPTOR],
+        [effectivePaymentMethods, hasMidtransActivity]
     );
 
     const cashMethodIds = useMemo(
@@ -1118,7 +1151,8 @@ const CashFlow: React.FC<CashFlowProps> = ({
         }
     };
 
-    const isCashMethod = useCallback((methodId?: string, methodName?: string): boolean => {
+    const isCashMethod = useCallback((methodId?: string, methodName?: string, gateway?: string): boolean => {
+        if (isMidtransPayment({ methodId, methodName, gateway })) return false;
         if (methodId) {
             const found = effectivePaymentMethods.find(m => m.id === methodId);
             if (found) return found.type === 'Tunai';
@@ -1132,7 +1166,10 @@ const CashFlow: React.FC<CashFlowProps> = ({
         return true;
     }, [effectivePaymentMethods]);
 
-    const matchPaymentMethodId = useCallback((methodId?: string, methodName?: string): string | undefined => {
+    const matchPaymentMethodId = useCallback((methodId?: string, methodName?: string, gateway?: string): string | undefined => {
+        if (isMidtransPayment({ methodId, methodName, gateway })) {
+            return MIDTRANS_GATEWAY_ACCOUNT_ID;
+        }
         if (methodId && effectivePaymentMethods.some(m => m.id === methodId)) {
             return methodId;
         }
@@ -1140,7 +1177,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
             const byName = effectivePaymentMethods.find(m => m.name.toLowerCase() === methodName.toLowerCase());
             if (byName) return byName.id;
         }
-        if (isCashMethod(methodId, methodName) && primaryCashMethod) {
+        if (isCashMethod(methodId, methodName, gateway) && primaryCashMethod) {
             return primaryCashMethod.id;
         }
         return undefined;
@@ -1217,9 +1254,19 @@ const CashFlow: React.FC<CashFlowProps> = ({
             r.payments?.forEach((p, idx) => {
                 if (!p.amount) return;
                 const pDate = p.date || r.due || getUtcDateStr();
-                const cash = isCashMethod(p.methodId, p.methodName);
-                const matchedId = matchPaymentMethodId(p.methodId, p.methodName);
+                const cash = isCashMethod(p.methodId, p.methodName, p.gateway);
+                const matchedId = matchPaymentMethodId(p.methodId, p.methodName, p.gateway);
                 const isRefund = Number(p.amount) < 0;
+                const grossAmt = Math.abs(Number(p.amount));
+                const isCustomerBorneFee = String(p.feeBorneBy || '').toLowerCase() === 'customer';
+                const customerFeeAmt = !isRefund && isCustomerBorneFee
+                    ? Math.max(0, Number(p.customerFeeAmount || 0))
+                    : 0;
+                const totalChargedAmt = !isRefund && isCustomerBorneFee
+                    ? Math.max(grossAmt, Number(p.totalChargedAmount || grossAmt + customerFeeAmt))
+                    : grossAmt;
+                const gatewayFee = !isRefund ? getPaymentGatewayFee(p) : 0;
+                const netAmt = Math.max(0, grossAmt - gatewayFee);
                 const isLegacyNota = r.id.startsWith('Nota-');
                 const dpBadge = !isRefund && !isLegacyNota
                     ? (!isReceivableProductionDone(r)
@@ -1228,6 +1275,11 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             ? 'DP / Cicilan'
                             : undefined)
                     : undefined;
+                const paymentLedgerNote = gatewayFee > 0
+                    ? `Kotor ${formatCurrency(grossAmt)} • Fee Midtrans -${formatCurrency(gatewayFee)} • Bersih ${formatCurrency(netAmt)}`
+                    : isCustomerBorneFee && customerFeeAmt > 0
+                        ? `Pokok Tagihan ${formatCurrency(grossAmt)} • Biaya Layanan Pembayaran (Pelanggan) ${formatCurrency(customerFeeAmt)} • Total Bayar ${formatCurrency(totalChargedAmt)}`
+                        : undefined;
                 list.push({
                     id: `pay-${r.id}-${idx}`,
                     date: pDate,
@@ -1240,12 +1292,33 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             ? 'Pelunasan Piutang Lama'
                             : 'Pembayaran Order / Piutang',
                     description: `${r.customer} (${r.id})`,
-                    methodOrSource: p.methodName || 'Tunai',
+                    methodOrSource: p.methodName || (matchedId === MIDTRANS_GATEWAY_ACCOUNT_ID ? MIDTRANS_GATEWAY_ACCOUNT_NAME : 'Tunai'),
                     wallet: cash ? 'Kas Laci' : 'Bank / Non-Tunai',
-                    amount: Math.abs(Number(p.amount)),
+                    amount: grossAmt,
+                    gatewayFee: gatewayFee > 0 ? gatewayFee : undefined,
+                    netAmount: gatewayFee > 0 ? netAmt : undefined,
                     accountId: matchedId,
+                    note: paymentLedgerNote,
                     dpBadge,
                 });
+
+                if (!isRefund && gatewayFee > 0) {
+                    list.push({
+                        id: `pay-fee-${r.id}-${idx}`,
+                        date: pDate,
+                        sortKey: `${pDate}-1-${r.id}-${idx}-zfee`,
+                        type: 'Keluar',
+                        activity: 'Operasional',
+                        category: 'Biaya Gateway / Fee Midtrans',
+                        description: `Potongan Fee Midtrans — ${r.customer} (${r.id})`,
+                        methodOrSource: p.methodName || MIDTRANS_GATEWAY_ACCOUNT_NAME,
+                        wallet: 'Bank / Non-Tunai',
+                        amount: gatewayFee,
+                        accountId: matchedId,
+                        isGatewayFee: true,
+                        note: `Potongan biaya gateway dari penerimaan kotor ${formatCurrency(grossAmt)} (Bersih: ${formatCurrency(netAmt)})`,
+                    });
+                }
             });
         });
 
@@ -1532,6 +1605,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
         let transferInBank = 0;
         let transferOutBank = 0;
         let transferAdminFeePeriod = 0;
+        let gatewayFeePeriod = 0;
 
         cashFlowDateEntries.forEach(e => {
             if (e.type === 'Masuk') {
@@ -1541,6 +1615,8 @@ const CashFlow: React.FC<CashFlowProps> = ({
             } else if (e.type === 'Keluar') {
                 if (e.isSetor) {
                     totalSetorOwner += e.amount;
+                } else if (e.isGatewayFee) {
+                    gatewayFeePeriod += e.amount;
                 } else if (e.wallet === 'Kas Laci') {
                     outLaciBelanja += e.amount;
                 } else if (e.wallet === 'Bank / Non-Tunai') {
@@ -1575,10 +1651,16 @@ const CashFlow: React.FC<CashFlowProps> = ({
         });
 
         const totalIn = inLaci + inBank + inDataLama;
-        const totalOutBelanja = outLaciBelanja + outBankBelanja + outOwnerHoldBelanja + outDataLama + transferAdminFeePeriod;
+        const totalOutBelanja =
+            outLaciBelanja +
+            outBankBelanja +
+            gatewayFeePeriod +
+            outOwnerHoldBelanja +
+            outDataLama +
+            transferAdminFeePeriod;
         const netBusinessCashFlow = totalIn - totalOutBelanja;
         const netLaciPeriod = inLaci - outLaciBelanja - totalSetorOwner + transferInLaci - transferOutLaci;
-        const netBankPeriod = inBank - outBankBelanja + transferInBank - transferOutBank;
+        const netBankPeriod = inBank - gatewayFeePeriod - outBankBelanja + transferInBank - transferOutBank;
 
         const unreimbursedOwnerTotal = privateExpenses
             .filter(pe => pe.fundingSource === 'Uang Pribadi Owner' && pe.needsReimburse && !pe.reimbursed)
@@ -1591,6 +1673,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
             totalIn,
             outLaciBelanja,
             outBankBelanja,
+            gatewayFeePeriod,
             outOwnerHoldBelanja,
             outDataLama,
             transferAdminFeePeriod,
@@ -1690,16 +1773,21 @@ const CashFlow: React.FC<CashFlowProps> = ({
         receivables.forEach(r => {
             r.payments?.forEach(p => {
                 if (!p.date || !p.amount) return;
-                const matchedId = matchPaymentMethodId(p.methodId, p.methodName);
+                const matchedId = matchPaymentMethodId(p.methodId, p.methodName, p.gateway);
                 if (!matchedId) return;
                 const stat = statsMap.get(matchedId);
                 if (!stat) return;
+                const fee = p.amount > 0 ? getPaymentGatewayFee(p) : 0;
                 if (stat.method.type !== 'Tunai' && p.date <= todayLocal && isAfterCutoff(matchedId, p.date)) {
-                    stat.systemBalance += p.amount;
+                    stat.systemBalance += p.amount - fee;
                 }
                 if (isInPeriod(p.date)) {
-                    if (p.amount > 0) stat.periodIn += p.amount;
-                    else stat.periodOut += Math.abs(p.amount);
+                    if (p.amount > 0) {
+                        stat.periodIn += p.amount;
+                        if (fee > 0) stat.periodOut += fee;
+                    } else {
+                        stat.periodOut += Math.abs(p.amount);
+                    }
                 }
             });
         });
@@ -1921,8 +2009,8 @@ const CashFlow: React.FC<CashFlowProps> = ({
             receivables.forEach(r => {
                 r.payments?.forEach(p => {
                     if (!p.amount || !inRange(p.date)) return;
-                    if (matchPaymentMethodId(p.methodId, p.methodName) === methodId) {
-                        net += p.amount;
+                    if (matchPaymentMethodId(p.methodId, p.methodName, p.gateway) === methodId) {
+                        net += p.amount - getPaymentGatewayFee(p);
                     }
                 });
             });
@@ -2213,7 +2301,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
 
     const handlePrint = () => {
         const selectedAccountName = selectedAccountFilterId
-            ? effectivePaymentMethods.find(m => m.id === selectedAccountFilterId)?.name || cashFlowWalletFilter
+            ? allTrackedAccounts.find(m => m.id === selectedAccountFilterId)?.name || cashFlowWalletFilter
             : cashFlowWalletFilter;
 
         const period = `Periode: ${cashFlowStartDate ? formatDate(cashFlowStartDate) : '...'} - ${cashFlowEndDate ? formatDate(cashFlowEndDate) : '...'} (${selectedAccountName})`;
@@ -2233,7 +2321,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
 
         const accountCardsHtml = accountBalancesSummary.map(s => `
             <tr>
-                <td>${s.method.name} (${s.method.type})</td>
+                <td>${s.method.name} (${s.method.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : s.method.id === MIDTRANS_GATEWAY_ACCOUNT_ID ? 'Payment Gateway' : s.method.type})</td>
                 <td class="currency">${formatCurrency(s.systemBalance)}</td>
                 <td class="currency">${s.meta?.lastRealBalance !== undefined ? formatCurrency(s.meta.lastRealBalance) : '-'}</td>
                 <td class="currency">${s.discrepancy !== null ? formatCurrency(s.discrepancy) : '-'}</td>
@@ -2420,7 +2508,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                     <optgroup label="Per Akun Pembayaran">
                                         {allTrackedAccounts.map(m => (
                                             <option key={m.id} value={`account:${m.id}`}>
-                                                {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.type})
+                                                {m.type === 'Tunai' ? `${m.name} + Kas Awal` : m.name} ({m.id === OWNER_HOLD_ACCOUNT_ID ? 'Titipan Owner' : m.id === MIDTRANS_GATEWAY_ACCOUNT_ID ? 'Payment Gateway' : m.type})
                                             </option>
                                         ))}
                                     </optgroup>
@@ -2547,17 +2635,20 @@ const CashFlow: React.FC<CashFlowProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
                         {accountBalancesSummary.map(item => {
                             const isOwnerHoldCard = item.method.id === OWNER_HOLD_ACCOUNT_ID;
+                            const isMidtransGatewayCard = item.method.id === MIDTRANS_GATEWAY_ACCOUNT_ID;
                             const isSelected = cashFlowWalletFilter === `account:${item.method.id}`;
                             const badgeClass =
                                 isOwnerHoldCard
                                     ? 'bg-fuchsia-100 text-fuchsia-800'
-                                    : item.method.type === 'Tunai'
-                                        ? 'bg-emerald-100 text-emerald-800'
-                                        : item.method.type === 'QRIS'
-                                            ? 'bg-purple-100 text-purple-800'
-                                            : item.method.type === 'E-Wallet'
-                                                ? 'bg-amber-100 text-amber-800'
-                                                : 'bg-sky-100 text-sky-800';
+                                    : isMidtransGatewayCard
+                                        ? 'bg-indigo-100 text-indigo-800'
+                                        : item.method.type === 'Tunai'
+                                            ? 'bg-emerald-100 text-emerald-800'
+                                            : item.method.type === 'QRIS'
+                                                ? 'bg-purple-100 text-purple-800'
+                                                : item.method.type === 'E-Wallet'
+                                                    ? 'bg-amber-100 text-amber-800'
+                                                    : 'bg-sky-100 text-sky-800';
                             const hasChecked = item.meta?.lastRealBalance !== undefined;
                             return (
                                 <div
@@ -2569,7 +2660,9 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                             ? 'border-pink-500 ring-2 ring-pink-200 bg-pink-50/30'
                                             : isOwnerHoldCard
                                                 ? 'border-fuchsia-200 bg-fuchsia-50/20 hover:border-fuchsia-400 hover:shadow-sm'
-                                                : 'border-gray-200 bg-white hover:border-pink-300 hover:shadow-sm'
+                                                : isMidtransGatewayCard
+                                                    ? 'border-indigo-200 bg-indigo-50/20 hover:border-indigo-400 hover:shadow-sm'
+                                                    : 'border-gray-200 bg-white hover:border-pink-300 hover:shadow-sm'
                                     }`}
                                 >
                                     <div className="space-y-1.5">
@@ -2579,7 +2672,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                                     {item.method.type === 'Tunai' ? `${item.method.name} + Kas Awal` : item.method.name}
                                                 </p>
                                                 <span className={`inline-block mt-0.5 text-[10px] font-semibold px-2 py-0.5 rounded-full ${badgeClass}`}>
-                                                    {isOwnerHoldCard ? 'Titipan Owner (Kas Toko)' : item.method.type === 'Tunai' ? 'Tunai + Kas Awal' : item.method.type}
+                                                    {isOwnerHoldCard ? 'Titipan Owner (Kas Toko)' : isMidtransGatewayCard ? 'Payment Gateway' : item.method.type === 'Tunai' ? 'Tunai + Kas Awal' : item.method.type}
                                                 </span>
                                             </div>
                                             {hasChecked ? (
@@ -2613,6 +2706,11 @@ const CashFlow: React.FC<CashFlowProps> = ({
                                             {item.method.type === 'Tunai' && (
                                                 <p className="text-[10px] text-emerald-700 font-medium mt-0.5">
                                                     Termasuk Kas Awal: {formatCurrency(activeOpeningCash)}
+                                                </p>
+                                            )}
+                                            {isMidtransGatewayCard && (
+                                                <p className="text-[10px] text-indigo-700 font-medium mt-0.5">
+                                                    Dana online siap cair sesuai pokok nota
                                                 </p>
                                             )}
                                         </div>
@@ -2761,7 +2859,22 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             <h4 className="font-bold text-sky-900">Kantong 2: Bank / Non-Tunai</h4>
                             <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-sky-100 text-sky-800">Transfer / QRIS</span>
                         </div>
-                        <div className="flex justify-between text-gray-700"><span>Masuk Non-Tunai (Periode)</span><span className="font-semibold text-emerald-700">+ {formatCurrency(cashFlowSummary.inBank)}</span></div>
+                        <div className="flex justify-between text-gray-700">
+                            <span>{cashFlowSummary.gatewayFeePeriod > 0 ? 'Masuk Non-Tunai (Kotor)' : 'Masuk Non-Tunai (Periode)'}</span>
+                            <span className="font-semibold text-emerald-700">+ {formatCurrency(cashFlowSummary.inBank)}</span>
+                        </div>
+                        {cashFlowSummary.gatewayFeePeriod > 0 && (
+                            <>
+                                <div className="flex justify-between text-gray-700">
+                                    <span>Potongan Biaya Gateway (Midtrans)</span>
+                                    <span className="font-semibold text-rose-700">- {formatCurrency(cashFlowSummary.gatewayFeePeriod)}</span>
+                                </div>
+                                <div className="flex justify-between text-indigo-900 text-xs bg-indigo-50/80 border border-indigo-100 rounded px-2 py-1">
+                                    <span className="font-medium">Penerimaan Non-Tunai Bersih</span>
+                                    <span className="font-bold">{formatCurrency(cashFlowSummary.inBank - cashFlowSummary.gatewayFeePeriod)}</span>
+                                </div>
+                            </>
+                        )}
                         <div className="flex justify-between text-gray-700"><span>Keluar via Transfer Bank</span><span className="font-semibold text-rose-700">- {formatCurrency(cashFlowSummary.outBankBelanja)}</span></div>
                         {cashFlowSummary.transferNetBank !== 0 && (
                             <div className="flex justify-between text-gray-700">
@@ -2776,7 +2889,7 @@ const CashFlow: React.FC<CashFlowProps> = ({
                             <span>{formatCurrency(cashFlowSummary.netBankPeriod)}</span>
                         </div>
                         <p className="text-[11px] text-sky-700 pt-1">
-                            Gunakan tombol <strong>Mutasi / Pindah Dana</strong> di atas untuk mencatat pencairan QRIS ke Bank, transfer antar rekening BRI ↔ BCA, atau pindah Titipan Owner ke Bank.
+                            Gunakan tombol <strong>Mutasi / Pindah Dana</strong> di atas untuk mencatat pencairan QRIS atau <strong>Saldo Midtrans</strong> ke Bank, transfer antar rekening BRI ↔ BCA, atau pindah Titipan Owner ke Bank.
                         </p>
                     </div>
 

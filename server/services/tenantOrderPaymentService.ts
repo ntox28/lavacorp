@@ -1,8 +1,16 @@
 import crypto from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
+  calculateCustomerMidtransSurcharge,
+  calculateTenantMidtransGatewayFee,
   DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS,
+  sanitizeTenantMidtransFeeConfig,
+  TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS,
   type TenantMidtransEnvironment,
+  type TenantMidtransFeeBorneBy,
+  type TenantMidtransFeeConfig,
+  type TenantMidtransFeeRuleSnapshot,
+  type TenantMidtransPaymentMethodCode,
   type TenantOrderMidtransAvailabilityResponse,
   type TenantOrderPaymentChannel,
   type TenantOrderPaymentCheckoutResponse,
@@ -49,6 +57,15 @@ const VALID_TX_STATUSES = new Set<TenantOrderPaymentStatus>([
   'refunded',
 ]);
 
+const VALID_PAYMENT_METHOD_CODES = new Set<TenantMidtransPaymentMethodCode>(
+  TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS.map((item) => item.code)
+);
+
+function normalizeSelectedPaymentChannel(raw: unknown): TenantMidtransPaymentMethodCode | null {
+  const s = String(raw || '').trim().toLowerCase() as TenantMidtransPaymentMethodCode;
+  return VALID_PAYMENT_METHOD_CODES.has(s) ? s : null;
+}
+
 export function isMissingTenantOrderPaymentsSchemaError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const errObj = error as { code?: string; message?: string; details?: string };
@@ -66,6 +83,20 @@ export function isMissingTenantOrderPaymentsSchemaError(error: unknown): boolean
         text.includes('schema cache') ||
         text.includes('relation') ||
         text.includes('function')))
+  );
+}
+
+export function isMissingSurchargeSchemaColumnsError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errObj = error as { code?: string; message?: string; details?: string };
+  const code = String(errObj.code || '').toUpperCase();
+  const text = `${errObj.message || ''} ${errObj.details || ''}`.toLowerCase();
+  return (
+    (code === '42703' || code === 'PGRST204' || text.includes('column') || text.includes('schema cache')) &&
+    (text.includes('principal_amount') ||
+      text.includes('customer_fee_amount') ||
+      text.includes('fee_borne_by') ||
+      text.includes('selected_channel'))
   );
 }
 
@@ -98,6 +129,44 @@ function formatWibYmd(isoOrRaw?: string | null): string {
 export function mapOrderPaymentTxRowToPublic(
   row: Record<string, unknown>
 ): TenantOrderPaymentTransactionPublic {
+  const amount = Math.max(0, Math.round(Number(row.amount || 0)));
+  const feeBorneBy: TenantMidtransFeeBorneBy =
+    String(row.fee_borne_by || '').trim().toLowerCase() === 'customer' ? 'customer' : 'merchant';
+  const rawFee = Number(row.fee_amount);
+  const feeAmount = Number.isFinite(rawFee)
+    ? Math.min(amount, Math.max(0, Math.round(rawFee)))
+    : 0;
+  const rawCustomerFee = Number(row.customer_fee_amount);
+  const customerFeeAmount =
+    feeBorneBy === 'customer'
+      ? Number.isFinite(rawCustomerFee) && rawCustomerFee >= 0
+        ? Math.min(amount, Math.round(rawCustomerFee))
+        : feeAmount
+      : 0;
+  const rawPrincipal = Number(row.principal_amount);
+  const principalAmount =
+    feeBorneBy === 'customer'
+      ? Number.isFinite(rawPrincipal) && rawPrincipal > 0
+        ? Math.min(amount, Math.round(rawPrincipal))
+        : Math.max(0, amount - customerFeeAmount)
+      : Number.isFinite(rawPrincipal) && rawPrincipal > 0
+        ? Math.round(rawPrincipal)
+        : amount;
+  const rawNet = Number(row.net_amount);
+  const netAmount =
+    feeBorneBy === 'customer'
+      ? principalAmount
+      : row.net_amount !== undefined && row.net_amount !== null && Number.isFinite(rawNet) && rawNet > 0
+        ? Math.min(amount, Math.max(0, Math.round(rawNet)))
+        : Math.max(0, amount - feeAmount);
+  const feeRuleSnapshot =
+    row.fee_rule_snapshot &&
+    typeof row.fee_rule_snapshot === 'object' &&
+    !Array.isArray(row.fee_rule_snapshot) &&
+    Object.keys(row.fee_rule_snapshot as Record<string, unknown>).length > 0
+      ? (row.fee_rule_snapshot as TenantMidtransFeeRuleSnapshot)
+      : null;
+
   return {
     id: String(row.id || ''),
     tenantId: String(row.tenant_id || ''),
@@ -110,7 +179,14 @@ export function mapOrderPaymentTxRowToPublic(
     externalOrderId: String(row.external_order_id || ''),
     externalTransactionId:
       typeof row.external_transaction_id === 'string' ? row.external_transaction_id : null,
-    amount: Math.max(0, Math.round(Number(row.amount || 0))),
+    amount,
+    principalAmount,
+    customerFeeAmount,
+    feeBorneBy,
+    selectedChannel: normalizeSelectedPaymentChannel(row.selected_channel),
+    feeAmount,
+    netAmount,
+    feeRuleSnapshot,
     currency: typeof row.currency === 'string' && row.currency ? row.currency : 'IDR',
     paymentType: typeof row.payment_type === 'string' ? row.payment_type : null,
     status: normalizeTxStatus(row.status),
@@ -135,6 +211,7 @@ interface ResolvedTenantGatewayRuntime {
   clientKey: string;
   serverKey: string;
   allowedPaymentMethods: ReturnType<typeof sanitizeAllowedPaymentMethods>;
+  feeConfig: TenantMidtransFeeConfig;
 }
 
 interface ResolvedTenantGatewayFailure {
@@ -159,7 +236,8 @@ async function loadRawTenantMidtransGatewayRow(
     if (isMissingTenantPaymentGatewaysSchemaError(error)) {
       return { schemaNotReady: true, row: null };
     }
-    throw new Error(error.message || 'Gagal memuat konfigurasi Midtrans toko.');
+    console.error('[tenantOrderPaymentService] loadRawTenantMidtransGatewayRow error:', error.message);
+    throw new Error('Gagal memuat konfigurasi pembayaran online saat ini.');
   }
 
   return {
@@ -198,12 +276,13 @@ async function resolveActiveTenantMidtransRuntime(params: {
 
   const gatewayRes = await loadRawTenantMidtransGatewayRow(params.adminClient, params.tenant.id);
   if (gatewayRes.schemaNotReady) {
+    console.error('[tenantOrderPaymentService] tenant_payment_gateways schema not ready.');
     return {
       ok: false,
       status: 503,
       schemaNotReady: true,
       error:
-        'Tabel public.tenant_payment_gateways belum tersedia. Jalankan migrasi Fase B terlebih dahulu.',
+        'Layanan pembayaran online sedang dalam penyiapan sistem. Silakan gunakan pembayaran manual terlebih dahulu.',
     };
   }
 
@@ -212,7 +291,7 @@ async function resolveActiveTenantMidtransRuntime(params: {
     return {
       ok: false,
       status: 400,
-      error: 'Konfigurasi Midtrans toko belum diatur oleh Owner di Pengaturan -> Integrasi Midtrans.',
+      error: 'Pembayaran online Midtrans belum diatur oleh Owner toko.',
     };
   }
 
@@ -220,16 +299,18 @@ async function resolveActiveTenantMidtransRuntime(params: {
     return {
       ok: false,
       status: 403,
-      error: 'Integrasi Midtrans toko sedang dinonaktifkan sementara oleh Owner.',
+      error: 'Pembayaran online Midtrans toko sedang dinonaktifkan sementara oleh Owner.',
     };
   }
 
   const environment = normalizeMidtransEnvironment(row.environment);
   if (params.expectedEnvironment && environment !== params.expectedEnvironment) {
+    const currentLabel = environment === 'production' ? 'Production' : 'Sandbox';
+    const expectedLabel = params.expectedEnvironment === 'production' ? 'Production' : 'Sandbox';
     return {
       ok: false,
       status: 409,
-      error: `Mode Midtrans toko saat ini (${environment}) berbeda dengan mode transaksi ini (${params.expectedEnvironment}).`,
+      error: `Mode Midtrans toko saat ini (${currentLabel}) berbeda dengan mode saat transaksi ini dibuat (${expectedLabel}).`,
     };
   }
 
@@ -241,15 +322,17 @@ async function resolveActiveTenantMidtransRuntime(params: {
     return {
       ok: false,
       status: 400,
-      error: 'Client Key atau Server Key Midtrans toko belum lengkap.',
+      error: 'Pengaturan kunci Midtrans toko belum lengkap. Silakan hubungi Owner toko.',
     };
   }
 
   if (!isMasterKeyConfigured()) {
+    console.error('[tenantOrderPaymentService] ADDON_CREDENTIALS_MASTER_KEY is not configured.');
     return {
       ok: false,
       status: 503,
-      error: 'Kunci enkripsi server (ADDON_CREDENTIALS_MASTER_KEY) belum dikonfigurasi.',
+      error:
+        'Layanan pembayaran online sedang dalam penyiapan sistem. Silakan hubungi pengembang atau gunakan pembayaran manual terlebih dahulu.',
     };
   }
 
@@ -265,13 +348,27 @@ async function resolveActiveTenantMidtransRuntime(params: {
       clientKey,
       serverKey,
       allowedPaymentMethods: sanitizeAllowedPaymentMethods(row.allowed_payment_methods),
+      feeConfig: sanitizeTenantMidtransFeeConfig(row.fee_config),
     };
   } catch (err: unknown) {
-    if (err instanceof SecretCryptoConfigError || err instanceof SecretCryptoDecryptError) {
+    console.error(
+      '[tenantOrderPaymentService] Decrypt tenant Midtrans key failed:',
+      err instanceof Error ? err.message : err
+    );
+    if (err instanceof SecretCryptoConfigError) {
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'Layanan pembayaran online sedang dalam penyiapan sistem. Silakan hubungi pengembang.',
+      };
+    }
+    if (err instanceof SecretCryptoDecryptError) {
       return {
         ok: false,
         status: 500,
-        error: err.message,
+        error:
+          'Kredensial Midtrans toko perlu disimpan ulang oleh Owner di menu Pengaturan agar dapat digunakan kembali.',
       };
     }
     throw err;
@@ -316,7 +413,8 @@ async function loadAuthoritativeOrderState(params: {
     .maybeSingle();
 
   if (orderErr) {
-    throw new Error(orderErr.message || 'Gagal membaca data order.');
+    console.error('[tenantOrderPaymentService] loadAuthoritativeOrderState orderErr:', orderErr.message);
+    throw new Error('Gagal membaca data nota pesanan saat ini.');
   }
   if (!orderRow) {
     return {
@@ -343,7 +441,8 @@ async function loadAuthoritativeOrderState(params: {
     .maybeSingle();
 
   if (recErr) {
-    throw new Error(recErr.message || 'Gagal membaca data piutang nota.');
+    console.error('[tenantOrderPaymentService] loadAuthoritativeOrderState recErr:', recErr.message);
+    throw new Error('Gagal membaca data piutang nota saat ini.');
   }
 
   const hasReceivable = Boolean(recRow);
@@ -436,10 +535,11 @@ export async function getTenantOrderMidtransAvailability(params: {
       ok: true,
       available: false,
       schemaNotReady: true,
-      reason: 'Skema Midtrans tenant belum dijalankan di database.',
+      reason: 'Layanan pembayaran online sedang dalam penyiapan sistem.',
       environment: 'sandbox',
       clientKey: '',
       allowedPaymentMethods: [...DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS],
+      feeConfig: sanitizeTenantMidtransFeeConfig(null),
       addonAccess,
     };
   }
@@ -451,6 +551,7 @@ export async function getTenantOrderMidtransAvailability(params: {
     typeof row?.server_key_encrypted === 'string' && row.server_key_encrypted.trim().length > 0;
   const isEnabledByOwner = Boolean(row?.is_enabled_by_owner);
   const allowedPaymentMethods = sanitizeAllowedPaymentMethods(row?.allowed_payment_methods);
+  const feeConfig = sanitizeTenantMidtransFeeConfig(row?.fee_config);
 
   if (!addonAccess.canAccess) {
     return {
@@ -460,6 +561,7 @@ export async function getTenantOrderMidtransAvailability(params: {
       environment,
       clientKey: '',
       allowedPaymentMethods,
+      feeConfig,
       addonAccess,
     };
   }
@@ -469,11 +571,12 @@ export async function getTenantOrderMidtransAvailability(params: {
       ok: true,
       available: false,
       reason: !row || !clientKey || !hasServerKey
-        ? 'Kredensial Midtrans toko belum dilengkapi oleh Owner.'
-        : 'Integrasi Midtrans toko sedang dinonaktifkan sementara oleh Owner.',
+        ? 'Pengaturan pembayaran online Midtrans toko belum dilengkapi oleh Owner.'
+        : 'Pembayaran online Midtrans toko sedang dinonaktifkan sementara oleh Owner.',
       environment,
       clientKey: '',
       allowedPaymentMethods,
+      feeConfig,
       addonAccess,
     };
   }
@@ -482,10 +585,11 @@ export async function getTenantOrderMidtransAvailability(params: {
     return {
       ok: true,
       available: false,
-      reason: 'Kunci enkripsi server belum dikonfigurasi.',
+      reason: 'Layanan pembayaran online sedang dalam penyiapan sistem.',
       environment,
       clientKey: '',
       allowedPaymentMethods,
+      feeConfig,
       addonAccess,
     };
   }
@@ -496,6 +600,7 @@ export async function getTenantOrderMidtransAvailability(params: {
     environment,
     clientKey,
     allowedPaymentMethods,
+    feeConfig,
     addonAccess,
   };
 }
@@ -543,7 +648,8 @@ export async function listTenantOrderPaymentTransactions(params: {
         transactions: [],
       };
     }
-    throw new Error(error.message || 'Gagal memuat riwayat transaksi Midtrans nota.');
+    console.error('[tenantOrderPaymentService] listTenantOrderPaymentTransactions error:', error.message);
+    throw new Error('Gagal memuat riwayat transaksi pembayaran online saat ini.');
   }
 
   return {
@@ -568,6 +674,7 @@ export async function createTenantOrderMidtransCheckout(params: {
   input: {
     orderId?: unknown;
     amount?: unknown;
+    selectedChannel?: unknown;
     paymentStage?: unknown;
     channelSource?: unknown;
     idempotencyKey?: unknown;
@@ -608,21 +715,21 @@ export async function createTenantOrderMidtransCheckout(params: {
     };
   }
 
-  const requestedAmountRaw =
+  const requestedPrincipalRaw =
     params.input.amount !== undefined && params.input.amount !== null && params.input.amount !== ''
       ? Math.round(Number(params.input.amount))
       : order.remainingAmount;
 
-  if (!Number.isFinite(requestedAmountRaw) || requestedAmountRaw <= 0) {
+  if (!Number.isFinite(requestedPrincipalRaw) || requestedPrincipalRaw <= 0) {
     return {
       ok: false,
       status: 400,
-      error: 'Nominal pembayaran Midtrans harus lebih besar dari Rp 0.',
+      error: 'Nominal tagihan pembayaran harus lebih besar dari Rp 0.',
     };
   }
 
   const minAllowed = Math.min(1000, order.remainingAmount);
-  if (requestedAmountRaw < minAllowed) {
+  if (requestedPrincipalRaw < minAllowed) {
     return {
       ok: false,
       status: 400,
@@ -630,17 +737,39 @@ export async function createTenantOrderMidtransCheckout(params: {
     };
   }
 
-  if (requestedAmountRaw > order.remainingAmount) {
+  if (requestedPrincipalRaw > order.remainingAmount) {
     return {
       ok: false,
       status: 400,
-      error: `Nominal pembayaran (${requestedAmountRaw.toLocaleString('id-ID')}) melebihi sisa tagihan (Rp ${order.remainingAmount.toLocaleString('id-ID')}).`,
+      error: `Nominal tagihan (Rp ${requestedPrincipalRaw.toLocaleString('id-ID')}) melebihi sisa tagihan (Rp ${order.remainingAmount.toLocaleString('id-ID')}).`,
     };
   }
 
+  const requestedChannel = normalizeSelectedPaymentChannel(params.input.selectedChannel);
+  const selectedChannel: TenantMidtransPaymentMethodCode | null =
+    requestedChannel && runtime.allowedPaymentMethods.includes(requestedChannel)
+      ? requestedChannel
+      : !requestedChannel && runtime.allowedPaymentMethods.length === 1
+        ? runtime.allowedPaymentMethods[0]
+        : null;
+
+  if (!selectedChannel) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Silakan pilih kanal pembayaran online yang aktif terlebih dahulu.',
+    };
+  }
+
+  const surcharge = calculateCustomerMidtransSurcharge({
+    principalAmount: requestedPrincipalRaw,
+    selectedChannel,
+    feeConfig: runtime.feeConfig,
+  });
+
   const requestedStage = normalizePaymentStage(params.input.paymentStage);
   let resolvedStage: TenantOrderPaymentStage;
-  if (requestedAmountRaw >= order.remainingAmount) {
+  if (requestedPrincipalRaw >= order.remainingAmount) {
     resolvedStage = order.totalPaid > 0 ? 'settlement' : 'full';
   } else if (requestedStage === 'dp' || requestedStage === 'installment') {
     resolvedStage = requestedStage;
@@ -655,7 +784,7 @@ export async function createTenantOrderMidtransCheckout(params: {
   const idempotencyKey =
     rawIdempotency && rawIdempotency.length >= 8 && rawIdempotency.length <= 120
       ? rawIdempotency
-      : `ord-${params.tenant.id.slice(0, 8)}-${order.orderId}-${resolvedStage}-${requestedAmountRaw}-${crypto.randomUUID()}`;
+      : `ord-${params.tenant.id.slice(0, 8)}-${order.orderId}-${resolvedStage}-${selectedChannel}-${surcharge.principalAmount}-${crypto.randomUUID()}`;
 
   // Check idempotency match first so rapid double-clicks return the same Snap token cleanly
   const existingByIdem = await params.adminClient
@@ -667,15 +796,17 @@ export async function createTenantOrderMidtransCheckout(params: {
 
   if (existingByIdem.error) {
     if (isMissingTenantOrderPaymentsSchemaError(existingByIdem.error)) {
+      console.error('[tenantOrderPaymentService] tenant_order_payment_transactions schema not ready (run stage 3.23/3.25).');
       return {
         ok: false,
         status: 503,
         schemaNotReady: true,
         error:
-          'Tabel public.tenant_order_payment_transactions belum tersedia. Jalankan migrasi supabase_stage3_23_tenant_order_payments_phase_c.sql terlebih dahulu.',
+          'Layanan pembayaran online sedang dalam penyiapan sistem. Silakan gunakan pembayaran manual terlebih dahulu.',
       };
     }
-    throw new Error(existingByIdem.error.message || 'Gagal memeriksa idempotency transaksi.');
+    console.error('[tenantOrderPaymentService] idempotency lookup error:', existingByIdem.error.message);
+    throw new Error('Gagal memproses transaksi pembayaran online saat ini.');
   }
 
   if (existingByIdem.data) {
@@ -712,30 +843,32 @@ export async function createTenantOrderMidtransCheckout(params: {
       serverKey: runtime.serverKey,
       externalOrderId,
       idempotencyKey,
-      amount: requestedAmountRaw,
+      amount: surcharge.totalChargedAmount,
+      principalAmount: surcharge.principalAmount,
+      customerFeeAmount: surcharge.customerFeeAmount,
       orderId: order.orderId,
       paymentStage: resolvedStage,
       customerName: order.customerName || 'Pelanggan',
       customerPhone: order.customerPhone,
-      allowedPaymentMethods: runtime.allowedPaymentMethods,
+      selectedChannel,
+      allowedPaymentMethods: [selectedChannel],
       expiryMinutes: 1440,
       fetchImpl: params.fetchImpl,
     });
   } catch (err: unknown) {
     if (err instanceof TenantMidtransApiError) {
+      console.error('[tenantOrderPaymentService] Snap checkout rejected:', err.message);
       return {
         ok: false,
         status: err.suggestedStatus,
-        error: err.message,
+        error: err.userMessage,
       };
     }
+    console.error('[tenantOrderPaymentService] Snap checkout unexpected error:', err);
     return {
       ok: false,
       status: 502,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Gagal menghubungi server Midtrans saat membuat transaksi.',
+      error: 'Koneksi ke layanan pembayaran sedang bermasalah. Silakan coba beberapa saat lagi.',
     };
   }
 
@@ -753,9 +886,16 @@ export async function createTenantOrderMidtransCheckout(params: {
       channel_source: channelSource,
       external_order_id: externalOrderId,
       idempotency_key: idempotencyKey,
-      amount: requestedAmountRaw,
+      amount: surcharge.totalChargedAmount,
+      principal_amount: surcharge.principalAmount,
+      customer_fee_amount: surcharge.customerFeeAmount,
+      fee_borne_by: 'customer',
+      selected_channel: selectedChannel,
+      fee_amount: surcharge.customerFeeAmount,
+      net_amount: surcharge.principalAmount,
+      fee_rule_snapshot: surcharge.snapshot,
       currency: 'IDR',
-      payment_type: 'midtrans_snap',
+      payment_type: selectedChannel,
       status: 'pending',
       snap_token: snapResult.snapToken,
       redirect_url: snapResult.redirectUrl,
@@ -770,16 +910,24 @@ export async function createTenantOrderMidtransCheckout(params: {
     .single();
 
   if (insertErr) {
-    if (isMissingTenantOrderPaymentsSchemaError(insertErr)) {
+    if (
+      isMissingTenantOrderPaymentsSchemaError(insertErr) ||
+      isMissingSurchargeSchemaColumnsError(insertErr)
+    ) {
+      console.error(
+        '[tenantOrderPaymentService] Surcharge/order payments schema not ready (run stage 3.25 migration):',
+        insertErr.message
+      );
       return {
         ok: false,
         status: 503,
         schemaNotReady: true,
         error:
-          'Tabel public.tenant_order_payment_transactions belum tersedia. Jalankan migrasi supabase_stage3_23_tenant_order_payments_phase_c.sql terlebih dahulu.',
+          'Layanan pembayaran online sedang dalam pembaruan sistem. Silakan hubungi pengembang atau gunakan pembayaran manual terlebih dahulu.',
       };
     }
-    throw new Error(insertErr.message || 'Gagal menyimpan transaksi pembayaran Midtrans.');
+    console.error('[tenantOrderPaymentService] Insert order payment tx error:', insertErr.message);
+    throw new Error('Gagal menyimpan transaksi pembayaran online saat ini.');
   }
 
   return {
@@ -796,6 +944,89 @@ export async function createTenantOrderMidtransCheckout(params: {
       remainingAmount: order.remainingAmount,
       paymentStatus: order.paymentStatus,
     },
+  };
+}
+
+async function invokeApplyVerifiedTenantOrderPaymentRpc(params: {
+  adminClient: SupabaseClient;
+  externalOrderId: string;
+  externalTransactionId: string | null;
+  paymentType: string;
+  grossAmount: number;
+  paymentDate: string;
+  rawPayload: Record<string, unknown>;
+  feeConfig: TenantMidtransFeeConfig;
+  txContext?: {
+    feeBorneBy: TenantMidtransFeeBorneBy;
+    principalAmount: number;
+    customerFeeAmount: number;
+    selectedChannel?: TenantMidtransPaymentMethodCode | null;
+    feeRuleSnapshot?: TenantMidtransFeeRuleSnapshot | null;
+  };
+}): Promise<{
+  data: unknown;
+  error: { code?: string; message?: string; details?: string } | null;
+  feeAmount: number;
+  netAmount: number;
+}> {
+  const isCustomerBorne = params.txContext?.feeBorneBy === 'customer';
+  const calculated = isCustomerBorne
+    ? {
+        feeAmount: Math.max(0, Math.round(params.txContext?.customerFeeAmount || 0)),
+        netAmount: Math.max(0, Math.round(params.txContext?.principalAmount || 0)),
+        snapshot: params.txContext?.feeRuleSnapshot || {
+          channel: params.txContext?.selectedChannel || null,
+          mode: 'fixed' as const,
+          fixedAmount: Math.max(0, Math.round(params.txContext?.customerFeeAmount || 0)),
+          percentRate: 0,
+          feeAmount: Math.max(0, Math.round(params.txContext?.customerFeeAmount || 0)),
+          netAmount: Math.max(0, Math.round(params.txContext?.principalAmount || 0)),
+          feeBorneBy: 'customer' as const,
+          principalAmount: Math.max(0, Math.round(params.txContext?.principalAmount || 0)),
+          customerFeeAmount: Math.max(0, Math.round(params.txContext?.customerFeeAmount || 0)),
+          totalChargedAmount: Math.max(0, Math.round(params.grossAmount)),
+        },
+      }
+    : calculateTenantMidtransGatewayFee({
+        grossAmount: params.grossAmount,
+        paymentType: params.paymentType,
+        feeConfig: params.feeConfig,
+      });
+
+  const baseArgs = {
+    p_external_order_id: params.externalOrderId,
+    p_external_transaction_id: params.externalTransactionId,
+    p_payment_type: params.paymentType,
+    p_gross_amount: params.grossAmount,
+    p_payment_date: params.paymentDate,
+    p_raw_payload: params.rawPayload,
+  };
+
+  let res = await params.adminClient.rpc('apply_verified_tenant_order_payment', {
+    ...baseArgs,
+    p_fee_amount: calculated.feeAmount,
+    p_fee_rule_snapshot: calculated.snapshot,
+  });
+
+  // Zero-downtime fallback if SQL 3.24+ (8-arg RPC) hasn't been applied yet
+  if (res.error) {
+    const code = String((res.error as { code?: string }).code || '').toUpperCase();
+    const msg = String(res.error.message || '').toLowerCase();
+    const isSignatureMismatch =
+      code === 'PGRST202' ||
+      (code === '42883' && msg.includes('p_fee_amount')) ||
+      (msg.includes('apply_verified_tenant_order_payment') &&
+        (msg.includes('p_fee_amount') || msg.includes('could not find the function')));
+    if (isSignatureMismatch) {
+      res = await params.adminClient.rpc('apply_verified_tenant_order_payment', baseArgs);
+    }
+  }
+
+  return {
+    data: res.data,
+    error: (res.error as { code?: string; message?: string; details?: string } | null) || null,
+    feeAmount: calculated.feeAmount,
+    netAmount: calculated.netAmount,
   };
 }
 
@@ -844,7 +1075,11 @@ export async function syncTenantOrderPaymentStatus(params: {
 > {
   const cleanExtId = String(params.externalOrderId || '').trim();
   if (!cleanExtId) {
-    return { ok: false, status: 400, error: 'Kode transaksi Midtrans (externalOrderId) wajib diisi.' };
+    return {
+      ok: false,
+      status: 400,
+      error: 'Data transaksi pembayaran tidak ditemukan. Silakan muat ulang daftar transaksi.',
+    };
   }
 
   const { data: txRow, error: txErr } = await params.adminClient
@@ -856,19 +1091,21 @@ export async function syncTenantOrderPaymentStatus(params: {
 
   if (txErr) {
     if (isMissingTenantOrderPaymentsSchemaError(txErr)) {
+      console.error('[tenantOrderPaymentService] tenant_order_payment_transactions schema not ready on sync.');
       return {
         ok: false,
         status: 503,
         schemaNotReady: true,
         error:
-          'Tabel public.tenant_order_payment_transactions belum tersedia. Jalankan migrasi supabase_stage3_23_tenant_order_payments_phase_c.sql terlebih dahulu.',
+          'Layanan pembayaran online sedang dalam penyiapan sistem. Silakan gunakan pembayaran manual terlebih dahulu.',
       };
     }
-    throw new Error(txErr.message || 'Gagal membaca data transaksi pembayaran Midtrans.');
+    console.error('[tenantOrderPaymentService] sync tx lookup error:', txErr.message);
+    throw new Error('Status pembayaran belum dapat diperiksa saat ini.');
   }
 
   if (!txRow) {
-    return { ok: false, status: 404, error: 'Transaksi pembayaran Midtrans tidak ditemukan.' };
+    return { ok: false, status: 404, error: 'Transaksi pembayaran online tidak ditemukan.' };
   }
 
   const txPublicInitial = mapOrderPaymentTxRowToPublic(txRow as Record<string, unknown>);
@@ -909,7 +1146,7 @@ export async function syncTenantOrderPaymentStatus(params: {
             },
           }
         : {}),
-      message: 'Pembayaran Midtrans ini sudah terverifikasi dan tercatat di piutang nota.',
+      message: 'Pembayaran online ini sudah terverifikasi dan tercatat di piutang nota.',
     };
   }
 
@@ -941,23 +1178,22 @@ export async function syncTenantOrderPaymentStatus(params: {
         txPublicInitial.clientKey !== runtime.clientKey
     );
     if (err instanceof TenantMidtransApiError) {
+      console.error('[tenantOrderPaymentService] Status sync Midtrans error:', err.message);
       const rotatedHint =
         credentialAccountChanged && (err.httpStatus === 401 || err.httpStatus === 403)
-          ? ' Catatan: kredensial Midtrans toko telah berubah sejak link bayar ini dibuat, sehingga transaksi lama tidak dapat dicek memakai kredensial baru.'
+          ? ' Pengaturan akun Midtrans toko telah berubah sejak tautan ini dibuat, sehingga transaksi lama tidak dapat diperiksa lagi.'
           : '';
       return {
         ok: false,
         status: err.suggestedStatus,
-        error: `${err.message}${rotatedHint}`,
+        error: `${err.userMessage}${rotatedHint}`,
       };
     }
+    console.error('[tenantOrderPaymentService] Status sync unexpected error:', err);
     return {
       ok: false,
       status: 502,
-      error:
-        err instanceof Error
-          ? err.message
-          : 'Gagal menghubungi server Midtrans untuk memeriksa status transaksi.',
+      error: 'Koneksi ke layanan pembayaran sedang bermasalah. Silakan coba beberapa saat lagi.',
     };
   }
 
@@ -966,36 +1202,48 @@ export async function syncTenantOrderPaymentStatus(params: {
       midtransStatus.grossAmount !== null &&
       midtransStatus.grossAmount !== txPublicInitial.amount
     ) {
+      console.warn(
+        `[tenantOrderPaymentService] Amount mismatch on sync ext=${cleanExtId}: received=${midtransStatus.grossAmount} expected=${txPublicInitial.amount}`
+      );
       return {
         ok: false,
         status: 409,
-        error: `Nominal dari Midtrans (Rp ${midtransStatus.grossAmount.toLocaleString('id-ID')}) tidak cocok dengan nominal transaksi (Rp ${txPublicInitial.amount.toLocaleString('id-ID')}).`,
+        error:
+          'Nominal pembayaran yang diterima tidak sesuai dengan tagihan yang tercatat. Silakan periksa kembali mutasi di dashboard Midtrans.',
       };
     }
 
-    const { data: rpcResult, error: rpcErr } = await params.adminClient.rpc(
-      'apply_verified_tenant_order_payment',
-      {
-        p_external_order_id: cleanExtId,
-        p_external_transaction_id: midtransStatus.externalTransactionId,
-        p_payment_type: midtransStatus.paymentType || 'midtrans',
-        p_gross_amount: midtransStatus.grossAmount ?? txPublicInitial.amount,
-        p_payment_date: formatWibYmd(midtransStatus.settlementTime),
-        p_raw_payload: midtransStatus.rawResponse,
-      }
-    );
+    const { data: rpcResult, error: rpcErr } = await invokeApplyVerifiedTenantOrderPaymentRpc({
+      adminClient: params.adminClient,
+      externalOrderId: cleanExtId,
+      externalTransactionId: midtransStatus.externalTransactionId,
+      paymentType: midtransStatus.paymentType || 'midtrans',
+      grossAmount: midtransStatus.grossAmount ?? txPublicInitial.amount,
+      paymentDate: formatWibYmd(midtransStatus.settlementTime),
+      rawPayload: midtransStatus.rawResponse,
+      feeConfig: runtime.feeConfig,
+      txContext: {
+        feeBorneBy: txPublicInitial.feeBorneBy,
+        principalAmount: txPublicInitial.principalAmount,
+        customerFeeAmount: txPublicInitial.customerFeeAmount,
+        selectedChannel: txPublicInitial.selectedChannel,
+        feeRuleSnapshot: txPublicInitial.feeRuleSnapshot,
+      },
+    });
 
     if (rpcErr) {
       if (isMissingTenantOrderPaymentsSchemaError(rpcErr)) {
+        console.error('[tenantOrderPaymentService] apply_verified_tenant_order_payment RPC missing.');
         return {
           ok: false,
           status: 503,
           schemaNotReady: true,
           error:
-            'RPC apply_verified_tenant_order_payment belum tersedia. Jalankan migrasi supabase_stage3_23_tenant_order_payments_phase_c.sql.',
+            'Layanan pencatatan pembayaran online sedang dalam pembaruan sistem. Silakan hubungi pengembang.',
         };
       }
-      throw new Error(rpcErr.message || 'Gagal mencatat pelunasan pembayaran Midtrans.');
+      console.error('[tenantOrderPaymentService] apply_verified_tenant_order_payment RPC error:', rpcErr.message);
+      throw new Error('Pembayaran sudah diterima namun gagal diperbarui ke piutang nota. Silakan klik Cek Status kembali.');
     }
 
     const rpcObj = (rpcResult && typeof rpcResult === 'object' ? rpcResult : {}) as Record<
@@ -1036,8 +1284,8 @@ export async function syncTenantOrderPaymentStatus(params: {
           }
         : {}),
       message: rpcObj.idempotent
-        ? 'Pembayaran Midtrans sudah tercatat sebelumnya (idempoten).'
-        : 'Pembayaran Midtrans terverifikasi lunas dan otomatis tercatat sebagai Non-Tunai di piutang nota.',
+        ? 'Pembayaran online ini sudah tercatat sebelumnya di piutang nota.'
+        : 'Pembayaran online terverifikasi lunas dan otomatis tercatat sebagai Non-Tunai di piutang nota.',
     };
   }
 
@@ -1139,13 +1387,15 @@ export async function processTenantMidtransOrderWebhook(params: {
 
   if (txErr) {
     if (isMissingTenantOrderPaymentsSchemaError(txErr)) {
+      console.error('[tenantOrderPaymentService] webhook schema not ready.');
       return {
         ok: false,
         statusCode: 503,
-        error: 'Skema tabel transaksi pembayaran order tenant belum terpasang.',
+        error: 'Layanan penerima notifikasi pembayaran belum siap.',
       };
     }
-    throw new Error(txErr.message || 'Gagal mencari transaksi pembayaran order.');
+    console.error('[tenantOrderPaymentService] webhook tx lookup error:', txErr.message);
+    throw new Error('Gagal memproses notifikasi pembayaran.');
   }
 
   if (!txRow) {
@@ -1348,17 +1598,29 @@ export async function processTenantMidtransOrderWebhook(params: {
 
   // 5. Settlement path -> atomic & idempotent DB RPC with FOR UPDATE locks
   if (verified.status === 'settled') {
-    const { data: rpcData, error: rpcErr } = await params.adminClient.rpc(
-      'apply_verified_tenant_order_payment',
-      {
-        p_external_order_id: externalOrderId,
-        p_external_transaction_id: verified.externalTransactionId,
-        p_payment_type: verified.paymentType,
-        p_gross_amount: verified.grossAmount,
-        p_payment_date: formatWibYmd(verified.settlementTime),
-        p_raw_payload: payload,
-      }
-    );
+    const gatewayFeeConfig = sanitizeTenantMidtransFeeConfig(gatewayRes.row.fee_config);
+    const {
+      data: rpcData,
+      error: rpcErr,
+      feeAmount: computedFeeAmount,
+      netAmount: computedNetAmount,
+    } = await invokeApplyVerifiedTenantOrderPaymentRpc({
+      adminClient: params.adminClient,
+      externalOrderId,
+      externalTransactionId: verified.externalTransactionId,
+      paymentType: verified.paymentType,
+      grossAmount: verified.grossAmount,
+      paymentDate: formatWibYmd(verified.settlementTime),
+      rawPayload: payload,
+      feeConfig: gatewayFeeConfig,
+      txContext: {
+        feeBorneBy: tx.feeBorneBy,
+        principalAmount: tx.principalAmount,
+        customerFeeAmount: tx.customerFeeAmount,
+        selectedChannel: tx.selectedChannel,
+        feeRuleSnapshot: tx.feeRuleSnapshot,
+      },
+    });
 
     if (rpcErr) {
       await recordOrderPaymentEventLog({
@@ -1377,7 +1639,7 @@ export async function processTenantMidtransOrderWebhook(params: {
       return {
         ok: false,
         statusCode: 500,
-        error: rpcErr.message || 'Gagal menerapkan settlement pembayaran order.',
+        error: 'Gagal menerapkan pelunasan pembayaran order.',
       };
     }
 
@@ -1406,6 +1668,12 @@ export async function processTenantMidtransOrderWebhook(params: {
         idempotent: Boolean(rpcObj.idempotent),
         externalOrderId,
         orderId: tx.orderId,
+        grossAmount: verified.grossAmount,
+        principalAmount: Number(rpcObj.principal_amount ?? tx.principalAmount),
+        customerFeeAmount: Number(rpcObj.customer_fee_amount ?? tx.customerFeeAmount),
+        feeBorneBy: String(rpcObj.fee_borne_by ?? tx.feeBorneBy),
+        feeAmount: Number(rpcObj.fee_amount ?? computedFeeAmount),
+        netAmount: Number(rpcObj.net_amount ?? computedNetAmount),
         paymentStatus: rpcObj.payment_status ?? null,
       },
     };

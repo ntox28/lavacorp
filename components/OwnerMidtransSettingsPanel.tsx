@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  DEFAULT_TENANT_MIDTRANS_FEE_CONFIG,
   DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS,
   TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS,
+  sanitizeTenantMidtransFeeConfig,
   type EffectiveAddonAccess,
   type TenantMidtransConfigPublic,
   type TenantMidtransConfigResponse,
   type TenantMidtransEnvironment,
+  type TenantMidtransFeeConfig,
+  type TenantMidtransFeeMode,
+  type TenantMidtransFeeRule,
   type TenantMidtransPaymentMethodCode,
   type TenantMidtransTestResult,
 } from '../shared/tenantAiTypes';
@@ -49,6 +54,25 @@ const formatDateTimeId = (iso?: string | null): string => {
     minute: '2-digit',
   });
 };
+
+const FEE_CHANNEL_OPTIONS: ReadonlyArray<{
+  key: keyof TenantMidtransFeeConfig;
+  label: string;
+  hint: string;
+}> = [
+  { key: 'bank_transfer', label: 'Bank Transfer / VA', hint: 'Default Rp4.440 / transaksi' },
+  { key: 'qris', label: 'QRIS', hint: 'Default 0,7%' },
+  { key: 'gopay', label: 'GoPay', hint: 'Default 2%' },
+  { key: 'shopeepay', label: 'ShopeePay', hint: 'Default 2%' },
+  { key: 'credit_card', label: 'Kartu Kredit / Debit', hint: 'Default 2,9% + Rp2.220' },
+  { key: 'cstore', label: 'Minimarket (Alfamart / Indomaret)', hint: 'Default Rp5.550 / transaksi' },
+];
+
+const FEE_MODE_OPTIONS: ReadonlyArray<{ value: TenantMidtransFeeMode; label: string }> = [
+  { value: 'fixed', label: 'Tetap (Rp)' },
+  { value: 'percent', label: 'Persentase (%)' },
+  { value: 'percent_plus_fixed', label: 'Persentase + Tetap' },
+];
 
 const getAddonStatusBadge = (
   access: EffectiveAddonAccess | null
@@ -105,6 +129,9 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
   const [allowedPaymentMethods, setAllowedPaymentMethods] = useState<
     TenantMidtransPaymentMethodCode[]
   >([...DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS]);
+  const [feeConfig, setFeeConfig] = useState<TenantMidtransFeeConfig>(() =>
+    sanitizeTenantMidtransFeeConfig(DEFAULT_TENANT_MIDTRANS_FEE_CONFIG)
+  );
 
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
@@ -127,6 +154,7 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
           ? data.config.allowedPaymentMethods
           : [...DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS]
       );
+      setFeeConfig(sanitizeTenantMidtransFeeConfig(data.config.feeConfig));
     }
   }, []);
 
@@ -149,7 +177,7 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
         });
         const json = (await res.json().catch(() => ({}))) as TenantMidtransConfigResponse;
         if (!res.ok) {
-          throw new Error(json?.error || `Gagal memuat konfigurasi Midtrans (HTTP ${res.status}).`);
+          throw new Error(json?.error || 'Konfigurasi Midtrans belum dapat dimuat saat ini. Silakan coba lagi.');
         }
         applyServerResponse(json);
       } catch (err: unknown) {
@@ -176,6 +204,34 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
       }
       return [...prev, code];
     });
+  };
+
+  const handleFeeRuleChange = (
+    channelKey: keyof TenantMidtransFeeConfig,
+    patch: Partial<TenantMidtransFeeRule>
+  ) => {
+    setFeeConfig((prev) => {
+      const current = prev[channelKey] || DEFAULT_TENANT_MIDTRANS_FEE_CONFIG[channelKey];
+      const nextMode = patch.mode ?? current.mode;
+      return {
+        ...prev,
+        [channelKey]: {
+          mode: nextMode,
+          fixedAmount:
+            patch.fixedAmount !== undefined
+              ? Math.max(0, Math.min(1_000_000, Math.round(patch.fixedAmount)))
+              : current.fixedAmount,
+          percentRate:
+            patch.percentRate !== undefined
+              ? Math.max(0, Math.min(50, Math.round(patch.percentRate * 1000) / 1000))
+              : current.percentRate,
+        },
+      };
+    });
+  };
+
+  const handleResetDefaultFees = () => {
+    setFeeConfig(sanitizeTenantMidtransFeeConfig(DEFAULT_TENANT_MIDTRANS_FEE_CONFIG));
   };
 
   const handleQuickToggleOwner = async () => {
@@ -206,7 +262,7 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
       });
       const json = (await res.json().catch(() => ({}))) as TenantMidtransConfigResponse;
       if (!res.ok) {
-        throw new Error(json?.error || `Gagal mengubah status Midtrans (HTTP ${res.status}).`);
+        throw new Error(json?.error || 'Status layanan Midtrans belum dapat diubah saat ini. Silakan coba lagi.');
       }
       applyServerResponse(json);
       setSuccessMsg(
@@ -254,13 +310,14 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
           ...(trimmedServerKey ? { serverKey: trimmedServerKey } : {}),
           isEnabledByOwner,
           allowedPaymentMethods,
+          feeConfig: sanitizeTenantMidtransFeeConfig(feeConfig),
         }),
       });
       const json = (await res.json().catch(() => ({}))) as TenantMidtransConfigResponse & {
         serverKeyUpdated?: boolean;
       };
       if (!res.ok) {
-        throw new Error(json?.error || `Gagal menyimpan konfigurasi Midtrans (HTTP ${res.status}).`);
+        throw new Error(json?.error || 'Konfigurasi Midtrans belum dapat disimpan saat ini. Silakan coba lagi.');
       }
 
       applyServerResponse(json);
@@ -316,7 +373,7 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
         config?: TenantMidtransConfigPublic;
       };
       if (!res.ok) {
-        throw new Error(json?.error || `Gagal menguji koneksi Midtrans (HTTP ${res.status}).`);
+        throw new Error(json?.error || 'Pengujian koneksi ke layanan pembayaran gagal. Silakan coba lagi.');
       }
       if (json.testResult) {
         setTestFeedback(json.testResult);
@@ -444,13 +501,9 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
           <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 flex items-start gap-2.5 text-xs text-amber-900">
             <ExclamationTriangleIcon className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <p className="font-bold">Tabel Midtrans Tenant Belum Siap</p>
+              <p className="font-bold">Layanan Integrasi Midtrans Sedang Disiapkan</p>
               <p className="mt-0.5">
-                Administrator sistem perlu menjalankan migrasi{' '}
-                <span className="font-mono font-semibold">
-                  supabase_stage3_22_tenant_payment_gateways_phase_b.sql
-                </span>{' '}
-                di Supabase SQL Editor terlebih dahulu.
+                Sistem sedang menyiapkan fitur pembayaran online untuk workspace ini. Silakan hubungi pengembang untuk menyelesaikan aktivasi.
               </p>
             </div>
           </div>
@@ -460,11 +513,9 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
           <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 flex items-start gap-2.5 text-xs text-amber-900">
             <KeyIcon className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
-              <p className="font-bold">Kunci Enkripsi Server Belum Dikonfigurasi</p>
+              <p className="font-bold">Layanan Pengamanan Kunci Sedang Disiapkan</p>
               <p className="mt-0.5">
-                Environment variable <span className="font-mono font-semibold">ADDON_CREDENTIALS_MASTER_KEY</span>{' '}
-                belum tersedia di server. Penyimpanan Server Key Midtrans akan aktif segera setelah kunci server
-                dipasang.
+                Sistem pengamanan penyimpanan kunci sedang disiapkan oleh pengembang. Penyimpanan Server Key Midtrans akan aktif segera setelah selesai.
               </p>
             </div>
           </div>
@@ -720,7 +771,7 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
               <div>
                 <p className="text-xs font-bold text-gray-800">Metode Pembayaran Online yang Diizinkan</p>
                 <p className="text-[11px] text-gray-500 mt-0.5">
-                  Pilih metode pembayaran yang akan tersedia saat pelanggan membayar tagihan order (digunakan pada Fase C).
+                  Pilih metode pembayaran yang tampil saat pelanggan membayar tagihan order melalui Midtrans Snap.
                 </p>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
@@ -751,6 +802,111 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
                         </span>
                       </span>
                     </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Tarif Potongan Biaya (Fee) Midtrans per Kanal */}
+            <div className="pt-3 border-t border-gray-100 space-y-2.5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-gray-800">
+                    Tarif Biaya Layanan Pembayaran Midtrans per Kanal (Termasuk PPN)
+                  </p>
+                  <p className="text-[11px] text-gray-500 mt-0.5">
+                    Biaya layanan ditambahkan otomatis ke total bayar pelanggan sesuai kanal yang dipilih saat pembuatan link/checkout, sehingga Pokok Tagihan nota &amp; pemasukan Arus Kas tetap masuk utuh ke Saldo Midtrans (Gateway).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={formLocked}
+                  onClick={handleResetDefaultFees}
+                  className="text-[11px] font-semibold text-pink-700 hover:text-pink-800 hover:underline disabled:opacity-50 shrink-0"
+                >
+                  Reset Default
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {FEE_CHANNEL_OPTIONS.map((ch) => {
+                  const rule = feeConfig[ch.key] || DEFAULT_TENANT_MIDTRANS_FEE_CONFIG[ch.key];
+                  const showPercent = rule.mode === 'percent' || rule.mode === 'percent_plus_fixed';
+                  const showFixed = rule.mode === 'fixed' || rule.mode === 'percent_plus_fixed';
+                  return (
+                    <div
+                      key={ch.key}
+                      className="rounded-lg border border-gray-200 bg-gray-50/70 p-3 space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-gray-900 truncate">{ch.label}</p>
+                          <p className="text-[10px] text-gray-500">{ch.hint}</p>
+                        </div>
+                        <select
+                          aria-label={`Skema fee ${ch.label}`}
+                          disabled={formLocked}
+                          value={rule.mode}
+                          onChange={(e) =>
+                            handleFeeRuleChange(ch.key, {
+                              mode: e.target.value as TenantMidtransFeeMode,
+                            })
+                          }
+                          className="text-[11px] font-medium bg-white border border-gray-300 rounded-md px-2 py-1 focus:outline-none focus:ring-1 focus:ring-pink-500 disabled:bg-gray-100"
+                        >
+                          {FEE_MODE_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        {showPercent && (
+                          <div className={showFixed ? '' : 'col-span-2'}>
+                            <label className="block text-[10px] font-semibold text-gray-600 mb-0.5">
+                              Persentase (%)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={50}
+                              step="0.01"
+                              disabled={formLocked}
+                              value={Number.isFinite(rule.percentRate) ? rule.percentRate : 0}
+                              onChange={(e) =>
+                                handleFeeRuleChange(ch.key, {
+                                  percentRate: Number(e.target.value) || 0,
+                                })
+                              }
+                              className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-gray-300 rounded-md focus:outline-none focus:ring-1 focus:ring-pink-500 disabled:bg-gray-100"
+                            />
+                          </div>
+                        )}
+                        {showFixed && (
+                          <div className={showPercent ? '' : 'col-span-2'}>
+                            <label className="block text-[10px] font-semibold text-gray-600 mb-0.5">
+                              Biaya Tetap (Rp)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={1000000}
+                              step={10}
+                              disabled={formLocked}
+                              value={Number.isFinite(rule.fixedAmount) ? rule.fixedAmount : 0}
+                              onChange={(e) =>
+                                handleFeeRuleChange(ch.key, {
+                                  fixedAmount: Number(e.target.value) || 0,
+                                })
+                              }
+                              className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-gray-300 rounded-md focus:outline-none focus:ring-1 focus:ring-pink-500 disabled:bg-gray-100"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </div>
                   );
                 })}
               </div>
@@ -788,13 +944,15 @@ const OwnerMidtransSettingsPanel: React.FC<OwnerMidtransSettingsPanelProps> = ({
             </div>
           </form>
 
-          {/* Info Fase B -> Fase C */}
+          {/* Info Pencatatan Pembayaran & Saldo Midtrans */}
           <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 px-4 py-3 text-xs text-indigo-900">
-            <p className="font-semibold">Tahap Integrasi Pembayaran Pelanggan</p>
+            <p className="font-semibold">Alur Pencatatan Dana Midtrans di Arus Kas</p>
             <p className="mt-0.5 text-indigo-800">
-              Tahap ini fokus pada penyimpanan kredensial terenkripsi dan verifikasi koneksi Midtrans toko Anda.
-              Pembuatan link bayar pada pesanan pelanggan serta pembaruan status otomatis via webhook akan diaktifkan
-              pada tahap berikutnya (Fase C).
+              Setiap transaksi lunas Midtrans tercatat otomatis sebagai Non-Tunai ke akun{' '}
+              <strong>Saldo Midtrans (Gateway)</strong> (terpisah dari Kas Laci Tunai) sesuai{' '}
+              <strong>Pokok Tagihan</strong> nota (Biaya Layanan Pembayaran ditanggung pelanggan sehingga pemasukan
+              usaha tidak terpotong maupun menggelembung). Saat dana cair dari Midtrans ke rekening bank toko, catat
+              melalui <strong>Mutasi / Pindah Dana</strong> di halaman Arus Kas.
             </p>
           </div>
         </>

@@ -337,6 +337,259 @@ export const DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS: readonly TenantMidtransPay
   'shopeepay',
 ] as const;
 
+export type TenantMidtransFeeMode = 'fixed' | 'percent' | 'percent_plus_fixed';
+
+export interface TenantMidtransFeeRule {
+  mode: TenantMidtransFeeMode;
+  fixedAmount: number;
+  percentRate: number;
+}
+
+export type TenantMidtransFeeConfig = Record<
+  TenantMidtransPaymentMethodCode,
+  TenantMidtransFeeRule
+>;
+
+export type TenantMidtransFeeBorneBy = 'merchant' | 'customer';
+
+export interface TenantMidtransFeeRuleSnapshot extends TenantMidtransFeeRule {
+  channel: TenantMidtransPaymentMethodCode | null;
+  feeAmount: number;
+  netAmount: number;
+  feeBorneBy?: TenantMidtransFeeBorneBy;
+  principalAmount?: number;
+  customerFeeAmount?: number;
+  totalChargedAmount?: number;
+}
+
+export function getTenantMidtransMethodLabel(
+  code?: TenantMidtransPaymentMethodCode | string | null
+): string {
+  const norm = String(code || '').trim().toLowerCase();
+  const found = TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS.find((item) => item.code === norm);
+  if (found) return found.label;
+  if (norm === 'bank_transfer' || norm === 'echannel' || norm === 'permata') {
+    return 'Virtual Account (Transfer Bank)';
+  }
+  if (norm === 'qris' || norm === 'other_qris') return 'QRIS';
+  if (norm === 'gopay') return 'GoPay';
+  if (norm === 'shopeepay') return 'ShopeePay';
+  if (norm === 'credit_card') return 'Kartu Kredit / Debit Online';
+  if (norm === 'cstore' || norm === 'alfamart' || norm === 'indomaret') {
+    return 'Minimarket (Alfamart / Indomaret)';
+  }
+  return 'Pembayaran Online Midtrans';
+}
+
+/**
+ * Default tarif potongan final Midtrans (sudah termasuk PPN 11%) per kanal.
+ * Owner dapat menyesuaikan nominal/persentase kapan saja; transaksi yang sudah
+ * settled memakai snapshot saat settlement sehingga riwayat lama tidak berubah.
+ */
+export const DEFAULT_TENANT_MIDTRANS_FEE_CONFIG: TenantMidtransFeeConfig = {
+  bank_transfer: { mode: 'fixed', fixedAmount: 4440, percentRate: 0 },
+  qris: { mode: 'percent', fixedAmount: 0, percentRate: 0.7 },
+  gopay: { mode: 'percent', fixedAmount: 0, percentRate: 2 },
+  shopeepay: { mode: 'percent', fixedAmount: 0, percentRate: 2 },
+  credit_card: { mode: 'percent_plus_fixed', fixedAmount: 2220, percentRate: 2.9 },
+  cstore: { mode: 'fixed', fixedAmount: 5550, percentRate: 0 },
+};
+
+const VALID_FEE_MODES = new Set<TenantMidtransFeeMode>([
+  'fixed',
+  'percent',
+  'percent_plus_fixed',
+]);
+
+export function sanitizeTenantMidtransFeeRule(
+  raw: unknown,
+  fallback: TenantMidtransFeeRule
+): TenantMidtransFeeRule {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...fallback };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawMode = String(obj.mode ?? fallback.mode).trim().toLowerCase() as TenantMidtransFeeMode;
+  const mode: TenantMidtransFeeMode = VALID_FEE_MODES.has(rawMode) ? rawMode : fallback.mode;
+
+  const parsedFixed = Number(obj.fixedAmount);
+  const fixedAmount = Number.isFinite(parsedFixed)
+    ? Math.min(10_000_000, Math.max(0, Math.round(parsedFixed)))
+    : fallback.fixedAmount;
+
+  const parsedPercent = Number(obj.percentRate);
+  const percentRate = Number.isFinite(parsedPercent)
+    ? Math.min(50, Math.max(0, Math.round(parsedPercent * 1000) / 1000))
+    : fallback.percentRate;
+
+  return {
+    mode,
+    fixedAmount: mode === 'percent' ? 0 : fixedAmount,
+    percentRate: mode === 'fixed' ? 0 : percentRate,
+  };
+}
+
+export function sanitizeTenantMidtransFeeConfig(raw: unknown): TenantMidtransFeeConfig {
+  const source =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  return {
+    qris: sanitizeTenantMidtransFeeRule(source.qris, DEFAULT_TENANT_MIDTRANS_FEE_CONFIG.qris),
+    bank_transfer: sanitizeTenantMidtransFeeRule(
+      source.bank_transfer,
+      DEFAULT_TENANT_MIDTRANS_FEE_CONFIG.bank_transfer
+    ),
+    gopay: sanitizeTenantMidtransFeeRule(source.gopay, DEFAULT_TENANT_MIDTRANS_FEE_CONFIG.gopay),
+    shopeepay: sanitizeTenantMidtransFeeRule(
+      source.shopeepay,
+      DEFAULT_TENANT_MIDTRANS_FEE_CONFIG.shopeepay
+    ),
+    credit_card: sanitizeTenantMidtransFeeRule(
+      source.credit_card,
+      DEFAULT_TENANT_MIDTRANS_FEE_CONFIG.credit_card
+    ),
+    cstore: sanitizeTenantMidtransFeeRule(source.cstore, DEFAULT_TENANT_MIDTRANS_FEE_CONFIG.cstore),
+  };
+}
+
+export function resolveMidtransFeeChannelKey(
+  paymentType: unknown
+): TenantMidtransPaymentMethodCode | null {
+  const t = String(paymentType || '').trim().toLowerCase();
+  if (!t) return null;
+  if (t === 'qris' || t === 'gopay_qris' || t === 'other_qris') return 'qris';
+  if (
+    t === 'bank_transfer' ||
+    t === 'echannel' ||
+    t === 'permata' ||
+    t === 'bca_va' ||
+    t === 'bni_va' ||
+    t === 'bri_va' ||
+    t === 'cimb_va' ||
+    t === 'other_va' ||
+    t === 'mandiri_bill'
+  ) {
+    return 'bank_transfer';
+  }
+  if (t === 'gopay') return 'gopay';
+  if (t === 'shopeepay') return 'shopeepay';
+  if (t === 'credit_card') return 'credit_card';
+  if (t === 'cstore' || t === 'alfamart' || t === 'indomaret') return 'cstore';
+  return null;
+}
+
+export function calculateTenantMidtransGatewayFee(params: {
+  grossAmount: number;
+  paymentType?: string | null;
+  feeConfig?: TenantMidtransFeeConfig | null;
+}): {
+  feeAmount: number;
+  netAmount: number;
+  snapshot: TenantMidtransFeeRuleSnapshot;
+} {
+  const gross = Math.max(0, Math.round(Number(params.grossAmount) || 0));
+  const channel = resolveMidtransFeeChannelKey(params.paymentType);
+  if (gross <= 0 || !channel) {
+    return {
+      feeAmount: 0,
+      netAmount: gross,
+      snapshot: {
+        channel,
+        mode: 'fixed',
+        fixedAmount: 0,
+        percentRate: 0,
+        feeAmount: 0,
+        netAmount: gross,
+      },
+    };
+  }
+
+  const safeConfig = sanitizeTenantMidtransFeeConfig(params.feeConfig);
+  const rule = safeConfig[channel];
+  let rawFee = 0;
+  if (rule.mode === 'fixed') {
+    rawFee = Math.round(rule.fixedAmount);
+  } else if (rule.mode === 'percent') {
+    rawFee = Math.round((gross * rule.percentRate) / 100);
+  } else {
+    rawFee = Math.round((gross * rule.percentRate) / 100 + rule.fixedAmount);
+  }
+
+  const feeAmount = Math.min(gross, Math.max(0, rawFee));
+  const netAmount = Math.max(0, gross - feeAmount);
+
+  return {
+    feeAmount,
+    netAmount,
+    snapshot: {
+      channel,
+      mode: rule.mode,
+      fixedAmount: rule.fixedAmount,
+      percentRate: rule.percentRate,
+      feeAmount,
+      netAmount,
+      feeBorneBy: 'merchant',
+    },
+  };
+}
+
+/**
+ * Menghitung Biaya Layanan Pembayaran yang ditanggung pelanggan (Opsi A — Penambahan Langsung):
+ * - fixed: fixedAmount
+ * - percent: Math.round(principalAmount * percentRate / 100)
+ * - percent_plus_fixed: Math.round(principalAmount * percentRate / 100 + fixedAmount)
+ * Total yang dibayar pelanggan di Midtrans = principalAmount + customerFeeAmount.
+ * Nilai yang masuk ke piutang & Arus Kas toko tetap = principalAmount.
+ */
+export function calculateCustomerMidtransSurcharge(params: {
+  principalAmount: number;
+  selectedChannel: TenantMidtransPaymentMethodCode;
+  feeConfig?: TenantMidtransFeeConfig | null;
+}): {
+  principalAmount: number;
+  customerFeeAmount: number;
+  totalChargedAmount: number;
+  snapshot: TenantMidtransFeeRuleSnapshot;
+} {
+  const principalAmount = Math.max(0, Math.round(Number(params.principalAmount) || 0));
+  const safeConfig = sanitizeTenantMidtransFeeConfig(params.feeConfig);
+  const channel = params.selectedChannel;
+  const rule = safeConfig[channel] || DEFAULT_TENANT_MIDTRANS_FEE_CONFIG[channel];
+
+  let rawFee = 0;
+  if (principalAmount > 0 && rule) {
+    if (rule.mode === 'fixed') {
+      rawFee = Math.round(rule.fixedAmount);
+    } else if (rule.mode === 'percent') {
+      rawFee = Math.round((principalAmount * rule.percentRate) / 100);
+    } else {
+      rawFee = Math.round((principalAmount * rule.percentRate) / 100 + rule.fixedAmount);
+    }
+  }
+
+  const customerFeeAmount = Math.max(0, rawFee);
+  const totalChargedAmount = principalAmount + customerFeeAmount;
+
+  return {
+    principalAmount,
+    customerFeeAmount,
+    totalChargedAmount,
+    snapshot: {
+      channel,
+      mode: rule?.mode || 'fixed',
+      fixedAmount: rule?.fixedAmount || 0,
+      percentRate: rule?.percentRate || 0,
+      feeAmount: customerFeeAmount,
+      netAmount: principalAmount,
+      feeBorneBy: 'customer',
+      principalAmount,
+      customerFeeAmount,
+      totalChargedAmount,
+    },
+  };
+}
+
 export interface TenantMidtransConfigPublic {
   tenantId: string;
   provider: 'midtrans';
@@ -347,6 +600,7 @@ export interface TenantMidtransConfigPublic {
   serverKeyMasked: string;
   isEnabledByOwner: boolean;
   allowedPaymentMethods: TenantMidtransPaymentMethodCode[];
+  feeConfig: TenantMidtransFeeConfig;
   connectionStatus: TenantMidtransConnectionStatus;
   connectionMessage: string;
   lastTestedAt: string | null;
@@ -400,6 +654,7 @@ export interface TenantOrderMidtransAvailabilityResponse {
   environment: TenantMidtransEnvironment;
   clientKey: string;
   allowedPaymentMethods: TenantMidtransPaymentMethodCode[];
+  feeConfig?: TenantMidtransFeeConfig;
   addonAccess: EffectiveAddonAccess;
 }
 
@@ -415,6 +670,13 @@ export interface TenantOrderPaymentTransactionPublic {
   externalOrderId: string;
   externalTransactionId: string | null;
   amount: number;
+  principalAmount: number;
+  customerFeeAmount: number;
+  feeBorneBy: TenantMidtransFeeBorneBy;
+  selectedChannel: TenantMidtransPaymentMethodCode | null;
+  feeAmount: number;
+  netAmount: number;
+  feeRuleSnapshot?: TenantMidtransFeeRuleSnapshot | null;
   currency: string;
   paymentType: string | null;
   status: TenantOrderPaymentStatus;

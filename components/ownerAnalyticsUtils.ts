@@ -35,6 +35,7 @@ import {
   mergeServerCashSnapshot,
   isCapexExpense,
   isManualMaterialExpense,
+  getPaymentGatewayFee,
   type StoreCashSnapshot,
 } from './cashFlowUtils';
 import {
@@ -930,13 +931,16 @@ const computeMetricsForDateRange = (
 
   let cashInflow = 0;
   let cashRefundsFromOrders = 0;
+  let gatewayFeeOut = 0;
   let receivablesCollected = 0;
   const orderIdsWithRefundDeduction = new Set<string>();
+  const processedReceivableIds = new Set<string>();
 
   // 1. Evaluasi Orders (Transaksi Sistem)
   input.allOrders.forEach(order => {
     const oYmd = extractBusinessYmd(order.orderDate);
     const rec = maps.receivablesMap.get(order.id);
+    if (rec) processedReceivableIds.add(rec.id);
     const fin = computeOrderFinancials(order as DefensiveOrder, rec as DefensiveReceivable | undefined);
     if (fin.cancelled) return;
 
@@ -950,6 +954,11 @@ const computeMetricsForDateRange = (
     fin.cashRefundsByDate.forEach(rf => {
       if (inRange(rf.date)) {
         cashRefundsFromOrders += rf.amount;
+      }
+    });
+    rec?.payments?.forEach(p => {
+      if (inRange(extractBusinessYmd(p.date))) {
+        gatewayFeeOut += getPaymentGatewayFee(p);
       }
     });
 
@@ -1005,6 +1014,17 @@ const computeMetricsForDateRange = (
 
       if (resolvedCost.unitCost <= 0 && product) {
         missingHppProducts.add(product.name);
+      }
+    });
+  });
+
+  // Tangkap potongan fee gateway pada piutang yang tidak ikut di slice allOrders (mis. jendela 30 hari)
+  input.receivables.forEach(rec => {
+    if (processedReceivableIds.has(rec.id)) return;
+    if ((rec.productionStatus as string) === 'Dibatalkan') return;
+    rec.payments?.forEach(p => {
+      if (inRange(extractBusinessYmd(p.date))) {
+        gatewayFeeOut += getPaymentGatewayFee(p);
       }
     });
   });
@@ -1200,7 +1220,8 @@ const computeMetricsForDateRange = (
     bankCashOut +
     privateStoreExpenses +
     ownerDrawCashOut +
-    cashRefundsFromOrders;
+    cashRefundsFromOrders +
+    gatewayFeeOut;
 
   const hasAnyActivity =
     orderCount > 0 ||
@@ -1569,6 +1590,7 @@ export const computeOwnerExecutiveSummary = (
       const tarik = Number(row.ownerTarik || 0);
       const setorPriv = Number(row.setorPrive || 0);
       const trfAdmin = Number(row.transferAdminFee || 0);
+      const gwFee = Number(row.gatewayFee || 0);
 
       systemRevenue += sRev;
       legacyRevenue += lRev;
@@ -1595,6 +1617,7 @@ export const computeOwnerExecutiveSummary = (
         tarik +
         setorPriv +
         trfAdmin +
+        gwFee +
         cashRef;
       receivablesCollected += cashPay;
       debtPaidOut += supPaid + bPrin;
@@ -2179,6 +2202,7 @@ export const computeOwnerBusinessAnalysis = (
     const tarik = Number(row.ownerTarik || 0);
     const setorPriv = Number(row.setorPrive || 0);
     const trfAdmin = Number(row.transferAdminFee || 0);
+    const gwFee = Number(row.gatewayFee || 0);
 
     const totalRevenue = sRev + lRev;
     const materialSpendTotal = lunasMat + creditSup;
@@ -2200,6 +2224,7 @@ export const computeOwnerBusinessAnalysis = (
       tarik +
       setorPriv +
       trfAdmin +
+      gwFee +
       cashRef;
 
     return {

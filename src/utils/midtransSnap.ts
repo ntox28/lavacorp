@@ -63,12 +63,14 @@ export function loadMidtransSnapScript(params: {
   clientKey: string;
 }): Promise<MidtransSnapGlobal> {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return Promise.reject(new Error('Midtrans Snap hanya tersedia di browser.'));
+    return Promise.reject(new Error('Popup pembayaran hanya dapat dibuka melalui browser.'));
   }
 
   const cleanClientKey = String(params.clientKey || '').trim();
   if (!cleanClientKey) {
-    return Promise.reject(new Error('Client Key publik Midtrans belum tersedia.'));
+    return Promise.reject(
+      new Error('Popup pembayaran belum dapat dibuka saat ini. Silakan gunakan tombol Salin Link.')
+    );
   }
 
   const env: TenantMidtransEnvironment =
@@ -101,7 +103,9 @@ export function loadMidtransSnapScript(params: {
     const timeoutId = window.setTimeout(() => {
       activeLoadPromise = null;
       loadedKeySignature = '';
-      reject(new Error('Waktu muat skrip Midtrans Snap habis. Gunakan Link Bayar sebagai alternatif.'));
+      reject(
+        new Error('Halaman pembayaran membutuhkan waktu terlalu lama untuk dimuat. Silakan gunakan tombol Salin Link.')
+      );
     }, 12_000);
 
     script.onload = () => {
@@ -111,7 +115,9 @@ export function loadMidtransSnapScript(params: {
       } else {
         activeLoadPromise = null;
         loadedKeySignature = '';
-        reject(new Error('Skrip Midtrans Snap termuat tetapi window.snap tidak tersedia.'));
+        reject(
+          new Error('Popup pembayaran sedang tidak dapat dibuka saat ini. Silakan gunakan tombol Salin Link.')
+        );
       }
     };
 
@@ -119,7 +125,9 @@ export function loadMidtransSnapScript(params: {
       window.clearTimeout(timeoutId);
       activeLoadPromise = null;
       loadedKeySignature = '';
-      reject(new Error('Gagal memuat skrip Midtrans Snap. Periksa koneksi internet atau buka Link Bayar.'));
+      reject(
+        new Error('Koneksi ke halaman pembayaran sedang bermasalah. Periksa koneksi internet atau gunakan tombol Salin Link.')
+      );
     };
 
     document.head.appendChild(script);

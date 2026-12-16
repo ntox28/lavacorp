@@ -4,7 +4,7 @@ import { AreaChart, Area, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, R
 import { type SavedOrder, type ExpenseItem, type ReceivableItem, type ProductData, type CustomerData, type SupplierData, type PaymentMethod, type InventoryItem, type InventoryCategory, type InventoryCondition, type LegacyMonthlyIncome, type LegacyMonthlyExpense, type LegacyReceivable, type AssetItem, type DebtItem, type CategoryData, type FinishingData, type ReportsProps, type OrderItemData, type SupplierBill, type BankInstallment, type PrivateExpenseItem, type OwnerTransaction, type OwnerMonthlyClosing, type OwnerAllocationBucket } from '../types';
 import { CurrencyDollarIcon, ReceiptTaxIcon, ChartBarIcon, ShoppingCartIcon, UsersIcon, CubeIcon, PencilIcon, TrashIcon, ExclamationTriangleIcon, CreditCardIcon, ArrowDownTrayIcon, PrinterIcon, FilterIcon, ArrowUpTrayIcon, CheckCircleIcon, MagnifyingGlassIcon, LockClosedIcon } from './Icons';
 import { exportToExcel, resolveLockedOrderItemTotals, formatSafeDateId, resolveEffectiveProductCost, resolveOrderItemAdditionalCosts } from './reportUtils';
-import { calculateGlobalFinancialRecap, computeStoreCashSnapshot, computeMonthlyAccrualPerformance, mergeServerCashSnapshot, isCapexExpense, computeOrderRealizationBreakdown, type StoreCashSnapshot } from './cashFlowUtils';
+import { calculateGlobalFinancialRecap, computeStoreCashSnapshot, computeMonthlyAccrualPerformance, mergeServerCashSnapshot, isCapexExpense, getPaymentGatewayFee, computeOrderRealizationBreakdown, type StoreCashSnapshot } from './cashFlowUtils';
 import * as XLSX from 'xlsx';
 import Pagination from './Pagination';
 import { resolveStoreBranding } from './storeBrandingUtils';
@@ -1536,9 +1536,25 @@ const Reports: React.FC<ReportsProps> = (props) => {
             .filter(isCapexExpense)
             .reduce((sum, exp) => sum + Number(exp.amount || 0), 0);
 
+        const gatewayFeeOut = receivables.reduce((sum, r) => {
+            const feeSum =
+                r.payments
+                    ?.filter(p => p.date >= pnlStartDate && p.date <= pnlEndDate)
+                    .reduce((ps, p) => ps + getPaymentGatewayFee(p), 0) || 0;
+            return sum + feeSum;
+        }, 0);
+
         const tarikOwnerOut = ownerBonusPriveTransferOut + manualTarikOwnerOut;
         const ownerOutTotal = setorOwnerOut + tarikOwnerOut + transferAdminFeeOut;
-        const netCashflowAfterAll = pnlSummary.profit + suntikModalIn - capexAssetPaid - supplierPaid - bankPaid - privateStorePaid - ownerOutTotal;
+        const netCashflowAfterAll =
+            pnlSummary.profit +
+            suntikModalIn -
+            capexAssetPaid -
+            supplierPaid -
+            bankPaid -
+            privateStorePaid -
+            ownerOutTotal -
+            gatewayFeeOut;
 
         return {
             capexAssetPaid,
@@ -1553,11 +1569,12 @@ const Reports: React.FC<ReportsProps> = (props) => {
             manualTarikOwnerOut,
             tarikOwnerOut,
             transferAdminFeeOut,
+            gatewayFeeOut,
             suntikModalIn,
             ownerOutTotal,
             netCashflowAfterAll,
         };
-    }, [pnlFilteredExpenses, supplierBills, bankInstallments, privateExpenses, cashDrawerLogs, cashTransfers, ownerTransactions, pnlStartDate, pnlEndDate, pnlSummary.profit]);
+    }, [pnlFilteredExpenses, receivables, supplierBills, bankInstallments, privateExpenses, cashDrawerLogs, cashTransfers, ownerTransactions, pnlStartDate, pnlEndDate, pnlSummary.profit]);
 
     // Kinerja Basis Nota (Akrual) selaras dengan Tutup Buku Keuangan Owner
     const pnlAccrualPerformance = useMemo(() => {
@@ -2419,6 +2436,7 @@ const Reports: React.FC<ReportsProps> = (props) => {
                             <tr><td>Bayar Cicilan Bank (Pokok ${formatCurrency(pnlNonOperational.bankPrincipalPaid)} + Bunga ${formatCurrency(pnlNonOperational.bankInterestPaid)})</td><td class="currency">-${formatCurrency(pnlNonOperational.bankPaid)}</td></tr>
                             <tr><td>Biaya Pribadi / Jamuan (Kas Toko)</td><td class="currency">-${formatCurrency(pnlNonOperational.privateStorePaid)}</td></tr>
                             <tr><td>Tarik Owner, Setor Prive &amp; Admin Mutasi</td><td class="currency">-${formatCurrency(pnlNonOperational.ownerOutTotal)}</td></tr>
+                            ${pnlNonOperational.gatewayFeeOut > 0 ? `<tr><td>Potongan Biaya Gateway (Midtrans)</td><td class="currency">-${formatCurrency(pnlNonOperational.gatewayFeeOut)}</td></tr>` : ''}
                         </tbody>
                         <tfoot>
                             <tr><th>SISA ARUS KAS BERSIH PERIODE</th><th class="currency">${formatCurrency(pnlNonOperational.netCashflowAfterAll)}</th></tr>
@@ -2535,6 +2553,13 @@ const Reports: React.FC<ReportsProps> = (props) => {
         const transferAdminThisYear = cashTransfers
             .filter(t => t.date?.startsWith(selectedYearStr) && t.transferType === 'Pindah Akun')
             .reduce((sum, t) => sum + Number(t.adminFee || 0), 0);
+        const gatewayFeeThisYear = receivables.reduce((sum, r) => {
+            const feeSum =
+                r.payments
+                    ?.filter(p => p.date?.startsWith(selectedYearStr))
+                    .reduce((ps, p) => ps + getPaymentGatewayFee(p), 0) || 0;
+            return sum + feeSum;
+        }, 0);
 
         const nonOperationalAndOwnerOutThisYear =
             supplierPaidThisYear +
@@ -2542,7 +2567,8 @@ const Reports: React.FC<ReportsProps> = (props) => {
             privateStorePaidThisYear +
             setorOwnerThisYear +
             tarikOwnerThisYear +
-            transferAdminThisYear;
+            transferAdminThisYear +
+            gatewayFeeThisYear;
         const totalCashOutThisYear = expensesThisYear + nonOperationalAndOwnerOutThisYear;
 
         // Rincian Tarik Owner Keseluruhan: dari modul Keuangan Owner vs Manual
@@ -3334,6 +3360,12 @@ const Reports: React.FC<ReportsProps> = (props) => {
                                             <span className="font-semibold text-gray-600">- {formatCurrency(globalFinancialRecap.transferAdminFeeOut)}</span>
                                         </div>
                                     )}
+                                    {globalFinancialRecap.gatewayFeeOut > 0 && (
+                                        <div className="flex justify-between">
+                                            <span className="text-gray-600">Potongan Biaya Gateway (Midtrans)</span>
+                                            <span className="font-semibold text-rose-700">- {formatCurrency(globalFinancialRecap.gatewayFeeOut)}</span>
+                                        </div>
+                                    )}
                                 </div>
                                 <div className="flex justify-between font-bold text-base border-t pt-2.5 mt-2">
                                     <span>Saldo Akhir (Estimasi Arus Kas)</span>
@@ -3754,6 +3786,11 @@ const Reports: React.FC<ReportsProps> = (props) => {
                         {pnlNonOperational.capexAssetPaid > 0 && (
                             <p className="text-[11px] text-indigo-700 mt-0.5">
                                 Beli Aset (CapEx): -{formatCurrency(pnlNonOperational.capexAssetPaid)}
+                            </p>
+                        )}
+                        {pnlNonOperational.gatewayFeeOut > 0 && (
+                            <p className="text-[11px] text-rose-700 mt-0.5">
+                                Fee Gateway Midtrans: -{formatCurrency(pnlNonOperational.gatewayFeeOut)}
                             </p>
                         )}
                     </div>

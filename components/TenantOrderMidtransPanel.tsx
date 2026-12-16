@@ -1,12 +1,18 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import type {
-  TenantMidtransEnvironment,
-  TenantOrderPaymentCheckoutResponse,
-  TenantOrderPaymentListResponse,
-  TenantOrderPaymentStage,
-  TenantOrderPaymentStatus,
-  TenantOrderPaymentSyncResponse,
-  TenantOrderPaymentTransactionPublic,
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS,
+  TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS,
+  calculateCustomerMidtransSurcharge,
+  getTenantMidtransMethodLabel,
+  type TenantMidtransEnvironment,
+  type TenantMidtransFeeConfig,
+  type TenantMidtransPaymentMethodCode,
+  type TenantOrderPaymentCheckoutResponse,
+  type TenantOrderPaymentListResponse,
+  type TenantOrderPaymentStage,
+  type TenantOrderPaymentStatus,
+  type TenantOrderPaymentSyncResponse,
+  type TenantOrderPaymentTransactionPublic,
 } from '../shared/tenantAiTypes';
 import {
   isSafeMidtransRedirectUrl,
@@ -28,6 +34,8 @@ interface TenantOrderMidtransPanelProps {
   totalPaid: number;
   environment: TenantMidtransEnvironment;
   clientKey: string;
+  allowedPaymentMethods?: TenantMidtransPaymentMethodCode[];
+  feeConfig?: TenantMidtransFeeConfig;
   hasUnsavedPriceEdits?: boolean;
   getAccessToken: () => Promise<string | null>;
   onPaymentSettled: (orderId: string) => Promise<void> | void;
@@ -100,10 +108,27 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
   totalPaid,
   environment,
   clientKey,
+  allowedPaymentMethods,
+  feeConfig,
   hasUnsavedPriceEdits = false,
   getAccessToken,
   onPaymentSettled,
 }) => {
+  const availableChannels = useMemo(() => {
+    const allowedSet = new Set<TenantMidtransPaymentMethodCode>(
+      Array.isArray(allowedPaymentMethods) && allowedPaymentMethods.length > 0
+        ? allowedPaymentMethods
+        : DEFAULT_TENANT_MIDTRANS_PAYMENT_METHODS
+    );
+    const filtered = TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS.filter((opt) =>
+      allowedSet.has(opt.code)
+    );
+    return filtered.length > 0 ? filtered : [...TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS];
+  }, [allowedPaymentMethods]);
+
+  const [selectedChannel, setSelectedChannel] = useState<TenantMidtransPaymentMethodCode>(
+    () => availableChannels[0]?.code || 'qris'
+  );
   const [amountInput, setAmountInput] = useState<string>(
     sisaTagihan > 0 ? String(Math.round(sisaTagihan)) : ''
   );
@@ -115,6 +140,12 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
   const [copiedExtId, setCopiedExtId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
+
+  useEffect(() => {
+    if (!availableChannels.some((ch) => ch.code === selectedChannel)) {
+      setSelectedChannel(availableChannels[0]?.code || 'qris');
+    }
+  }, [availableChannels, selectedChannel]);
 
   // Keep input aligned when remaining amount drops after a settlement
   useEffect(() => {
@@ -140,13 +171,17 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
       );
       const json = (await res.json().catch(() => ({}))) as TenantOrderPaymentListResponse;
       if (!res.ok) {
-        throw new Error(json?.error || `Gagal memuat riwayat Midtrans (HTTP ${res.status}).`);
+        throw new Error(
+          json?.error || 'Riwayat transaksi pembayaran online belum dapat dimuat saat ini. Silakan coba lagi.'
+        );
       }
       setSchemaNotReady(Boolean(json.schemaNotReady));
       setTransactions(Array.isArray(json.transactions) ? json.transactions : []);
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Gagal memuat riwayat transaksi Midtrans.'
+        err instanceof Error
+          ? err.message
+          : 'Riwayat transaksi pembayaran online belum dapat dimuat saat ini.'
       );
     } finally {
       setIsLoadingHistory(false);
@@ -167,7 +202,7 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
       }
       try {
         const token = await getAccessToken();
-        if (!token) throw new Error('Sesi login tidak ditemukan.');
+        if (!token) throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
 
         const res = await fetch(
           `/api/tenant/order-payments/${encodeURIComponent(externalOrderId)}/sync`,
@@ -178,7 +213,9 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
         );
         const json = (await res.json().catch(() => ({}))) as TenantOrderPaymentSyncResponse;
         if (!res.ok) {
-          throw new Error(json?.error || `Gagal memeriksa status Midtrans (HTTP ${res.status}).`);
+          throw new Error(
+            json?.error || 'Status pembayaran belum dapat diperbarui saat ini. Silakan coba beberapa saat lagi.'
+          );
         }
 
         if (json.transaction) {
@@ -191,14 +228,16 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
           });
         }
 
-        setInfoMsg(json.message || 'Status pembayaran Midtrans diperbarui.');
+        setInfoMsg(json.message || 'Status pembayaran online berhasil diperbarui.');
         if (json.settled) {
           await onPaymentSettled(orderId);
           await loadOrderTransactions();
         }
       } catch (err: unknown) {
         setErrorMsg(
-          err instanceof Error ? err.message : 'Gagal memeriksa status pembayaran Midtrans.'
+          err instanceof Error
+            ? err.message
+            : 'Status pembayaran belum dapat diperbarui saat ini. Silakan coba lagi.'
         );
       } finally {
         setSyncingExtId(null);
@@ -210,12 +249,12 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
   const openSnapForTransaction = useCallback(
     async (tx: TenantOrderPaymentTransactionPublic, pubClientKey?: string) => {
       if (!tx.snapToken) {
-        setErrorMsg('Token Snap tidak tersedia. Gunakan tombol Salin Link Bayar.');
+        setErrorMsg('Popup pembayaran belum tersedia untuk transaksi ini. Silakan gunakan tombol Salin Link.');
         return;
       }
       const keyToUse = (pubClientKey || tx.clientKey || clientKey || '').trim();
       if (!keyToUse) {
-        setErrorMsg('Client Key publik Midtrans tidak tersedia.');
+        setErrorMsg('Popup pembayaran belum dapat dibuka saat ini. Silakan gunakan tombol Salin Link.');
         return;
       }
 
@@ -226,17 +265,17 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
         });
         snap.pay(tx.snapToken, {
           onSuccess: () => {
-            setInfoMsg('Pembayaran selesai di Midtrans. Menyinkronkan ke piutang nota...');
+            setInfoMsg('Pembayaran selesai. Sedang memperbarui status piutang nota...');
             void handleSyncStatus(tx.externalOrderId, false);
           },
           onPending: () => {
             setInfoMsg(
-              'Instruksi pembayaran telah dibuat. Klik "Cek Status" setelah pelanggan menyelesaikan transfer/QRIS.'
+              'Instruksi pembayaran telah dibuat. Klik "Cek Status" setelah pelanggan menyelesaikan pembayaran.'
             );
             void handleSyncStatus(tx.externalOrderId, true);
           },
           onError: () => {
-            setErrorMsg('Pembayaran di popup Midtrans gagal atau dibatalkan.');
+            setErrorMsg('Pembayaran di jendela pembayaran gagal atau dibatalkan.');
             void handleSyncStatus(tx.externalOrderId, true);
           },
           onClose: () => {
@@ -247,11 +286,24 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : 'Gagal membuka popup Midtrans Snap. Silakan gunakan Salin Link Bayar.'
+            : 'Popup pembayaran sedang tidak dapat dibuka. Silakan gunakan tombol Salin Link.'
         );
       }
     },
     [clientKey, environment, handleSyncStatus]
+  );
+
+  const parsedAmount = Math.round(Number(amountInput) || 0);
+  const dp50Amount = Math.max(1000, Math.round(sisaTagihan / 2));
+
+  const surchargePreview = useMemo(
+    () =>
+      calculateCustomerMidtransSurcharge({
+        principalAmount: parsedAmount > 0 ? parsedAmount : 0,
+        selectedChannel,
+        feeConfig,
+      }),
+    [parsedAmount, selectedChannel, feeConfig]
   );
 
   const handleCreateCheckout = async (openPopupImmediately: boolean) => {
@@ -266,11 +318,11 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
     const amountNum = Math.round(Number(amountInput) || 0);
     const minAllowed = Math.min(1000, Math.round(sisaTagihan));
     if (amountNum < minAllowed) {
-      setErrorMsg(`Nominal pembayaran minimal ${formatRupiah(minAllowed)}.`);
+      setErrorMsg(`Nominal pokok pembayaran minimal ${formatRupiah(minAllowed)}.`);
       return;
     }
     if (amountNum > Math.round(sisaTagihan)) {
-      setErrorMsg(`Nominal melebihi sisa tagihan (${formatRupiah(sisaTagihan)}).`);
+      setErrorMsg(`Nominal pokok melebihi sisa tagihan (${formatRupiah(sisaTagihan)}).`);
       return;
     }
 
@@ -286,9 +338,9 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
     setIsCreating(true);
     try {
       const token = await getAccessToken();
-      if (!token) throw new Error('Sesi login tidak ditemukan.');
+      if (!token) throw new Error('Sesi login tidak ditemukan. Silakan masuk ulang.');
 
-      const idemKey = `rec-${orderId}-${stage}-${amountNum}-${Date.now()}`;
+      const idemKey = `rec-${orderId}-${stage}-${selectedChannel}-${amountNum}-${Date.now()}`;
       const res = await fetch('/api/tenant/order-payments/checkout', {
         method: 'POST',
         headers: {
@@ -299,6 +351,7 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
         body: JSON.stringify({
           orderId,
           amount: amountNum,
+          selectedChannel,
           paymentStage: stage,
           channelSource: 'receivables',
           idempotencyKey: idemKey,
@@ -309,7 +362,9 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
       };
       if (!res.ok) {
         if (json?.schemaNotReady) setSchemaNotReady(true);
-        throw new Error(json?.error || `Gagal membuat transaksi Midtrans (HTTP ${res.status}).`);
+        throw new Error(
+          json?.error || 'Link pembayaran online belum dapat dibuat saat ini. Silakan coba lagi.'
+        );
       }
 
       const createdTx = json.transaction;
@@ -318,17 +373,29 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
         return [createdTx, ...filtered];
       });
 
+      const principalShown = createdTx.principalAmount ?? amountNum;
+      const serviceFeeShown = createdTx.customerFeeAmount ?? 0;
+      const channelLabel = getTenantMidtransMethodLabel(createdTx.selectedChannel || selectedChannel);
+
       if (openPopupImmediately) {
-        setInfoMsg(`Transaksi ${createdTx.externalOrderId} dibuat. Membuka Midtrans Snap...`);
+        setInfoMsg(
+          serviceFeeShown > 0
+            ? `Transaksi ${channelLabel} dibuat: Pokok ${formatRupiah(principalShown)} + Biaya Layanan Pembayaran ${formatRupiah(serviceFeeShown)} = Total ${formatRupiah(createdTx.amount)}. Membuka jendela pembayaran...`
+            : `Transaksi ${channelLabel} sebesar ${formatRupiah(createdTx.amount)} dibuat. Membuka jendela pembayaran...`
+        );
         await openSnapForTransaction(createdTx, json.clientKey);
       } else {
         setInfoMsg(
-          `Link bayar Midtrans (${formatRupiah(createdTx.amount)}) berhasil dibuat. Salin link untuk dikirim ke pelanggan.`
+          serviceFeeShown > 0
+            ? `Link pembayaran ${channelLabel} berhasil dibuat (Pokok ${formatRupiah(principalShown)} + Biaya Layanan Pembayaran ${formatRupiah(serviceFeeShown)} = Total ${formatRupiah(createdTx.amount)}). Klik Salin Link untuk mengirim rincian ke pelanggan.`
+            : `Link pembayaran ${channelLabel} (${formatRupiah(createdTx.amount)}) berhasil dibuat. Klik Salin Link untuk dikirim ke pelanggan.`
         );
       }
     } catch (err: unknown) {
       setErrorMsg(
-        err instanceof Error ? err.message : 'Gagal membuat transaksi Midtrans.'
+        err instanceof Error
+          ? err.message
+          : 'Link pembayaran online belum dapat dibuat saat ini. Silakan coba lagi.'
       );
     } finally {
       setIsCreating(false);
@@ -338,20 +405,39 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
   const handleCopyLink = async (tx: TenantOrderPaymentTransactionPublic) => {
     if (!tx.redirectUrl) return;
     try {
-      const shareText = `Link Pembayaran Midtrans (${STAGE_LABEL[tx.paymentStage]})\nNota: ${orderId}\nPelanggan: ${customerName}\nNominal: ${formatRupiah(tx.amount)}\nLink: ${tx.redirectUrl}`;
-      await navigator.clipboard.writeText(shareText);
+      const isCustomerBorne = tx.feeBorneBy === 'customer';
+      const principalVal = isCustomerBorne ? tx.principalAmount ?? tx.amount : tx.amount;
+      const serviceFeeVal = isCustomerBorne ? tx.customerFeeAmount ?? 0 : 0;
+      const channelLabel = tx.selectedChannel
+        ? getTenantMidtransMethodLabel(tx.selectedChannel)
+        : '';
+
+      const lines = [
+        `Link Pembayaran Online (${STAGE_LABEL[tx.paymentStage]})`,
+        `Nota: ${orderId}`,
+        `Pelanggan: ${customerName}`,
+        ...(channelLabel ? [`Kanal Pembayaran: ${channelLabel}`] : []),
+        `Pokok Tagihan: ${formatRupiah(principalVal)}`,
+        ...(serviceFeeVal > 0
+          ? [
+              `Biaya Layanan Pembayaran: ${formatRupiah(serviceFeeVal)}`,
+              `Total Pembayaran: ${formatRupiah(tx.amount)}`,
+              `(Total sudah termasuk Biaya Layanan Pembayaran sesuai kanal terpilih)`,
+            ]
+          : [`Total Pembayaran: ${formatRupiah(tx.amount)}`]),
+        `Link Pembayaran: ${tx.redirectUrl}`,
+      ];
+
+      await navigator.clipboard.writeText(lines.join('\n'));
       setCopiedExtId(tx.externalOrderId);
-      setInfoMsg('Pesan & link pembayaran Midtrans berhasil disalin ke clipboard.');
+      setInfoMsg('Pesan rincian tagihan & link pembayaran berhasil disalin ke clipboard.');
       window.setTimeout(() => {
         setCopiedExtId((curr) => (curr === tx.externalOrderId ? null : curr));
       }, 2500);
     } catch {
-      setErrorMsg('Gagal menyalin ke clipboard.');
+      setErrorMsg('Gagal menyalin pesan ke clipboard. Silakan salin link secara manual.');
     }
   };
-
-  const parsedAmount = Math.round(Number(amountInput) || 0);
-  const dp50Amount = Math.max(1000, Math.round(sisaTagihan / 2));
 
   return (
     <div className="space-y-3.5">
@@ -359,8 +445,10 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <ShieldCheckIcon className="h-4 w-4 text-indigo-600 shrink-0" />
           <span>
-            Pembayaran terverifikasi Midtrans otomatis tercatat sebagai <strong>Non-Tunai</strong>{' '}
-            (tidak masuk Kas Laci Tunai).
+            Pembayaran online masuk <strong>Non-Tunai</strong> ke{' '}
+            <strong>Saldo Midtrans (Gateway)</strong> sesuai <strong>Pokok Tagihan</strong> nota
+            (terpisah dari Kas Laci Tunai); <strong>Biaya Layanan Pembayaran</strong> ditanggung
+            pelanggan sesuai kanal terpilih.
           </span>
         </div>
         <span
@@ -378,13 +466,10 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
         <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 flex items-start gap-2">
           <ExclamationTriangleIcon className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
           <div>
-            <p className="font-bold">Migrasi Fase C Belum Dijalankan</p>
+            <p className="font-bold">Layanan Pembayaran Online Sedang Disiapkan</p>
             <p className="mt-0.5">
-              Jalankan file{' '}
-              <span className="font-mono font-semibold">
-                supabase_stage3_23_tenant_order_payments_phase_c.sql
-              </span>{' '}
-              di Supabase SQL Editor terlebih dahulu.
+              Sistem pembayaran online sedang dalam tahap penyiapan pembaruan. Silakan gunakan tab
+              Pembayaran Manual terlebih dahulu atau hubungi pengembang.
             </p>
           </div>
         </div>
@@ -392,8 +477,8 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
 
       {hasUnsavedPriceEdits && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-          Perubahan harga item di atas belum disimpan ke database. Nominal Midtrans mengacu pada
-          tagihan resmi tersimpan di server.
+          Perubahan harga item di atas belum disimpan. Nominal pembayaran online mengacu pada
+          tagihan resmi yang sudah tersimpan.
         </div>
       )}
 
@@ -429,9 +514,9 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
       {sisaTagihan > 0 ? (
         <div className="rounded-lg border border-gray-200 bg-white p-3.5 space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-            <div className="md:col-span-6">
+            <div className="md:col-span-5">
               <label className="block text-xs font-semibold text-gray-700 mb-1">
-                Nominal Tagihan Online (DP / Cicilan / Pelunasan)
+                Pokok Tagihan Nota (DP / Cicilan / Pelunasan)
               </label>
               <input
                 type="number"
@@ -445,14 +530,35 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
                 className="w-full p-2 border border-gray-300 rounded-md text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-pink-500 disabled:bg-gray-100"
               />
             </div>
-            <div className="md:col-span-6 flex flex-wrap gap-1.5">
+
+            <div className="md:col-span-4">
+              <label className="block text-xs font-semibold text-gray-700 mb-1">
+                Kanal Pembayaran Pelanggan
+              </label>
+              <select
+                value={selectedChannel}
+                disabled={isCreating || schemaNotReady}
+                onChange={(e) =>
+                  setSelectedChannel(e.target.value as TenantMidtransPaymentMethodCode)
+                }
+                className="w-full p-2 border border-gray-300 bg-white rounded-md text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:bg-gray-100"
+              >
+                {availableChannels.map((ch) => (
+                  <option key={ch.code} value={ch.code}>
+                    {ch.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="md:col-span-3 flex flex-wrap gap-1.5">
               <button
                 type="button"
                 disabled={isCreating || schemaNotReady}
                 onClick={() => setAmountInput(String(Math.round(sisaTagihan)))}
                 className="px-2.5 py-2 rounded-md border border-cyan-200 bg-cyan-50 text-cyan-800 text-xs font-semibold hover:bg-cyan-100 disabled:opacity-50"
               >
-                {totalPaid > 0 ? 'Pelunasan' : 'Penuh'} ({formatRupiah(sisaTagihan)})
+                {totalPaid > 0 ? 'Pelunasan' : 'Penuh'}
               </button>
               {sisaTagihan >= 2000 && (
                 <button
@@ -461,13 +567,41 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
                   onClick={() => setAmountInput(String(dp50Amount))}
                   className="px-2.5 py-2 rounded-md border border-gray-200 bg-gray-50 text-gray-700 text-xs font-semibold hover:bg-gray-100 disabled:opacity-50"
                 >
-                  DP 50% ({formatRupiah(dp50Amount)})
+                  DP 50%
                 </button>
               )}
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 pt-1">
+          {parsedAmount > 0 && (
+            <div className="rounded-lg border border-indigo-100 bg-slate-50 px-3 py-2 text-xs space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-gray-700">
+                <span>Pokok Tagihan Nota</span>
+                <span className="font-semibold text-gray-900">
+                  {formatRupiah(surchargePreview.principalAmount)}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-gray-700">
+                <span>
+                  Biaya Layanan Pembayaran ({getTenantMidtransMethodLabel(selectedChannel)})
+                </span>
+                <span className="font-semibold text-indigo-700">
+                  +{formatRupiah(surchargePreview.customerFeeAmount)}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-200 pt-1 text-gray-900 font-bold">
+                <span>Total Pembayaran Pelanggan</span>
+                <span className="text-indigo-700">
+                  {formatRupiah(surchargePreview.totalChargedAmount)}
+                </span>
+              </div>
+              <p className="text-[11px] text-gray-500 pt-0.5">
+                Halaman pembayaran terkunci ke kanal <strong>{getTenantMidtransMethodLabel(selectedChannel)}</strong>. Pemasukan Arus Kas &amp; pelunasan piutang tetap tercatat sebesar Pokok Tagihan ({formatRupiah(surchargePreview.principalAmount)}).
+              </p>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
             <button
               type="button"
               disabled={isCreating || schemaNotReady || parsedAmount <= 0 || parsedAmount > Math.round(sisaTagihan)}
@@ -524,6 +658,14 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
               const badge = STATUS_BADGE[tx.status] || STATUS_BADGE.pending;
               const isActionable = tx.status === 'pending' || tx.status === 'initiated';
               const safeRedirect = isSafeMidtransRedirectUrl(tx.redirectUrl) ? tx.redirectUrl : null;
+              const isCustomerBorne = tx.feeBorneBy === 'customer';
+              const txPrincipal = isCustomerBorne ? tx.principalAmount ?? tx.amount : tx.amount;
+              const txCustomerFee = isCustomerBorne ? tx.customerFeeAmount ?? 0 : 0;
+              const channelDisplay = tx.selectedChannel
+                ? getTenantMidtransMethodLabel(tx.selectedChannel)
+                : tx.paymentType
+                  ? tx.paymentType.replace(/_/g, ' ')
+                  : null;
               return (
                 <div
                   key={tx.id || tx.externalOrderId}
@@ -531,10 +673,17 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                      <span className="font-bold text-gray-900">{formatRupiah(tx.amount)}</span>
+                      <span className="font-bold text-gray-900">
+                        {formatRupiah(isCustomerBorne ? txPrincipal : tx.amount)}
+                      </span>
                       <span className="px-1.5 py-0.5 rounded bg-white border border-gray-200 text-[10px] font-semibold text-gray-700">
                         {STAGE_LABEL[tx.paymentStage]}
                       </span>
+                      {channelDisplay && (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-semibold text-indigo-800">
+                          {channelDisplay}
+                        </span>
+                      )}
                       <span
                         className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${badge.className}`}
                       >
@@ -545,6 +694,43 @@ const TenantOrderMidtransPanel: React.FC<TenantOrderMidtransPanelProps> = ({
                       {formatDateTimeShort(tx.createdAt)}
                     </span>
                   </div>
+
+                  {isCustomerBorne ? (
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md bg-indigo-50/70 border border-indigo-100 px-2 py-1 text-[11px] text-indigo-950">
+                      <span>
+                        Pokok: <strong>{formatRupiah(txPrincipal)}</strong>
+                      </span>
+                      <span className="text-indigo-300">•</span>
+                      <span>
+                        Biaya Layanan: <strong>+{formatRupiah(txCustomerFee)}</strong>
+                      </span>
+                      <span className="text-indigo-300">•</span>
+                      <span className="text-indigo-900">
+                        Total Bayar: <strong>{formatRupiah(tx.amount)}</strong>
+                      </span>
+                    </div>
+                  ) : (
+                    tx.status === 'settled' && (
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md bg-emerald-50/80 border border-emerald-100 px-2 py-1 text-[11px] text-emerald-950">
+                        <span>
+                          Kotor: <strong>{formatRupiah(tx.amount)}</strong>
+                        </span>
+                        <span className="text-emerald-300">•</span>
+                        <span className="text-rose-700">
+                          Fee Midtrans: <strong>-{formatRupiah(tx.feeAmount || 0)}</strong>
+                        </span>
+                        <span className="text-emerald-300">•</span>
+                        <span className="text-emerald-800">
+                          Bersih:{' '}
+                          <strong>
+                            {formatRupiah(
+                              tx.netAmount ?? Math.max(0, tx.amount - (tx.feeAmount || 0))
+                            )}
+                          </strong>
+                        </span>
+                      </div>
+                    )
+                  )}
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-500">
                     <span className="font-mono truncate max-w-[260px]" title={tx.externalOrderId}>

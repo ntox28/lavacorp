@@ -33,9 +33,11 @@ export class TenantMidtransApiError extends Error {
   readonly isTimeout: boolean;
   readonly upstreamDetail: string;
   readonly suggestedStatus: number;
+  readonly userMessage: string;
 
   constructor(params: {
     message: string;
+    userMessage?: string;
     httpStatus: number;
     midtransStatusCode?: string;
     environment: TenantMidtransEnvironment;
@@ -50,6 +52,9 @@ export class TenantMidtransApiError extends Error {
     this.environment = params.environment;
     this.isTimeout = Boolean(params.isTimeout);
     this.upstreamDetail = params.upstreamDetail || '';
+    this.userMessage =
+      params.userMessage ||
+      'Koneksi ke layanan pembayaran sedang bermasalah. Silakan coba beberapa saat lagi.';
     this.suggestedStatus =
       params.suggestedStatus ??
       (this.isTimeout
@@ -310,8 +315,8 @@ export async function testTenantMidtransConnection(params: {
         status: 'failed',
         message:
           environment === 'production'
-            ? 'Autentikasi Midtrans Production ditolak (401). Periksa kembali Server Key Production Anda.'
-            : 'Autentikasi Midtrans Sandbox ditolak (401). Periksa kembali Server Key Sandbox Anda.',
+            ? 'Kredensial Midtrans Production belum sesuai. Periksa kembali Server Key Production Anda.'
+            : 'Kredensial Midtrans Sandbox belum sesuai. Periksa kembali Server Key Sandbox Anda.',
         testedAt,
         httpStatus: res.status,
         midtransStatusCode,
@@ -335,14 +340,32 @@ export async function testTenantMidtransConnection(params: {
       };
     }
 
+    if (res.status === 403 || midtransStatusCode === '403') {
+      console.warn('[tenantMidtransClient] Test connection rejected (403):', midtransMessage || 'no detail');
+      return {
+        ok: false,
+        connected: false,
+        environment,
+        status: 'failed',
+        message:
+          'Akses ke layanan Midtrans ditolak untuk kredensial ini. Pastikan Server Key sesuai dengan akun dan mode Midtrans yang aktif.',
+        testedAt,
+        httpStatus: res.status,
+        midtransStatusCode,
+      };
+    }
+
+    console.warn(
+      `[tenantMidtransClient] Unexpected test connection response (status=${res.status}):`,
+      midtransMessage || 'no detail'
+    );
     return {
       ok: false,
       connected: false,
       environment,
       status: 'failed',
-      message: midtransMessage
-        ? `Midtrans mengembalikan respons tidak terduga (${res.status}): ${midtransMessage}`
-        : `Midtrans mengembalikan respons HTTP ${res.status}. Periksa kembali kredensial Anda.`,
+      message:
+        'Layanan Midtrans sedang tidak dapat merespons pengujian koneksi. Periksa kembali kredensial Anda lalu coba beberapa saat lagi.',
       testedAt,
       httpStatus: res.status,
       midtransStatusCode,
@@ -350,14 +373,15 @@ export async function testTenantMidtransConnection(params: {
   } catch (err: unknown) {
     const isTimeout =
       err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    console.warn('[tenantMidtransClient] Test connection network error:', err instanceof Error ? err.message : err);
     return {
       ok: false,
       connected: false,
       environment,
       status: 'failed',
       message: isTimeout
-        ? 'Koneksi ke server Midtrans melebihi batas waktu (timeout). Silakan coba lagi.'
-        : 'Gagal menghubungi server Midtrans. Periksa koneksi jaringan server.',
+        ? 'Koneksi ke layanan Midtrans sedang lambat. Silakan coba beberapa saat lagi.'
+        : 'Tidak dapat terhubung ke layanan Midtrans saat ini. Silakan coba beberapa saat lagi.',
       testedAt,
     };
   }
@@ -608,10 +632,13 @@ export interface CreateTenantMidtransSnapInput {
   externalOrderId: string;
   idempotencyKey: string;
   amount: number;
+  principalAmount?: number;
+  customerFeeAmount?: number;
   orderId: string;
   paymentStage: TenantOrderPaymentStage;
   customerName: string;
   customerPhone?: string;
+  selectedChannel?: TenantMidtransPaymentMethodCode | null;
   allowedPaymentMethods?: readonly TenantMidtransPaymentMethodCode[];
   expiryMinutes?: number;
   fetchImpl?: typeof fetch;
@@ -638,31 +665,70 @@ export async function createTenantMidtransSnapTransaction(
   const grossAmount = Math.round(Number(input.amount || 0));
 
   if (!serverKey) {
-    throw new Error('Server Key Midtrans toko belum dikonfigurasi.');
+    throw new TenantMidtransApiError({
+      message: 'Server Key Midtrans toko belum dikonfigurasi.',
+      userMessage: 'Pengaturan pembayaran Midtrans toko belum lengkap. Silakan hubungi Owner toko.',
+      httpStatus: 400,
+      environment,
+      suggestedStatus: 400,
+    });
   }
   if (!Number.isFinite(grossAmount) || grossAmount <= 0) {
-    throw new Error('Nominal pembayaran Midtrans harus lebih dari 0.');
+    throw new TenantMidtransApiError({
+      message: 'Nominal pembayaran Midtrans harus lebih dari 0.',
+      userMessage: 'Nominal pembayaran harus lebih dari Rp 0.',
+      httpStatus: 400,
+      environment,
+      suggestedStatus: 400,
+    });
   }
 
   const snapUrl = MIDTRANS_SNAP_BASE_BY_ENV[environment];
-  const enabledPayments = mapTenantMethodsToSnapEnabledPayments(input.allowedPaymentMethods);
+  const targetMethods = input.selectedChannel
+    ? [input.selectedChannel]
+    : input.allowedPaymentMethods;
+  const enabledPayments = mapTenantMethodsToSnapEnabledPayments(targetMethods);
   const cleanCustomerName = String(input.customerName || 'Pelanggan').trim().slice(0, 50) || 'Pelanggan';
   const cleanPhone = String(input.customerPhone || '').replace(/[^\d+]/g, '').slice(0, 20);
   const itemName = `${STAGE_LABEL_ID[input.paymentStage]} ${input.orderId}`.trim().slice(0, 50);
+
+  const principalAmount = Math.round(Number(input.principalAmount || 0));
+  const customerFeeAmount = Math.round(Number(input.customerFeeAmount || 0));
+  const hasItemizedFee =
+    principalAmount > 0 &&
+    customerFeeAmount > 0 &&
+    principalAmount + customerFeeAmount === grossAmount;
+
+  const itemDetails = hasItemizedFee
+    ? [
+        {
+          id: String(input.orderId || 'ORD').slice(0, 50),
+          price: principalAmount,
+          quantity: 1,
+          name: itemName,
+        },
+        {
+          id: 'PAYMENT-SERVICE-FEE',
+          price: customerFeeAmount,
+          quantity: 1,
+          name: 'Biaya Layanan Pembayaran',
+        },
+      ]
+    : [
+        {
+          id: String(input.orderId || 'ORD').slice(0, 50),
+          price: grossAmount,
+          quantity: 1,
+          name: itemName,
+        },
+      ];
 
   const requestBody: Record<string, unknown> = {
     transaction_details: {
       order_id: input.externalOrderId,
       gross_amount: grossAmount,
     },
-    item_details: [
-      {
-        id: String(input.orderId || 'ORD').slice(0, 50),
-        price: grossAmount,
-        quantity: 1,
-        name: itemName,
-      },
-    ],
+    item_details: itemDetails,
     customer_details: {
       first_name: cleanCustomerName,
       ...(cleanPhone ? { phone: cleanPhone } : {}),
@@ -697,8 +763,11 @@ export async function createTenantMidtransSnapTransaction(
       err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     throw new TenantMidtransApiError({
       message: isTimeout
-        ? `Koneksi ke Midtrans Snap (${environment}) melebihi batas waktu. Silakan coba lagi.`
-        : `Gagal menghubungi server Midtrans Snap (${environment}). Periksa koneksi jaringan server.`,
+        ? `Midtrans Snap (${environment}) timeout.`
+        : `Midtrans Snap (${environment}) network error.`,
+      userMessage: isTimeout
+        ? 'Koneksi ke layanan pembayaran sedang lambat. Silakan coba beberapa saat lagi.'
+        : 'Koneksi ke layanan pembayaran sedang bermasalah. Silakan coba beberapa saat lagi.',
       httpStatus: 0,
       environment,
       isTimeout,
@@ -710,8 +779,19 @@ export async function createTenantMidtransSnapTransaction(
   const json = parsed.json;
   if (!res.ok) {
     const detail = parsed.detailMessage || `HTTP ${res.status}`;
+    const userMessage =
+      res.status === 401
+        ? 'Pengaturan kredensial pembayaran Midtrans toko belum sesuai. Silakan hubungi Owner toko untuk memeriksanya.'
+        : res.status === 403
+          ? 'Permintaan pembayaran online belum dapat diproses oleh layanan pembayaran. Silakan pastikan kanal pembayaran sudah aktif di akun Midtrans toko.'
+          : res.status === 429
+            ? 'Permintaan pembayaran terlalu cepat. Mohon tunggu beberapa detik lalu coba lagi.'
+            : res.status >= 400 && res.status < 500
+              ? 'Link pembayaran tidak dapat dibuat untuk pilihan metode atau nominal ini. Periksa kembali nominal dan kanal pembayaran yang dipilih.'
+              : 'Layanan pembayaran sedang mengalami gangguan sementara. Silakan coba beberapa saat lagi.';
     throw new TenantMidtransApiError({
-      message: `Midtrans menolak pembuatan transaksi (${environment}, HTTP ${res.status}): ${detail}`,
+      message: `Midtrans Snap create rejected (${environment}, HTTP ${res.status}): ${detail}`,
+      userMessage,
       httpStatus: res.status,
       midtransStatusCode: parsed.midtransStatusCode,
       environment,
@@ -725,6 +805,7 @@ export async function createTenantMidtransSnapTransaction(
   if (!snapToken || !redirectUrl) {
     throw new TenantMidtransApiError({
       message: 'Respons Midtrans Snap tidak menyertakan token atau link pembayaran.',
+      userMessage: 'Layanan pembayaran belum berhasil membuat tautan pembayaran. Silakan coba beberapa saat lagi.',
       httpStatus: res.status,
       midtransStatusCode: parsed.midtransStatusCode,
       environment,
@@ -763,6 +844,7 @@ export async function checkTenantMidtransTransactionStatus(params: {
   if (!serverKey) {
     throw new TenantMidtransApiError({
       message: 'Server Key Midtrans toko belum dikonfigurasi.',
+      userMessage: 'Pengaturan pembayaran Midtrans toko belum lengkap. Silakan hubungi Owner toko.',
       httpStatus: 400,
       environment,
       suggestedStatus: 400,
@@ -771,6 +853,7 @@ export async function checkTenantMidtransTransactionStatus(params: {
   if (!externalOrderId) {
     throw new TenantMidtransApiError({
       message: 'externalOrderId wajib diisi untuk memeriksa status Midtrans.',
+      userMessage: 'Data transaksi pembayaran tidak ditemukan. Silakan muat ulang daftar transaksi.',
       httpStatus: 400,
       environment,
       suggestedStatus: 400,
@@ -797,8 +880,11 @@ export async function checkTenantMidtransTransactionStatus(params: {
       err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     throw new TenantMidtransApiError({
       message: isTimeout
-        ? `Pemeriksaan status Midtrans (${environment}) melebihi batas waktu. Silakan coba lagi.`
-        : `Gagal menghubungi server Midtrans (${environment}) untuk memeriksa status transaksi.`,
+        ? `Midtrans status check (${environment}) timeout.`
+        : `Midtrans status check (${environment}) network error.`,
+      userMessage: isTimeout
+        ? 'Koneksi ke layanan pembayaran sedang lambat. Silakan coba periksa status lagi beberapa saat.'
+        : 'Koneksi ke layanan pembayaran sedang bermasalah. Silakan coba beberapa saat lagi.',
       httpStatus: 0,
       environment,
       isTimeout,
@@ -814,7 +900,9 @@ export async function checkTenantMidtransTransactionStatus(params: {
   if (res.status === 401 || midtransStatusCode === '401') {
     const detailSuffix = statusMessage ? ` (${statusMessage})` : '';
     throw new TenantMidtransApiError({
-      message: `Autentikasi Midtrans ${environment} ditolak (401)${detailSuffix}. Periksa kembali Server Key toko.`,
+      message: `Midtrans ${environment} status check unauthorized (401)${detailSuffix}.`,
+      userMessage:
+        'Kredensial Midtrans toko belum sesuai sehingga status pembayaran belum dapat diperiksa. Silakan hubungi Owner toko.',
       httpStatus: 401,
       midtransStatusCode: midtransStatusCode || '401',
       environment,
@@ -839,11 +927,12 @@ export async function checkTenantMidtransTransactionStatus(params: {
 
   if (res.status === 403 || midtransStatusCode === '403') {
     const detailLabel = statusMessage || 'Akses ditolak oleh gateway Midtrans';
-    const hint = parsed.isHtmlOrWaf
-      ? 'Permintaan diblokir oleh firewall/gateway Midtrans. Silakan coba beberapa saat lagi atau cek status melalui webhook/dashboard Midtrans.'
-      : `Pastikan Server Key mode ${environment} memiliki izin API status transaksi dan berasal dari akun Midtrans yang sama saat link bayar dibuat.`;
+    const userMessage = parsed.isHtmlOrWaf
+      ? 'Status pembayaran belum dapat diperiksa saat ini karena layanan sedang sibuk. Silakan coba kembali beberapa saat lagi.'
+      : 'Status pembayaran belum dapat diperiksa saat ini. Pastikan pengaturan Midtrans toko sudah sesuai dan berasal dari akun yang sama, lalu coba lagi beberapa saat.';
     throw new TenantMidtransApiError({
-      message: `Midtrans menolak pemeriksaan status (403): ${detailLabel}. ${hint}`,
+      message: `Midtrans status check forbidden (403): ${detailLabel}.`,
+      userMessage,
       httpStatus: 403,
       midtransStatusCode: midtransStatusCode || '403',
       environment,
@@ -854,7 +943,8 @@ export async function checkTenantMidtransTransactionStatus(params: {
 
   if (res.status === 429) {
     throw new TenantMidtransApiError({
-      message: `Terlalu banyak permintaan cek status ke Midtrans (429). Tunggu beberapa detik lalu coba lagi.`,
+      message: 'Midtrans status check rate limited (429).',
+      userMessage: 'Pemeriksaan status terlalu sering dilakukan. Mohon tunggu beberapa detik lalu coba kembali.',
       httpStatus: 429,
       midtransStatusCode: midtransStatusCode || '429',
       environment,
@@ -864,9 +954,11 @@ export async function checkTenantMidtransTransactionStatus(params: {
   }
 
   if (!res.ok) {
-    const detailLabel = statusMessage || `Respons HTTP ${res.status} tanpa pesan detail`;
+    const detailLabel = statusMessage || `HTTP ${res.status}`;
     throw new TenantMidtransApiError({
-      message: `Gagal memeriksa status transaksi Midtrans (${res.status}): ${detailLabel}`,
+      message: `Midtrans status check failed (${res.status}): ${detailLabel}`,
+      userMessage:
+        'Status pembayaran belum dapat diperiksa saat ini. Silakan coba kembali beberapa saat lagi.',
       httpStatus: res.status,
       midtransStatusCode,
       environment,

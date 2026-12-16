@@ -157,6 +157,18 @@ export interface Payment {
   date: string;
   methodId: string;
   methodName: string;
+  gateway?: string;
+  externalOrderId?: string;
+  externalTransactionId?: string | null;
+  paymentType?: string;
+  paymentStage?: string;
+  gatewayFee?: number;
+  netAmount?: number;
+  principalAmount?: number;
+  customerFeeAmount?: number;
+  totalChargedAmount?: number;
+  feeBorneBy?: 'merchant' | 'customer';
+  selectedChannel?: string | null;
 }
 
 // Tipe data untuk setiap item di halaman piutang
@@ -1340,6 +1352,7 @@ export interface OwnerServerMonthlySummaryRow {
   orderCount: number;
   cashOrderPayments: number;
   cashOrderRefunds?: number;
+  gatewayFee?: number;
   lunasMaterialPurchases: number;
   creditSupplierInvoices: number;
   otherOperationalExpenses: number;
@@ -1373,6 +1386,7 @@ export interface OwnerServerMonthlySummaryCumulative {
   totalSupplierPaidAll: number;
   totalBankPaidAll: number;
   totalPrivateStoreAll: number;
+  totalGatewayFeeAll?: number;
 }
 
 export interface OwnerServerMonthlySummaryPayload {

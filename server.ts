@@ -7657,11 +7657,9 @@ export function createApiApp(): express.Express {
       });
       return res.json(payload);
     } catch (err: unknown) {
+      console.error('[GET /api/tenant/midtrans/config] error:', err);
       return res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Gagal memuat konfigurasi Midtrans Payment Gateway.',
+        error: 'Gagal memuat konfigurasi Midtrans saat ini. Silakan coba beberapa saat lagi.',
       });
     }
   });
@@ -7696,6 +7694,7 @@ export function createApiApp(): express.Express {
           serverKey: body.serverKey,
           isEnabledByOwner: body.isEnabledByOwner,
           allowedPaymentMethods: body.allowedPaymentMethods,
+          feeConfig: body.feeConfig,
         },
       });
 
@@ -7705,11 +7704,9 @@ export function createApiApp(): express.Express {
 
       return res.json(saveRes);
     } catch (err: unknown) {
+      console.error('[PUT /api/tenant/midtrans/config] error:', err);
       return res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Gagal menyimpan konfigurasi Midtrans Payment Gateway.',
+        error: 'Gagal menyimpan konfigurasi Midtrans saat ini. Silakan coba beberapa saat lagi.',
       });
     }
   });
@@ -7726,7 +7723,7 @@ export function createApiApp(): express.Express {
       const body =
         req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
       if (typeof body.isEnabledByOwner !== 'boolean') {
-        return res.status(400).json({ error: 'Parameter isEnabledByOwner wajib berupa boolean.' });
+        return res.status(400).json({ error: 'Pilihan status aktif Midtrans tidak valid.' });
       }
 
       const toggleRes = await toggleOwnerMidtransGateway({
@@ -7749,11 +7746,9 @@ export function createApiApp(): express.Express {
 
       return res.json(toggleRes);
     } catch (err: unknown) {
+      console.error('[POST /api/tenant/midtrans/toggle] error:', err);
       return res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Gagal memperbarui status aktif Midtrans Payment Gateway.',
+        error: 'Gagal memperbarui status aktif Midtrans saat ini. Silakan coba beberapa saat lagi.',
       });
     }
   });
@@ -7795,11 +7790,9 @@ export function createApiApp(): express.Express {
 
       return res.json(testRes);
     } catch (err: unknown) {
+      console.error('[POST /api/tenant/midtrans/test-connection] error:', err);
       return res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Gagal menguji koneksi Midtrans Payment Gateway.',
+        error: 'Gagal menguji koneksi Midtrans saat ini. Silakan coba beberapa saat lagi.',
       });
     }
   });
@@ -7831,11 +7824,9 @@ export function createApiApp(): express.Express {
       });
       return res.json(payload);
     } catch (err: unknown) {
+      console.error('[GET /api/tenant/order-payments/availability] error:', err);
       return res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Gagal memeriksa ketersediaan pembayaran online Midtrans.',
+        error: 'Gagal memeriksa ketersediaan pembayaran online saat ini. Silakan coba beberapa saat lagi.',
       });
     }
   });
@@ -7871,11 +7862,9 @@ export function createApiApp(): express.Express {
       }
       return res.json(result);
     } catch (err: unknown) {
+      console.error('[GET /api/tenant/order-payments/order/:orderId] error:', err);
       return res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Gagal memuat riwayat transaksi Midtrans nota.',
+        error: 'Gagal memuat riwayat transaksi pembayaran online. Silakan coba beberapa saat lagi.',
       });
     }
   });
@@ -7914,6 +7903,7 @@ export function createApiApp(): express.Express {
         input: {
           orderId: body.orderId,
           amount: body.amount,
+          selectedChannel: body.selectedChannel,
           paymentStage: body.paymentStage,
           channelSource: body.channelSource || 'receivables',
           idempotencyKey: body.idempotencyKey || headerIdempotency,
@@ -7927,15 +7917,13 @@ export function createApiApp(): express.Express {
       }
       return res.json(result);
     } catch (err: unknown) {
+      console.error('[POST /api/tenant/order-payments/checkout] error:', err);
       const status =
         err && typeof err === 'object' && 'suggestedStatus' in err && typeof (err as { suggestedStatus?: unknown }).suggestedStatus === 'number'
           ? (err as { suggestedStatus: number }).suggestedStatus
           : 500;
       return res.status(status).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Gagal membuat transaksi pembayaran Midtrans.',
+        error: 'Koneksi ke layanan pembayaran sedang bermasalah. Silakan coba beberapa saat lagi.',
       });
     }
   });
@@ -7977,15 +7965,13 @@ export function createApiApp(): express.Express {
         }
         return res.json(result);
       } catch (err: unknown) {
+        console.error('[POST /api/tenant/order-payments/:externalOrderId/sync] error:', err);
         const status =
           err && typeof err === 'object' && 'suggestedStatus' in err && typeof (err as { suggestedStatus?: unknown }).suggestedStatus === 'number'
             ? (err as { suggestedStatus: number }).suggestedStatus
             : 500;
         return res.status(status).json({
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Gagal menyinkronkan status pembayaran Midtrans.',
+          error: 'Status pembayaran belum dapat diperiksa saat ini. Silakan coba beberapa saat lagi.',
         });
       }
     }
@@ -7994,9 +7980,10 @@ export function createApiApp(): express.Express {
   // Webhook khusus pembayaran pesanan pelanggan per-tenant (TERPISAH TOTAL dari SaaS Billing)
   app.post('/api/tenant-payments/webhook/midtrans', async (req: Request, res: Response) => {
     try {
-      const { client: adminClient, reason } = getSupabaseAdmin();
+      const { client: adminClient } = getSupabaseAdmin();
       if (!adminClient) {
-        return res.status(503).json({ error: reason || 'Server belum terkonfigurasi.' });
+        console.error('[POST /api/tenant-payments/webhook/midtrans] Admin client unavailable.');
+        return res.status(503).json({ error: 'Layanan penerima notifikasi pembayaran belum siap.' });
       }
 
       const processed = await processTenantMidtransOrderWebhook({
@@ -8010,8 +7997,9 @@ export function createApiApp(): express.Express {
 
       return res.json({ ok: true, result: processed.result });
     } catch (err: unknown) {
+      console.error('[POST /api/tenant-payments/webhook/midtrans] error:', err);
       return res.status(500).json({
-        error: err instanceof Error ? err.message : 'Tenant Midtrans webhook error.',
+        error: 'Terjadi kendala saat memproses notifikasi pembayaran.',
       });
     }
   });
