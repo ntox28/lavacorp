@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  buildLoginOverlayGradient,
   sanitizeLoginBackgroundConfig,
   type LoginBackgroundConfig,
   type LoginBackgroundItem,
@@ -79,17 +80,35 @@ export function resolveActiveLoginBackground(
 
 interface LoginBackgroundShellProps {
   loginBackground?: LoginBackgroundConfig | null;
-  children: React.ReactNode | ((ctx: { hasBackgroundImage: boolean }) => React.ReactNode);
+  children:
+    | React.ReactNode
+    | ((ctx: { hasBackgroundImage: boolean; accentColor: string | null }) => React.ReactNode);
 }
 
 const LoginBackgroundShell: React.FC<LoginBackgroundShellProps> = ({
   loginBackground,
   children,
 }) => {
-  const activeItem = useMemo(
-    () => resolveActiveLoginBackground(loginBackground),
+  const sanitizedConfig = useMemo(
+    () => sanitizeLoginBackgroundConfig(loginBackground),
     [loginBackground]
   );
+
+  const activeItem = useMemo(
+    () => resolveActiveLoginBackground(sanitizedConfig),
+    [sanitizedConfig]
+  );
+
+  const overlayGradient = useMemo(
+    () =>
+      buildLoginOverlayGradient(
+        sanitizedConfig.overlayColor,
+        sanitizedConfig.overlayOpacity
+      ),
+    [sanitizedConfig.overlayColor, sanitizedConfig.overlayOpacity]
+  );
+
+  const accentColor = sanitizedConfig.accentColor || null;
 
   const imageUrl = activeItem?.url || '';
   const [isLoaded, setIsLoaded] = useState(false);
@@ -133,18 +152,21 @@ const LoginBackgroundShell: React.FC<LoginBackgroundShellProps> = ({
               isLoaded ? 'opacity-100' : 'opacity-0'
             }`}
           />
-          <div
-            aria-hidden="true"
-            className={`fixed inset-0 pointer-events-none bg-gradient-to-b from-slate-950/30 via-slate-950/35 to-slate-950/45 transition-opacity duration-300 ${
-              isLoaded ? 'opacity-100' : 'opacity-0'
-            }`}
-          />
+          {overlayGradient && (
+            <div
+              aria-hidden="true"
+              style={{ backgroundImage: overlayGradient }}
+              className={`fixed inset-0 pointer-events-none transition-opacity duration-300 ${
+                isLoaded ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+          )}
         </>
       )}
 
       <div className="relative z-10 w-full flex flex-col items-center">
         {typeof children === 'function'
-          ? children({ hasBackgroundImage })
+          ? children({ hasBackgroundImage, accentColor })
           : children}
       </div>
     </div>

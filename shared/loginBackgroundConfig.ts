@@ -17,6 +17,12 @@ export interface LoginBackgroundConfig {
   mode: LoginBackgroundMode;
   selectedItemId?: string | null;
   items: LoginBackgroundItem[];
+  /** Warna lapisan shadow/peneduh di atas gambar latar (#RRGGBB). Default #020617 (bawaan sekarang). */
+  overlayColor?: string;
+  /** Kepekatan shadow latar (0–75%). 0 = tanpa shadow / gambar tampil 100% asli. Default 35. */
+  overlayOpacity?: number;
+  /** Warna highlight tombol utama pada layar login (#RRGGBB). Null = warna bawaan sistem. */
+  accentColor?: string | null;
 }
 
 export const LOGIN_BACKGROUND_MAX_ITEMS = 6;
@@ -27,11 +33,69 @@ export const LOGIN_BACKGROUND_MAX_WIDTH_PX = 1600;
 export const LOGIN_BACKGROUND_STORAGE_BUCKET = 'landing-assets';
 export const LOGIN_BACKGROUND_STORAGE_PREFIX = 'login-backgrounds/';
 
+export const DEFAULT_LOGIN_OVERLAY_COLOR = '#020617';
+export const DEFAULT_LOGIN_OVERLAY_OPACITY = 35;
+export const LOGIN_OVERLAY_OPACITY_MIN = 0;
+export const LOGIN_OVERLAY_OPACITY_MAX = 75;
+
 export const DEFAULT_LOGIN_BACKGROUND_CONFIG: LoginBackgroundConfig = {
   mode: 'single',
   selectedItemId: null,
   items: [],
+  overlayColor: DEFAULT_LOGIN_OVERLAY_COLOR,
+  overlayOpacity: DEFAULT_LOGIN_OVERLAY_OPACITY,
+  accentColor: null,
 };
+
+const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+export function isValidLoginHexColor(value: unknown): value is string {
+  return typeof value === 'string' && HEX_COLOR_REGEX.test(value.trim());
+}
+
+export function normalizeLoginHexColor(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  return HEX_COLOR_REGEX.test(trimmed) ? trimmed.toLowerCase() : fallback;
+}
+
+export function normalizeLoginOverlayOpacity(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_LOGIN_OVERLAY_OPACITY;
+  }
+  return Math.min(
+    LOGIN_OVERLAY_OPACITY_MAX,
+    Math.max(LOGIN_OVERLAY_OPACITY_MIN, Math.round(value))
+  );
+}
+
+/**
+ * Menghasilkan CSS linear-gradient untuk lapisan shadow/peneduh background login.
+ * Mengembalikan null bila opacity <= 0 sehingga gambar terang tampil 100% asli.
+ * Pada nilai bawaan (#020617, 35%) menghasilkan gradasi 30% -> 35% -> 45% (sama persis bawaan).
+ */
+export function buildLoginOverlayGradient(
+  overlayColor?: string | null,
+  overlayOpacity?: number | null
+): string | null {
+  const opacity = normalizeLoginOverlayOpacity(
+    overlayOpacity === null || overlayOpacity === undefined
+      ? DEFAULT_LOGIN_OVERLAY_OPACITY
+      : overlayOpacity
+  );
+  if (opacity <= 0) return null;
+
+  const hex = normalizeLoginHexColor(overlayColor, DEFAULT_LOGIN_OVERLAY_COLOR).slice(1);
+  const r = parseInt(hex.slice(0, 2), 16);
+  const g = parseInt(hex.slice(2, 4), 16);
+  const b = parseInt(hex.slice(4, 6), 16);
+
+  const topAlpha = Math.max(0, opacity - 5) / 100;
+  const midAlpha = opacity / 100;
+  const bottomAlpha = Math.min(85, opacity + 10) / 100;
+
+  return `linear-gradient(to bottom, rgba(${r}, ${g}, ${b}, ${topAlpha.toFixed(2)}), rgba(${r}, ${g}, ${b}, ${midAlpha.toFixed(2)}), rgba(${r}, ${g}, ${b}, ${bottomAlpha.toFixed(2)}))`;
+}
 
 const SAFE_STORAGE_PATH_REGEX = /^login-backgrounds\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,140}$/;
 const ALLOWED_MIME_TYPES = new Set([
@@ -154,10 +218,19 @@ export function sanitizeLoginBackgroundConfig(raw: unknown): LoginBackgroundConf
       ? rawSelectedId
       : items.find((item) => item.isActive)?.id || items[0]?.id || null;
 
+  const overlayColor = normalizeLoginHexColor(src.overlayColor, DEFAULT_LOGIN_OVERLAY_COLOR);
+  const overlayOpacity = normalizeLoginOverlayOpacity(src.overlayOpacity);
+  const accentColor = isValidLoginHexColor(src.accentColor)
+    ? src.accentColor.trim().toLowerCase()
+    : null;
+
   return {
     mode,
     selectedItemId,
     items,
+    overlayColor,
+    overlayOpacity,
+    accentColor,
   };
 }
 
@@ -264,12 +337,47 @@ export function validateLoginBackgroundConfigPayload(
       ? rawSelectedId
       : cleanedItems.find((item) => item.isActive)?.id || cleanedItems[0]?.id || null;
 
+  let overlayColor = DEFAULT_LOGIN_OVERLAY_COLOR;
+  if (src.overlayColor !== undefined && src.overlayColor !== null && src.overlayColor !== '') {
+    if (!isValidLoginHexColor(src.overlayColor)) {
+      return { ok: false, error: 'Kode warna shadow latar tidak valid. Gunakan format HEX (#RRGGBB).' };
+    }
+    overlayColor = src.overlayColor.trim().toLowerCase();
+  }
+
+  let overlayOpacity = DEFAULT_LOGIN_OVERLAY_OPACITY;
+  if (src.overlayOpacity !== undefined && src.overlayOpacity !== null) {
+    if (
+      typeof src.overlayOpacity !== 'number' ||
+      !Number.isFinite(src.overlayOpacity) ||
+      src.overlayOpacity < LOGIN_OVERLAY_OPACITY_MIN ||
+      src.overlayOpacity > LOGIN_OVERLAY_OPACITY_MAX
+    ) {
+      return {
+        ok: false,
+        error: `Kepekatan shadow latar harus antara ${LOGIN_OVERLAY_OPACITY_MIN}% hingga ${LOGIN_OVERLAY_OPACITY_MAX}%.`,
+      };
+    }
+    overlayOpacity = Math.round(src.overlayOpacity);
+  }
+
+  let accentColor: string | null = null;
+  if (src.accentColor !== undefined && src.accentColor !== null && src.accentColor !== '') {
+    if (!isValidLoginHexColor(src.accentColor)) {
+      return { ok: false, error: 'Kode Highlight Warna tombol tidak valid. Gunakan format HEX (#RRGGBB).' };
+    }
+    accentColor = src.accentColor.trim().toLowerCase();
+  }
+
   return {
     ok: true,
     value: {
       mode: src.mode,
       selectedItemId,
       items: cleanedItems,
+      overlayColor,
+      overlayOpacity,
+      accentColor,
     },
   };
 }

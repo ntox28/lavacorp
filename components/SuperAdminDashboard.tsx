@@ -59,17 +59,59 @@ import {
   sanitizeTenantMenuOverrides,
 } from '../shared/menuPermissionKeys';
 import {
+  DEFAULT_LOGIN_OVERLAY_COLOR,
+  DEFAULT_LOGIN_OVERLAY_OPACITY,
   LOGIN_BACKGROUND_MAX_ITEMS,
+  LOGIN_OVERLAY_OPACITY_MAX,
+  LOGIN_OVERLAY_OPACITY_MIN,
+  buildLoginOverlayGradient,
   isSafeLoginBackgroundUrl,
+  isValidLoginHexColor,
+  normalizeLoginHexColor,
+  normalizeLoginOverlayOpacity,
   sanitizeLoginBackgroundConfig,
   type LoginBackgroundConfig,
   type LoginBackgroundItem,
   type LoginBackgroundMode,
 } from '../shared/loginBackgroundConfig';
 import {
+  THEME_PRESETS,
+  generatePaletteTriplets,
+  isColorLight,
+} from './themeUtils';
+import {
   formatFileSizeShort,
   processLoginBackgroundFile,
 } from '../src/utils/loginBackgroundImage';
+
+const LOGIN_COLOUR_VIEWER_SWATCHES: string[][] = [
+  ['#be185d', '#db2777', '#ec4899', '#f472b6', '#fbcfe8'],
+  ['#b91c1c', '#dc2626', '#ef4444', '#f87171', '#fecaca'],
+  ['#c2410c', '#ea580c', '#f97316', '#fb923c', '#fed7aa'],
+  ['#b45309', '#d97706', '#f59e0b', '#fbbf24', '#fde68a'],
+  ['#047857', '#059669', '#10b981', '#34d399', '#a7f3d0'],
+  ['#0f766e', '#0d9488', '#14b8a6', '#2dd4bf', '#99f6e4'],
+  ['#0369a1', '#0284c7', '#0ea5e9', '#38bdf8', '#bae6fd'],
+  ['#1d4ed8', '#2563eb', '#3b82f6', '#60a5fa', '#bfdbfe'],
+  ['#4338ca', '#4f46e5', '#6366f1', '#818cf8', '#c7d2fe'],
+  ['#6d28d9', '#7c3aed', '#8b5cf6', '#a78bfa', '#ddd6fe'],
+  ['#1e293b', '#334155', '#475569', '#64748b', '#cbd5e1'],
+];
+
+const LOGIN_SHADOW_PRESETS: Array<{
+  id: string;
+  label: string;
+  color: string;
+  opacity: number;
+}> = [
+  { id: 'clear', label: 'Tanpa Shadow (0%)', color: DEFAULT_LOGIN_OVERLAY_COLOR, opacity: 0 },
+  { id: 'soft_dark', label: 'Tipis (15%)', color: DEFAULT_LOGIN_OVERLAY_COLOR, opacity: 15 },
+  { id: 'default_dark', label: 'Bawaan (35%)', color: DEFAULT_LOGIN_OVERLAY_COLOR, opacity: DEFAULT_LOGIN_OVERLAY_OPACITY },
+  { id: 'deep_dark', label: 'Gelap Kontras (55%)', color: DEFAULT_LOGIN_OVERLAY_COLOR, opacity: 55 },
+  { id: 'soft_light', label: 'Kabut Cerah (20%)', color: '#ffffff', opacity: 20 },
+  { id: 'warm_dusk', label: 'Hangat Senja (25%)', color: '#451a03', opacity: 25 },
+  { id: 'cool_navy', label: 'Biru Malam (28%)', color: '#0f172a', opacity: 28 },
+];
 
 const CONTROLLABLE_TENANT_MENUS: Array<{ key: MenuKey; label: string; hint?: string }> = [
   ...MENU_ITEMS.map((item) => ({
@@ -552,6 +594,14 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [loginBgForm, setLoginBgForm] = useState<LoginBackgroundConfig>(() =>
     sanitizeLoginBackgroundConfig(platformBranding.loginBackground)
   );
+  const [loginAccentHexInput, setLoginAccentHexInput] = useState<string>(
+    () => sanitizeLoginBackgroundConfig(platformBranding.loginBackground).accentColor || ''
+  );
+  const [loginOverlayHexInput, setLoginOverlayHexInput] = useState<string>(
+    () =>
+      sanitizeLoginBackgroundConfig(platformBranding.loginBackground).overlayColor ||
+      DEFAULT_LOGIN_OVERLAY_COLOR
+  );
   const [loginBgUrlInput, setLoginBgUrlInput] = useState('');
   const [loginBgLabelInput, setLoginBgLabelInput] = useState('');
   const [isUploadingLoginBg, setIsUploadingLoginBg] = useState(false);
@@ -572,6 +622,8 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       loginBackground: nextLoginBg,
     });
     setLoginBgForm(nextLoginBg);
+    setLoginAccentHexInput(nextLoginBg.accentColor || '');
+    setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
     setLoginBgHasUnsavedChanges(false);
   }, [platformBranding]);
 
@@ -625,6 +677,8 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         loginBackground: nextLoginBg,
       });
       setLoginBgForm(nextLoginBg);
+      setLoginAccentHexInput(nextLoginBg.accentColor || '');
+      setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
       setLoginBgHasUnsavedChanges(false);
     }
   }, []);
@@ -2039,6 +2093,53 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setLoginBgHasUnsavedChanges(true);
   };
 
+  const handleSelectLoginAccentColor = (hex: string | null) => {
+    const normalized = hex && isValidLoginHexColor(hex) ? hex.toLowerCase() : null;
+    setLoginBgForm((prev) => ({
+      ...prev,
+      accentColor: normalized,
+    }));
+    setLoginAccentHexInput(normalized || '');
+    setLoginBgHasUnsavedChanges(true);
+  };
+
+  const handleLoginAccentHexChange = (raw: string) => {
+    setLoginAccentHexInput(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      setLoginBgForm((prev) => ({ ...prev, accentColor: null }));
+      setLoginBgHasUnsavedChanges(true);
+      return;
+    }
+    const candidate = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+    if (isValidLoginHexColor(candidate)) {
+      setLoginBgForm((prev) => ({ ...prev, accentColor: candidate.toLowerCase() }));
+      setLoginBgHasUnsavedChanges(true);
+    }
+  };
+
+  const handleUpdateLoginOverlay = (nextColor: string, nextOpacity: number) => {
+    const safeColor = normalizeLoginHexColor(nextColor, DEFAULT_LOGIN_OVERLAY_COLOR);
+    const safeOpacity = normalizeLoginOverlayOpacity(nextOpacity);
+    setLoginBgForm((prev) => ({
+      ...prev,
+      overlayColor: safeColor,
+      overlayOpacity: safeOpacity,
+    }));
+    setLoginOverlayHexInput(safeColor);
+    setLoginBgHasUnsavedChanges(true);
+  };
+
+  const handleLoginOverlayHexChange = (raw: string) => {
+    setLoginOverlayHexInput(raw);
+    const trimmed = raw.trim();
+    const candidate = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+    if (isValidLoginHexColor(candidate)) {
+      setLoginBgForm((prev) => ({ ...prev, overlayColor: candidate.toLowerCase() }));
+      setLoginBgHasUnsavedChanges(true);
+    }
+  };
+
   const executeSaveLoginBackground = async () => {
     setIsSavingLoginBg(true);
     setErrorMsg('');
@@ -2074,7 +2175,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       setDiscardedLoginBgPaths([]);
       setLoginBgUploadNotice('');
       setLoginBgHasUnsavedChanges(false);
-      setSuccessMsg('Pengaturan latar belakang layar login global berhasil disimpan.');
+      setSuccessMsg('Pengaturan latar belakang, shadow, dan warna tombol login berhasil disimpan.');
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan latar belakang layar login.');
     } finally {
@@ -2086,12 +2187,17 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setErrorMsg('');
     setSuccessMsg('');
     const activeCount = loginBgForm.items.filter((item) => item.isActive).length;
+    const overlayOpacityVal = normalizeLoginOverlayOpacity(loginBgForm.overlayOpacity);
+    const overlayColorVal = normalizeLoginHexColor(loginBgForm.overlayColor, DEFAULT_LOGIN_OVERLAY_COLOR);
+    const accentColorVal = loginBgForm.accentColor && isValidLoginHexColor(loginBgForm.accentColor)
+      ? loginBgForm.accentColor.toUpperCase()
+      : 'Bawaan Sistem';
     setConfirmDialog({
-      title: 'Simpan Latar Belakang Layar Login?',
+      title: 'Simpan Latar & Tema Layar Login?',
       description:
         activeCount === 0
-          ? 'Tidak ada latar yang aktif, sehingga layar Login Nama Toko dan Login Akun akan menampilkan latar polos bawaan.'
-          : 'Pengaturan latar belakang ini akan langsung diterapkan pada layar Login Nama Toko dan Login Akun untuk seluruh pengguna.',
+          ? 'Tidak ada latar gambar yang aktif, sehingga layar Login menggunakan latar polos bawaan dengan warna tombol pilihan Anda.'
+          : 'Pengaturan latar belakang, shadow background, dan warna tombol ini akan langsung diterapkan pada layar Login Nama Toko dan Login Akun.',
       details: [
         {
           label: 'Mode Tampilan',
@@ -2100,6 +2206,17 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         {
           label: 'Daftar Latar',
           value: `${activeCount} aktif dari ${loginBgForm.items.length} tersimpan`,
+        },
+        {
+          label: 'Shadow Background',
+          value:
+            overlayOpacityVal === 0
+              ? 'Tanpa Shadow (0% · Cerah Asli)'
+              : `${overlayColorVal.toUpperCase()} · ${overlayOpacityVal}%`,
+        },
+        {
+          label: 'Highlight Warna Tombol',
+          value: accentColorVal,
         },
       ],
       tone: 'primary',
@@ -4008,6 +4125,23 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               ? activeLoginBgs.find((item) => item.id === loginBgForm.selectedItemId) || activeLoginBgs[0]
               : activeLoginBgs[loginBgPreviewIndex % activeLoginBgs.length] || activeLoginBgs[0];
         const isAtMaxLoginBgs = loginBgForm.items.length >= LOGIN_BACKGROUND_MAX_ITEMS;
+        const currentOverlayColor = normalizeLoginHexColor(
+          loginBgForm.overlayColor,
+          DEFAULT_LOGIN_OVERLAY_COLOR
+        );
+        const currentOverlayOpacity = normalizeLoginOverlayOpacity(loginBgForm.overlayOpacity);
+        const previewOverlayGradient = buildLoginOverlayGradient(
+          currentOverlayColor,
+          currentOverlayOpacity
+        );
+        const activeAccentHex =
+          loginBgForm.accentColor && isValidLoginHexColor(loginBgForm.accentColor)
+            ? loginBgForm.accentColor.toLowerCase()
+            : null;
+        const previewAccentPalette = activeAccentHex
+          ? generatePaletteTriplets(activeAccentHex)
+          : null;
+        const previewAccentIsLight = activeAccentHex ? isColorLight(activeAccentHex) : false;
         const brandingVisibility = normalizeBrandingVisibility(brandingForm.visibility);
         const hasAnyVisibleIdentityPreview =
           brandingVisibility.showPlatformLogo ||
@@ -4437,9 +4571,245 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   )}
                 </div>
 
+                {/* Pengaturan Shadow Background & Highlight Warna Tombol (Colour Viewer) */}
+                <div className="rounded-xl border border-gray-200 bg-gray-50/70 p-4 space-y-5">
+                  {/* Bagian A: Shadow / Peneduh Background */}
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-semibold text-gray-800">Shadow / Peneduh Background</p>
+                        <p className="text-[11px] text-gray-500">
+                          Geser ke 0% agar gambar terang tampil 100% asli, atau pilih warna &amp; kepekatan untuk mengubah suasana.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white border border-gray-200 text-gray-700">
+                          {currentOverlayOpacity === 0
+                            ? '0% · Cerah Asli'
+                            : `${currentOverlayColor.toUpperCase()} · ${currentOverlayOpacity}%`}
+                        </span>
+                        {(currentOverlayColor !== DEFAULT_LOGIN_OVERLAY_COLOR ||
+                          currentOverlayOpacity !== DEFAULT_LOGIN_OVERLAY_OPACITY) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleUpdateLoginOverlay(
+                                DEFAULT_LOGIN_OVERLAY_COLOR,
+                                DEFAULT_LOGIN_OVERLAY_OPACITY
+                              )
+                            }
+                            className="text-[11px] font-semibold text-gray-600 hover:text-gray-900 underline"
+                          >
+                            Reset Bawaan
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {LOGIN_SHADOW_PRESETS.map((preset) => {
+                        const isSelected =
+                          currentOverlayOpacity === preset.opacity &&
+                          (preset.opacity === 0 || currentOverlayColor === preset.color);
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleUpdateLoginOverlay(preset.color, preset.opacity)}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-all ${
+                              isSelected
+                                ? 'border-gray-900 bg-white text-gray-900 ring-1 ring-gray-900/20 shadow-xs'
+                                : 'border-gray-200 bg-white text-gray-600 hover:border-gray-300'
+                            }`}
+                          >
+                            <span
+                              className="w-3.5 h-3.5 rounded-full border border-black/15 shrink-0"
+                              style={{
+                                backgroundColor: preset.opacity === 0 ? '#ffffff' : preset.color,
+                                opacity: preset.opacity === 0 ? 1 : Math.max(0.35, preset.opacity / 75),
+                              }}
+                            />
+                            <span>{preset.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center bg-white border border-gray-200 rounded-lg p-3">
+                      <div className="sm:col-span-7 space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-gray-700">Kepekatan Shadow</span>
+                          <span className="font-bold text-gray-900">{currentOverlayOpacity}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={LOGIN_OVERLAY_OPACITY_MIN}
+                          max={LOGIN_OVERLAY_OPACITY_MAX}
+                          step={1}
+                          value={currentOverlayOpacity}
+                          onChange={(e) =>
+                            handleUpdateLoginOverlay(currentOverlayColor, Number(e.target.value))
+                          }
+                          className="w-full accent-pink-600 cursor-pointer"
+                        />
+                        <div className="flex justify-between text-[10px] text-gray-400">
+                          <span>0% (Asli / Cerah)</span>
+                          <span>35% (Bawaan)</span>
+                          <span>75% (Pekat)</span>
+                        </div>
+                      </div>
+                      <div className="sm:col-span-5 flex flex-wrap items-center gap-2 sm:justify-end">
+                        <label className="flex items-center gap-1.5 text-xs font-medium text-gray-700">
+                          <span>Warna:</span>
+                          <input
+                            type="color"
+                            value={currentOverlayColor}
+                            onChange={(e) =>
+                              handleUpdateLoginOverlay(e.target.value, currentOverlayOpacity)
+                            }
+                            className="w-9 h-8 p-0.5 border border-gray-300 rounded cursor-pointer bg-white"
+                          />
+                        </label>
+                        <input
+                          type="text"
+                          value={loginOverlayHexInput}
+                          onChange={(e) => handleLoginOverlayHexChange(e.target.value)}
+                          placeholder="#020617"
+                          maxLength={7}
+                          className="w-24 px-2 py-1.5 border border-gray-300 rounded-md font-mono text-xs uppercase bg-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Bagian B: Highlight Warna Tombol & Colour Viewer (seperti di Pengaturan Aplikasi) */}
+                  <div className="pt-4 border-t border-gray-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-semibold text-gray-800">
+                          Highlight Warna Tombol &amp; Colour Viewer
+                        </p>
+                        <p className="text-[11px] text-gray-500">
+                          Mengatur warna tombol utama pada layar Pilih Toko (Lanjutkan &amp; Daftar) dan layar Login (Masuk).
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] px-2 py-0.5 rounded bg-white border border-gray-200 text-gray-600">
+                          {activeAccentHex ? (
+                            <>
+                              Aktif: <strong className="font-mono uppercase">{activeAccentHex}</strong> &middot; Teks:{' '}
+                              <strong>{previewAccentIsLight ? 'Gelap Otomatis' : 'Putih'}</strong>
+                            </>
+                          ) : (
+                            <>Warna Tombol: <strong>Bawaan Sistem</strong></>
+                          )}
+                        </span>
+                        {activeAccentHex && (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectLoginAccentColor(null)}
+                            className="text-[11px] font-semibold text-gray-600 hover:text-gray-900 underline"
+                          >
+                            Reset Bawaan
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Preset Cepat seperti di Pengaturan Tema Aplikasi */}
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                      {THEME_PRESETS.map((preset) => {
+                        const isActive = activeAccentHex === preset.hex.toLowerCase();
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleSelectLoginAccentColor(preset.hex)}
+                            className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-left transition-all ${
+                              isActive
+                                ? 'border-gray-900 bg-white ring-1 ring-gray-900/20 shadow-xs'
+                                : 'border-gray-200 bg-white hover:border-gray-300'
+                            }`}
+                          >
+                            <span
+                              className="w-4 h-4 rounded-full shrink-0 border border-black/10"
+                              style={{ backgroundColor: preset.hex }}
+                            />
+                            <span className="text-[11px] font-semibold text-gray-700 truncate">
+                              {preset.name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Colour Viewer Matrix (Spektrum Swatch 11x5) */}
+                    <div className="bg-white border border-gray-200 rounded-xl p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                          Colour Viewer (Spektrum Swatch)
+                        </p>
+                        {!activeAccentHex && (
+                          <span className="text-[11px] text-gray-400">
+                            Klik salah satu warna untuk mengaktifkan
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-11 gap-1.5">
+                        {LOGIN_COLOUR_VIEWER_SWATCHES.map((col, colIdx) => (
+                          <div key={colIdx} className="flex flex-col gap-1.5">
+                            {col.map((swatchHex) => {
+                              const isActive = activeAccentHex === swatchHex.toLowerCase();
+                              return (
+                                <button
+                                  key={swatchHex}
+                                  type="button"
+                                  onClick={() => handleSelectLoginAccentColor(swatchHex)}
+                                  title={swatchHex.toUpperCase()}
+                                  className={`w-full aspect-square rounded transition-transform ${
+                                    isActive
+                                      ? 'ring-2 ring-offset-1 ring-gray-900 scale-110 z-10'
+                                      : 'hover:scale-105'
+                                  }`}
+                                  style={{ backgroundColor: swatchHex }}
+                                />
+                              );
+                            })}
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Custom Picker & Hex Input */}
+                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                        <label className="flex items-center gap-2 text-xs font-medium text-gray-700">
+                          <span>Custom Picker:</span>
+                          <input
+                            type="color"
+                            value={activeAccentHex || '#2563eb'}
+                            onChange={(e) => handleSelectLoginAccentColor(e.target.value)}
+                            className="w-10 h-8 p-0.5 border border-gray-300 rounded cursor-pointer bg-white"
+                          />
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-medium text-gray-700">Hex:</span>
+                          <input
+                            type="text"
+                            value={loginAccentHexInput}
+                            onChange={(e) => handleLoginAccentHexChange(e.target.value)}
+                            placeholder="Bawaan"
+                            maxLength={7}
+                            className="w-28 px-2.5 py-1.5 border border-gray-300 rounded-md font-mono text-xs uppercase bg-white"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="pt-2 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3">
                   <p className="text-xs text-amber-700 font-medium">
-                    {loginBgHasUnsavedChanges ? 'Ada perubahan latar login yang belum disimpan.' : ''}
+                    {loginBgHasUnsavedChanges ? 'Ada perubahan latar & warna login yang belum disimpan.' : ''}
                   </p>
                   <button
                     type="button"
@@ -4452,7 +4822,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Pratinjau Visual Layar Login dengan Overlay Kontras */}
+              {/* Pratinjau Visual Layar Login dengan Shadow & Highlight Warna Real-time */}
               <div className="bg-white rounded-xl border border-gray-200 p-6 flex flex-col justify-between space-y-4">
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
@@ -4477,7 +4847,12 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           referrerPolicy="no-referrer"
                           className="absolute inset-0 w-full h-full object-cover"
                         />
-                        <div className="absolute inset-0 bg-gradient-to-b from-slate-950/30 via-slate-950/35 to-slate-950/45" />
+                        {previewOverlayGradient && (
+                          <div
+                            className="absolute inset-0"
+                            style={{ backgroundImage: previewOverlayGradient }}
+                          />
+                        )}
                       </>
                     )}
 
@@ -4488,7 +4863,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           alt={brandingForm.platformName || 'Platform Logo'}
                           referrerPolicy="no-referrer"
                           className={`h-7 max-w-[130px] w-auto object-contain ${
-                            previewLoginBgItem ? 'drop-shadow-[0_2px_6px_rgba(0,0,0,0.45)]' : ''
+                            previewLoginBgItem ? 'drop-shadow-[0_2px_6px_rgba(0,0,0,0.35)]' : ''
                           }`}
                         />
                       )}
@@ -4517,8 +4892,37 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           </div>
                         </div>
                         <div className="h-6 rounded bg-gray-100 border border-gray-200" />
-                        <div className="h-6 rounded bg-blue-600/90 text-white text-[10px] font-semibold flex items-center justify-center">
-                          Lanjutkan
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <div
+                            style={
+                              previewAccentPalette
+                                ? {
+                                    backgroundColor: `rgb(${previewAccentPalette['600']})`,
+                                    color: previewAccentIsLight ? '#0f172a' : '#ffffff',
+                                  }
+                                : undefined
+                            }
+                            className={`h-6 rounded text-[10px] font-semibold flex items-center justify-center ${
+                              previewAccentPalette ? '' : 'bg-blue-600/90 text-white'
+                            }`}
+                          >
+                            Lanjutkan
+                          </div>
+                          <div
+                            style={
+                              previewAccentPalette
+                                ? {
+                                    borderColor: `rgb(${previewAccentPalette['600']})`,
+                                    color: `rgb(${previewAccentPalette['700']})`,
+                                  }
+                                : undefined
+                            }
+                            className={`h-6 rounded border text-[10px] font-semibold flex items-center justify-center bg-white ${
+                              previewAccentPalette ? '' : 'border-blue-600 text-blue-600'
+                            }`}
+                          >
+                            Daftar
+                          </div>
                         </div>
                         {brandingVisibility.showSupportContact && brandingForm.supportContact?.trim() && (
                           <div className="pt-1.5 border-t border-slate-100 text-[9px] text-slate-500 truncate">
@@ -4535,8 +4939,14 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 
                 <p className="text-[11px] text-gray-500 leading-relaxed">
                   {previewLoginBgItem
-                    ? `Menampilkan "${previewLoginBgItem.label || 'Latar Kustom'}" dengan lapisan peneduh lembut agar kartu login putih tetap tajam.`
-                    : 'Tidak ada latar aktif. Layar Login Nama Toko dan Login Akun akan menggunakan warna polos bawaan.'}
+                    ? `Menampilkan "${previewLoginBgItem.label || 'Latar Kustom'}" · Shadow ${
+                        currentOverlayOpacity === 0
+                          ? '0% (cerah asli)'
+                          : `${currentOverlayColor.toUpperCase()} (${currentOverlayOpacity}%)`
+                      } · Tombol ${activeAccentHex ? activeAccentHex.toUpperCase() : 'bawaan'}.`
+                    : `Tidak ada latar aktif (latar polos bawaan) · Tombol ${
+                        activeAccentHex ? activeAccentHex.toUpperCase() : 'bawaan'
+                      }.`}
                 </p>
               </div>
             </div>

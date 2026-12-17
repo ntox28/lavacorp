@@ -14,6 +14,7 @@ import {
   type SelectedTenant,
 } from '../src/utils/tenantSelection';
 import LoginBackgroundShell from './LoginBackgroundShell';
+import { generatePaletteTriplets, isColorLight } from './themeUtils';
 
 interface TenantSelectorProps {
   platformBranding?: PlatformBranding;
@@ -99,7 +100,10 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
 
   return (
     <LoginBackgroundShell loginBackground={platformBranding?.loginBackground}>
-      {({ hasBackgroundImage }) => (
+      {({ hasBackgroundImage, accentColor }) => {
+        const accentPalette = accentColor ? generatePaletteTriplets(accentColor) : null;
+        const accentIsLight = accentColor ? isColorLight(accentColor) : false;
+        return (
         <div className="w-full max-w-md">
           {showPlatformLogo && (
             <div className="flex flex-col items-center mb-6">
@@ -176,7 +180,19 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:bg-blue-300 transition-colors"
+                style={
+                  accentPalette
+                    ? {
+                        backgroundColor: `rgb(${accentPalette['600']})`,
+                        color: accentIsLight ? '#0f172a' : '#ffffff',
+                      }
+                    : undefined
+                }
+                className={
+                  accentPalette
+                    ? 'w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-60 transition-all'
+                    : 'w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:bg-blue-300 transition-colors'
+                }
               >
                 {isSubmitting ? 'Memeriksa...' : 'Lanjutkan'}
               </button>
@@ -184,7 +200,19 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
                 type="button"
                 onClick={handleRegisterClick}
                 disabled={isSubmitting}
-                className="w-full flex justify-center items-center py-2.5 px-4 border border-blue-600 rounded-md shadow-sm text-sm font-semibold text-blue-600 bg-white hover:bg-blue-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-60 transition-colors"
+                style={
+                  accentPalette
+                    ? {
+                        borderColor: `rgb(${accentPalette['600']})`,
+                        color: `rgb(${accentPalette['700']})`,
+                      }
+                    : undefined
+                }
+                className={
+                  accentPalette
+                    ? 'w-full flex justify-center items-center py-2.5 px-4 border rounded-md shadow-sm text-sm font-semibold bg-white hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-60 transition-colors'
+                    : 'w-full flex justify-center items-center py-2.5 px-4 border border-blue-600 rounded-md shadow-sm text-sm font-semibold text-blue-600 bg-white hover:bg-blue-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-60 transition-colors'
+                }
               >
                 Daftar Akun
               </button>
@@ -216,7 +244,8 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
           )}
         </div>
       </div>
-      )}
+        );
+      }}
     </LoginBackgroundShell>
   );
 };
