@@ -618,6 +618,8 @@ export interface PlatformBranding {
   platformName: string;
   platformSlogan: string;
   platformLogoUrl?: string;
+  loginLogoUrl?: string;
+  loginLogoStoragePath?: string;
   pageTitle?: string;
   appName?: string;
   shortName?: string;

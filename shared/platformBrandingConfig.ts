@@ -346,6 +346,7 @@ export interface BrandingLikeForResolve {
   platformName?: string;
   platformSlogan?: string;
   platformLogoUrl?: string;
+  loginLogoUrl?: string;
   pageTitle?: string;
   appName?: string;
   shortName?: string;
@@ -376,6 +377,25 @@ export function resolvePlatformAssetUrl(
     }
   }
   return spec.defaultPath;
+}
+
+/**
+ * Resolve logo khusus untuk Layar Login (/) di atas latar belakang foto gelap.
+ * Opsi A: hanya gunakan `loginLogoUrl` saat latar foto aktif (`hasBackgroundImage = true`).
+ * Jika latar foto nonaktif atau `loginLogoUrl` kosong/tidak valid, otomatis fallback ke `logoFull`.
+ */
+export function resolvePlatformLoginLogoUrl(
+  branding: BrandingLikeForResolve | null | undefined,
+  options?: { hasBackgroundImage?: boolean }
+): string {
+  const hasBackgroundImage = options?.hasBackgroundImage === true;
+  if (hasBackgroundImage) {
+    const customLoginLogo = (branding?.loginLogoUrl || '').trim();
+    if (customLoginLogo && isSafePlatformBrandingAssetUrl(customLoginLogo)) {
+      return customLoginLogo;
+    }
+  }
+  return resolvePlatformAssetUrl(branding, 'logoFull');
 }
 
 export function resolvePlatformAssetMimeType(

@@ -97,6 +97,7 @@ import {
   isSafePlatformBrandingStoragePath,
   resolvePlatformAppName,
   resolvePlatformAssetUrl,
+  resolvePlatformLoginLogoUrl,
   resolvePlatformPageTitle,
   resolvePlatformShortName,
   sanitizePlatformBrandingAssets,
@@ -702,14 +703,37 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [loginBgPreviewIndex, setLoginBgPreviewIndex] = useState(0);
   const [loginBgHasUnsavedChanges, setLoginBgHasUnsavedChanges] = useState(false);
 
+  // Logo Khusus Layar Login / Latar Gelap (opsional, fallback otomatis ke Logo Full)
+  const [loginLogoUrlForm, setLoginLogoUrlForm] = useState<string>(
+    () => (platformBranding.loginLogoUrl || '').trim()
+  );
+  const [loginLogoStoragePathForm, setLoginLogoStoragePathForm] = useState<string>(
+    () =>
+      isSafePlatformBrandingStoragePath(platformBranding.loginLogoStoragePath)
+        ? platformBranding.loginLogoStoragePath.trim()
+        : ''
+  );
+  const [isUploadingLoginLogo, setIsUploadingLoginLogo] = useState(false);
+  const [isLoginLogoUrlEditorOpen, setIsLoginLogoUrlEditorOpen] = useState(false);
+  const [loginLogoUrlDraft, setLoginLogoUrlDraft] = useState('');
+  const [discardedLoginLogoPaths, setDiscardedLoginLogoPaths] = useState<string[]>([]);
+
   useEffect(() => {
     const nextLoginBg = sanitizeLoginBackgroundConfig(platformBranding.loginBackground);
     const nextAssets = mergeLegacyLogoIntoBrandingAssets(platformBranding);
     const nextDomains = sanitizePlatformDomainConfig(platformBranding.domains);
+    const nextLoginLogoUrl = (platformBranding.loginLogoUrl || '').trim();
+    const nextLoginLogoStoragePath = isSafePlatformBrandingStoragePath(
+      platformBranding.loginLogoStoragePath
+    )
+      ? platformBranding.loginLogoStoragePath.trim()
+      : '';
     setBrandingForm({
       platformName: platformBranding.platformName || DEFAULT_PLATFORM_APP_NAME,
       platformSlogan: platformBranding.platformSlogan || '',
       platformLogoUrl: nextAssets.logoFull?.url || platformBranding.platformLogoUrl || '',
+      loginLogoUrl: nextLoginLogoUrl,
+      loginLogoStoragePath: nextLoginLogoStoragePath || undefined,
       pageTitle: platformBranding.pageTitle || '',
       appName: platformBranding.appName || '',
       shortName: platformBranding.shortName || '',
@@ -724,6 +748,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setBrandingAssetsHasUnsavedChanges(false);
     setDomainsForm(nextDomains);
     setDomainsHasUnsavedChanges(false);
+    setLoginLogoUrlForm(nextLoginLogoUrl);
+    setLoginLogoStoragePathForm(nextLoginLogoStoragePath);
+    setDiscardedLoginLogoPaths([]);
+    setIsLoginLogoUrlEditorOpen(false);
     setLoginBgForm(nextLoginBg);
     setLoginAccentHexInput(nextLoginBg.accentColor || '');
     setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
@@ -788,10 +816,18 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       const nextLoginBg = sanitizeLoginBackgroundConfig(overviewJson.platformBranding.loginBackground);
       const nextAssets = mergeLegacyLogoIntoBrandingAssets(overviewJson.platformBranding);
       const nextDomains = sanitizePlatformDomainConfig(overviewJson.platformBranding.domains);
+      const nextLoginLogoUrl = (overviewJson.platformBranding.loginLogoUrl || '').trim();
+      const nextLoginLogoStoragePath = isSafePlatformBrandingStoragePath(
+        overviewJson.platformBranding.loginLogoStoragePath
+      )
+        ? overviewJson.platformBranding.loginLogoStoragePath.trim()
+        : '';
       setBrandingForm({
         platformName: overviewJson.platformBranding.platformName || DEFAULT_PLATFORM_APP_NAME,
         platformSlogan: overviewJson.platformBranding.platformSlogan || '',
         platformLogoUrl: nextAssets.logoFull?.url || overviewJson.platformBranding.platformLogoUrl || '',
+        loginLogoUrl: nextLoginLogoUrl,
+        loginLogoStoragePath: nextLoginLogoStoragePath || undefined,
         pageTitle: overviewJson.platformBranding.pageTitle || '',
         appName: overviewJson.platformBranding.appName || '',
         shortName: overviewJson.platformBranding.shortName || '',
@@ -806,6 +842,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       setBrandingAssetsHasUnsavedChanges(false);
       setDomainsForm(nextDomains);
       setDomainsHasUnsavedChanges(false);
+      setLoginLogoUrlForm(nextLoginLogoUrl);
+      setLoginLogoStoragePathForm(nextLoginLogoStoragePath);
+      setDiscardedLoginLogoPaths([]);
+      setIsLoginLogoUrlEditorOpen(false);
       setLoginBgForm(nextLoginBg);
       setLoginAccentHexInput(nextLoginBg.accentColor || '');
       setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
@@ -2592,6 +2632,112 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
+  const handleUploadLoginLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setErrorMsg('');
+    setSuccessMsg('');
+
+    const isSvg =
+      file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
+    const maxBytes = isSvg
+      ? PLATFORM_BRANDING_ASSET_MAX_SVG_BYTES
+      : PLATFORM_BRANDING_ASSET_MAX_BINARY_BYTES;
+    if (file.size > maxBytes) {
+      setErrorMsg(
+        `Ukuran file Logo Layar Login terlalu besar (${formatFileSizeShort(file.size)}). Maksimal ${formatFileSizeShort(maxBytes)}.`
+      );
+      return;
+    }
+
+    setIsUploadingLoginLogo(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const fileBase64 = await readFileAsDataUrl(file);
+      const res = await fetch('/api/super-admin/branding-assets/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ slot: 'loginLogo', fileBase64 }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal mengunggah Logo Layar Login (HTTP ${res.status}).`);
+      }
+
+      if (
+        isSafePlatformBrandingStoragePath(loginLogoStoragePathForm) &&
+        loginLogoStoragePathForm !== json.storagePath
+      ) {
+        setDiscardedLoginLogoPaths((prev) =>
+          prev.includes(loginLogoStoragePathForm) ? prev : [...prev, loginLogoStoragePathForm]
+        );
+      }
+
+      const uploadedUrl = String(json.url || '').trim();
+      const uploadedPath = isSafePlatformBrandingStoragePath(json.storagePath)
+        ? json.storagePath.trim()
+        : '';
+      setLoginLogoUrlForm(uploadedUrl);
+      setLoginLogoStoragePathForm(uploadedPath);
+      setIsLoginLogoUrlEditorOpen(false);
+      setLoginBgHasUnsavedChanges(true);
+      setSuccessMsg(
+        'Logo Khusus Layar Login berhasil diunggah. Klik "Simpan Latar Login" untuk menerapkan secara global.'
+      );
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal mengunggah Logo Khusus Layar Login.');
+    } finally {
+      setIsUploadingLoginLogo(false);
+    }
+  };
+
+  const handleApplyLoginLogoUrl = () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    const trimmed = loginLogoUrlDraft.trim();
+    if (!trimmed) {
+      handleResetLoginLogo();
+      setIsLoginLogoUrlEditorOpen(false);
+      return;
+    }
+    if (!isSafePlatformBrandingAssetUrl(trimmed)) {
+      setErrorMsg(
+        'URL Logo Khusus Layar Login tidak valid. Gunakan tautan https:// atau jalur relatif /... yang aman.'
+      );
+      return;
+    }
+    if (isSafePlatformBrandingStoragePath(loginLogoStoragePathForm)) {
+      setDiscardedLoginLogoPaths((prev) =>
+        prev.includes(loginLogoStoragePathForm) ? prev : [...prev, loginLogoStoragePathForm]
+      );
+    }
+    setLoginLogoUrlForm(trimmed);
+    setLoginLogoStoragePathForm('');
+    setIsLoginLogoUrlEditorOpen(false);
+    setLoginBgHasUnsavedChanges(true);
+  };
+
+  const handleResetLoginLogo = () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    if (isSafePlatformBrandingStoragePath(loginLogoStoragePathForm)) {
+      setDiscardedLoginLogoPaths((prev) =>
+        prev.includes(loginLogoStoragePathForm) ? prev : [...prev, loginLogoStoragePathForm]
+      );
+    }
+    setLoginLogoUrlForm('');
+    setLoginLogoStoragePathForm('');
+    setLoginLogoUrlDraft('');
+    setLoginBgHasUnsavedChanges(true);
+  };
+
   const executeSaveLoginBackground = async () => {
     setIsSavingLoginBg(true);
     setErrorMsg('');
@@ -2601,6 +2747,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       if (!token) throw new Error('Sesi login tidak ditemukan.');
 
       const sanitizedBg = sanitizeLoginBackgroundConfig(loginBgForm);
+      const trimmedLoginLogo = loginLogoUrlForm.trim();
       const res = await fetch('/api/super-admin/branding', {
         method: 'PATCH',
         headers: {
@@ -2609,7 +2756,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         },
         body: JSON.stringify({
           loginBackground: sanitizedBg,
+          loginLogoUrl: trimmedLoginLogo,
+          loginLogoStoragePath: trimmedLoginLogo ? loginLogoStoragePathForm : '',
           discardedStoragePaths: discardedLoginBgPaths,
+          discardedBrandingAssetPaths: discardedLoginLogoPaths,
         }),
       });
       const json = await res.json().catch(() => ({}));
@@ -2621,9 +2771,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         onPlatformBrandingUpdated(json.platformBranding);
       }
       setDiscardedLoginBgPaths([]);
+      setDiscardedLoginLogoPaths([]);
       setLoginBgUploadNotice('');
       setLoginBgHasUnsavedChanges(false);
-      setSuccessMsg('Pengaturan latar belakang, shadow, dan warna tombol login berhasil disimpan.');
+      setSuccessMsg('Pengaturan logo layar login, latar belakang, shadow, dan warna tombol login berhasil disimpan.');
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan latar belakang layar login.');
     } finally {
@@ -2644,9 +2795,13 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       title: 'Simpan Latar & Tema Platform?',
       description:
         activeCount === 0
-          ? 'Tidak ada latar gambar yang aktif, sehingga layar Login menggunakan latar polos bawaan dengan warna tema platform pilihan Anda.'
-          : 'Pengaturan latar belakang, shadow background, dan warna tema ini akan langsung diselaraskan pada Portal Developer, Layar Login (/), Halaman Daftar, dan Cek Order.',
+          ? 'Tidak ada latar gambar yang aktif, sehingga layar Login menggunakan latar polos bawaan dengan Logo Full dan warna tema platform pilihan Anda.'
+          : 'Pengaturan logo khusus latar gelap, latar belakang, shadow background, dan warna tema ini akan langsung diselaraskan pada Portal Developer, Layar Login (/), Halaman Daftar, dan Cek Order.',
       details: [
+        {
+          label: 'Logo Khusus Layar Login',
+          value: loginLogoUrlForm.trim() ? 'Kustom (Aktif saat latar foto tampil)' : 'Fallback otomatis ke Logo Full',
+        },
         {
           label: 'Mode Tampilan',
           value: loginBgForm.mode === 'random' ? 'Acak (Dari Daftar Aktif)' : 'Tunggal / Tetap',
@@ -4772,9 +4927,15 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                       </h4>
                     )}
                     {brandingVisibility.showPlatformSlogan && (
-                      <p className="text-xs text-gray-600">
-                        {brandingForm.platformSlogan || DEFAULT_PLATFORM_SLOGAN}
-                      </p>
+                      brandingVisibility.showPlatformName ? (
+                        <p className="text-xs text-gray-600">
+                          {brandingForm.platformSlogan || DEFAULT_PLATFORM_SLOGAN}
+                        </p>
+                      ) : (
+                        <h4 className="text-lg font-extrabold text-gray-900">
+                          {brandingForm.platformSlogan || DEFAULT_PLATFORM_SLOGAN}
+                        </h4>
+                      )
                     )}
                     {brandingVisibility.showSupportContact && brandingForm.supportContact && (
                       <p className="text-[11px] text-pink-700 font-medium pt-2 border-t border-gray-200">
@@ -5211,6 +5372,122 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
                     {loginBgForm.items.length} / {LOGIN_BACKGROUND_MAX_ITEMS} latar &middot; {activeLoginBgs.length} aktif
                   </span>
+                </div>
+
+                {/* Logo Khusus Layar Login / Latar Gelap (Opsional) */}
+                <div className="rounded-xl border border-gray-200 bg-slate-50/70 p-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h4 className="text-sm font-bold text-gray-900">
+                          Logo Khusus Layar Login / Latar Gelap (Opsional)
+                        </h4>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                            loginLogoUrlForm.trim()
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-gray-100 text-gray-600 border-gray-200'
+                          }`}
+                        >
+                          {loginLogoUrlForm.trim() ? 'Kustom (Latar Gelap)' : 'Fallback: Logo Full'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-gray-500 mt-0.5 leading-relaxed">
+                        Gunakan logo versi putih/terang agar kontras di atas latar foto login (<code className="font-mono">/</code>). Halaman Daftar &amp; area berlatar terang tetap memakai slot <strong>Logo Full</strong>; bila kosong atau latar foto nonaktif, otomatis kembali ke <strong>Logo Full</strong>.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                    <div className="h-16 sm:w-44 shrink-0 rounded-lg border border-slate-700 bg-slate-900 px-3 flex items-center justify-center overflow-hidden">
+                      <img
+                        key={loginLogoUrlForm.trim() || previewLogoUrl}
+                        src={loginLogoUrlForm.trim() || previewLogoUrl}
+                        alt="Pratinjau Logo Layar Login"
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          if (img.src !== previewLogoUrl) {
+                            img.src = previewLogoUrl;
+                          } else if (!img.src.endsWith('/logo-full.svg')) {
+                            img.src = '/logo-full.svg';
+                          }
+                        }}
+                        className="max-h-11 max-w-full w-auto object-contain"
+                      />
+                    </div>
+
+                    <div className="flex-1 flex flex-wrap items-center gap-2">
+                      <label
+                        className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                          isUploadingLoginLogo
+                            ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-wait'
+                            : 'bg-white hover:bg-gray-100 text-gray-800 border-gray-300 cursor-pointer'
+                        }`}
+                      >
+                        <PhotoIcon className="h-4 w-4 shrink-0" />
+                        <span>{isUploadingLoginLogo ? 'Mengunggah...' : 'Unggah Logo Putih'}</span>
+                        <input
+                          type="file"
+                          accept="image/svg+xml,image/png,image/webp,image/jpeg"
+                          disabled={isUploadingLoginLogo || isSavingLoginBg}
+                          onChange={handleUploadLoginLogo}
+                          className="hidden"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={isUploadingLoginLogo || isSavingLoginBg}
+                        onClick={() => {
+                          setIsLoginLogoUrlEditorOpen((prev) => {
+                            if (!prev) setLoginLogoUrlDraft(loginLogoUrlForm);
+                            return !prev;
+                          });
+                        }}
+                        className="px-3 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                      >
+                        Atur URL
+                      </button>
+                      {loginLogoUrlForm.trim() && (
+                        <button
+                          type="button"
+                          disabled={isUploadingLoginLogo || isSavingLoginBg}
+                          onClick={handleResetLoginLogo}
+                          className="px-3 py-2 rounded-lg border border-red-200 bg-white text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50"
+                        >
+                          Reset ke Logo Full
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isLoginLogoUrlEditorOpen && (
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                      <input
+                        type="text"
+                        value={loginLogoUrlDraft}
+                        onChange={(e) => setLoginLogoUrlDraft(e.target.value)}
+                        placeholder="https://... atau /logo-putih.svg"
+                        className="flex-1 px-3 py-1.5 text-xs border border-gray-300 rounded-lg bg-white font-mono"
+                      />
+                      <div className="flex items-center gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setIsLoginLogoUrlEditorOpen(false)}
+                          className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:bg-gray-100"
+                        >
+                          Batal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleApplyLoginLogoUrl}
+                          className="px-3 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-semibold"
+                        >
+                          Terapkan URL
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Mode Tampilan */}
@@ -5682,7 +5959,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                   </p>
                   <button
                     type="button"
-                    disabled={isSavingLoginBg || isUploadingLoginBg}
+                    disabled={isSavingLoginBg || isUploadingLoginBg || isUploadingLoginLogo}
                     onClick={handleSaveLoginBackground}
                     className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50"
                   >
@@ -5726,16 +6003,35 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     )}
 
                     <div className="relative z-10 w-full max-w-[210px] flex flex-col items-center space-y-2.5">
-                      {brandingVisibility.showPlatformLogo && (
-                        <img
-                          src={previewLogoUrl}
-                          alt={brandingForm.platformName || 'Platform Logo'}
-                          referrerPolicy="no-referrer"
-                          className={`h-7 max-w-[130px] w-auto object-contain ${
-                            previewLoginBgItem ? 'drop-shadow-[0_2px_6px_rgba(0,0,0,0.35)]' : ''
-                          }`}
-                        />
-                      )}
+                      {brandingVisibility.showPlatformLogo && (() => {
+                        const previewEffectiveLoginLogo = resolvePlatformLoginLogoUrl(
+                          {
+                            ...brandingForm,
+                            assets: brandingAssetsForm,
+                            loginLogoUrl: loginLogoUrlForm,
+                          },
+                          { hasBackgroundImage: Boolean(previewLoginBgItem) }
+                        );
+                        return (
+                          <img
+                            key={previewEffectiveLoginLogo}
+                            src={previewEffectiveLoginLogo}
+                            alt={brandingForm.platformName || 'Platform Logo'}
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              const img = e.currentTarget;
+                              if (img.src !== previewLogoUrl) {
+                                img.src = previewLogoUrl;
+                              } else if (!img.src.endsWith('/logo-full.svg')) {
+                                img.src = '/logo-full.svg';
+                              }
+                            }}
+                            className={`h-7 max-w-[130px] w-auto object-contain ${
+                              previewLoginBgItem ? 'drop-shadow-[0_2px_6px_rgba(0,0,0,0.35)]' : ''
+                            }`}
+                          />
+                        );
+                      })()}
 
                       <div className="w-full bg-white rounded-xl shadow-xl border border-white/80 p-3.5 space-y-2 text-center">
                         <div className="space-y-0.5">
@@ -5745,7 +6041,13 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                             </div>
                           )}
                           {brandingVisibility.showPlatformSlogan && brandingForm.platformSlogan.trim() && (
-                            <div className="text-[9px] font-medium text-gray-600 truncate">
+                            <div
+                              className={
+                                brandingVisibility.showPlatformName
+                                  ? 'text-[9px] font-medium text-gray-600 truncate'
+                                  : 'text-[11px] font-bold text-gray-900 truncate'
+                              }
+                            >
                               {brandingForm.platformSlogan.trim()}
                             </div>
                           )}

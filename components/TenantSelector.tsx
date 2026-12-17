@@ -13,7 +13,10 @@ import {
   type SelectedTenant,
 } from '../src/utils/tenantSelection';
 import LoginBackgroundShell from './LoginBackgroundShell';
-import { resolvePlatformAssetUrl } from '../shared/platformBrandingConfig';
+import {
+  resolvePlatformAssetUrl,
+  resolvePlatformLoginLogoUrl,
+} from '../shared/platformBrandingConfig';
 
 interface TenantSelectorProps {
   platformBranding?: PlatformBranding;
@@ -40,7 +43,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
   const brandName = platformBranding?.platformName?.trim() || 'NALAMEDIA';
   const brandSlogan = platformBranding?.platformSlogan?.trim() || '';
   const supportContact = platformBranding?.supportContact?.trim() || '';
-  const brandLogoUrl = resolvePlatformAssetUrl(platformBranding, 'logoFull');
+  const brandLogoFallbackUrl = resolvePlatformAssetUrl(platformBranding, 'logoFull');
 
   const handleQuickDemoClick = () => {
     setError('');
@@ -97,14 +100,30 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
 
   return (
     <LoginBackgroundShell loginBackground={platformBranding?.loginBackground}>
-      {({ hasBackgroundImage }) => (
+      {({ hasBackgroundImage }) => {
+        const effectiveLogoUrl = resolvePlatformLoginLogoUrl(platformBranding, {
+          hasBackgroundImage,
+        });
+        return (
         <div className="w-full max-w-md">
           {showPlatformLogo && (
             <div className="flex flex-col items-center mb-6">
               <img
-                src={brandLogoUrl}
+                key={effectiveLogoUrl}
+                src={effectiveLogoUrl}
                 alt={brandName}
                 referrerPolicy="no-referrer"
+                onError={(e) => {
+                  const img = e.currentTarget;
+                  const stage = img.dataset.fallbackStage || '0';
+                  if (stage === '0' && brandLogoFallbackUrl && img.src !== brandLogoFallbackUrl) {
+                    img.dataset.fallbackStage = '1';
+                    img.src = brandLogoFallbackUrl;
+                  } else if (stage !== '2' && !img.src.endsWith('/logo-full.svg')) {
+                    img.dataset.fallbackStage = '2';
+                    img.src = '/logo-full.svg';
+                  }
+                }}
                 className={`h-16 max-w-[240px] w-auto object-contain transition-all duration-300 ${
                   hasBackgroundImage ? 'drop-shadow-[0_2px_8px_rgba(0,0,0,0.45)]' : ''
                 }`}
@@ -126,9 +145,15 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
               </h1>
             )}
             {showPlatformSlogan && brandSlogan && (
-              <p className={`text-xs font-medium text-gray-600 ${showPlatformName ? 'mt-0.5' : ''}`}>
-                {brandSlogan}
-              </p>
+              showPlatformName ? (
+                <p className="text-xs font-medium text-gray-600 mt-0.5">
+                  {brandSlogan}
+                </p>
+              ) : (
+                <h1 className="text-xl font-bold text-gray-900">
+                  {brandSlogan}
+                </h1>
+              )
             )}
             <p
               className={
@@ -214,7 +239,8 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
           )}
         </div>
       </div>
-      )}
+        );
+      }}
     </LoginBackgroundShell>
   );
 };
