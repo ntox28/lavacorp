@@ -2432,21 +2432,24 @@ export async function getPublicStorefrontBySlug(
     })
   );
 
-  const [resolvedStoreAssets, midtransAvailability] = await Promise.all([
+  const [resolvedStoreAssets, midtransAvailability, fallbackMainLogoUrl] = await Promise.all([
     resolveStoreAssetsUrls(adminClient, store),
     getTenantOrderMidtransAvailability({
       adminClient,
       tenant: tenantSnapshot,
     }).catch(() => null),
-  ]);
-
-  const effectiveLogoUrl =
-    resolvedStoreAssets.logoUrl ||
-    (await resolveTenantFallbackMainLogoUrl(
+    resolveTenantFallbackMainLogoUrl(
       adminClient,
       store.tenantId,
       (tenantRow as Record<string, unknown>).logo_url
-    ));
+    ).catch(() => ''),
+  ]);
+
+  const effectiveLogoUrl = resolvedStoreAssets.logoUrl || fallbackMainLogoUrl;
+  const secondaryFallbackLogoUrl =
+    fallbackMainLogoUrl && fallbackMainLogoUrl !== effectiveLogoUrl
+      ? fallbackMainLogoUrl
+      : '';
 
   const midtransAvailable = Boolean(midtransAvailability?.ok && midtransAvailability.available);
 
@@ -2460,6 +2463,7 @@ export async function getPublicStorefrontBySlug(
         templateCode: store.templateCode,
         themePreset: store.themePreset,
         logoUrl: effectiveLogoUrl,
+        ...(secondaryFallbackLogoUrl ? { fallbackLogoUrl: secondaryFallbackLogoUrl } : {}),
         bannerUrl: resolvedStoreAssets.bannerUrl,
         whatsappNumber: store.whatsappNumber || normalizeWhatsappNumber(branchRow.phone || ''),
         pickupAddress: store.pickupAddress || String(branchRow.address || ''),

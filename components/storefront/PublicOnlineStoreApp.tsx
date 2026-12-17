@@ -1,5 +1,11 @@
-import React, { Suspense, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { Suspense, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { supabase } from '../../supabaseClient';
+import type { PlatformBranding } from '../../types';
+import {
+  isSafePlatformBrandingAssetUrl,
+  resolvePlatformAssetMimeType,
+  resolvePlatformAssetUrl,
+} from '../../shared/platformBrandingConfig';
 import {
   ONLINE_STORE_THEME_PRESET_MAP,
   computeStorefrontItemEstimate,
@@ -119,7 +125,98 @@ function formatHistoryTimestamp(iso: string): string {
   });
 }
 
-const PublicOnlineStoreApp: React.FC = () => {
+function inferStorefrontIconMimeType(url: string): string | null {
+  const lower = url.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.startsWith('data:image/svg+xml')) return 'image/svg+xml';
+  if (lower.startsWith('data:image/png')) return 'image/png';
+  if (lower.startsWith('data:image/webp')) return 'image/webp';
+  if (lower.startsWith('data:image/jpeg') || lower.startsWith('data:image/jpg')) {
+    return 'image/jpeg';
+  }
+  if (lower.startsWith('data:image/x-icon') || lower.startsWith('data:image/vnd.microsoft.icon')) {
+    return 'image/x-icon';
+  }
+
+  let pathname = lower;
+  try {
+    pathname = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'https://localhost').pathname.toLowerCase();
+  } catch {
+    pathname = lower.split(/[?#]/)[0] || lower;
+  }
+
+  if (pathname.endsWith('.svg')) return 'image/svg+xml';
+  if (pathname.endsWith('.png')) return 'image/png';
+  if (pathname.endsWith('.webp')) return 'image/webp';
+  if (pathname.endsWith('.jpg') || pathname.endsWith('.jpeg')) return 'image/jpeg';
+  if (pathname.endsWith('.ico')) return 'image/x-icon';
+  return null;
+}
+
+function isSafeStorefrontIconUrl(url: unknown): url is string {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  return isSafePlatformBrandingAssetUrl(trimmed);
+}
+
+function applyDocumentTabIcons(params: {
+  iconHref: string;
+  iconType: string | null;
+  appleTouchHref: string;
+}): void {
+  if (typeof document === 'undefined') return;
+
+  let faviconLink = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null;
+  if (!faviconLink) {
+    faviconLink = document.createElement('link');
+    faviconLink.rel = 'icon';
+    document.head.appendChild(faviconLink);
+  }
+  if (params.iconType) {
+    faviconLink.type = params.iconType;
+  } else {
+    faviconLink.removeAttribute('type');
+  }
+  if (faviconLink.getAttribute('href') !== params.iconHref) {
+    faviconLink.href = params.iconHref;
+  }
+
+  let appleTouchLink = document.querySelector('link[rel="apple-touch-icon"]') as HTMLLinkElement | null;
+  if (!appleTouchLink) {
+    appleTouchLink = document.createElement('link');
+    appleTouchLink.rel = 'apple-touch-icon';
+    appleTouchLink.setAttribute('sizes', '180x180');
+    document.head.appendChild(appleTouchLink);
+  }
+  if (appleTouchLink.getAttribute('href') !== params.appleTouchHref) {
+    appleTouchLink.href = params.appleTouchHref;
+  }
+}
+
+function verifyImageLoads(url: string): Promise<boolean> {
+  if (typeof Image === 'undefined') return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const img = new Image();
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      img.onload = null;
+      img.onerror = null;
+      resolve(ok);
+    };
+    img.onload = () => finish(img.naturalWidth > 0);
+    img.onerror = () => finish(false);
+    img.src = url;
+  });
+}
+
+interface PublicOnlineStoreAppProps {
+  platformBranding?: PlatformBranding;
+}
+
+const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBranding }) => {
   const [{ slug, isPreview }] = useState(() => extractSlugFromLocation());
   const [payload, setPayload] = useState<PublicStorefrontPayload | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -328,6 +425,84 @@ const PublicOnlineStoreApp: React.FC = () => {
       cancelled = true;
     };
   }, [slug, isPreview]);
+
+  const platformFaviconHref = useMemo(
+    () => resolvePlatformAssetUrl(platformBranding, 'favicon'),
+    [platformBranding]
+  );
+  const platformFaviconType = useMemo(
+    () => resolvePlatformAssetMimeType(platformBranding, 'favicon'),
+    [platformBranding]
+  );
+  const platformAppleTouchHref = useMemo(
+    () => resolvePlatformAssetUrl(platformBranding, 'appleTouchIcon'),
+    [platformBranding]
+  );
+
+  const platformIconFallbackRef = useRef({
+    iconHref: platformFaviconHref,
+    iconType: platformFaviconType as string | null,
+    appleTouchHref: platformAppleTouchHref,
+  });
+  platformIconFallbackRef.current = {
+    iconHref: platformFaviconHref,
+    iconType: platformFaviconType,
+    appleTouchHref: platformAppleTouchHref,
+  };
+
+  // Sinkronkan ikon tab browser & apple-touch-icon dari satu sumber logo tenant dengan fallback bertingkat
+  useEffect(() => {
+    let cancelled = false;
+    const candidates: string[] = [];
+    const primaryLogo = payload?.store.logoUrl?.trim() || '';
+    const fallbackPosLogo = payload?.store.fallbackLogoUrl?.trim() || '';
+
+    if (isSafeStorefrontIconUrl(primaryLogo)) {
+      candidates.push(primaryLogo);
+    }
+    if (isSafeStorefrontIconUrl(fallbackPosLogo) && !candidates.includes(fallbackPosLogo)) {
+      candidates.push(fallbackPosLogo);
+    }
+
+    const syncIcons = async () => {
+      for (const candidate of candidates) {
+        const loaded = await verifyImageLoads(candidate);
+        if (cancelled) return;
+        if (loaded) {
+          applyDocumentTabIcons({
+            iconHref: candidate,
+            iconType: inferStorefrontIconMimeType(candidate),
+            appleTouchHref: candidate,
+          });
+          return;
+        }
+      }
+      if (cancelled) return;
+      applyDocumentTabIcons({
+        iconHref: platformFaviconHref,
+        iconType: platformFaviconType,
+        appleTouchHref: platformAppleTouchHref,
+      });
+    };
+
+    void syncIcons();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    payload?.store.logoUrl,
+    payload?.store.fallbackLogoUrl,
+    platformFaviconHref,
+    platformFaviconType,
+    platformAppleTouchHref,
+  ]);
+
+  // Pulihkan ikon tab browser & apple-touch-icon ke ikon bawaan/global platform saat keluar dari etalase
+  useEffect(() => {
+    return () => {
+      applyDocumentTabIcons(platformIconFallbackRef.current);
+    };
+  }, []);
 
   const theme = useMemo(
     () =>

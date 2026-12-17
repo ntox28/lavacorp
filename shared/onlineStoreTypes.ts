@@ -259,6 +259,7 @@ export interface PublicStorefrontPayload {
     templateCode: OnlineStoreTemplateCode;
     themePreset: OnlineStoreThemePresetId;
     logoUrl: string;
+    fallbackLogoUrl?: string;
     bannerUrl: string;
     whatsappNumber: string;
     pickupAddress: string;

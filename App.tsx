@@ -12537,7 +12537,7 @@ const App: React.FC = () => {
           </div>
         }
       >
-        <PublicOnlineStoreApp />
+        <PublicOnlineStoreApp platformBranding={platformBranding} />
       </Suspense>
     );
   }

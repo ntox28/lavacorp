@@ -1522,10 +1522,10 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                             </span>
                             <p className="text-[11px] text-gray-500">
                               {logoUrl
-                                ? 'Memakai logo khusus Online Store.'
+                                ? 'Tampil di bagian atas toko online dan ikon kecil di tab browser pembeli (tidak mengubah logo POS/nota).'
                                 : tenantFallbackLogoUrl
-                                  ? 'Otomatis memakai Logo Utama Tenant sebagai fallback.'
-                                  : 'Opsional · Tampil di header etalase publik.'}
+                                  ? 'Otomatis memakai Logo Utama Toko di bagian atas toko online dan ikon kecil di tab browser pembeli.'
+                                  : 'Opsional · Tampil di bagian atas halaman toko online dan ikon kecil di tab browser pembeli.'}
                             </p>
                           </div>
                           {logoUrl && isTenantOwner && (
