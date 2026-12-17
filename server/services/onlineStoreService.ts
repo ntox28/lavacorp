@@ -687,6 +687,7 @@ export async function generateUniqueOnlineStoreSlug(
 export async function getTenantOnlineStoreBundle(params: {
   adminClient: SupabaseClient;
   tenant: TenantSubscriptionSnapshot & { name?: string | null };
+  branchId?: string | null;
 }): Promise<{
   schemaNotReady: boolean;
   addonAccess: EffectiveAddonAccess;
@@ -703,6 +704,7 @@ export async function getTenantOnlineStoreBundle(params: {
   }>;
   publishedProductCount: number;
   pendingOrdersCount: number;
+  paidUnconfirmedCount: number;
 }> {
   const [entitlementRes, templatesRes, branchesRes, storeRes] = await Promise.all([
     evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant),
@@ -743,6 +745,7 @@ export async function getTenantOnlineStoreBundle(params: {
         branches,
         publishedProductCount: 0,
         pendingOrdersCount: 0,
+        paidUnconfirmedCount: 0,
       };
     }
     throw storeRes.error;
@@ -755,22 +758,54 @@ export async function getTenantOnlineStoreBundle(params: {
 
   let publishedProductCount = 0;
   let pendingOrdersCount = 0;
+  let paidUnconfirmedCount = 0;
 
   if (store) {
-    const [prodCountRes, pendingCountRes] = await Promise.all([
+    const buildOrderCountQuery = () => {
+      let q = params.adminClient
+        .from('online_store_orders')
+        .select('id', { count: 'exact', head: true })
+        .eq('tenant_id', params.tenant.id);
+      if (params.branchId) {
+        q = q.eq('branch_id', params.branchId);
+      }
+      return q;
+    };
+
+    const [prodCountRes, unconvertedActionRes, paidUnconfirmedRes] = await Promise.all([
       params.adminClient
         .from('tenant_online_store_products')
         .select('id', { count: 'exact', head: true })
         .eq('store_id', store.id)
         .eq('is_published', true),
-      params.adminClient
-        .from('online_store_orders')
-        .select('id', { count: 'exact', head: true })
-        .eq('store_id', store.id)
-        .eq('status', 'pending_review'),
+      buildOrderCountQuery()
+        .neq('status', 'cancelled')
+        .neq('status', 'converted_to_pos')
+        .neq('payment_status', 'paid')
+        .is('linked_pos_order_id', null),
+      buildOrderCountQuery()
+        .eq('status', 'converted_to_pos')
+        .eq('payment_status', 'paid')
+        .not('linked_pos_order_id', 'is', null)
+        .is('handled_at', null),
     ]);
+
     publishedProductCount = prodCountRes.count || 0;
-    pendingOrdersCount = pendingCountRes.count || 0;
+    if (
+      unconvertedActionRes.error &&
+      isMissingOnlineStorePaymentColumnsError(unconvertedActionRes.error)
+    ) {
+      const legacyPendingRes = await buildOrderCountQuery()
+        .neq('status', 'cancelled')
+        .neq('status', 'converted_to_pos')
+        .is('linked_pos_order_id', null);
+      pendingOrdersCount = legacyPendingRes.count || 0;
+      paidUnconfirmedCount = 0;
+    } else {
+      const unconvertedCount = Number(unconvertedActionRes.count || 0);
+      paidUnconfirmedCount = paidUnconfirmedRes.error ? 0 : Number(paidUnconfirmedRes.count || 0);
+      pendingOrdersCount = unconvertedCount + paidUnconfirmedCount;
+    }
   }
 
   return {
@@ -781,6 +816,7 @@ export async function getTenantOnlineStoreBundle(params: {
     branches,
     publishedProductCount,
     pendingOrdersCount,
+    paidUnconfirmedCount,
   };
 }
 
@@ -1771,6 +1807,7 @@ export async function listTenantOnlineStoreOrders(params: {
   const cleanSearch = sanitizePostgrestSearchToken(params.search || '');
   const requestedBucket: OnlineStoreOrderFilterBucket | null =
     params.bucket === 'action_required' ||
+    params.bucket === 'paid_unconfirmed' ||
     params.bucket === 'wa_action' ||
     params.bucket === 'midtrans_pending' ||
     params.bucket === 'converted' ||
@@ -1782,6 +1819,7 @@ export async function listTenantOnlineStoreOrders(params: {
   const emptyCounts: OnlineStoreOrdersBucketCounts = {
     total: 0,
     actionRequired: 0,
+    paidUnconfirmed: 0,
     waAction: 0,
     midtransPending: 0,
     converted: 0,
@@ -1806,6 +1844,16 @@ export async function listTenantOnlineStoreOrders(params: {
         q = withPaymentCols
           ? q.or('status.eq.converted_to_pos,payment_status.eq.paid,linked_pos_order_id.not.is.null')
           : q.or('status.eq.converted_to_pos,linked_pos_order_id.not.is.null');
+      } else if (requestedBucket === 'paid_unconfirmed') {
+        if (withPaymentCols) {
+          q = q
+            .eq('status', 'converted_to_pos')
+            .eq('payment_status', 'paid')
+            .not('linked_pos_order_id', 'is', null)
+            .is('handled_at', null);
+        } else {
+          q = q.eq('status', '__none__');
+        }
       } else if (requestedBucket === 'midtrans_pending') {
         q = q
           .neq('status', 'cancelled')
@@ -1828,12 +1876,17 @@ export async function listTenantOnlineStoreOrders(params: {
             .or('payment_mode.neq.midtrans,payment_status.neq.pending');
         }
       } else if (requestedBucket === 'action_required') {
-        q = q
-          .neq('status', 'cancelled')
-          .neq('status', 'converted_to_pos')
-          .is('linked_pos_order_id', null);
         if (withPaymentCols) {
-          q = q.neq('payment_status', 'paid');
+          q = q
+            .neq('status', 'cancelled')
+            .or(
+              'and(status.neq.converted_to_pos,payment_status.neq.paid,linked_pos_order_id.is.null),and(status.eq.converted_to_pos,payment_status.eq.paid,linked_pos_order_id.not.is.null,handled_at.is.null)'
+            );
+        } else {
+          q = q
+            .neq('status', 'cancelled')
+            .neq('status', 'converted_to_pos')
+            .is('linked_pos_order_id', null);
         }
       }
     } else if (
@@ -1901,46 +1954,57 @@ export async function listTenantOnlineStoreOrders(params: {
 
   let counts: OnlineStoreOrdersBucketCounts = { ...emptyCounts };
   try {
-    const [totalRes, cancelledRes, convertedRes, actionRes, midtransPendingRes] = await Promise.all([
-      buildCountBase(),
-      buildCountBase().eq('status', 'cancelled'),
-      withPaymentCols
-        ? buildCountBase()
-            .neq('status', 'cancelled')
-            .or('status.eq.converted_to_pos,payment_status.eq.paid,linked_pos_order_id.not.is.null')
-        : buildCountBase()
-            .neq('status', 'cancelled')
-            .or('status.eq.converted_to_pos,linked_pos_order_id.not.is.null'),
-      withPaymentCols
-        ? buildCountBase()
-            .neq('status', 'cancelled')
-            .neq('status', 'converted_to_pos')
-            .neq('payment_status', 'paid')
-            .is('linked_pos_order_id', null)
-        : buildCountBase()
-            .neq('status', 'cancelled')
-            .neq('status', 'converted_to_pos')
-            .is('linked_pos_order_id', null),
-      withPaymentCols
-        ? buildCountBase()
-            .neq('status', 'cancelled')
-            .neq('status', 'converted_to_pos')
-            .is('linked_pos_order_id', null)
-            .eq('payment_mode', 'midtrans')
-            .eq('payment_status', 'pending')
-        : Promise.resolve({ count: 0, error: null }),
-    ]);
+    const [totalRes, cancelledRes, convertedRes, actionRes, midtransPendingRes, paidUnconfirmedRes] =
+      await Promise.all([
+        buildCountBase(),
+        buildCountBase().eq('status', 'cancelled'),
+        withPaymentCols
+          ? buildCountBase()
+              .neq('status', 'cancelled')
+              .or('status.eq.converted_to_pos,payment_status.eq.paid,linked_pos_order_id.not.is.null')
+          : buildCountBase()
+              .neq('status', 'cancelled')
+              .or('status.eq.converted_to_pos,linked_pos_order_id.not.is.null'),
+        withPaymentCols
+          ? buildCountBase()
+              .neq('status', 'cancelled')
+              .neq('status', 'converted_to_pos')
+              .neq('payment_status', 'paid')
+              .is('linked_pos_order_id', null)
+          : buildCountBase()
+              .neq('status', 'cancelled')
+              .neq('status', 'converted_to_pos')
+              .is('linked_pos_order_id', null),
+        withPaymentCols
+          ? buildCountBase()
+              .neq('status', 'cancelled')
+              .neq('status', 'converted_to_pos')
+              .is('linked_pos_order_id', null)
+              .eq('payment_mode', 'midtrans')
+              .eq('payment_status', 'pending')
+          : Promise.resolve({ count: 0, error: null }),
+        withPaymentCols
+          ? buildCountBase()
+              .eq('status', 'converted_to_pos')
+              .eq('payment_status', 'paid')
+              .not('linked_pos_order_id', 'is', null)
+              .is('handled_at', null)
+          : Promise.resolve({ count: 0, error: null }),
+      ]);
 
     const total = Number(totalRes.count || 0);
     const cancelled = Number(cancelledRes.count || 0);
     const converted = Number(convertedRes.count || 0);
-    const actionRequired = Number(actionRes.count || 0);
+    const unconvertedAction = Number(actionRes.count || 0);
+    const paidUnconfirmed = Number(paidUnconfirmedRes.count || 0);
+    const actionRequired = unconvertedAction + paidUnconfirmed;
     const midtransPending = Number(midtransPendingRes.count || 0);
-    const waAction = Math.max(0, actionRequired - midtransPending);
+    const waAction = Math.max(0, unconvertedAction - midtransPending);
 
     counts = {
       total,
       actionRequired,
+      paidUnconfirmed,
       waAction,
       midtransPending,
       converted,
@@ -1967,7 +2031,8 @@ export async function updateTenantOnlineStoreOrderStatus(params: {
   branchId?: string | null;
   isOwner: boolean;
   orderId: string;
-  status: OnlineStoreOrderStatus;
+  status?: OnlineStoreOrderStatus;
+  acknowledgeOnly?: boolean;
   linkedPosOrderId?: string | null;
   posCustomerName?: string | null;
   actorEmail: string;
@@ -1991,11 +2056,44 @@ export async function updateTenantOnlineStoreOrderStatus(params: {
     return { ok: false, status: 403, error: 'Pesanan ini berada di cabang lain.' };
   }
 
+  const nowIso = new Date().toISOString();
+
+  if (params.acknowledgeOnly) {
+    const { data: updatedAck, error: ackErr } = await params.adminClient
+      .from('online_store_orders')
+      .update({
+        handled_by_email: params.actorEmail,
+        handled_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq('id', params.orderId)
+      .eq('tenant_id', params.tenantId)
+      .select('*')
+      .single();
+
+    if (ackErr || !updatedAck) {
+      return {
+        ok: false,
+        status: 500,
+        error: ackErr?.message || 'Gagal mencatat konfirmasi penerimaan pesanan.',
+      };
+    }
+
+    return {
+      ok: true,
+      order: normalizeOrderRow(updatedAck as Record<string, unknown>),
+    };
+  }
+
+  if (!params.status) {
+    return { ok: false, status: 400, error: 'Status pesanan tidak valid.' };
+  }
+
   const basePayload: Record<string, unknown> = {
     status: params.status,
     handled_by_email: params.actorEmail,
-    handled_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
+    handled_at: nowIso,
+    updated_at: nowIso,
   };
   if (typeof params.linkedPosOrderId === 'string' && params.linkedPosOrderId.trim()) {
     basePayload.linked_pos_order_id = sanitizePlainText(params.linkedPosOrderId, 64);

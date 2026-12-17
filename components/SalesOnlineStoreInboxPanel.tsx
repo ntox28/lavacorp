@@ -1,59 +1,46 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import {
-  formatOnlineStoreOrderForWhatsapp,
-  type OnlineStoreOrderRecord,
-  type OnlineStoreOrderStatus,
-} from '../shared/onlineStoreTypes';
+import type { OnlineStoreOrderRecord } from '../shared/onlineStoreTypes';
 
 interface SalesOnlineStoreInboxPanelProps {
   activeBranchId?: string | null;
   storeName: string;
   isDemoMode: boolean;
   getAccessToken?: () => Promise<string | null>;
-  onApplyToPosOrder: (order: OnlineStoreOrderRecord) => void;
+  onApplyToPosOrder?: (order: OnlineStoreOrderRecord) => void;
+  onOpenOnlineStoreOrder?: (preset?: {
+    query?: string;
+    subFilter?: 'action_required' | 'paid_unconfirmed';
+  }) => void;
+  onUnconfirmedNotaIdsChange?: (notaIds: string[]) => void;
 }
 
-const STATUS_META: Record<
-  OnlineStoreOrderStatus,
-  { label: string; badgeClass: string }
-> = {
-  pending_review: {
-    label: 'Baru Masuk',
-    badgeClass: 'bg-amber-50 text-amber-800 border-amber-200',
-  },
-  confirmed: {
-    label: 'Dikonfirmasi',
-    badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
-  },
-  converted_to_pos: {
-    label: 'Masuk POS',
-    badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-200',
-  },
-  cancelled: {
-    label: 'Dibatalkan',
-    badgeClass: 'bg-gray-100 text-gray-600 border-gray-200',
-  },
+const formatRp = (val: number | null | undefined): string =>
+  `Rp ${Math.round(Number(val) || 0).toLocaleString('id-ID')}`;
+
+const formatShortTime = (iso: string | null | undefined): string => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
 };
 
 const SalesOnlineStoreInboxPanel: React.FC<SalesOnlineStoreInboxPanelProps> = ({
   activeBranchId,
-  storeName,
   isDemoMode,
   getAccessToken,
-  onApplyToPosOrder,
+  onOpenOnlineStoreOrder,
+  onUnconfirmedNotaIdsChange,
 }) => {
-  const [orders, setOrders] = useState<OnlineStoreOrderRecord[]>([]);
-  const [pendingCount, setPendingCount] = useState(0);
-  const [isEnabled, setIsEnabled] = useState(false);
-  const [isExpanded, setIsExpanded] = useState(false);
+  const [paidOrders, setPaidOrders] = useState<OnlineStoreOrderRecord[]>([]);
+  const [paidUnconfirmedCount, setPaidUnconfirmedCount] = useState(0);
+  const [isExpanded, setIsExpanded] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
-  const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
-  const [copiedOrderId, setCopiedOrderId] = useState<string | null>(null);
-  const [statusFilter, setStatusFilter] = useState<'pending_review' | 'all'>('pending_review');
 
-  const fetchInbox = useCallback(async () => {
+  const fetchPriorityPaidOrders = useCallback(async () => {
     if (isDemoMode || !getAccessToken) {
-      setIsEnabled(false);
+      setPaidOrders([]);
+      setPaidUnconfirmedCount(0);
+      onUnconfirmedNotaIdsChange?.([]);
       return;
     }
     setIsLoading(true);
@@ -62,286 +49,179 @@ const SalesOnlineStoreInboxPanel: React.FC<SalesOnlineStoreInboxPanelProps> = ({
       if (!token) return;
       const params = new URLSearchParams();
       if (activeBranchId) params.set('branchId', activeBranchId);
-      params.set('status', statusFilter);
+      params.set('bucket', 'paid_unconfirmed');
       params.set('limit', '30');
 
       const res = await fetch(`/api/tenant/online-store/orders?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok || data.schemaNotReady) {
-        setIsEnabled(false);
+        setPaidOrders([]);
+        setPaidUnconfirmedCount(0);
+        onUnconfirmedNotaIdsChange?.([]);
         return;
       }
+
       const nextOrders: OnlineStoreOrderRecord[] = Array.isArray(data.orders) ? data.orders : [];
-      const nextPending = Number(data.pendingCount || 0);
-      setOrders(nextOrders);
-      setPendingCount(nextPending);
-      setIsEnabled(nextPending > 0 || nextOrders.length > 0);
+      const nextCount = Number(data.counts?.paidUnconfirmed ?? nextOrders.length);
+      setPaidOrders(nextOrders);
+      setPaidUnconfirmedCount(nextCount);
+      onUnconfirmedNotaIdsChange?.(
+        nextOrders
+          .map((o) => o.linkedPosOrderId)
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      );
     } catch {
       // Silent fail so POS flow is never impacted
     } finally {
       setIsLoading(false);
     }
-  }, [activeBranchId, getAccessToken, isDemoMode, statusFilter]);
+  }, [activeBranchId, getAccessToken, isDemoMode, onUnconfirmedNotaIdsChange]);
 
   useEffect(() => {
-    void fetchInbox();
-  }, [fetchInbox]);
+    void fetchPriorityPaidOrders();
+  }, [fetchPriorityPaidOrders]);
 
-  const handleUpdateStatus = async (orderId: string, nextStatus: OnlineStoreOrderStatus) => {
-    if (!getAccessToken || isDemoMode) return;
-    setBusyOrderId(orderId);
-    try {
-      const token = await getAccessToken();
-      if (!token) return;
-      const res = await fetch(`/api/tenant/online-store/orders/${encodeURIComponent(orderId)}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ status: nextStatus }),
-      });
-      if (res.ok) {
-        await fetchInbox();
+  useEffect(() => {
+    if (isDemoMode || typeof window === 'undefined') return;
+    let debounceTimer: number | null = null;
+    const handleRefreshEvent = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
       }
-    } finally {
-      setBusyOrderId(null);
-    }
-  };
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        void fetchPriorityPaidOrders();
+      }, 350);
+    };
+    window.addEventListener('nalamedia:online-store-orders-changed', handleRefreshEvent);
+    return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      window.removeEventListener('nalamedia:online-store-orders-changed', handleRefreshEvent);
+    };
+  }, [fetchPriorityPaidOrders, isDemoMode]);
 
-  const handleCopyText = async (order: OnlineStoreOrderRecord) => {
-    const formatted = formatOnlineStoreOrderForWhatsapp({
-      storeName,
-      orderCode: order.orderCode,
-      customerName: order.customerName,
-      customerPhone: order.customerPhone,
-      deliveryMethod: order.deliveryMethod,
-      deliveryAddress: order.deliveryAddress,
-      designLink: order.designLink,
-      generalNote: order.generalNote,
-      items: order.items,
-      estimatedTotal: order.estimatedTotal,
-    });
-    try {
-      await navigator.clipboard.writeText(formatted);
-      setCopiedOrderId(order.id);
-      window.setTimeout(() => setCopiedOrderId(null), 1800);
-    } catch {
-      // Ignore clipboard error
-    }
-  };
-
-  if (!isEnabled) return null;
+  const totalCount = Math.max(paidUnconfirmedCount, paidOrders.length);
+  if (isDemoMode || totalCount <= 0) return null;
 
   return (
-    <div className="mb-4 rounded-xl border border-indigo-200 bg-indigo-50/50 overflow-hidden">
-      <button
-        type="button"
-        onClick={() => setIsExpanded((prev) => !prev)}
-        className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-indigo-50 transition-colors"
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="w-2 h-2 rounded-full bg-indigo-600 flex-shrink-0" />
-          <span className="text-xs font-bold text-indigo-950 truncate">
-            Inbox Pesanan Online Store
+    <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50/70 shadow-xs overflow-hidden">
+      <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-amber-100/70 border-b border-amber-200/80">
+        <button
+          type="button"
+          onClick={() => setIsExpanded((prev) => !prev)}
+          className="flex items-center gap-2 min-w-0 text-left flex-1"
+        >
+          <span className="relative flex h-2.5 w-2.5 flex-shrink-0">
+            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-400 opacity-75" />
+            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-600" />
           </span>
-          {pendingCount > 0 && (
-            <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-indigo-600 text-white tabular-nums">
-              {pendingCount} Baru
-            </span>
-          )}
+          <span className="text-xs font-extrabold text-amber-950 truncate">
+            Order Online Lunas (Midtrans)
+          </span>
+          <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-rose-600 text-white tabular-nums flex-shrink-0">
+            {totalCount} Belum Dikonfirmasi
+          </span>
+        </button>
+
+        <div className="flex items-center gap-2 flex-shrink-0">
+          <button
+            type="button"
+            disabled={isLoading}
+            onClick={() => void fetchPriorityPaidOrders()}
+            className="text-[11px] font-semibold text-amber-900 hover:underline disabled:opacity-50"
+          >
+            {isLoading ? 'Memuat...' : 'Segarkan'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsExpanded((prev) => !prev)}
+            className="text-[11px] font-bold text-amber-900 hover:text-amber-950"
+          >
+            {isExpanded ? 'Tutup' : 'Buka'}
+          </button>
         </div>
-        <span className="text-xs font-semibold text-indigo-700 whitespace-nowrap">
-          {isExpanded ? 'Sembunyikan' : 'Lihat Pesanan'}
-        </span>
-      </button>
+      </div>
 
       {isExpanded && (
-        <div className="px-3.5 pb-3.5 pt-2 border-t border-indigo-100 bg-white space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setStatusFilter('pending_review')}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
-                  statusFilter === 'pending_review'
-                    ? 'bg-indigo-600 text-white border-indigo-600'
-                    : 'bg-white text-gray-600 border-gray-200'
-                }`}
-              >
-                Baru Masuk ({pendingCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setStatusFilter('all')}
-                className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
-                  statusFilter === 'all'
-                    ? 'bg-indigo-600 text-white border-indigo-600'
-                    : 'bg-white text-gray-600 border-gray-200'
-                }`}
-              >
-                Semua
-              </button>
-            </div>
-            <button
-              type="button"
-              disabled={isLoading}
-              onClick={() => void fetchInbox()}
-              className="text-[11px] font-semibold text-indigo-700 hover:underline disabled:opacity-50"
-            >
-              {isLoading ? 'Memuat...' : 'Segarkan'}
-            </button>
-          </div>
+        <div className="px-3.5 py-2.5 bg-white space-y-2">
+          <p className="text-[11px] text-amber-900 leading-snug">
+            Pesanan berikut sudah lunas via Midtrans dan masuk antrian otomatis. Buka detail di{' '}
+            <strong>Online Store</strong> untuk cek file/catatan lalu klik konfirmasi.
+          </p>
 
-          {orders.length === 0 ? (
-            <p className="text-xs text-gray-500 py-3 text-center">
-              Belum ada pesanan pada filter ini.
-            </p>
-          ) : (
-            <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
-              {orders.map((order) => {
-                const badge = STATUS_META[order.status] || STATUS_META.pending_review;
-                return (
-                  <div
-                    key={order.id}
-                    className="rounded-lg border border-gray-200 bg-gray-50/70 p-3 space-y-2"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-mono text-xs font-bold text-indigo-800">
-                            #{order.orderCode}
+          <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+            {paidOrders.map((order) => {
+              const firstItem = order.items?.[0];
+              const extraCount = Math.max(0, (order.items?.length || 0) - 1);
+              const paidTime = formatShortTime(order.paidAt || order.posAutoCreatedAt || order.createdAt);
+              const paidAmount =
+                order.paidAmount > 0
+                  ? order.paidAmount
+                  : order.totalChargedAmount > 0
+                    ? order.totalChargedAmount
+                    : order.estimatedTotal;
+
+              return (
+                <div
+                  key={order.id}
+                  className="rounded-lg border border-emerald-200 bg-emerald-50/40 px-3 py-2.5 flex flex-col gap-1.5"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {order.linkedPosOrderId && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-mono text-[10px] font-bold">
+                            {order.linkedPosOrderId}
                           </span>
-                          <span
-                            className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${badge.badgeClass}`}
-                          >
-                            {badge.label}
-                          </span>
-                          {order.paymentStatus === 'paid' && (
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded border bg-emerald-100 text-emerald-900 border-emerald-300">
-                              Lunas · Midtrans
-                            </span>
-                          )}
-                          {order.paymentMode === 'midtrans' && order.paymentStatus === 'pending' && (
-                            <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded border bg-sky-50 text-sky-800 border-sky-200">
-                              Menunggu Midtrans
-                            </span>
-                          )}
-                          {order.linkedPosOrderId && (
-                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-emerald-600 text-white">
-                              Nota #{order.linkedPosOrderId}
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-xs font-bold text-gray-900 mt-0.5 truncate">
-                          {order.customerName} · {order.customerPhone}
-                        </p>
-                        <p className="text-[11px] text-gray-500">
-                          {order.deliveryMethod === 'delivery'
-                            ? `Kirim: ${order.deliveryAddress || '-'}`
-                            : 'Ambil di Workshop'}
-                        </p>
+                        )}
+                        <span className="font-mono text-[11px] font-bold text-indigo-800">
+                          #{order.orderCode}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded border border-emerald-300 bg-emerald-100 text-emerald-900 text-[10px] font-bold">
+                          Lunas Midtrans{paidTime ? ` · ${paidTime}` : ''}
+                        </span>
                       </div>
-                      <span className="text-xs font-bold text-gray-900 tabular-nums whitespace-nowrap">
-                        Rp {Math.round(order.estimatedTotal).toLocaleString('id-ID')}
-                      </span>
-                    </div>
-
-                    <div className="text-[11px] text-gray-700 space-y-0.5 border-t border-gray-200/70 pt-1.5">
-                      {order.items.map((item, i) => (
-                        <div key={`${order.id}-${i}`} className="flex justify-between gap-2">
-                          <span className="truncate">
-                            {item.itemDescription ? <strong>{item.itemDescription}</strong> : null}
-                            {item.itemDescription ? ' · ' : ''}
-                            {item.qty}× {item.publicTitle || item.productName}
-                            {item.isAreaBased && item.lengthCm && item.widthCm
-                              ? ` (${item.lengthCm}×${item.widthCm} cm)`
-                              : ''}
-                            {item.finishingName && item.finishingName !== 'Tanpa Finishing'
-                              ? ` · ${item.finishingName}`
-                              : ''}
-                          </span>
-                          <span className="tabular-nums text-gray-500 flex-shrink-0">
-                            Rp {Math.round(item.lineSubtotal).toLocaleString('id-ID')}
-                          </span>
-                        </div>
-                      ))}
-                      {order.designLink && (
-                        <p className="text-[11px] text-indigo-700 truncate pt-0.5">
-                          Desain:{' '}
-                          <a
-                            href={order.designLink}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="underline"
-                          >
-                            Buka Link File
-                          </a>
+                      <p className="text-xs font-bold text-gray-900 truncate mt-1">
+                        {order.customerName}{' '}
+                        <span className="font-normal text-gray-500">({order.customerPhone})</span>
+                      </p>
+                      {firstItem && (
+                        <p className="text-[11px] text-gray-600 truncate">
+                          {firstItem.itemDescription || firstItem.publicTitle || firstItem.productName}
+                          {extraCount > 0 ? ` (+${extraCount} item)` : ''}
                         </p>
                       )}
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                      {!order.linkedPosOrderId &&
-                        order.paymentStatus !== 'paid' &&
-                        order.status !== 'converted_to_pos' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onApplyToPosOrder(order);
-                              if (order.status === 'pending_review') {
-                                void handleUpdateStatus(order.id, 'confirmed');
-                              }
-                            }}
-                            className="px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-semibold hover:bg-indigo-700"
-                          >
-                            Isi ke Form Order POS
-                          </button>
-                        )}
-                      {!order.linkedPosOrderId &&
-                        order.paymentStatus !== 'paid' &&
-                        order.status !== 'converted_to_pos' && (
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyText(order)}
-                            className="px-2 py-1 rounded-md border border-gray-300 bg-white text-[11px] font-medium text-gray-700 hover:bg-gray-50"
-                          >
-                            {copiedOrderId === order.id ? 'Tersalin' : 'Salin Teks'}
-                          </button>
-                        )}
-                      {order.status !== 'converted_to_pos' &&
-                        !order.linkedPosOrderId &&
-                        order.paymentStatus !== 'paid' && (
-                          <button
-                            type="button"
-                            disabled={busyOrderId === order.id}
-                            onClick={() => void handleUpdateStatus(order.id, 'converted_to_pos')}
-                            className="px-2 py-1 rounded-md border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
-                          >
-                            Tandai Selesai
-                          </button>
-                        )}
-                      {order.status !== 'cancelled' &&
-                        order.status !== 'converted_to_pos' &&
-                        !order.linkedPosOrderId &&
-                        order.paymentStatus !== 'paid' && (
-                          <button
-                            type="button"
-                            disabled={busyOrderId === order.id}
-                            onClick={() => void handleUpdateStatus(order.id, 'cancelled')}
-                            className="px-2 py-1 rounded-md border border-gray-200 bg-white text-[11px] font-medium text-gray-500 hover:text-red-600 disabled:opacity-50"
-                          >
-                            Tolak
-                          </button>
-                        )}
-                    </div>
+                    <span className="text-xs font-extrabold text-emerald-800 tabular-nums whitespace-nowrap">
+                      {formatRp(paidAmount)}
+                    </span>
                   </div>
-                );
-              })}
-            </div>
-          )}
+
+                  {onOpenOnlineStoreOrder && (
+                    <div className="flex items-center justify-end pt-1 border-t border-emerald-200/60">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenOnlineStoreOrder({
+                            query: order.orderCode,
+                            subFilter: 'paid_unconfirmed',
+                          })
+                        }
+                        className="px-2.5 py-1 rounded-md bg-indigo-600 text-white text-[11px] font-bold hover:bg-indigo-700 transition-colors"
+                      >
+                        Lihat &amp; Konfirmasi di Online Store &rarr;
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>

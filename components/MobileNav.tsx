@@ -46,6 +46,7 @@ interface MobileNavProps {
   isWakeLockActive?: boolean;
   onToggleWakeLock?: () => void;
   isOnlineStoreAddonActive?: boolean;
+  onlineStoreAttentionCount?: number;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -103,6 +104,7 @@ const MobileNav: React.FC<MobileNavProps> = ({
   isWakeLockActive = false,
   onToggleWakeLock,
   isOnlineStoreAddonActive = false,
+  onlineStoreAttentionCount = 0,
 }) => {
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [menuSearch, setMenuSearch] = useState('');
@@ -470,6 +472,12 @@ const MobileNav: React.FC<MobileNavProps> = ({
                     {quickShortcuts.map((item) => {
                       const isActive = activeMenu === item.key;
                       const shortLabel = SHORTCUT_SHORT_LABELS[item.key] || item.label;
+                      const shortcutBadge =
+                        item.key === 'onlineStore' && onlineStoreAttentionCount > 0
+                          ? onlineStoreAttentionCount > 99
+                            ? '99+'
+                            : String(onlineStoreAttentionCount)
+                          : '';
                       return (
                         <button
                           key={item.key}
@@ -484,9 +492,18 @@ const MobileNav: React.FC<MobileNavProps> = ({
                           <span className={`h-6 w-6 flex-shrink-0 ${isActive ? 'text-white' : 'text-pink-600'}`}>
                             {item.icon}
                           </span>
-                          <span className="text-sm font-semibold leading-tight truncate">
+                          <span className="text-sm font-semibold leading-tight truncate flex-1">
                             {shortLabel}
                           </span>
+                          {shortcutBadge && (
+                            <span
+                              className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-extrabold leading-none inline-flex items-center justify-center flex-shrink-0 tabular-nums ${
+                                isActive ? 'bg-white text-pink-700' : 'bg-rose-600 text-white'
+                              }`}
+                            >
+                              {shortcutBadge}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -540,12 +557,20 @@ const MobileNav: React.FC<MobileNavProps> = ({
                               )
                             )}
                           </div>
-                          {isLocked && (
+                          {isLocked ? (
                             <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-gray-500 bg-gray-200 px-1.5 py-0.5 rounded flex-shrink-0 whitespace-nowrap">
                               <LockClosedIcon className="h-3 w-3" />
                               <span>{badgeLabel}</span>
                             </span>
-                          )}
+                          ) : item.key === 'onlineStore' && onlineStoreAttentionCount > 0 ? (
+                            <span
+                              className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-extrabold leading-none inline-flex items-center justify-center flex-shrink-0 tabular-nums ${
+                                isActive ? 'bg-white text-pink-700' : 'bg-rose-600 text-white'
+                              }`}
+                            >
+                              {onlineStoreAttentionCount > 99 ? '99+' : onlineStoreAttentionCount}
+                            </span>
+                          ) : null}
                         </button>
                       );
                     })}
@@ -631,8 +656,13 @@ const MobileNav: React.FC<MobileNavProps> = ({
                 aria-hidden="true"
               />
             )}
-            <span className="h-6 w-6 flex items-center justify-center flex-shrink-0">
+            <span className="relative h-6 w-6 flex items-center justify-center flex-shrink-0">
               <Squares2X2Icon className="h-6 w-6" />
+              {onlineStoreAttentionCount > 0 && (
+                <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[10px] font-extrabold leading-none flex items-center justify-center tabular-nums">
+                  {onlineStoreAttentionCount > 99 ? '99+' : onlineStoreAttentionCount}
+                </span>
+              )}
             </span>
             <span className="text-[11px] leading-tight truncate max-w-full">
               Menu

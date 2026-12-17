@@ -353,6 +353,7 @@ export interface OnlineStoreOrderRecord {
 
 export type OnlineStoreOrderFilterBucket =
   | 'action_required'
+  | 'paid_unconfirmed'
   | 'wa_action'
   | 'midtrans_pending'
   | 'converted'
@@ -362,6 +363,7 @@ export type OnlineStoreOrderFilterBucket =
 export interface OnlineStoreOrdersBucketCounts {
   total: number;
   actionRequired: number;
+  paidUnconfirmed: number;
   waAction: number;
   midtransPending: number;
   converted: number;

@@ -8700,6 +8700,14 @@ export function createApiApp(): express.Express {
       const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
       if (!ctx) return;
 
+      const requestedBranch =
+        typeof req.query?.branchId === 'string' && UUID_REGEX.test(req.query.branchId.trim())
+          ? req.query.branchId.trim()
+          : null;
+      const effectiveBranchId = ctx.isOwner
+        ? requestedBranch
+        : ctx.callerProfile.branch_id || null;
+
       const bundle = await getTenantOnlineStoreBundle({
         adminClient: ctx.adminClient,
         tenant: {
@@ -8710,6 +8718,7 @@ export function createApiApp(): express.Express {
           trial_ends_at: ctx.tenant.trial_ends_at ?? null,
           current_period_end: ctx.tenant.current_period_end ?? null,
         },
+        branchId: effectiveBranchId,
       });
 
       res.setHeader('Cache-Control', 'no-store');
@@ -8731,6 +8740,7 @@ export function createApiApp(): express.Express {
           : null,
         publishedProductCount: bundle.publishedProductCount,
         pendingOrdersCount: bundle.pendingOrdersCount,
+        paidUnconfirmedCount: bundle.paidUnconfirmedCount,
       });
     } catch (err: unknown) {
       console.error('[GET /api/tenant/online-store/summary] error:', err);
@@ -8814,6 +8824,7 @@ export function createApiApp(): express.Express {
       const rawBucket = typeof req.query?.bucket === 'string' ? req.query.bucket.trim() : '';
       const bucketFilter =
         rawBucket === 'action_required' ||
+        rawBucket === 'paid_unconfirmed' ||
         rawBucket === 'wa_action' ||
         rawBucket === 'midtrans_pending' ||
         rawBucket === 'converted' ||
@@ -8861,13 +8872,17 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'ID pesanan tidak valid.' });
       }
 
+      const acknowledgeOnly = req.body?.acknowledgeOnly === true;
       const rawStatus = String(req.body?.status || '').trim();
-      if (
-        rawStatus !== 'pending_review' &&
-        rawStatus !== 'confirmed' &&
-        rawStatus !== 'converted_to_pos' &&
-        rawStatus !== 'cancelled'
-      ) {
+      const validatedStatus =
+        rawStatus === 'pending_review' ||
+        rawStatus === 'confirmed' ||
+        rawStatus === 'converted_to_pos' ||
+        rawStatus === 'cancelled'
+          ? rawStatus
+          : undefined;
+
+      if (!acknowledgeOnly && !validatedStatus) {
         return res.status(400).json({ error: 'Status pesanan tidak valid.' });
       }
 
@@ -8882,7 +8897,8 @@ export function createApiApp(): express.Express {
         branchId: ctx.callerProfile.branch_id || null,
         isOwner: ctx.isOwner,
         orderId,
-        status: rawStatus,
+        status: validatedStatus,
+        acknowledgeOnly,
         linkedPosOrderId,
         posCustomerName,
         actorEmail: ctx.callerUser.email || '',

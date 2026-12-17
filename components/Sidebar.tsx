@@ -26,6 +26,7 @@ interface SidebarProps {
   activeBranch?: BranchItem | null;
   branchesCount?: number;
   isOnlineStoreAddonActive?: boolean;
+  onlineStoreAttentionCount?: number;
 }
 
 const getInitials = (text: string, fallback = 'TC'): string => {
@@ -51,6 +52,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   activeBranch = null,
   branchesCount = 0,
   isOnlineStoreAddonActive = false,
+  onlineStoreAttentionCount = 0,
 }) => {
   const baseTransition = 'transition-all duration-300 ease-in-out';
 
@@ -115,9 +117,17 @@ const Sidebar: React.FC<SidebarProps> = ({
       );
     }
 
+    const attentionCount = item.key === 'onlineStore' ? Math.max(0, onlineStoreAttentionCount) : 0;
+    const attentionBadgeText = attentionCount > 99 ? '99+' : String(attentionCount);
+
     return (
       <a
         href="#"
+        title={
+          attentionCount > 0
+            ? `${item.label} (${attentionCount} pesanan perlu ditindaklanjuti)`
+            : item.label
+        }
         onClick={(e) => {
           e.preventDefault();
           onMenuClick(item.key);
@@ -128,14 +138,30 @@ const Sidebar: React.FC<SidebarProps> = ({
             : 'hover:bg-pink-50 hover:text-pink-600'
         } ${!isOpen && 'justify-center'}`}
       >
-        <div className="w-6 h-6">{item.icon}</div>
-        <span
-          className={`ml-4 font-medium ${baseTransition} ${
-            !isOpen && 'opacity-0 hidden'
-          }`}
-        >
-          {item.label}
-        </span>
+        <div className="relative w-6 h-6 flex-shrink-0">
+          {item.icon}
+          {!isOpen && attentionCount > 0 && (
+            <span className="absolute -top-1.5 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-rose-600 text-white text-[10px] font-extrabold leading-none flex items-center justify-center shadow-sm tabular-nums">
+              {attentionBadgeText}
+            </span>
+          )}
+        </div>
+        {isOpen && (
+          <div className="ml-4 flex-1 min-w-0 flex items-center justify-between gap-2">
+            <span className="font-medium truncate">{item.label}</span>
+            {attentionCount > 0 && (
+              <span
+                className={`min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-extrabold leading-none inline-flex items-center justify-center flex-shrink-0 tabular-nums ${
+                  activeMenu === item.key
+                    ? 'bg-white text-pink-700'
+                    : 'bg-rose-600 text-white shadow-xs'
+                }`}
+              >
+                {attentionBadgeText}
+              </span>
+            )}
+          </div>
+        )}
       </a>
     );
   };

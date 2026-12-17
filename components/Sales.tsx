@@ -458,6 +458,10 @@ interface SalesProps {
   tenantAiSettings?: TenantAiSettings;
   pendingOnlineStoreOrderForPos?: OnlineStoreOrderRecord | null;
   onClearPendingOnlineStoreOrderForPos?: () => void;
+  onOpenOnlineStoreOrder?: (preset?: {
+    query?: string;
+    subFilter?: 'action_required' | 'paid_unconfirmed';
+  }) => void;
 }
 
 const NALA_CUSTOMER_LEVELS: PriceAssistantCustomerLevel[] = [
@@ -474,10 +478,10 @@ const Sales: React.FC<SalesProps> = ({
   allOrders, boardData, noteCounter, notePrefix, onUpdateNoteSettings,
   receivables, profile, onSaveLegacyOrder, productCostMetadata, productCostGroups, finishingCostMetadata, storeInfo, paymentMethods,
   isTenantOwner = false, isDemoMode = false, tenantPlan, activeBranchId = null, getAccessToken, isFullHistoryLoaded = false, tenantAiSettings,
-  pendingOnlineStoreOrderForPos = null, onClearPendingOnlineStoreOrderForPos
+  pendingOnlineStoreOrderForPos = null, onClearPendingOnlineStoreOrderForPos, onOpenOnlineStoreOrder
 }) => {
   const [orderItems, setOrderItems] = useState<OrderItemData[]>(getInitialState().orderItems);
-  const [customer, setCustomer] = useState(getInitialState().customer);
+  const [customer, setCustomer] = useState<string>(getInitialState().customer);
   const [orderDate, setOrderDate] = useState(getInitialState().orderDate);
   const [totalPrice, setTotalPrice] = useState(0);
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
@@ -488,9 +492,53 @@ const Sales: React.FC<SalesProps> = ({
   const [modalData, setModalData] = useState<{ title: string; orders: CardData[] } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [queueDateFilter, setQueueDateFilter] = useState<'all' | 'today' | 'older'>('all');
+  const [unconfirmedOnlineNotaIds, setUnconfirmedOnlineNotaIds] = useState<string[]>([]);
   const [isNotaSettingsOpen, setIsNotaSettingsOpen] = useState(false);
   const [mode, setMode] = useState<'order' | 'simulation' | 'markup' | 'legacy'>('order');
   const [simulationResult, setSimulationResult] = useState<SavedOrder | null>(null);
+
+  const onlineStoreMetaByOrderId = useMemo(() => {
+    const map = new Map<string, { isOnlineStore: boolean; isPaidMidtrans: boolean; orderCode?: string }>();
+    const recById = new Map<string, ReceivableItem>();
+    for (const rec of receivables) {
+      recById.set(rec.id, rec);
+    }
+    const onlCodeRegex = /\(#(ONL-[A-Z0-9-]+)\)/i;
+    for (const order of unprocessedOrders) {
+      const rec = recById.get(order.id);
+      const onlinePayment = Array.isArray(rec?.payments)
+        ? rec.payments.find(
+            (p) =>
+              (p as { source?: string })?.source === 'online_store' ||
+              Boolean((p as { onlineStoreOrderCode?: string })?.onlineStoreOrderCode)
+          )
+        : undefined;
+      let orderCode: string | undefined = (onlinePayment as { onlineStoreOrderCode?: string } | undefined)
+        ?.onlineStoreOrderCode;
+      if (!orderCode) {
+        const matchedText =
+          (order.orderItems || [])
+            .map((it) => it.description || '')
+            .join(' ')
+            .match(onlCodeRegex)?.[1] ||
+          (order.details || '').match(onlCodeRegex)?.[1];
+        if (matchedText) orderCode = matchedText.toUpperCase();
+      }
+      if (onlinePayment || orderCode) {
+        map.set(order.id, {
+          isOnlineStore: true,
+          isPaidMidtrans: Boolean(onlinePayment) || rec?.paymentStatus === 'Lunas',
+          orderCode,
+        });
+      }
+    }
+    return map;
+  }, [receivables, unprocessedOrders]);
+
+  const unconfirmedOnlineNotaIdSet = useMemo(
+    () => new Set(unconfirmedOnlineNotaIds),
+    [unconfirmedOnlineNotaIds]
+  );
 
   // --- NALA AI CENTER (On-Demand di Simulasi Harga, khusus Owner & Admin) ---
   const canUseAiPriceAssistantRole = Boolean(isTenantOwner || profile?.level === 'Admin');
@@ -2815,6 +2863,8 @@ const Sales: React.FC<SalesProps> = ({
                 isDemoMode={Boolean(isDemoMode)}
                 getAccessToken={getAccessToken}
                 onApplyToPosOrder={handleApplyOnlineStoreInboxOrder}
+                onOpenOnlineStoreOrder={onOpenOnlineStoreOrder}
+                onUnconfirmedNotaIdsChange={setUnconfirmedOnlineNotaIds}
               />
               <h2 className="text-xl font-bold mb-4 border-b pb-4">Order Hari Ini</h2>
               <div className="relative mb-3">
@@ -2883,8 +2933,19 @@ const Sales: React.FC<SalesProps> = ({
                     const orderDiff = getOrderDiffDaysFromToday(order.orderDate);
                     const dateParts = order.orderDate?.slice(0, 10).split('-') || [];
                     const shortOrderDate = dateParts.length === 3 ? `${dateParts[2]}/${dateParts[1]}` : order.orderDate;
+                    const onlineMeta = onlineStoreMetaByOrderId.get(order.id);
+                    const isUnconfirmedOnline = unconfirmedOnlineNotaIdSet.has(order.id);
                     return (
-                    <div key={order.id} className="bg-gray-50 p-4 rounded-lg border">
+                    <div
+                      key={order.id}
+                      className={`p-4 rounded-lg border ${
+                        isUnconfirmedOnline
+                          ? 'bg-emerald-50/40 border-emerald-300 border-l-4 border-l-emerald-500'
+                          : onlineMeta?.isOnlineStore
+                            ? 'bg-gray-50 border-indigo-200 border-l-4 border-l-indigo-500'
+                            : 'bg-gray-50'
+                      }`}
+                    >
                       <div className="flex justify-between items-start gap-2">
                         <div>
                           <h3 className="font-bold text-purple-700">{order.customer}</h3>
@@ -2901,6 +2962,31 @@ const Sales: React.FC<SalesProps> = ({
                               <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-blue-100 text-blue-700">
                                 Hari ini
                               </span>
+                            )}
+                            {onlineMeta?.isOnlineStore && (
+                              <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-indigo-100 text-indigo-800">
+                                Online Store
+                              </span>
+                            )}
+                            {onlineMeta?.isPaidMidtrans && (
+                              <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-emerald-100 text-emerald-800">
+                                Lunas Midtrans
+                              </span>
+                            )}
+                            {isUnconfirmedOnline && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenOnlineStoreOrder?.({
+                                    query: onlineMeta?.orderCode || order.id,
+                                    subFilter: 'paid_unconfirmed',
+                                  })
+                                }
+                                className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-rose-100 text-rose-800 hover:bg-rose-200 transition-colors"
+                                title="Buka halaman Online Store untuk cek detail dan konfirmasi"
+                              >
+                                Perlu Konfirmasi
+                              </button>
                             )}
                           </div>
                         </div>

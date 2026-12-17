@@ -43,16 +43,24 @@ interface OnlineStoreWorkspaceProps {
   onOpenOnlineStoreSettings: () => void;
   onOpenReceivableByNota?: (notaId: string) => void;
   onPosDataChanged?: () => void;
+  focusPreset?: {
+    query?: string;
+    subFilter?: 'action_required' | 'paid_unconfirmed';
+    nonce: number;
+  } | null;
+  onClearFocusPreset?: () => void;
+  onAttentionCountChanged?: (nextCount: number) => void;
 }
 
 type OrderPrimaryTab = 'action_required' | 'converted' | 'cancelled' | 'all';
-type ActionSubFilter = 'action_required' | 'wa_action' | 'midtrans_pending';
+type ActionSubFilter = 'action_required' | 'paid_unconfirmed' | 'wa_action' | 'midtrans_pending';
 
 const ORDERS_PAGE_SIZE = 40;
 
 const EMPTY_COUNTS: OnlineStoreOrdersBucketCounts = {
   total: 0,
   actionRequired: 0,
+  paidUnconfirmed: 0,
   waAction: 0,
   midtransPending: 0,
   converted: 0,
@@ -149,6 +157,9 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   onOpenOnlineStoreSettings,
   onOpenReceivableByNota,
   onPosDataChanged,
+  focusPreset = null,
+  onClearFocusPreset,
+  onAttentionCountChanged,
 }) => {
   const [store, setStore] = useState<TenantOnlineStoreConfig | null>(null);
   const [publishedProductCount, setPublishedProductCount] = useState(0);
@@ -183,6 +194,18 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     }, 300);
     return () => window.clearTimeout(timer);
   }, [searchQuery]);
+
+  useEffect(() => {
+    if (!focusPreset) return;
+    setActivePrimaryTab('action_required');
+    setActionSubFilter(focusPreset.subFilter || 'paid_unconfirmed');
+    if (typeof focusPreset.query === 'string') {
+      const q = focusPreset.query.trim();
+      setSearchQuery(q);
+      setDebouncedSearch(q);
+    }
+    onClearFocusPreset?.();
+  }, [focusPreset, onClearFocusPreset]);
 
   const effectiveBucket: OnlineStoreOrderFilterBucket = useMemo(() => {
     if (activePrimaryTab === 'action_required') {
@@ -265,14 +288,17 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           });
           setHasMore(Boolean(ordersData.hasMore));
           if (ordersData.counts && typeof ordersData.counts === 'object') {
+            const nextActionRequired = Number(ordersData.counts.actionRequired || 0);
             setCounts({
               total: Number(ordersData.counts.total || 0),
-              actionRequired: Number(ordersData.counts.actionRequired || 0),
+              actionRequired: nextActionRequired,
+              paidUnconfirmed: Number(ordersData.counts.paidUnconfirmed || 0),
               waAction: Number(ordersData.counts.waAction || 0),
               midtransPending: Number(ordersData.counts.midtransPending || 0),
               converted: Number(ordersData.counts.converted || 0),
               cancelled: Number(ordersData.counts.cancelled || 0),
             });
+            onAttentionCountChanged?.(nextActionRequired);
           }
         } else if (!ordersData?.schemaNotReady) {
           setFeedback({
@@ -300,6 +326,72 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeBranchId, effectiveBucket, debouncedSearch, isDemoMode]);
+
+  useEffect(() => {
+    if (isDemoMode || typeof window === 'undefined') return;
+    let debounceTimer: number | null = null;
+    const handleOrdersChanged = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
+      }, 400);
+    };
+    window.addEventListener('nalamedia:online-store-orders-changed', handleOrdersChanged);
+    return () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      window.removeEventListener('nalamedia:online-store-orders-changed', handleOrdersChanged);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDemoMode, activeBranchId, effectiveBucket, debouncedSearch]);
+
+  const handleAcknowledgePaidOrder = async (order: OnlineStoreOrderRecord) => {
+    if (isDemoMode) return;
+    setBusyOrderId(order.id);
+    setFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch(`/api/tenant/online-store/orders/${encodeURIComponent(order.id)}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ acknowledgeOnly: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setFeedback({
+          type: 'error',
+          text: data?.error || 'Gagal mencatat konfirmasi pesanan.',
+        });
+        return;
+      }
+      setFeedback({
+        type: 'success',
+        text: `Pesanan #${order.orderCode}${
+          order.linkedPosOrderId ? ` (Nota #${order.linkedPosOrderId})` : ''
+        } telah dikonfirmasi diterima oleh karyawan.`,
+        notaId: order.linkedPosOrderId || undefined,
+      });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
+      }
+      await loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal mencatat konfirmasi pesanan.',
+      });
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
 
   const handleUpdateOrderStatus = async (
     orderId: string,
@@ -337,6 +429,9 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               ? 'Pesanan ditandai sudah dikonfirmasi dengan pelanggan.'
               : 'Status pesanan berhasil diperbarui.',
       });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
+      }
       await loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
     } catch (err: unknown) {
       setFeedback({
@@ -440,6 +535,9 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         });
       }
 
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
+      }
       await loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
     } catch (err: unknown) {
       setFeedback({
@@ -663,9 +761,20 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
             setActivePrimaryTab('action_required');
             setActionSubFilter('action_required');
           }}
-          className="text-left bg-white border border-amber-200 rounded-xl p-4 hover:bg-amber-50/40 transition-colors"
+          className={`text-left bg-white border rounded-xl p-4 transition-colors ${
+            counts.actionRequired > 0
+              ? 'border-rose-300 ring-1 ring-rose-100 hover:bg-rose-50/40'
+              : 'border-amber-200 hover:bg-amber-50/40'
+          }`}
         >
-          <p className="text-xs font-medium text-amber-800">Perlu Tindakan</p>
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-amber-800">Perlu Tindakan</p>
+            {counts.paidUnconfirmed > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold tabular-nums">
+                {counts.paidUnconfirmed} Lunas Baru
+              </span>
+            )}
+          </div>
           <p className="text-2xl font-extrabold text-amber-900 mt-1 tabular-nums">
             {counts.actionRequired}
           </p>
@@ -774,9 +883,19 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                 {
                   key: 'action_required',
                   label: `Semua Perlu Tindakan (${counts.actionRequired})`,
+                  priority: false,
                 },
-                { key: 'wa_action', label: `Konfirmasi WA (${counts.waAction})` },
-                { key: 'midtrans_pending', label: `Menunggu Midtrans (${counts.midtransPending})` },
+                {
+                  key: 'paid_unconfirmed',
+                  label: `Lunas Midtrans · Belum Dikonfirmasi (${counts.paidUnconfirmed})`,
+                  priority: counts.paidUnconfirmed > 0,
+                },
+                { key: 'wa_action', label: `Konfirmasi WA (${counts.waAction})`, priority: false },
+                {
+                  key: 'midtrans_pending',
+                  label: `Menunggu Midtrans (${counts.midtransPending})`,
+                  priority: false,
+                },
               ] as const
             ).map((chip) => (
               <button
@@ -785,13 +904,45 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                 onClick={() => setActionSubFilter(chip.key)}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition-colors ${
                   actionSubFilter === chip.key
-                    ? 'bg-amber-100 text-amber-900 border-amber-300'
-                    : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                    ? chip.priority
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-amber-100 text-amber-900 border-amber-300'
+                    : chip.priority
+                      ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                      : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
                 }`}
               >
                 {chip.label}
               </button>
             ))}
+          </div>
+        )}
+
+        {/* Banner perhatian jika ada order lunas otomatis yang belum dikonfirmasi karyawan */}
+        {counts.paidUnconfirmed > 0 && (
+          <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-900">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex h-5 min-w-[20px] px-1.5 rounded-full bg-rose-600 text-white text-[11px] font-extrabold items-center justify-center tabular-nums flex-shrink-0">
+                {counts.paidUnconfirmed}
+              </span>
+              <span className="font-semibold">
+                Pesanan lunas via Midtrans sudah masuk antrian POS dan menunggu konfirmasi karyawan.
+              </span>
+            </div>
+            {!(activePrimaryTab === 'action_required' && actionSubFilter === 'paid_unconfirmed') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setActivePrimaryTab('action_required');
+                  setActionSubFilter('paid_unconfirmed');
+                  setSearchQuery('');
+                  setDebouncedSearch('');
+                }}
+                className="px-2.5 py-1 rounded-md bg-rose-600 text-white text-[11px] font-bold hover:bg-rose-700 flex-shrink-0"
+              >
+                Tampilkan Pesanan Lunas Baru
+              </button>
+            )}
           </div>
         )}
 
@@ -834,6 +985,11 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                 order.paymentStatus === 'paid' ||
                 order.status === 'converted_to_pos' ||
                 Boolean(order.linkedPosOrderId);
+              const isPaidUnconfirmed =
+                order.paymentStatus === 'paid' &&
+                order.status === 'converted_to_pos' &&
+                Boolean(order.linkedPosOrderId) &&
+                !order.handledAt;
               const normalizedPhone = normalizeStorefrontCustomerPhone(order.customerPhone);
               const waHref = normalizedPhone.valid
                 ? `https://wa.me/${normalizedPhone.whatsapp62}?text=${encodeURIComponent(
@@ -846,7 +1002,11 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               return (
                 <div
                   key={order.id}
-                  className="rounded-xl border border-gray-200 bg-gray-50/50 p-4 space-y-3"
+                  className={`rounded-xl border p-4 space-y-3 ${
+                    isPaidUnconfirmed
+                      ? 'border-rose-300 border-l-4 border-l-rose-600 bg-rose-50/30 shadow-xs'
+                      : 'border-gray-200 bg-gray-50/50'
+                  }`}
                 >
                   {/* Order Top Row */}
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -855,6 +1015,11 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                         <span className="font-mono text-sm font-extrabold text-indigo-900">
                           #{order.orderCode}
                         </span>
+                        {isPaidUnconfirmed && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-rose-600 text-white">
+                            Perlu Konfirmasi Karyawan
+                          </span>
+                        )}
                         <span
                           className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border ${paymentMeta.className}`}
                         >
@@ -874,6 +1039,9 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                       <p className="text-xs text-gray-500">
                         Masuk: {formatDateTimeId(order.createdAt)}
                         {order.paidAt ? ` · Dibayar: ${formatDateTimeId(order.paidAt)}` : ''}
+                        {isPaidOrConverted && order.handledAt
+                          ? ` · Dikonfirmasi: ${order.handledByEmail || 'Karyawan'} (${formatDateTimeId(order.handledAt)})`
+                          : ''}
                       </p>
                     </div>
 
@@ -1019,6 +1187,19 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                       </button>
                     )}
 
+                    {isPaidUnconfirmed && (
+                      <button
+                        type="button"
+                        disabled={busyOrderId === order.id}
+                        onClick={() => void handleAcknowledgePaidOrder(order)}
+                        className="px-3.5 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 disabled:opacity-50 shadow-xs"
+                      >
+                        {busyOrderId === order.id
+                          ? 'Menyimpan Konfirmasi...'
+                          : 'Konfirmasi Pesanan Diterima'}
+                      </button>
+                    )}
+
                     {order.linkedPosOrderId && onOpenReceivableByNota && (
                       <button
                         type="button"
@@ -1141,6 +1322,9 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               text: `Pesanan #${orderCode} (${customerName}) berhasil disimpan ke POS dengan nomor nota #${savedNotaId} (Belum Lunas · Dalam Antrian) dan dipindahkan ke tab Masuk POS.`,
               notaId: savedNotaId,
             });
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
+            }
             void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
           }}
         />
