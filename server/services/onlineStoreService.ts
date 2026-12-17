@@ -42,6 +42,7 @@ import {
   type EffectiveAddonAccess,
   type TenantMidtransEnvironment,
   type TenantMidtransPaymentMethodCode,
+  type TenantOrderPaymentStatus,
 } from '../../shared/tenantAiTypes.js';
 import {
   evaluateAddonAccess,
@@ -3668,6 +3669,37 @@ export async function syncTenantOnlineStoreOrderPayment(params: {
   };
 }
 
+async function recordOnlineStoreWebhookEventLog(params: {
+  adminClient: SupabaseClient;
+  tenantId: string | null;
+  environment: string | null;
+  eventType: string;
+  externalOrderId: string | null;
+  externalTransactionId: string | null;
+  signatureValid: boolean;
+  processingStatus: string;
+  errorMessage?: string | null;
+  payload: Record<string, unknown>;
+}): Promise<void> {
+  try {
+    await params.adminClient.from('tenant_order_payment_event_logs').insert({
+      tenant_id: params.tenantId,
+      transaction_id: null,
+      provider: 'midtrans',
+      environment: params.environment,
+      event_type: params.eventType,
+      external_order_id: params.externalOrderId,
+      external_transaction_id: params.externalTransactionId,
+      signature_valid: params.signatureValid,
+      processing_status: params.processingStatus,
+      error_message: params.errorMessage || null,
+      payload: params.payload,
+    });
+  } catch (err) {
+    console.warn('[onlineStoreService] Gagal mencatat log event webhook:', err);
+  }
+}
+
 export async function processOnlineStoreMidtransWebhook(params: {
   adminClient: SupabaseClient;
   body: unknown;
@@ -3681,8 +3713,24 @@ export async function processOnlineStoreMidtransWebhook(params: {
       ? (params.body as Record<string, unknown>)
       : {};
   const externalOrderId = typeof payload.order_id === 'string' ? payload.order_id.trim() : '';
+  const rawExternalTransactionId =
+    typeof payload.transaction_id === 'string' && payload.transaction_id.trim()
+      ? payload.transaction_id.trim()
+      : null;
 
   if (!externalOrderId || !externalOrderId.startsWith('OS-')) {
+    await recordOnlineStoreWebhookEventLog({
+      adminClient: params.adminClient,
+      tenantId: null,
+      environment: null,
+      eventType: 'midtrans_invalid_order_id',
+      externalOrderId: externalOrderId || null,
+      externalTransactionId: rawExternalTransactionId,
+      signatureValid: false,
+      processingStatus: 'online_store_rejected_invalid_payload',
+      errorMessage: 'Kode order Online Store Midtrans tidak valid.',
+      payload,
+    });
     return { ok: false, statusCode: 400, error: 'Kode order Online Store Midtrans tidak valid.' };
   }
 
@@ -3700,6 +3748,18 @@ export async function processOnlineStoreMidtransWebhook(params: {
   }
 
   if (!orderRow) {
+    await recordOnlineStoreWebhookEventLog({
+      adminClient: params.adminClient,
+      tenantId: null,
+      environment: null,
+      eventType: 'midtrans_unknown_order_id',
+      externalOrderId,
+      externalTransactionId: rawExternalTransactionId,
+      signatureValid: false,
+      processingStatus: 'online_store_ignored_not_found',
+      errorMessage: 'midtrans_external_order_id tidak ditemukan di online_store_orders.',
+      payload,
+    });
     return { ok: false, statusCode: 404, error: 'Transaksi Online Store tidak ditemukan.' };
   }
 
@@ -3729,33 +3789,288 @@ export async function processOnlineStoreMidtransWebhook(params: {
   });
 
   if (runtime.ok === false) {
+    await recordOnlineStoreWebhookEventLog({
+      adminClient: params.adminClient,
+      tenantId: order.tenantId,
+      environment: order.midtransEnvironment,
+      eventType: 'midtrans_gateway_runtime_error',
+      externalOrderId,
+      externalTransactionId: rawExternalTransactionId,
+      signatureValid: false,
+      processingStatus: 'online_store_rejected_gateway',
+      errorMessage: runtime.error,
+      payload,
+    });
     return { ok: false, statusCode: runtime.status, error: runtime.error };
   }
 
+  const effectiveEnvironment = order.midtransEnvironment || runtime.environment;
+  const expectedAmount = Math.round(order.totalChargedAmount || order.estimatedTotal);
+  const gatewayMerchantId = runtime.merchantId.trim();
+  const gatewayClientKey = runtime.clientKey.trim();
+
+  // 1. Verify SHA-512 signature strictly with this tenant's own decrypted Server Key
   const verified = verifyTenantMidtransWebhookSignature({
     payload,
     serverKey: runtime.serverKey,
   });
 
+  let verificationMethod: 'signature' | 'api_status_fallback' = 'signature';
+  let effectiveStatus: TenantOrderPaymentStatus = verified.status;
+  let effectiveEventType: string = verified.eventType;
+  let effectiveExternalTransactionId: string | null = verified.externalTransactionId;
+  let effectivePaymentType: string = verified.paymentType;
+  let effectiveGrossAmount: number | null = verified.grossAmount;
+  let effectiveGrossAmountRaw: string = verified.grossAmountRaw;
+  let effectiveRawPayload: Record<string, unknown> = payload;
+
   if (!verified.valid) {
-    return {
-      ok: false,
-      statusCode: 401,
-      error: verified.reason || 'Tanda tangan webhook Midtrans tidak valid.',
-    };
+    // 1a. Incomplete payload -> HTTP 400 (never 401 and never bypassed)
+    if (
+      verified.failureCode === 'invalid_payload' ||
+      verified.eventType === 'midtrans_invalid_payload'
+    ) {
+      await recordOnlineStoreWebhookEventLog({
+        adminClient: params.adminClient,
+        tenantId: order.tenantId,
+        environment: effectiveEnvironment,
+        eventType: verified.eventType,
+        externalOrderId,
+        externalTransactionId: verified.externalTransactionId,
+        signatureValid: false,
+        processingStatus: 'online_store_rejected_invalid_payload',
+        errorMessage: verified.reason || 'Payload webhook Midtrans tidak lengkap.',
+        payload,
+      });
+      return {
+        ok: false,
+        statusCode: 400,
+        error: verified.reason || 'Payload webhook Midtrans tidak lengkap.',
+      };
+    }
+
+    // 1b. Missing decrypted server key -> HTTP 503
+    if (
+      verified.failureCode === 'missing_server_key' ||
+      verified.eventType === 'midtrans_missing_server_key'
+    ) {
+      await recordOnlineStoreWebhookEventLog({
+        adminClient: params.adminClient,
+        tenantId: order.tenantId,
+        environment: effectiveEnvironment,
+        eventType: verified.eventType,
+        externalOrderId,
+        externalTransactionId: verified.externalTransactionId,
+        signatureValid: false,
+        processingStatus: 'online_store_error_crypto_unavailable',
+        errorMessage: 'Server Key Midtrans tenant belum tersedia.',
+        payload,
+      });
+      return {
+        ok: false,
+        statusCode: 503,
+        error: 'Kredensial Midtrans tenant belum siap di server.',
+      };
+    }
+
+    // 1c. Signature mismatch -> check rotation signals & run authoritative server-to-server fallback
+    const payloadMerchantId = verified.merchantId || '';
+    const merchantIdMismatch = Boolean(
+      gatewayMerchantId &&
+        payloadMerchantId &&
+        gatewayMerchantId.toLowerCase() !== payloadMerchantId.toLowerCase()
+    );
+    const clientKeyRotated = Boolean(
+      order.midtransClientKey && gatewayClientKey && order.midtransClientKey !== gatewayClientKey
+    );
+    const isAlreadyPaid =
+      order.paymentStatus === 'paid' && Boolean(order.linkedPosOrderId);
+
+    let fallbackVerified = false;
+    let apiIndicatesRotatedKey = false;
+    let fallbackDiagnostic = '';
+
+    // Skip outbound status probe only when merchant_id already conflicts or an already-paid order clearly belongs to rotated clientKey
+    if (!merchantIdMismatch && !(isAlreadyPaid && clientKeyRotated)) {
+      try {
+        const apiStatus = await checkTenantMidtransTransactionStatus({
+          environment: effectiveEnvironment,
+          serverKey: runtime.serverKey,
+          externalOrderId,
+          fetchImpl: params.fetchImpl,
+        });
+
+        if (!apiStatus.found) {
+          apiIndicatesRotatedKey = true;
+          fallbackDiagnostic = 'status_api_not_found';
+        } else {
+          const apiOrderMatches =
+            !apiStatus.externalOrderId || apiStatus.externalOrderId === externalOrderId;
+          const apiAmountMatchesOrder =
+            apiStatus.grossAmount !== null &&
+            Math.abs(Math.round(apiStatus.grossAmount) - expectedAmount) <= 10;
+          const apiAmountMatchesPayload =
+            verified.grossAmount === null ||
+            (apiStatus.grossAmount !== null &&
+              Math.abs(Math.round(apiStatus.grossAmount) - Math.round(verified.grossAmount)) <= 10);
+          const apiMerchantMatchesGateway =
+            !gatewayMerchantId ||
+            !apiStatus.merchantId ||
+            gatewayMerchantId.toLowerCase() === apiStatus.merchantId.toLowerCase();
+          const apiMerchantMatchesPayload =
+            !payloadMerchantId ||
+            !apiStatus.merchantId ||
+            payloadMerchantId.toLowerCase() === apiStatus.merchantId.toLowerCase();
+          const apiTxIdMatchesPayload =
+            !verified.externalTransactionId ||
+            !apiStatus.externalTransactionId ||
+            verified.externalTransactionId === apiStatus.externalTransactionId;
+
+          if (
+            apiOrderMatches &&
+            apiAmountMatchesOrder &&
+            apiAmountMatchesPayload &&
+            apiMerchantMatchesGateway &&
+            apiMerchantMatchesPayload &&
+            apiTxIdMatchesPayload
+          ) {
+            // Strictly adopt authoritative values returned directly by Midtrans Get Status API
+            fallbackVerified = true;
+            verificationMethod = 'api_status_fallback';
+            effectiveStatus = apiStatus.status;
+            effectiveEventType = apiStatus.transactionStatus
+              ? `midtrans.${apiStatus.transactionStatus}`
+              : `midtrans.${apiStatus.status}`;
+            effectiveExternalTransactionId = apiStatus.externalTransactionId;
+            effectivePaymentType = apiStatus.paymentType || 'midtrans';
+            effectiveGrossAmount = apiStatus.grossAmount;
+            effectiveGrossAmountRaw = String(apiStatus.grossAmount);
+            effectiveRawPayload = apiStatus.rawResponse;
+          } else {
+            if (!apiMerchantMatchesGateway || !apiMerchantMatchesPayload) {
+              apiIndicatesRotatedKey = true;
+              fallbackDiagnostic = 'status_api_merchant_mismatch';
+            } else {
+              fallbackDiagnostic = 'status_api_field_mismatch';
+            }
+          }
+        }
+      } catch (fallbackErr: unknown) {
+        if (
+          fallbackErr instanceof TenantMidtransApiError &&
+          (fallbackErr.httpStatus === 401 ||
+            fallbackErr.httpStatus === 403 ||
+            fallbackErr.httpStatus === 404)
+        ) {
+          apiIndicatesRotatedKey = true;
+          fallbackDiagnostic = `status_api_http_${fallbackErr.httpStatus}`;
+        } else {
+          console.warn(
+            '[onlineStoreService] Midtrans webhook status-API fallback error:',
+            fallbackErr instanceof Error ? fallbackErr.message : 'unexpected_error'
+          );
+          fallbackDiagnostic = 'status_api_unavailable';
+        }
+      }
+    } else {
+      fallbackDiagnostic = merchantIdMismatch
+        ? 'merchant_id_mismatch'
+        : 'client_key_rotated_already_paid';
+    }
+
+    if (!fallbackVerified) {
+      const isRotatedKeyEvidence =
+        clientKeyRotated || merchantIdMismatch || apiIndicatesRotatedKey;
+
+      // Safe idempotent stop for already-paid orders whose credentials were rotated:
+      // Zero DB mutations on online_store_orders/orders/receivables; returns HTTP 200 to stop Midtrans retry emails.
+      if (isAlreadyPaid && isRotatedKeyEvidence) {
+        await recordOnlineStoreWebhookEventLog({
+          adminClient: params.adminClient,
+          tenantId: order.tenantId,
+          environment: effectiveEnvironment,
+          eventType: verified.eventType,
+          externalOrderId,
+          externalTransactionId: verified.externalTransactionId,
+          signatureValid: false,
+          processingStatus: 'online_store_ignored_already_settled_rotated_key',
+          errorMessage: `Notifikasi ulang untuk pesanan Online Store yang sudah lunas pada kredensial terotasi diabaikan secara idempoten (${fallbackDiagnostic || 'key_rotated'}).`,
+          payload,
+        });
+        return {
+          ok: true,
+          result: {
+            source: 'online_store',
+            orderCode: order.orderCode,
+            linkedPosOrderId: order.linkedPosOrderId,
+            paymentStatus: 'paid',
+            idempotent: true,
+            ignored: true,
+            externalOrderId,
+          },
+        };
+      }
+
+      const diagnosticNote = fallbackDiagnostic
+        ? ` (verifikasi silang: ${fallbackDiagnostic})`
+        : '';
+      await recordOnlineStoreWebhookEventLog({
+        adminClient: params.adminClient,
+        tenantId: order.tenantId,
+        environment: effectiveEnvironment,
+        eventType: verified.eventType,
+        externalOrderId,
+        externalTransactionId: verified.externalTransactionId,
+        signatureValid: false,
+        processingStatus: 'online_store_rejected_signature',
+        errorMessage: `${verified.reason || 'Tanda tangan webhook Midtrans tidak valid.'}${diagnosticNote}`,
+        payload,
+      });
+      return {
+        ok: false,
+        statusCode: 401,
+        error: verified.reason || 'Tanda tangan webhook Midtrans tidak valid.',
+      };
+    }
   }
 
-  const expectedAmount = Math.round(order.totalChargedAmount || order.estimatedTotal);
-  const reportedAmount = Math.round(Number(verified.grossAmount || 0));
-  if (reportedAmount > 0 && Math.abs(reportedAmount - expectedAmount) > 10) {
+  const isFallbackVerified = verificationMethod === 'api_status_fallback';
+  const fallbackAuditNote = isFallbackVerified
+    ? 'Signature awal mismatch; terverifikasi otoritatif melalui Midtrans Status API.'
+    : null;
+
+  // 2. Verify gross_amount matches order total
+  const reportedAmount =
+    effectiveGrossAmount !== null && Number.isFinite(Number(effectiveGrossAmount))
+      ? Math.round(Number(effectiveGrossAmount))
+      : null;
+  if (
+    reportedAmount === null ||
+    reportedAmount <= 0 ||
+    Math.abs(reportedAmount - expectedAmount) > 10
+  ) {
+    const msg = `Nominal webhook (${effectiveGrossAmountRaw || 'kosong'}) tidak sesuai dengan nilai tagihan pesanan (${expectedAmount}).`;
+    await recordOnlineStoreWebhookEventLog({
+      adminClient: params.adminClient,
+      tenantId: order.tenantId,
+      environment: effectiveEnvironment,
+      eventType: effectiveEventType,
+      externalOrderId,
+      externalTransactionId: effectiveExternalTransactionId,
+      signatureValid: !isFallbackVerified,
+      processingStatus: 'online_store_rejected_amount_mismatch',
+      errorMessage: msg,
+      payload,
+    });
     return {
       ok: false,
-      statusCode: 409,
+      statusCode: 400,
       error: 'Nominal webhook tidak sesuai dengan nilai tagihan pesanan.',
     };
   }
 
-  if (verified.status === 'settled') {
+  // 3. Settlement path -> atomic & idempotent DB RPC
+  if (effectiveStatus === 'settled') {
     const surchargeSnap = calculateCustomerMidtransSurcharge({
       principalAmount: order.principalAmount || order.estimatedTotal,
       selectedChannel: (order.paymentChannel as TenantMidtransPaymentMethodCode) || 'qris',
@@ -3766,16 +4081,49 @@ export async function processOnlineStoreMidtransWebhook(params: {
       adminClient: params.adminClient,
       order,
       externalOrderId,
-      externalTransactionId: verified.externalTransactionId,
-      paymentType: verified.paymentType,
+      externalTransactionId: effectiveExternalTransactionId,
+      paymentType: effectivePaymentType,
       grossAmount: reportedAmount || expectedAmount,
       feeRuleSnapshot: surchargeSnap as unknown as Record<string, unknown>,
-      rawPayload: payload,
+      rawPayload: effectiveRawPayload,
     });
 
     if (finalized.ok === false) {
+      await recordOnlineStoreWebhookEventLog({
+        adminClient: params.adminClient,
+        tenantId: order.tenantId,
+        environment: effectiveEnvironment,
+        eventType: effectiveEventType,
+        externalOrderId,
+        externalTransactionId: effectiveExternalTransactionId,
+        signatureValid: !isFallbackVerified,
+        processingStatus: 'online_store_error_apply_rpc',
+        errorMessage: finalized.error,
+        payload,
+      });
       return { ok: false, statusCode: finalized.status, error: finalized.error };
     }
+
+    const settledProcessingStatus = isFallbackVerified
+      ? finalized.idempotent
+        ? 'online_store_idempotent_duplicate_api_fallback'
+        : 'online_store_settled_via_api_fallback'
+      : finalized.idempotent
+        ? 'online_store_idempotent_duplicate'
+        : 'online_store_settled';
+
+    await recordOnlineStoreWebhookEventLog({
+      adminClient: params.adminClient,
+      tenantId: order.tenantId,
+      environment: effectiveEnvironment,
+      eventType: effectiveEventType,
+      externalOrderId,
+      externalTransactionId: effectiveExternalTransactionId,
+      signatureValid: !isFallbackVerified,
+      processingStatus: settledProcessingStatus,
+      errorMessage: fallbackAuditNote,
+      payload,
+    });
 
     return {
       ok: true,
@@ -3785,37 +4133,65 @@ export async function processOnlineStoreMidtransWebhook(params: {
         linkedPosOrderId: finalized.linkedPosOrderId,
         posCustomerName: finalized.posCustomerName,
         idempotent: finalized.idempotent,
+        verificationMethod,
         paymentStatus: 'paid',
       },
     };
   }
 
+  // 4. Non-settled status transition (never downgrade an already paid / converted order)
   const mappedPaymentStatus: OnlineStorePaymentStatus =
-    verified.status === 'expired'
+    effectiveStatus === 'expired'
       ? 'expired'
-      : verified.status === 'cancelled'
+      : effectiveStatus === 'cancelled'
         ? 'cancelled'
-        : verified.status === 'failed'
+        : effectiveStatus === 'failed'
           ? 'failed'
           : 'pending';
 
-  await params.adminClient
-    .from('online_store_orders')
-    .update({
-      payment_status: mappedPaymentStatus,
-      midtrans_transaction_id: verified.externalTransactionId || order.midtransTransactionId,
-      payment_raw_response: payload,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', order.id)
-    .eq('tenant_id', order.tenantId);
+  const canUpdateStatus = order.paymentStatus !== 'paid' && !order.linkedPosOrderId;
+
+  if (canUpdateStatus) {
+    await params.adminClient
+      .from('online_store_orders')
+      .update({
+        payment_status: mappedPaymentStatus,
+        midtrans_transaction_id: effectiveExternalTransactionId || order.midtransTransactionId,
+        payment_raw_response: effectiveRawPayload,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', order.id)
+      .eq('tenant_id', order.tenantId);
+  }
+
+  const nonSettledProcessingStatus = isFallbackVerified
+    ? canUpdateStatus
+      ? 'online_store_status_updated_via_api_fallback'
+      : 'online_store_ignored_already_settled_api_fallback'
+    : canUpdateStatus
+      ? 'online_store_status_updated'
+      : 'online_store_ignored_already_settled';
+
+  await recordOnlineStoreWebhookEventLog({
+    adminClient: params.adminClient,
+    tenantId: order.tenantId,
+    environment: effectiveEnvironment,
+    eventType: effectiveEventType,
+    externalOrderId,
+    externalTransactionId: effectiveExternalTransactionId,
+    signatureValid: !isFallbackVerified,
+    processingStatus: nonSettledProcessingStatus,
+    errorMessage: fallbackAuditNote,
+    payload,
+  });
 
   return {
     ok: true,
     result: {
       source: 'online_store',
       orderCode: order.orderCode,
-      paymentStatus: mappedPaymentStatus,
+      verificationMethod,
+      paymentStatus: canUpdateStatus ? mappedPaymentStatus : order.paymentStatus,
     },
   };
 }
