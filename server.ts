@@ -8719,6 +8719,7 @@ export function createApiApp(): express.Express {
           current_period_end: ctx.tenant.current_period_end ?? null,
         },
         branchId: effectiveBranchId,
+        includeTemplatesAndBranches: false,
       });
 
       res.setHeader('Cache-Control', 'no-store');

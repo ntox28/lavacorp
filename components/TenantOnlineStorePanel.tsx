@@ -291,18 +291,25 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     }
 
     setIsLoading(true);
+    setIsLoadingCatalog(true);
     try {
       const token = await getAccessToken();
       if (!token) {
         setFeedback({ type: 'error', text: 'Sesi login tidak ditemukan. Muat ulang halaman.' });
         return;
       }
-      const res = await fetch('/api/tenant/online-store/config', {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: 'no-store',
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) {
+      const [configRes, productsRes] = await Promise.all([
+        fetch('/api/tenant/online-store/config', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        }),
+        fetch('/api/tenant/online-store/products', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        }).catch(() => null),
+      ]);
+      const data = await configRes.json().catch(() => ({}));
+      if (!configRes.ok || !data?.ok) {
         setFeedback({
           type: 'error',
           text: data?.error || 'Gagal memuat pengaturan Online Store.',
@@ -317,12 +324,22 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       }
       if (data.store) {
         hydrateStoreForm(data.store);
-        void loadCatalog(data.store.targetBranchId);
+        if (productsRes && productsRes.ok) {
+          const prodData = await productsRes.json().catch(() => ({}));
+          if (prodData?.ok && Array.isArray(prodData.products)) {
+            setCatalogRows(prodData.products);
+          } else {
+            void loadCatalog(data.store.targetBranchId);
+          }
+        } else {
+          void loadCatalog(data.store.targetBranchId);
+        }
       }
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Koneksi ke server bermasalah.' });
     } finally {
       setIsLoading(false);
+      setIsLoadingCatalog(false);
     }
   }, [getAccessToken, hydrateStoreForm, isDemoMode, loadCatalog]);
 

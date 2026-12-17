@@ -167,6 +167,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   const [counts, setCounts] = useState<OnlineStoreOrdersBucketCounts>(EMPTY_COUNTS);
   const [hasMore, setHasMore] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [schemaNotReady, setSchemaNotReady] = useState(false);
   const [activePrimaryTab, setActivePrimaryTab] = useState<OrderPrimaryTab>('action_required');
@@ -187,6 +188,8 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     notaId?: string;
   } | null>(null);
   const requestSeqRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
+  const lastLocalMutationAtRef = useRef(0);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -215,19 +218,28 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   }, [activePrimaryTab, actionSubFilter]);
 
   const loadWorkspaceData = useCallback(
-    async (opts?: { append?: boolean; offsetOverride?: number; includeSummary?: boolean }) => {
+    async (opts?: {
+      append?: boolean;
+      offsetOverride?: number;
+      includeSummary?: boolean;
+      silent?: boolean;
+    }) => {
       if (isDemoMode) {
         setIsLoading(false);
+        setIsRefreshing(false);
         setIsLoadingMore(false);
         return;
       }
       const append = Boolean(opts?.append);
       const nextOffset = append ? opts?.offsetOverride ?? orders.length : 0;
       const includeSummary = opts?.includeSummary !== false;
+      const silent = Boolean(opts?.silent) || hasLoadedOnceRef.current;
       const seq = ++requestSeqRef.current;
 
       if (append) {
         setIsLoadingMore(true);
+      } else if (silent) {
+        setIsRefreshing(true);
       } else {
         setIsLoading(true);
       }
@@ -248,12 +260,15 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           orderParams.set('search', debouncedSearch);
         }
 
+        const summaryQuery = activeBranchId
+          ? `?branchId=${encodeURIComponent(activeBranchId)}`
+          : '';
         const ordersPromise = fetch(`/api/tenant/online-store/orders?${orderParams.toString()}`, {
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
         });
         const summaryPromise = includeSummary
-          ? fetch('/api/tenant/online-store/summary', {
+          ? fetch(`/api/tenant/online-store/summary${summaryQuery}`, {
               headers: { Authorization: `Bearer ${token}` },
               cache: 'no-store',
             })
@@ -278,6 +293,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         }
 
         if (ordersRes.ok && ordersData?.ok) {
+          hasLoadedOnceRef.current = true;
           const nextRows: OnlineStoreOrderRecord[] = Array.isArray(ordersData.orders)
             ? ordersData.orders
             : [];
@@ -315,15 +331,29 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
       } finally {
         if (seq === requestSeqRef.current) {
           setIsLoading(false);
+          setIsRefreshing(false);
           setIsLoadingMore(false);
         }
       }
     },
-    [activeBranchId, debouncedSearch, effectiveBucket, getAccessToken, isDemoMode, orders.length]
+    [
+      activeBranchId,
+      debouncedSearch,
+      effectiveBucket,
+      getAccessToken,
+      isDemoMode,
+      onAttentionCountChanged,
+      orders.length,
+    ]
   );
 
   useEffect(() => {
-    void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: true });
+    void loadWorkspaceData({
+      append: false,
+      offsetOverride: 0,
+      includeSummary: !hasLoadedOnceRef.current,
+      silent: hasLoadedOnceRef.current,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeBranchId, effectiveBucket, debouncedSearch, isDemoMode]);
 
@@ -331,13 +361,22 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     if (isDemoMode || typeof window === 'undefined') return;
     let debounceTimer: number | null = null;
     const handleOrdersChanged = () => {
+      // Hindari double-fetch dari gema Supabase Realtime atas aksi lokal yang baru saja selesai
+      if (Date.now() - lastLocalMutationAtRef.current < 1500) {
+        return;
+      }
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
       }
       debounceTimer = window.setTimeout(() => {
         debounceTimer = null;
-        void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
-      }, 400);
+        void loadWorkspaceData({
+          append: false,
+          offsetOverride: 0,
+          includeSummary: false,
+          silent: true,
+        });
+      }, 350);
     };
     window.addEventListener('nalamedia:online-store-orders-changed', handleOrdersChanged);
     return () => {
@@ -353,6 +392,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     if (isDemoMode) return;
     setBusyOrderId(order.id);
     setFeedback(null);
+    lastLocalMutationAtRef.current = Date.now();
     try {
       const token = await getAccessToken();
       if (!token) return;
@@ -372,17 +412,38 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         });
         return;
       }
+
+      lastLocalMutationAtRef.current = Date.now();
+      const updatedOrder: OnlineStoreOrderRecord | null =
+        data.order && typeof data.order === 'object' ? (data.order as OnlineStoreOrderRecord) : null;
+
+      // Langsung hilangkan dari daftar Perlu Tindakan (karena pesanan sudah masuk di tab Masuk POS)
+      setOrders((prev) => {
+        if (activePrimaryTab === 'action_required') {
+          return prev.filter((item) => item.id !== order.id);
+        }
+        return prev.map((item) =>
+          item.id === order.id
+            ? updatedOrder || { ...item, handledAt: new Date().toISOString() }
+            : item
+        );
+      });
+
+      const nextActionRequired = Math.max(0, counts.actionRequired - 1);
+      setCounts((prev) => ({
+        ...prev,
+        paidUnconfirmed: Math.max(0, prev.paidUnconfirmed - 1),
+        actionRequired: Math.max(0, prev.actionRequired - 1),
+      }));
+      onAttentionCountChanged?.(nextActionRequired);
+
       setFeedback({
         type: 'success',
         text: `Pesanan #${order.orderCode}${
           order.linkedPosOrderId ? ` (Nota #${order.linkedPosOrderId})` : ''
-        } telah dikonfirmasi diterima oleh karyawan.`,
+        } telah dikonfirmasi diterima dan kini berada di tab Masuk POS.`,
         notaId: order.linkedPosOrderId || undefined,
       });
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
-      }
-      await loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
     } catch (err: unknown) {
       setFeedback({
         type: 'error',
@@ -400,6 +461,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     if (isDemoMode) return;
     setBusyOrderId(orderId);
     setFeedback(null);
+    lastLocalMutationAtRef.current = Date.now();
     try {
       const token = await getAccessToken();
       if (!token) return;
@@ -419,6 +481,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         });
         return;
       }
+      lastLocalMutationAtRef.current = Date.now();
       setConfirmCancelOrderId(null);
       setFeedback({
         type: 'success',
@@ -429,10 +492,12 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               ? 'Pesanan ditandai sudah dikonfirmasi dengan pelanggan.'
               : 'Status pesanan berhasil diperbarui.',
       });
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
-      }
-      await loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
+      await loadWorkspaceData({
+        append: false,
+        offsetOverride: 0,
+        includeSummary: false,
+        silent: true,
+      });
     } catch (err: unknown) {
       setFeedback({
         type: 'error',
@@ -682,13 +747,18 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={isLoading}
+              disabled={isLoading || isRefreshing}
               onClick={() =>
-                void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: true })
+                void loadWorkspaceData({
+                  append: false,
+                  offsetOverride: 0,
+                  includeSummary: true,
+                  silent: hasLoadedOnceRef.current,
+                })
               }
               className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
             >
-              {isLoading ? 'Memuat...' : 'Segarkan'}
+              {isRefreshing ? 'Menyegarkan...' : isLoading ? 'Memuat...' : 'Segarkan'}
             </button>
             {isTenantOwner && (
               <button

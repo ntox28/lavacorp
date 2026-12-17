@@ -83,6 +83,7 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
   renderAiSettingsPanel,
 }) => {
   const [selectedAddon, setSelectedAddon] = useState<AddonCode>(initialAddonCode);
+  const [visitedAddons, setVisitedAddons] = useState<AddonCode[]>(() => [initialAddonCode]);
   const [addonsMap, setAddonsMap] = useState<Partial<Record<AddonCode, EffectiveAddonAccess>>>({});
   const [isLoadingStatus, setIsLoadingStatus] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -92,10 +93,16 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
     text: string;
   } | null>(null);
   const [copiedSample, setCopiedSample] = useState(false);
+  const loadedModeRef = React.useRef<boolean | null>(null);
+
+  const handleSelectAddon = useCallback((code: AddonCode) => {
+    setSelectedAddon(code);
+    setVisitedAddons((prev) => (prev.includes(code) ? prev : [...prev, code]));
+  }, []);
 
   useEffect(() => {
-    setSelectedAddon(initialAddonCode);
-  }, [initialAddonCode]);
+    handleSelectAddon(initialAddonCode);
+  }, [handleSelectAddon, initialAddonCode]);
 
   const loadAddonStatuses = useCallback(async () => {
     if (isDemoMode) {
@@ -137,8 +144,10 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
   }, [getAccessToken, isDemoMode]);
 
   useEffect(() => {
+    if (loadedModeRef.current === isDemoMode) return;
+    loadedModeRef.current = isDemoMode;
     void loadAddonStatuses();
-  }, [loadAddonStatuses]);
+  }, [isDemoMode, loadAddonStatuses]);
 
   const handleToggleOnlineOrderOwner = async (nextEnabled: boolean) => {
     if (!isTenantOwner || isDemoMode) return;
@@ -310,7 +319,7 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
               <button
                 key={code}
                 type="button"
-                onClick={() => setSelectedAddon(code)}
+                onClick={() => handleSelectAddon(code)}
                 className={`text-left rounded-xl border p-3.5 transition-all flex flex-col justify-between gap-2.5 ${
                   isSelected
                     ? 'border-indigo-600 bg-indigo-50/60 ring-2 ring-indigo-600/20'
@@ -337,163 +346,174 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
         </div>
       </div>
 
-      {/* Selected Add-on Workspace */}
-      {selectedAddon === 'ai_assistant' && <div>{renderAiSettingsPanel()}</div>}
+      {/* Selected Add-on Workspace (kept mounted after first visit to avoid reloading on tab switch) */}
+      {visitedAddons.includes('ai_assistant') && (
+        <div className={selectedAddon === 'ai_assistant' ? '' : 'hidden'}>
+          {renderAiSettingsPanel()}
+        </div>
+      )}
 
-      {selectedAddon === 'online_order' && (
-        <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-5">
-          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-100 pb-4">
-            <div>
-              <h3 className="text-lg font-bold text-gray-900">
-                Online Order — Parser Teks di Menu Penjualan
-              </h3>
-              <p className="text-xs text-gray-500 mt-0.5">
-                Alat bantu <strong>internal kasir</strong> untuk menempel (paste) teks pesanan dari
-                WhatsApp/chat agar otomatis mengisi form Order POS beserta ukuran, bahan, dan
-                finishing.
-              </p>
-            </div>
-            <div>{renderStatusBadge('online_order')}</div>
-          </div>
-
-          {/* Clarity callout differentiating Online Order vs Online Store */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-3.5">
-              <p className="text-xs font-bold text-indigo-900">
-                Online Order (Modul Ini — Internal Kasir)
-              </p>
-              <p className="text-xs text-indigo-800/90 mt-1 leading-relaxed">
-                Berjalan di <strong>Menu Penjualan → Mode Simulasi → Pesanan Online</strong>. Kasir
-                menempel teks terstruktur dari WhatsApp/pelanggan lalu klik parse untuk mengisi
-                item order lebih cepat.
-              </p>
-            </div>
-            <div className="rounded-lg border border-gray-200 bg-gray-50 p-3.5 flex flex-col justify-between gap-2">
+      {visitedAddons.includes('online_order') && (
+        <div className={selectedAddon === 'online_order' ? '' : 'hidden'}>
+          <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3 border-b border-gray-100 pb-4">
               <div>
-                <p className="text-xs font-bold text-gray-900">
-                  Berbeda dengan Online Store (Etalase Publik)
-                </p>
-                <p className="text-xs text-gray-600 mt-1 leading-relaxed">
-                  Online Store adalah website katalog publik di{' '}
-                  <span className="font-mono">order.nalamedia.com/&lt;nama-toko&gt;-xxxx</span>{' '}
-                  tempat pelanggan memilih produk sendiri. Output WA dari Online Store juga 100%
-                  kompatibel ditempel ke parser Online Order ini.
+                <h3 className="text-lg font-bold text-gray-900">
+                  Online Order — Parser Teks di Menu Penjualan
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  Alat bantu <strong>internal kasir</strong> untuk menempel (paste) teks pesanan dari
+                  WhatsApp/chat agar otomatis mengisi form Order POS beserta ukuran, bahan, dan
+                  finishing.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedAddon('online_store')}
-                className="self-start text-xs font-semibold text-indigo-700 hover:underline"
-              >
-                Buka pengaturan Online Store →
-              </button>
+              <div>{renderStatusBadge('online_order')}</div>
             </div>
-          </div>
 
-          {onlineOrderFeedback && (
-            <div
-              className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
-                onlineOrderFeedback.type === 'success'
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : 'border-red-200 bg-red-50 text-red-700'
-              }`}
-            >
-              {onlineOrderFeedback.text}
+            {/* Clarity callout differentiating Online Order vs Online Store */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-3.5">
+                <p className="text-xs font-bold text-indigo-900">
+                  Online Order (Modul Ini — Internal Kasir)
+                </p>
+                <p className="text-xs text-indigo-800/90 mt-1 leading-relaxed">
+                  Berjalan di <strong>Menu Penjualan → Mode Simulasi → Pesanan Online</strong>. Kasir
+                  menempel teks terstruktur dari WhatsApp/pelanggan lalu klik parse untuk mengisi
+                  item order lebih cepat.
+                </p>
+              </div>
+              <div className="rounded-lg border border-gray-200 bg-gray-50 p-3.5 flex flex-col justify-between gap-2">
+                <div>
+                  <p className="text-xs font-bold text-gray-900">
+                    Berbeda dengan Online Store (Etalase Publik)
+                  </p>
+                  <p className="text-xs text-gray-600 mt-1 leading-relaxed">
+                    Online Store adalah website katalog publik di{' '}
+                    <span className="font-mono">order.nalamedia.com/&lt;nama-toko&gt;-xxxx</span>{' '}
+                    tempat pelanggan memilih produk sendiri. Output WA dari Online Store juga 100%
+                    kompatibel ditempel ke parser Online Order ini.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleSelectAddon('online_store')}
+                  className="self-start text-xs font-semibold text-indigo-700 hover:underline"
+                >
+                  Buka pengaturan Online Store →
+                </button>
+              </div>
             </div>
-          )}
 
-          {/* Owner self-toggle */}
-          <div className="rounded-xl border border-gray-200 p-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-sm font-semibold text-gray-900">
-                Status Add-on Online Order
-              </p>
-              <p className="text-xs text-gray-500 mt-0.5">
-                {onlineOrderStatus?.canAccess
-                  ? 'Aktif dan siap digunakan di Menu Penjualan → Mode Simulasi.'
-                  : onlineOrderStatus?.lockMessage
-                    ? onlineOrderStatus.lockMessage
-                    : `Belum diaktifkan pada akun toko ini.${
-                        supportContact ? ` Hubungi Developer: ${supportContact}.` : ''
-                      }`}
-              </p>
-            </div>
-            {canOwnerToggleOnlineOrder && onlineOrderStatus && (
-              <button
-                type="button"
-                disabled={onlineOrderToggleBusy}
-                onClick={() =>
-                  void handleToggleOnlineOrderOwner(onlineOrderStatus.disabledByOwner)
-                }
-                className={`px-4 py-2 rounded-lg text-xs font-semibold border transition-colors ${
-                  !onlineOrderStatus.disabledByOwner
-                    ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
-                    : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
-                } disabled:opacity-50`}
+            {onlineOrderFeedback && (
+              <div
+                className={`rounded-lg border px-3.5 py-2.5 text-xs font-medium ${
+                  onlineOrderFeedback.type === 'success'
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                    : 'border-red-200 bg-red-50 text-red-700'
+                }`}
               >
-                {onlineOrderToggleBusy
-                  ? 'Menyimpan...'
-                  : !onlineOrderStatus.disabledByOwner
-                    ? 'Aktif (Nonaktifkan Sementara)'
-                    : 'Aktifkan Kembali'}
-              </button>
+                {onlineOrderFeedback.text}
+              </div>
             )}
-          </div>
 
-          {/* Sample Format */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-semibold text-gray-800">
-                Contoh Format Teks yang Didukung Parser Online Order
-              </p>
-              <button
-                type="button"
-                onClick={() => void handleCopySample()}
-                className="text-xs font-semibold text-indigo-700 hover:underline"
-              >
-                {copiedSample ? 'Contoh Tersalin!' : 'Salin Contoh Format'}
-              </button>
+            {/* Owner self-toggle */}
+            <div className="rounded-xl border border-gray-200 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-semibold text-gray-900">
+                  Status Add-on Online Order
+                </p>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  {onlineOrderStatus?.canAccess
+                    ? 'Aktif dan siap digunakan di Menu Penjualan → Mode Simulasi.'
+                    : onlineOrderStatus?.lockMessage
+                      ? onlineOrderStatus.lockMessage
+                      : `Belum diaktifkan pada akun toko ini.${
+                          supportContact ? ` Hubungi Developer: ${supportContact}.` : ''
+                        }`}
+                </p>
+              </div>
+              {canOwnerToggleOnlineOrder && onlineOrderStatus && (
+                <button
+                  type="button"
+                  disabled={onlineOrderToggleBusy}
+                  onClick={() =>
+                    void handleToggleOnlineOrderOwner(onlineOrderStatus.disabledByOwner)
+                  }
+                  className={`px-4 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                    !onlineOrderStatus.disabledByOwner
+                      ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                      : 'bg-white text-gray-700 border-gray-300 hover:bg-gray-50'
+                  } disabled:opacity-50`}
+                >
+                  {onlineOrderToggleBusy
+                    ? 'Menyimpan...'
+                    : !onlineOrderStatus.disabledByOwner
+                      ? 'Aktif (Nonaktifkan Sementara)'
+                      : 'Aktifkan Kembali'}
+                </button>
+              )}
             </div>
-            <pre className="rounded-lg bg-gray-900 text-gray-100 p-3.5 text-[11px] font-mono overflow-x-auto leading-relaxed">
-              {SAMPLE_ONLINE_ORDER_TEXT}
-            </pre>
+
+            {/* Sample Format */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-gray-800">
+                  Contoh Format Teks yang Didukung Parser Online Order
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleCopySample()}
+                  className="text-xs font-semibold text-indigo-700 hover:underline"
+                >
+                  {copiedSample ? 'Contoh Tersalin!' : 'Salin Contoh Format'}
+                </button>
+              </div>
+              <pre className="rounded-lg bg-gray-900 text-gray-100 p-3.5 text-[11px] font-mono overflow-x-auto leading-relaxed">
+                {SAMPLE_ONLINE_ORDER_TEXT}
+              </pre>
+            </div>
           </div>
         </div>
       )}
 
-      {selectedAddon === 'midtrans_gateway' &&
-        (isTenantOwner ? (
-          <OwnerMidtransSettingsPanel
-            getAccessToken={getAccessToken}
-            isDemoMode={isDemoMode}
-            supportContact={supportContact}
-          />
-        ) : (
-          <div className="bg-white border border-amber-200 rounded-xl p-6 space-y-2">
-            <h3 className="text-base font-bold text-gray-900">
-              Integrasi Midtrans Payment Gateway (Khusus Owner)
-            </h3>
-            <p className="text-xs text-gray-600 leading-relaxed">
-              Pengaturan kredensial Midtrans (Server Key, Client Key, dan mode Sandbox/Production)
-              hanya dapat diakses oleh <strong>Owner Toko</strong> demi keamanan transaksi pembayaran.
-            </p>
-          </div>
-        ))}
+      {visitedAddons.includes('midtrans_gateway') && (
+        <div className={selectedAddon === 'midtrans_gateway' ? '' : 'hidden'}>
+          {isTenantOwner ? (
+            <OwnerMidtransSettingsPanel
+              getAccessToken={getAccessToken}
+              isDemoMode={isDemoMode}
+              supportContact={supportContact}
+            />
+          ) : (
+            <div className="bg-white border border-amber-200 rounded-xl p-6 space-y-2">
+              <h3 className="text-base font-bold text-gray-900">
+                Integrasi Midtrans Payment Gateway (Khusus Owner)
+              </h3>
+              <p className="text-xs text-gray-600 leading-relaxed">
+                Pengaturan kredensial Midtrans (Server Key, Client Key, dan mode Sandbox/Production)
+                hanya dapat diakses oleh <strong>Owner Toko</strong> demi keamanan transaksi pembayaran.
+              </p>
+            </div>
+          )}
+        </div>
+      )}
 
-      {selectedAddon === 'online_store' && (
-        <TenantOnlineStorePanel
-          branches={branches}
-          storeName={storeName}
-          storePhone={storePhone}
-          storeAddress={storeAddress}
-          storeOpenHours={storeOpenHours}
-          tenantFallbackLogoUrl={tenantFallbackLogoUrl}
-          isTenantOwner={isTenantOwner}
-          isDemoMode={isDemoMode}
-          getAccessToken={getAccessToken}
-          supportContact={supportContact}
-          onAddonStatusChanged={() => void loadAddonStatuses()}
-        />
+      {visitedAddons.includes('online_store') && (
+        <div className={selectedAddon === 'online_store' ? '' : 'hidden'}>
+          <TenantOnlineStorePanel
+            branches={branches}
+            storeName={storeName}
+            storePhone={storePhone}
+            storeAddress={storeAddress}
+            storeOpenHours={storeOpenHours}
+            tenantFallbackLogoUrl={tenantFallbackLogoUrl}
+            isTenantOwner={isTenantOwner}
+            isDemoMode={isDemoMode}
+            getAccessToken={getAccessToken}
+            supportContact={supportContact}
+            onAddonStatusChanged={() => void loadAddonStatuses()}
+          />
+        </div>
       )}
     </div>
   );

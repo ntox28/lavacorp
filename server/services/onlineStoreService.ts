@@ -216,18 +216,77 @@ async function resolveStoreLogoBucketUrl(
   return sanitizeSafeHttpUrl(fallbackUrl);
 }
 
+async function resolveStoreBucketUrlsBatch(
+  adminClient: SupabaseClient,
+  storagePaths: Array<string | null | undefined>
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const uniquePaths = Array.from(
+    new Set(
+      storagePaths
+        .map((p) => (typeof p === 'string' ? p.trim() : ''))
+        .filter((p) => p.length > 0 && !p.includes('..') && !p.startsWith('/'))
+    )
+  );
+  if (uniquePaths.length === 0) return result;
+
+  try {
+    const { data, error } = await adminClient.storage
+      .from(ONLINE_STORE_STORAGE_BUCKET)
+      .createSignedUrls(uniquePaths, SIGNED_URL_TTL_SECONDS);
+
+    if (!error && Array.isArray(data)) {
+      for (let i = 0; i < data.length; i++) {
+        const entry = data[i] as { path?: string | null; signedUrl?: string | null } | null;
+        const pathKey = (typeof entry?.path === 'string' && entry.path.trim()) || uniquePaths[i];
+        const signed = sanitizeSafeHttpUrl(entry?.signedUrl);
+        if (pathKey && signed) {
+          result.set(pathKey, signed);
+        }
+      }
+      return result;
+    }
+  } catch {
+    // Fall back to per-path public URL lookup below
+  }
+
+  for (const pathKey of uniquePaths) {
+    try {
+      const { data: pubData } = adminClient.storage
+        .from(ONLINE_STORE_STORAGE_BUCKET)
+        .getPublicUrl(pathKey);
+      const pub = sanitizeSafeHttpUrl(pubData?.publicUrl);
+      if (pub) result.set(pathKey, pub);
+    } catch {
+      // Ignore fallback error
+    }
+  }
+  return result;
+}
+
 async function resolveStoreAssetsUrls(
   adminClient: SupabaseClient,
-  store: TenantOnlineStoreConfig
+  store: TenantOnlineStoreConfig,
+  options?: { skipBanner?: boolean }
 ): Promise<TenantOnlineStoreConfig> {
-  const [logoUrl, bannerUrl] = await Promise.all([
+  const safeLogoPath =
     store.logoStoragePath && isSafeOnlineStoreStoragePath(store.logoStoragePath, store.tenantId, store.id)
-      ? resolveStoreLogoBucketUrl(adminClient, store.logoStoragePath, store.logoUrl)
-      : Promise.resolve(sanitizeSafeHttpUrl(store.logoUrl)),
-    store.bannerStoragePath && isSafeOnlineStoreStoragePath(store.bannerStoragePath, store.tenantId, store.id)
-      ? resolveStoreLogoBucketUrl(adminClient, store.bannerStoragePath, store.bannerUrl)
-      : Promise.resolve(sanitizeSafeHttpUrl(store.bannerUrl)),
-  ]);
+      ? store.logoStoragePath
+      : null;
+  const safeBannerPath =
+    !options?.skipBanner &&
+    store.bannerStoragePath &&
+    isSafeOnlineStoreStoragePath(store.bannerStoragePath, store.tenantId, store.id)
+      ? store.bannerStoragePath
+      : null;
+
+  const batchMap = await resolveStoreBucketUrlsBatch(adminClient, [safeLogoPath, safeBannerPath]);
+  const logoUrl =
+    (safeLogoPath && batchMap.get(safeLogoPath)) || sanitizeSafeHttpUrl(store.logoUrl);
+  const bannerUrl = options?.skipBanner
+    ? sanitizeSafeHttpUrl(store.bannerUrl)
+    : (safeBannerPath && batchMap.get(safeBannerPath)) || sanitizeSafeHttpUrl(store.bannerUrl);
+
   return {
     ...store,
     logoUrl,
@@ -688,6 +747,7 @@ export async function getTenantOnlineStoreBundle(params: {
   adminClient: SupabaseClient;
   tenant: TenantSubscriptionSnapshot & { name?: string | null };
   branchId?: string | null;
+  includeTemplatesAndBranches?: boolean;
 }): Promise<{
   schemaNotReady: boolean;
   addonAccess: EffectiveAddonAccess;
@@ -706,15 +766,21 @@ export async function getTenantOnlineStoreBundle(params: {
   pendingOrdersCount: number;
   paidUnconfirmedCount: number;
 }> {
+  const includeExtras = params.includeTemplatesAndBranches !== false;
+
   const [entitlementRes, templatesRes, branchesRes, storeRes] = await Promise.all([
     evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant),
-    listOnlineStoreTemplates(params.adminClient, { includeInactive: false }),
-    params.adminClient
-      .from('branches')
-      .select('id, name, code, is_default, is_active, address, phone')
-      .eq('tenant_id', params.tenant.id)
-      .order('is_default', { ascending: false })
-      .order('created_at', { ascending: true }),
+    includeExtras
+      ? listOnlineStoreTemplates(params.adminClient, { includeInactive: false })
+      : Promise.resolve({ schemaNotReady: false, templates: [] as OnlineStoreTemplateMeta[] }),
+    includeExtras
+      ? params.adminClient
+          .from('branches')
+          .select('id, name, code, is_default, is_active, address, phone')
+          .eq('tenant_id', params.tenant.id)
+          .order('is_default', { ascending: false })
+          .order('created_at', { ascending: true })
+      : Promise.resolve({ data: [] as unknown[], error: null }),
     params.adminClient
       .from('tenant_online_stores')
       .select('*')
@@ -754,13 +820,13 @@ export async function getTenantOnlineStoreBundle(params: {
   const rawStore = storeRes.data
     ? normalizeStoreRow(storeRes.data as Record<string, unknown>)
     : null;
-  const store = rawStore ? await resolveStoreAssetsUrls(params.adminClient, rawStore) : null;
 
+  let store: TenantOnlineStoreConfig | null = null;
   let publishedProductCount = 0;
   let pendingOrdersCount = 0;
   let paidUnconfirmedCount = 0;
 
-  if (store) {
+  if (rawStore) {
     const buildOrderCountQuery = () => {
       let q = params.adminClient
         .from('online_store_orders')
@@ -772,24 +838,27 @@ export async function getTenantOnlineStoreBundle(params: {
       return q;
     };
 
-    const [prodCountRes, unconvertedActionRes, paidUnconfirmedRes] = await Promise.all([
-      params.adminClient
-        .from('tenant_online_store_products')
-        .select('id', { count: 'exact', head: true })
-        .eq('store_id', store.id)
-        .eq('is_published', true),
-      buildOrderCountQuery()
-        .neq('status', 'cancelled')
-        .neq('status', 'converted_to_pos')
-        .neq('payment_status', 'paid')
-        .is('linked_pos_order_id', null),
-      buildOrderCountQuery()
-        .eq('status', 'converted_to_pos')
-        .eq('payment_status', 'paid')
-        .not('linked_pos_order_id', 'is', null)
-        .is('handled_at', null),
-    ]);
+    const [resolvedStore, prodCountRes, unconvertedActionRes, paidUnconfirmedRes] =
+      await Promise.all([
+        resolveStoreAssetsUrls(params.adminClient, rawStore, { skipBanner: !includeExtras }),
+        params.adminClient
+          .from('tenant_online_store_products')
+          .select('id', { count: 'exact', head: true })
+          .eq('store_id', rawStore.id)
+          .eq('is_published', true),
+        buildOrderCountQuery()
+          .neq('status', 'cancelled')
+          .neq('status', 'converted_to_pos')
+          .neq('payment_status', 'paid')
+          .is('linked_pos_order_id', null),
+        buildOrderCountQuery()
+          .eq('status', 'converted_to_pos')
+          .eq('payment_status', 'paid')
+          .not('linked_pos_order_id', 'is', null)
+          .is('handled_at', null),
+      ]);
 
+    store = resolvedStore;
     publishedProductCount = prodCountRes.count || 0;
     if (
       unconvertedActionRes.error &&
@@ -1628,22 +1697,22 @@ export async function listTenantOnlineStoreProducts(params: {
     return a.productName.localeCompare(b.productName);
   });
 
-  const resolvedProducts = await Promise.all(
-    products.map(async (item) => {
-      if (
-        item.imageStoragePath &&
-        isSafeOnlineStoreStoragePath(item.imageStoragePath, params.tenant.id, storeId)
-      ) {
-        const freshUrl = await resolveStoreLogoBucketUrl(
-          params.adminClient,
-          item.imageStoragePath,
-          item.imageUrl
-        );
-        return { ...item, imageUrl: freshUrl };
-      }
-      return item;
-    })
-  );
+  const safeStoragePaths = products
+    .map((item) =>
+      item.imageStoragePath &&
+      isSafeOnlineStoreStoragePath(item.imageStoragePath, params.tenant.id, storeId)
+        ? item.imageStoragePath
+        : null
+    )
+    .filter((p): p is string => Boolean(p));
+
+  const signedUrlsMap = await resolveStoreBucketUrlsBatch(params.adminClient, safeStoragePaths);
+  const resolvedProducts = products.map((item) => {
+    if (item.imageStoragePath && signedUrlsMap.has(item.imageStoragePath)) {
+      return { ...item, imageUrl: signedUrlsMap.get(item.imageStoragePath) || item.imageUrl };
+    }
+    return item;
+  });
 
   return { ok: true, storeId, targetBranchId, products: resolvedProducts };
 }
@@ -1914,11 +1983,65 @@ export async function listTenantOnlineStoreOrders(params: {
       .range(safeOffset, safeOffset + safeLimit);
   };
 
-  let withPaymentCols = true;
-  let listResult = await buildListQuery(true);
-  if (listResult.error && isMissingOnlineStorePaymentColumnsError(listResult.error)) {
-    withPaymentCols = false;
-    listResult = await buildListQuery(false);
+  // Hitung ringkasan per tab secara paralel bersama query daftar utama agar latensi jauh lebih rendah
+  const buildCountBase = () => {
+    let q = params.adminClient
+      .from('online_store_orders')
+      .select('id', { count: 'exact', head: true })
+      .eq('tenant_id', params.tenantId);
+    if (params.branchId) {
+      q = q.eq('branch_id', params.branchId);
+    }
+    return q;
+  };
+
+  const fetchBucketCounts = (usePaymentCols: boolean) =>
+    Promise.all([
+      buildCountBase(),
+      buildCountBase().eq('status', 'cancelled'),
+      usePaymentCols
+        ? buildCountBase()
+            .neq('status', 'cancelled')
+            .or('status.eq.converted_to_pos,payment_status.eq.paid,linked_pos_order_id.not.is.null')
+        : buildCountBase()
+            .neq('status', 'cancelled')
+            .or('status.eq.converted_to_pos,linked_pos_order_id.not.is.null'),
+      usePaymentCols
+        ? buildCountBase()
+            .neq('status', 'cancelled')
+            .neq('status', 'converted_to_pos')
+            .neq('payment_status', 'paid')
+            .is('linked_pos_order_id', null)
+        : buildCountBase()
+            .neq('status', 'cancelled')
+            .neq('status', 'converted_to_pos')
+            .is('linked_pos_order_id', null),
+      usePaymentCols
+        ? buildCountBase()
+            .neq('status', 'cancelled')
+            .neq('status', 'converted_to_pos')
+            .is('linked_pos_order_id', null)
+            .eq('payment_mode', 'midtrans')
+            .eq('payment_status', 'pending')
+        : Promise.resolve({ count: 0, error: null }),
+      usePaymentCols
+        ? buildCountBase()
+            .eq('status', 'converted_to_pos')
+            .eq('payment_status', 'paid')
+            .not('linked_pos_order_id', 'is', null)
+            .is('handled_at', null)
+        : Promise.resolve({ count: 0, error: null }),
+    ]);
+
+  let [listResult, countResults] = await Promise.all([buildListQuery(true), fetchBucketCounts(true)]);
+  const missingPaymentColsInCounts = countResults.some(
+    (r) => r.error && isMissingOnlineStorePaymentColumnsError(r.error)
+  );
+  if (
+    (listResult.error && isMissingOnlineStorePaymentColumnsError(listResult.error)) ||
+    missingPaymentColsInCounts
+  ) {
+    [listResult, countResults] = await Promise.all([buildListQuery(false), fetchBucketCounts(false)]);
   }
 
   if (listResult.error) {
@@ -1940,57 +2063,10 @@ export async function listTenantOnlineStoreOrders(params: {
   const hasMore = rawRows.length > safeLimit;
   const pageOrders = rawRows.slice(0, safeLimit).map((r) => normalizeOrderRow(r));
 
-  // Hitung ringkasan per tab secara efisien (head-only exact count) agar tetap akurat meski pesanan ribuan
-  const buildCountBase = () => {
-    let q = params.adminClient
-      .from('online_store_orders')
-      .select('id', { count: 'exact', head: true })
-      .eq('tenant_id', params.tenantId);
-    if (params.branchId) {
-      q = q.eq('branch_id', params.branchId);
-    }
-    return q;
-  };
-
   let counts: OnlineStoreOrdersBucketCounts = { ...emptyCounts };
   try {
     const [totalRes, cancelledRes, convertedRes, actionRes, midtransPendingRes, paidUnconfirmedRes] =
-      await Promise.all([
-        buildCountBase(),
-        buildCountBase().eq('status', 'cancelled'),
-        withPaymentCols
-          ? buildCountBase()
-              .neq('status', 'cancelled')
-              .or('status.eq.converted_to_pos,payment_status.eq.paid,linked_pos_order_id.not.is.null')
-          : buildCountBase()
-              .neq('status', 'cancelled')
-              .or('status.eq.converted_to_pos,linked_pos_order_id.not.is.null'),
-        withPaymentCols
-          ? buildCountBase()
-              .neq('status', 'cancelled')
-              .neq('status', 'converted_to_pos')
-              .neq('payment_status', 'paid')
-              .is('linked_pos_order_id', null)
-          : buildCountBase()
-              .neq('status', 'cancelled')
-              .neq('status', 'converted_to_pos')
-              .is('linked_pos_order_id', null),
-        withPaymentCols
-          ? buildCountBase()
-              .neq('status', 'cancelled')
-              .neq('status', 'converted_to_pos')
-              .is('linked_pos_order_id', null)
-              .eq('payment_mode', 'midtrans')
-              .eq('payment_status', 'pending')
-          : Promise.resolve({ count: 0, error: null }),
-        withPaymentCols
-          ? buildCountBase()
-              .eq('status', 'converted_to_pos')
-              .eq('payment_status', 'paid')
-              .not('linked_pos_order_id', 'is', null)
-              .is('handled_at', null)
-          : Promise.resolve({ count: 0, error: null }),
-      ]);
+      countResults;
 
     const total = Number(totalRes.count || 0);
     const cancelled = Number(cancelledRes.count || 0);
