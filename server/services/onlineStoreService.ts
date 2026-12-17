@@ -2,6 +2,9 @@ import crypto from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   BUILTIN_ONLINE_STORE_TEMPLATES,
+  ONLINE_STORE_BACKUP_FORMAT,
+  ONLINE_STORE_BACKUP_MAX_PRODUCTS,
+  ONLINE_STORE_BACKUP_SCHEMA_VERSION,
   ONLINE_STORE_MAX_BANNER_BYTES,
   ONLINE_STORE_MAX_LOGO_BYTES,
   ONLINE_STORE_MAX_PRODUCT_IMAGE_BYTES,
@@ -19,6 +22,9 @@ import {
   sanitizeSafeHttpUrl,
   sanitizeSafeHttpsDesignUrl,
   type OnlineStoreAssetCategory,
+  type OnlineStoreBackupConfigSnapshot,
+  type OnlineStoreBackupPayload,
+  type OnlineStoreBackupProductSnapshot,
   type OnlineStoreOrderFilterBucket,
   type OnlineStoreOrderItemSnapshot,
   type OnlineStoreOrderRecord,
@@ -26,6 +32,11 @@ import {
   type OnlineStoreOrderStatus,
   type OnlineStorePaymentMode,
   type OnlineStorePaymentStatus,
+  type OnlineStoreRestoreAssetStatus,
+  type OnlineStoreRestoreChunkResult,
+  type OnlineStoreRestorePreviewResult,
+  type OnlineStoreRestoreReadyItem,
+  type OnlineStoreRestoreUnmatchedSample,
   type OnlineStoreStorageAssetItem,
   type OnlineStoreTemplateMeta,
   type OnlineStoreThemePresetId,
@@ -4373,3 +4384,1256 @@ export async function processOnlineStoreMidtransWebhook(params: {
     },
   };
 }
+
+// ============================================================================
+// ONLINE STORE JSON BACKUP, DRY-RUN PREVIEW & CHUNKED RESTORE
+// Terisolasi penuh dari alur Backup/Restore POS & Restore Aplikasi Lama.
+// Tidak pernah mengubah id, tenant_id, target_branch_id, slug, slug_locked,
+// data POS, /cek-order, maupun menghapus file di Supabase Storage.
+// ============================================================================
+
+function isSupabaseStorageObjectUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.pathname.includes('/storage/v1/object/');
+  } catch {
+    return false;
+  }
+}
+
+function extractSafeExternalAssetUrl(rawUrl: unknown, storagePath: string | null): string {
+  if (storagePath) return '';
+  const safe = sanitizeSafeHttpUrl(rawUrl);
+  if (!safe || isSupabaseStorageObjectUrl(safe)) return '';
+  return safe;
+}
+
+function normalizeProductMatchKey(raw: unknown): string {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function formatWibBackupStamp(date: Date): string {
+  const wib = new Date(date.getTime() + 7 * 60 * 60 * 1000);
+  const yyyy = wib.getUTCFullYear();
+  const mm = String(wib.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(wib.getUTCDate()).padStart(2, '0');
+  const hh = String(wib.getUTCHours()).padStart(2, '0');
+  const mi = String(wib.getUTCMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}_${hh}-${mi}`;
+}
+
+async function fetchAllBranchProductsForOnlineStoreBackup(
+  adminClient: SupabaseClient,
+  tenantId: string,
+  targetBranchId: string
+): Promise<Array<{ id: number; name: string; category: string }>> {
+  const results: Array<{ id: number; name: string; category: string }> = [];
+  const pageSize = 1000;
+  for (let offset = 0; offset < 10000; offset += pageSize) {
+    const { data, error } = await adminClient
+      .from('products')
+      .select('id, name, category')
+      .eq('tenant_id', tenantId)
+      .eq('branch_id', targetBranchId)
+      .order('id', { ascending: true })
+      .range(offset, offset + pageSize - 1);
+
+    if (error) {
+      throw new Error(error.message);
+    }
+    const rows = Array.isArray(data) ? data : [];
+    for (const r of rows) {
+      const row = r as Record<string, unknown>;
+      const id = Number(row.id);
+      if (!Number.isInteger(id) || id <= 0) continue;
+      results.push({
+        id,
+        name: String(row.name || '').trim(),
+        category: String(row.category || '').trim(),
+      });
+    }
+    if (rows.length < pageSize) break;
+  }
+  return results;
+}
+
+async function fetchAllCuratedProductsForOnlineStoreBackup(
+  adminClient: SupabaseClient,
+  tenantId: string,
+  storeId: string
+): Promise<Array<Record<string, unknown>>> {
+  const results: Array<Record<string, unknown>> = [];
+  const pageSize = 1000;
+  for (let offset = 0; offset < 10000; offset += pageSize) {
+    const { data, error } = await adminClient
+      .from('tenant_online_store_products')
+      .select(
+        'product_id, is_published, display_order, public_title, public_description, image_url, image_storage_path, allow_custom_size, min_qty'
+      )
+      .eq('tenant_id', tenantId)
+      .eq('store_id', storeId)
+      .order('display_order', { ascending: true })
+      .order('product_id', { ascending: true })
+      .range(offset, offset + pageSize - 1);
+
+    if (error) {
+      throw new Error(error.message);
+    }
+    const rows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+    results.push(...rows);
+    if (rows.length < pageSize) break;
+  }
+  return results;
+}
+
+/**
+ * Verifikasi keberadaan file fisik pada bucket `store-logos` HANYA di dalam
+ * folder milik tenant + store aktif (`${tenantId}/online-store/${storeId}/`).
+ * Memakai `createSignedUrls` per-100 path agar cepat untuk ratusan produk.
+ */
+async function verifyOnlineStoreStoragePathsExist(
+  adminClient: SupabaseClient,
+  tenantId: string,
+  storeId: string,
+  rawPaths: Array<string | null | undefined>
+): Promise<Set<string>> {
+  const existing = new Set<string>();
+  const uniqueSafePaths = Array.from(
+    new Set(
+      rawPaths
+        .map((p) => (typeof p === 'string' ? p.trim() : ''))
+        .filter((p) => p.length > 0 && isSafeOnlineStoreStoragePath(p, tenantId, storeId))
+    )
+  );
+  if (uniqueSafePaths.length === 0) return existing;
+
+  const chunkSize = 100;
+  const fallbackCheckPaths: string[] = [];
+
+  for (let i = 0; i < uniqueSafePaths.length; i += chunkSize) {
+    const chunk = uniqueSafePaths.slice(i, i + chunkSize);
+    try {
+      const { data, error } = await adminClient.storage
+        .from(ONLINE_STORE_STORAGE_BUCKET)
+        .createSignedUrls(chunk, 60);
+
+      if (error || !Array.isArray(data)) {
+        fallbackCheckPaths.push(...chunk);
+        continue;
+      }
+
+      for (let idx = 0; idx < data.length; idx += 1) {
+        const entry = data[idx] as {
+          path?: string | null;
+          signedUrl?: string | null;
+          error?: string | null;
+        } | null;
+        const pathKey = (typeof entry?.path === 'string' && entry.path.trim()) || chunk[idx];
+        const hasValidSigned =
+          !entry?.error && Boolean(sanitizeSafeHttpUrl(entry?.signedUrl));
+        if (pathKey && hasValidSigned) {
+          existing.add(pathKey);
+        }
+      }
+    } catch {
+      fallbackCheckPaths.push(...chunk);
+    }
+  }
+
+  // Fallback list per folder jika createSignedUrls gagal di level HTTP
+  if (fallbackCheckPaths.length > 0) {
+    const folderToFiles = new Map<string, string[]>();
+    for (const fullPath of fallbackCheckPaths) {
+      const lastSlash = fullPath.lastIndexOf('/');
+      if (lastSlash <= 0) continue;
+      const folder = fullPath.slice(0, lastSlash);
+      const fileName = fullPath.slice(lastSlash + 1);
+      if (!fileName) continue;
+      const list = folderToFiles.get(folder) || [];
+      list.push(fileName);
+      folderToFiles.set(folder, list);
+    }
+
+    const entries = Array.from(folderToFiles.entries());
+    const concurrency = 10;
+    for (let i = 0; i < entries.length; i += concurrency) {
+      await Promise.all(
+        entries.slice(i, i + concurrency).map(async ([folder, expectedNames]) => {
+          try {
+            const { data } = await adminClient.storage
+              .from(ONLINE_STORE_STORAGE_BUCKET)
+              .list(folder, { limit: 1000 });
+            if (!Array.isArray(data)) return;
+            const presentNames = new Set(
+              data.map((item) => String(item.name || '').trim()).filter(Boolean)
+            );
+            for (const fileName of expectedNames) {
+              if (presentNames.has(fileName)) {
+                existing.add(`${folder}/${fileName}`);
+              }
+            }
+          } catch {
+            // Non-fatal fallback
+          }
+        })
+      );
+    }
+  }
+
+  return existing;
+}
+
+function evaluateBackupAssetReference(params: {
+  rawStoragePath: unknown;
+  rawExternalUrl: unknown;
+  tenantId: string;
+  storeId: string;
+  existingStorageSet: Set<string>;
+}): {
+  status: OnlineStoreRestoreAssetStatus;
+  storagePath: string | null;
+  externalUrl: string;
+} {
+  const cleanPath = typeof params.rawStoragePath === 'string' ? params.rawStoragePath.trim() : '';
+  if (cleanPath) {
+    if (!isSafeOnlineStoreStoragePath(cleanPath, params.tenantId, params.storeId)) {
+      return { status: 'invalid_storage_path', storagePath: null, externalUrl: '' };
+    }
+    if (params.existingStorageSet.has(cleanPath)) {
+      return { status: 'verified_storage', storagePath: cleanPath, externalUrl: '' };
+    }
+    return { status: 'missing_storage', storagePath: null, externalUrl: '' };
+  }
+
+  const safeExternal = extractSafeExternalAssetUrl(params.rawExternalUrl, null);
+  if (safeExternal) {
+    return { status: 'external_url', storagePath: null, externalUrl: safeExternal };
+  }
+
+  return { status: 'none', storagePath: null, externalUrl: '' };
+}
+
+export async function exportTenantOnlineStoreBackup(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot & { name?: string | null };
+}): Promise<
+  | { ok: true; fileName: string; backup: OnlineStoreBackupPayload }
+  | { ok: false; status: number; error: string }
+> {
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select('*')
+    .eq('tenant_id', params.tenant.id)
+    .maybeSingle();
+
+  if (storeErr) {
+    if (isMissingOnlineStoreSchemaError(storeErr)) {
+      return {
+        ok: false,
+        status: 503,
+        error: 'Skema Online Store belum tersedia di database.',
+      };
+    }
+    return { ok: false, status: 500, error: storeErr.message };
+  }
+
+  if (!storeRow) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Toko online belum diinisialisasi sehingga belum ada konfigurasi yang dapat dibackup.',
+    };
+  }
+
+  const store = normalizeStoreRow(storeRow as Record<string, unknown>);
+  const [branchRes, branchProducts, curatedRows] = await Promise.all([
+    params.adminClient
+      .from('branches')
+      .select('name')
+      .eq('id', store.targetBranchId)
+      .eq('tenant_id', params.tenant.id)
+      .maybeSingle(),
+    fetchAllBranchProductsForOnlineStoreBackup(
+      params.adminClient,
+      params.tenant.id,
+      store.targetBranchId
+    ),
+    fetchAllCuratedProductsForOnlineStoreBackup(
+      params.adminClient,
+      params.tenant.id,
+      store.id
+    ),
+  ]);
+
+  const productMetaMap = new Map<number, { name: string; category: string }>();
+  for (const p of branchProducts) {
+    productMetaMap.set(p.id, { name: p.name, category: p.category });
+  }
+
+  const safeLogoPath =
+    store.logoStoragePath && isSafeOnlineStoreStoragePath(store.logoStoragePath, params.tenant.id, store.id)
+      ? store.logoStoragePath
+      : null;
+  const safeBannerPath =
+    store.bannerStoragePath &&
+    isSafeOnlineStoreStoragePath(store.bannerStoragePath, params.tenant.id, store.id)
+      ? store.bannerStoragePath
+      : null;
+
+  const configSnapshot: OnlineStoreBackupConfigSnapshot = {
+    templateCode: store.templateCode || 'katalog-bersih',
+    themePreset: normalizeOnlineStoreThemePreset(store.themePreset),
+    storeDisplayName: store.storeDisplayName || '',
+    tagline: store.tagline || '',
+    logoStoragePath: safeLogoPath,
+    logoExternalUrl: extractSafeExternalAssetUrl(store.logoUrl, safeLogoPath),
+    bannerStoragePath: safeBannerPath,
+    bannerExternalUrl: extractSafeExternalAssetUrl(store.bannerUrl, safeBannerPath),
+    whatsappNumber: store.whatsappNumber || '',
+    pickupAddress: store.pickupAddress || '',
+    openHours: store.openHours || '',
+    isPublished: Boolean(store.isPublished),
+    isOpen: store.isOpen !== false,
+    closedMessage: store.closedMessage || '',
+    allowPickup: store.allowPickup !== false,
+    allowDelivery: store.allowDelivery !== false,
+    checkoutNote: store.checkoutNote || '',
+  };
+
+  let publishedCount = 0;
+  const productSnapshots: OnlineStoreBackupProductSnapshot[] = [];
+
+  for (const row of curatedRows) {
+    const productId = Number(row.product_id);
+    if (!Number.isInteger(productId) || productId <= 0) continue;
+    const posMeta = productMetaMap.get(productId);
+    const isPublished = Boolean(row.is_published);
+    if (isPublished) publishedCount += 1;
+
+    const rawImgPath =
+      typeof row.image_storage_path === 'string' &&
+      isSafeOnlineStoreStoragePath(row.image_storage_path, params.tenant.id, store.id)
+        ? row.image_storage_path.trim()
+        : null;
+    const minQtyNum = Number(row.min_qty);
+
+    productSnapshots.push({
+      productId,
+      productName: posMeta?.name || '',
+      category: posMeta?.category || '',
+      isPublished,
+      displayOrder: Number.isFinite(Number(row.display_order))
+        ? Math.max(0, Math.min(99999, Math.trunc(Number(row.display_order))))
+        : 100,
+      publicTitle: typeof row.public_title === 'string' ? row.public_title : '',
+      publicDescription: typeof row.public_description === 'string' ? row.public_description : '',
+      imageStoragePath: rawImgPath,
+      imageExternalUrl: extractSafeExternalAssetUrl(row.image_url, rawImgPath),
+      allowCustomSize: row.allow_custom_size !== false,
+      minQty: Number.isFinite(minQtyNum) && minQtyNum > 0 ? Math.min(100000, minQtyNum) : 1,
+    });
+  }
+
+  const now = new Date();
+  const branchName = String((branchRes.data as { name?: unknown } | null)?.name || '').trim();
+  const backup: OnlineStoreBackupPayload = {
+    format: ONLINE_STORE_BACKUP_FORMAT,
+    schemaVersion: ONLINE_STORE_BACKUP_SCHEMA_VERSION,
+    exportedAt: now.toISOString(),
+    meta: {
+      tenantName: String(params.tenant.name || store.storeDisplayName || 'Toko Anda').trim(),
+      storeSlugSnapshot: store.slug,
+      targetBranchNameSnapshot: branchName,
+      curatedCount: productSnapshots.length,
+      publishedCount,
+    },
+    config: configSnapshot,
+    products: productSnapshots,
+  };
+
+  const safeSlugPart = store.slug.replace(/[^a-z0-9-]+/gi, '-').slice(0, 48) || 'online-store';
+  const fileName = `Backup_OnlineStore_${safeSlugPart}_${formatWibBackupStamp(now)}_WIB.json`;
+
+  return {
+    ok: true,
+    fileName,
+    backup,
+  };
+}
+
+function parseRawOnlineStoreBackup(
+  raw: unknown
+):
+  | {
+      ok: true;
+      exportedAt: string | null;
+      meta: { tenantName: string; storeSlugSnapshot: string; targetBranchNameSnapshot: string };
+      config: Record<string, unknown> | null;
+      products: Array<Record<string, unknown>>;
+    }
+  | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Format file backup JSON tidak valid.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.format !== ONLINE_STORE_BACKUP_FORMAT) {
+    return {
+      ok: false,
+      error:
+        'File ini bukan file backup khusus Online Store NalaMedia. Gunakan file .json hasil ekspor dari tab Backup Online Store.',
+    };
+  }
+  const version = Number(obj.schemaVersion);
+  if (version !== ONLINE_STORE_BACKUP_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      error: `Versi skema backup (${String(obj.schemaVersion ?? '-')}) tidak didukung.`,
+    };
+  }
+
+  const rawProducts = Array.isArray(obj.products) ? obj.products : [];
+  if (rawProducts.length > ONLINE_STORE_BACKUP_MAX_PRODUCTS) {
+    return {
+      ok: false,
+      error: `Jumlah produk di file backup (${rawProducts.length}) melebihi batas maksimal ${ONLINE_STORE_BACKUP_MAX_PRODUCTS} item.`,
+    };
+  }
+
+  const validProducts = rawProducts.filter(
+    (item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+  );
+  const rawConfig =
+    obj.config && typeof obj.config === 'object' && !Array.isArray(obj.config)
+      ? (obj.config as Record<string, unknown>)
+      : null;
+  const rawMeta =
+    obj.meta && typeof obj.meta === 'object' && !Array.isArray(obj.meta)
+      ? (obj.meta as Record<string, unknown>)
+      : {};
+
+  return {
+    ok: true,
+    exportedAt: typeof obj.exportedAt === 'string' && obj.exportedAt.trim() ? obj.exportedAt.trim() : null,
+    meta: {
+      tenantName: sanitizePlainText(rawMeta.tenantName, 100),
+      storeSlugSnapshot: sanitizePlainText(rawMeta.storeSlugSnapshot, 80),
+      targetBranchNameSnapshot: sanitizePlainText(rawMeta.targetBranchNameSnapshot, 80),
+    },
+    config: rawConfig,
+    products: validProducts,
+  };
+}
+
+export async function previewTenantOnlineStoreRestore(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+  rawBackup: unknown;
+}): Promise<OnlineStoreRestorePreviewResult | { ok: false; status: number; error: string }> {
+  const entitlement = await evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant);
+  if (!entitlement.access.canAccess) {
+    return {
+      ok: false,
+      status: 403,
+      error: entitlement.access.lockMessage || 'Add-on Online Store tidak aktif.',
+    };
+  }
+
+  const parsed = parseRawOnlineStoreBackup(params.rawBackup);
+  if (parsed.ok === false) {
+    return { ok: false, status: 400, error: parsed.error };
+  }
+
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select('*')
+    .eq('tenant_id', params.tenant.id)
+    .maybeSingle();
+
+  if (storeErr) {
+    if (isMissingOnlineStoreSchemaError(storeErr)) {
+      return { ok: false, status: 503, error: 'Skema Online Store belum tersedia di database.' };
+    }
+    return { ok: false, status: 500, error: storeErr.message };
+  }
+  if (!storeRow) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Inisialisasi toko online terlebih dahulu sebelum memulihkan backup.',
+    };
+  }
+
+  const store = normalizeStoreRow(storeRow as Record<string, unknown>);
+  const [branchRes, templatesRes, posProducts, curatedCountRes] = await Promise.all([
+    params.adminClient
+      .from('branches')
+      .select('name')
+      .eq('id', store.targetBranchId)
+      .eq('tenant_id', params.tenant.id)
+      .maybeSingle(),
+    params.adminClient
+      .from('online_store_templates')
+      .select('code, is_active'),
+    fetchAllBranchProductsForOnlineStoreBackup(
+      params.adminClient,
+      params.tenant.id,
+      store.targetBranchId
+    ),
+    params.adminClient
+      .from('tenant_online_store_products')
+      .select('id', { count: 'exact', head: true })
+      .eq('store_id', store.id)
+      .eq('tenant_id', params.tenant.id),
+  ]);
+
+  const targetBranchName = String(
+    (branchRes.data as { name?: unknown } | null)?.name || 'Cabang Target'
+  ).trim();
+  const activeTemplateCodes = new Set<string>(
+    ((templatesRes.data || []) as Array<{ code?: unknown; is_active?: unknown }>)
+      .filter((t) => t.is_active !== false && typeof t.code === 'string')
+      .map((t) => String(t.code).trim().toLowerCase())
+  );
+
+  // Build deterministic POS product lookup indices for targetBranchId
+  const posById = new Map<number, { id: number; name: string; category: string }>();
+  const posByNameCat = new Map<string, Array<{ id: number; name: string; category: string }>>();
+  const posByName = new Map<string, Array<{ id: number; name: string; category: string }>>();
+
+  for (const p of posProducts) {
+    posById.set(p.id, p);
+    const nameKey = normalizeProductMatchKey(p.name);
+    const catKey = normalizeProductMatchKey(p.category);
+    if (nameKey) {
+      const ncKey = `${nameKey}||${catKey}`;
+      const listNc = posByNameCat.get(ncKey) || [];
+      listNc.push(p);
+      posByNameCat.set(ncKey, listNc);
+
+      const listN = posByName.get(nameKey) || [];
+      listN.push(p);
+      posByName.set(nameKey, listN);
+    }
+  }
+
+  interface NormalizedBackupRow {
+    sourceIndex: number;
+    backupProductId: number | null;
+    backupProductName: string;
+    backupCategory: string;
+    nameKey: string;
+    catKey: string;
+    isPublished: boolean;
+    displayOrder: number;
+    publicTitle: string;
+    publicDescription: string;
+    allowCustomSize: boolean;
+    minQty: number;
+    rawImageStoragePath: string | null;
+    rawImageExternalUrl: string;
+  }
+
+  const normalizedRows: NormalizedBackupRow[] = parsed.products.map((item, idx) => {
+    const rawId = Number(item.productId);
+    const backupProductId = Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+    const backupProductName = sanitizePlainText(item.productName, 160);
+    const backupCategory = sanitizePlainText(item.category, 100);
+    const minQtyNum = Number(item.minQty);
+    return {
+      sourceIndex: idx,
+      backupProductId,
+      backupProductName,
+      backupCategory,
+      nameKey: normalizeProductMatchKey(backupProductName),
+      catKey: normalizeProductMatchKey(backupCategory),
+      isPublished: Boolean(item.isPublished),
+      displayOrder: Number.isFinite(Number(item.displayOrder))
+        ? Math.max(0, Math.min(99999, Math.trunc(Number(item.displayOrder))))
+        : (idx + 1) * 10,
+      publicTitle: sanitizePlainText(item.publicTitle, 100),
+      publicDescription: sanitizePlainText(item.publicDescription, 300),
+      allowCustomSize: item.allowCustomSize !== false,
+      minQty: Number.isFinite(minQtyNum) && minQtyNum > 0 ? Math.min(100000, minQtyNum) : 1,
+      rawImageStoragePath:
+        typeof item.imageStoragePath === 'string' && item.imageStoragePath.trim()
+          ? item.imageStoragePath.trim()
+          : null,
+      rawImageExternalUrl:
+        typeof item.imageExternalUrl === 'string'
+          ? item.imageExternalUrl.trim()
+          : typeof item.imageUrl === 'string'
+            ? item.imageUrl.trim()
+            : '',
+    };
+  });
+
+  // 4-tier deterministic matching (resistant to product_id changes after POS restore)
+  const claimedPosIds = new Set<number>();
+  const matchedBySourceIndex = new Map<
+    number,
+    {
+      posProduct: { id: number; name: string; category: string };
+      strategy: Exclude<OnlineStoreRestoreReadyItem['matchStrategy'], 'unmatched'>;
+      warning: string | null;
+    }
+  >();
+
+  // Pass 1: exact productId + exact normalized productName
+  for (const row of normalizedRows) {
+    if (!row.backupProductId || !row.nameKey) continue;
+    const pos = posById.get(row.backupProductId);
+    if (pos && !claimedPosIds.has(pos.id) && normalizeProductMatchKey(pos.name) === row.nameKey) {
+      claimedPosIds.add(pos.id);
+      matchedBySourceIndex.set(row.sourceIndex, {
+        posProduct: pos,
+        strategy: 'id_and_name',
+        warning: null,
+      });
+    }
+  }
+
+  // Pass 2: exact normalized productName + category (handles changed IDs post-POS restore)
+  for (const row of normalizedRows) {
+    if (matchedBySourceIndex.has(row.sourceIndex) || !row.nameKey) continue;
+    const candidates = (posByNameCat.get(`${row.nameKey}||${row.catKey}`) || []).filter(
+      (p) => !claimedPosIds.has(p.id)
+    );
+    if (candidates.length === 1) {
+      const pos = candidates[0];
+      claimedPosIds.add(pos.id);
+      matchedBySourceIndex.set(row.sourceIndex, {
+        posProduct: pos,
+        strategy: 'name_and_category',
+        warning:
+          row.backupProductId && row.backupProductId !== pos.id
+            ? `ID produk dipetakan ulang otomatis (#${row.backupProductId} → #${pos.id}) berdasarkan Nama + Kategori.`
+            : null,
+      });
+    }
+  }
+
+  // Pass 3: exact normalized productName (unique unclaimed match, handles renamed category)
+  for (const row of normalizedRows) {
+    if (matchedBySourceIndex.has(row.sourceIndex) || !row.nameKey) continue;
+    const candidates = (posByName.get(row.nameKey) || []).filter((p) => !claimedPosIds.has(p.id));
+    if (candidates.length === 1) {
+      const pos = candidates[0];
+      claimedPosIds.add(pos.id);
+      matchedBySourceIndex.set(row.sourceIndex, {
+        posProduct: pos,
+        strategy: 'name_only',
+        warning: `Cocok berdasarkan Nama produk (kategori POS sekarang: "${pos.category || '-'}").`,
+      });
+    }
+  }
+
+  // Pass 4: productId fallback (handles in-place product rename when ID still belongs to target branch)
+  for (const row of normalizedRows) {
+    if (matchedBySourceIndex.has(row.sourceIndex) || !row.backupProductId) continue;
+    const pos = posById.get(row.backupProductId);
+    if (pos && !claimedPosIds.has(pos.id)) {
+      claimedPosIds.add(pos.id);
+      matchedBySourceIndex.set(row.sourceIndex, {
+        posProduct: pos,
+        strategy: 'id_only',
+        warning: `Cocok berdasarkan ID #${pos.id} (nama di POS sekarang: "${pos.name}").`,
+      });
+    }
+  }
+
+  // Collect all candidate storage paths to verify existence in a single batched check
+  const pathsToVerify: Array<string | null> = [];
+  if (parsed.config) {
+    if (typeof parsed.config.logoStoragePath === 'string') {
+      pathsToVerify.push(parsed.config.logoStoragePath);
+    }
+    if (typeof parsed.config.bannerStoragePath === 'string') {
+      pathsToVerify.push(parsed.config.bannerStoragePath);
+    }
+  }
+  for (const row of normalizedRows) {
+    if (matchedBySourceIndex.has(row.sourceIndex) && row.rawImageStoragePath) {
+      pathsToVerify.push(row.rawImageStoragePath);
+    }
+  }
+
+  const existingStorageSet = await verifyOnlineStoreStoragePathsExist(
+    params.adminClient,
+    params.tenant.id,
+    store.id,
+    pathsToVerify
+  );
+
+  // Evaluate config preview
+  const configWarnings: string[] = [];
+  let templateCodeResolved = store.templateCode || 'katalog-bersih';
+  let templateFallbackFrom: string | null = null;
+  let themePresetResolved = store.themePreset;
+  let storeDisplayName = store.storeDisplayName;
+  let logoAssetStatus: OnlineStoreRestoreAssetStatus = 'none';
+  let bannerAssetStatus: OnlineStoreRestoreAssetStatus = 'none';
+
+  if (parsed.config) {
+    const incomingTpl = String(parsed.config.templateCode || '').trim().toLowerCase();
+    if (incomingTpl) {
+      if (activeTemplateCodes.has(incomingTpl) || incomingTpl === store.templateCode) {
+        templateCodeResolved = incomingTpl;
+      } else {
+        templateFallbackFrom = incomingTpl;
+        templateCodeResolved = store.templateCode || 'katalog-bersih';
+        configWarnings.push(
+          `Template "${incomingTpl}" sedang nonaktif/tidak tersedia; akan tetap menggunakan template aktif "${templateCodeResolved}".`
+        );
+      }
+    }
+    themePresetResolved = normalizeOnlineStoreThemePreset(
+      parsed.config.themePreset ?? store.themePreset
+    );
+    storeDisplayName =
+      sanitizePlainText(parsed.config.storeDisplayName, 80) || store.storeDisplayName;
+
+    const logoEval = evaluateBackupAssetReference({
+      rawStoragePath: parsed.config.logoStoragePath,
+      rawExternalUrl: parsed.config.logoExternalUrl ?? parsed.config.logoUrl,
+      tenantId: params.tenant.id,
+      storeId: store.id,
+      existingStorageSet,
+    });
+    logoAssetStatus = logoEval.status;
+    if (logoEval.status === 'invalid_storage_path') {
+      configWarnings.push(
+        'Path storage logo dari file backup bukan milik toko ini sehingga diabaikan demi keamanan.'
+      );
+    } else if (logoEval.status === 'missing_storage') {
+      configWarnings.push(
+        'File logo khusus Online Store di backup tidak ditemukan lagi di Storage (akan dikosongkan / memakai fallback logo POS).'
+      );
+    }
+
+    const bannerEval = evaluateBackupAssetReference({
+      rawStoragePath: parsed.config.bannerStoragePath,
+      rawExternalUrl: parsed.config.bannerExternalUrl ?? parsed.config.bannerUrl,
+      tenantId: params.tenant.id,
+      storeId: store.id,
+      existingStorageSet,
+    });
+    bannerAssetStatus = bannerEval.status;
+    if (bannerEval.status === 'invalid_storage_path') {
+      configWarnings.push(
+        'Path storage banner dari file backup bukan milik toko ini sehingga diabaikan demi keamanan.'
+      );
+    } else if (bannerEval.status === 'missing_storage') {
+      configWarnings.push(
+        'File banner di backup tidak ditemukan lagi di Storage (akan dikosongkan secara aman).'
+      );
+    }
+  }
+
+  // Assemble readyItems + unmatchedSamples + counters
+  const readyItems: OnlineStoreRestoreReadyItem[] = [];
+  const unmatchedSamples: OnlineStoreRestoreUnmatchedSample[] = [];
+  let matchedByIdAndName = 0;
+  let matchedByNameAndCategory = 0;
+  let matchedByNameOnly = 0;
+  let matchedByIdOnly = 0;
+  let verifiedStorageAssets = 0;
+  let missingStorageAssets = 0;
+  let invalidStorageAssets = 0;
+  let externalUrlAssets = 0;
+
+  for (const row of normalizedRows) {
+    const match = matchedBySourceIndex.get(row.sourceIndex);
+    if (!match) {
+      if (unmatchedSamples.length < 100) {
+        const sameNameCandidates = row.nameKey ? posByName.get(row.nameKey) || [] : [];
+        const reason =
+          sameNameCandidates.length > 1
+            ? 'Nama produk duplikat/ambigu di katalog POS cabang target.'
+            : 'Produk tidak ditemukan di katalog POS cabang target (pastikan data POS sudah dipulihkan terlebih dahulu).';
+        unmatchedSamples.push({
+          sourceIndex: row.sourceIndex,
+          backupProductId: row.backupProductId,
+          backupProductName: row.backupProductName || `(ID #${row.backupProductId ?? '-'})`,
+          backupCategory: row.backupCategory,
+          reason,
+        });
+      }
+      continue;
+    }
+
+    if (match.strategy === 'id_and_name') matchedByIdAndName += 1;
+    else if (match.strategy === 'name_and_category') matchedByNameAndCategory += 1;
+    else if (match.strategy === 'name_only') matchedByNameOnly += 1;
+    else if (match.strategy === 'id_only') matchedByIdOnly += 1;
+
+    const imgEval = evaluateBackupAssetReference({
+      rawStoragePath: row.rawImageStoragePath,
+      rawExternalUrl: row.rawImageExternalUrl,
+      tenantId: params.tenant.id,
+      storeId: store.id,
+      existingStorageSet,
+    });
+
+    let warning = match.warning;
+    if (imgEval.status === 'verified_storage') {
+      verifiedStorageAssets += 1;
+    } else if (imgEval.status === 'missing_storage') {
+      missingStorageAssets += 1;
+      warning = warning
+        ? `${warning} File foto di Storage sudah tidak tersedia.`
+        : 'File foto produk tidak ditemukan lagi di Storage (tautan foto akan dikosongkan).';
+    } else if (imgEval.status === 'invalid_storage_path') {
+      invalidStorageAssets += 1;
+      warning = warning
+        ? `${warning} Path foto lintas toko diabaikan.`
+        : 'Path foto tidak cocok dengan ruang storage toko ini sehingga diabaikan.';
+    } else if (imgEval.status === 'external_url') {
+      externalUrlAssets += 1;
+    }
+
+    readyItems.push({
+      sourceIndex: row.sourceIndex,
+      backupProductId: row.backupProductId,
+      backupProductName: row.backupProductName,
+      backupCategory: row.backupCategory,
+      matchedProductId: match.posProduct.id,
+      matchedProductName: match.posProduct.name,
+      matchedCategory: match.posProduct.category,
+      matchStrategy: match.strategy,
+      isPublished: row.isPublished,
+      displayOrder: row.displayOrder,
+      publicTitle: row.publicTitle,
+      publicDescription: row.publicDescription,
+      allowCustomSize: row.allowCustomSize,
+      minQty: row.minQty,
+      imageStoragePath: imgEval.storagePath,
+      imageExternalUrl: imgEval.externalUrl,
+      assetStatus: imgEval.status,
+      warning,
+    });
+  }
+
+  const globalWarnings: string[] = [];
+  if (
+    parsed.meta.storeSlugSnapshot &&
+    parsed.meta.storeSlugSnapshot.toLowerCase() !== store.slug.toLowerCase()
+  ) {
+    globalWarnings.push(
+      `File backup berasal dari slug "${parsed.meta.storeSlugSnapshot}". Slug toko aktif ("${store.slug}") tetap dikunci dan tidak akan berubah.`
+    );
+  }
+  if (posProducts.length === 0 && normalizedRows.length > 0) {
+    globalWarnings.push(
+      `Cabang target "${targetBranchName}" belum memiliki produk POS. Pulihkan data master produk POS terlebih dahulu agar kurasi produk Online Store dapat dipetakan.`
+    );
+  }
+  if (missingStorageAssets > 0) {
+    globalWarnings.push(
+      `${missingStorageAssets} foto produk tidak ditemukan lagi di Storage (kemungkinan sudah dihapus permanen dari Galeri Aset) dan akan dilewati secara aman.`
+    );
+  }
+  if (invalidStorageAssets > 0) {
+    globalWarnings.push(
+      `${invalidStorageAssets} path foto tidak cocok dengan folder storage toko aktif dan ditolak otomatis demi keamanan.`
+    );
+  }
+
+  return {
+    ok: true,
+    storeId: store.id,
+    storeSlug: store.slug,
+    targetBranchId: store.targetBranchId,
+    targetBranchName,
+    backupMeta: {
+      exportedAt: parsed.exportedAt,
+      tenantName: parsed.meta.tenantName,
+      storeSlugSnapshot: parsed.meta.storeSlugSnapshot,
+      targetBranchNameSnapshot: parsed.meta.targetBranchNameSnapshot,
+    },
+    configPreview: {
+      hasConfig: Boolean(parsed.config),
+      templateCodeResolved,
+      templateFallbackFrom,
+      themePresetResolved,
+      storeDisplayName,
+      logoAssetStatus,
+      bannerAssetStatus,
+      warnings: configWarnings,
+    },
+    summary: {
+      totalInBackup: normalizedRows.length,
+      matchedCount: readyItems.length,
+      matchedByIdAndName,
+      matchedByNameAndCategory,
+      matchedByNameOnly,
+      matchedByIdOnly,
+      unmatchedCount: normalizedRows.length - readyItems.length,
+      verifiedStorageAssets,
+      missingStorageAssets,
+      invalidStorageAssets,
+      externalUrlAssets,
+      currentCuratedCount: Number(curatedCountRes.count || 0),
+      currentPosProductCount: posProducts.length,
+    },
+    readyItems,
+    unmatchedSamples,
+    warnings: globalWarnings,
+  };
+}
+
+export async function executeTenantOnlineStoreRestoreChunk(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+  actorUserId: string;
+  actorEmail: string;
+  applyConfig?: boolean;
+  config?: Record<string, unknown> | null;
+  replaceExistingCuration?: boolean;
+  chunkIndex?: number;
+  items?: Array<Record<string, unknown>>;
+}): Promise<OnlineStoreRestoreChunkResult | { ok: false; status: number; error: string }> {
+  const entitlement = await evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant);
+  if (!entitlement.access.canAccess) {
+    return {
+      ok: false,
+      status: 403,
+      error: entitlement.access.lockMessage || 'Add-on Online Store tidak aktif.',
+    };
+  }
+
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select('*')
+    .eq('tenant_id', params.tenant.id)
+    .maybeSingle();
+
+  if (storeErr) {
+    if (isMissingOnlineStoreSchemaError(storeErr)) {
+      return { ok: false, status: 503, error: 'Skema Online Store belum tersedia di database.' };
+    }
+    return { ok: false, status: 500, error: storeErr.message };
+  }
+  if (!storeRow) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Inisialisasi toko online terlebih dahulu sebelum memulihkan backup.',
+    };
+  }
+
+  const store = normalizeStoreRow(storeRow as Record<string, unknown>);
+  const chunkIndex = Number.isFinite(Number(params.chunkIndex))
+    ? Math.max(0, Math.trunc(Number(params.chunkIndex)))
+    : 0;
+  const rawItems = Array.isArray(params.items) ? params.items : [];
+  if (rawItems.length > 300) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Maksimal 300 item produk per batch restore agar stabil dan bebas timeout.',
+    };
+  }
+
+  const warnings: string[] = [];
+  let configUpdated = false;
+  let clearedPreviousCuration = false;
+  let savedCount = 0;
+  let skippedInvalidProducts = 0;
+  let skippedInvalidAssets = 0;
+
+  // Collect all candidate storage paths in this request to verify existence server-side
+  const candidatePaths: Array<string | null> = [];
+  if (params.applyConfig && params.config && typeof params.config === 'object') {
+    if (typeof params.config.logoStoragePath === 'string') {
+      candidatePaths.push(params.config.logoStoragePath);
+    }
+    if (typeof params.config.bannerStoragePath === 'string') {
+      candidatePaths.push(params.config.bannerStoragePath);
+    }
+  }
+  for (const item of rawItems) {
+    if (typeof item?.imageStoragePath === 'string') {
+      candidatePaths.push(item.imageStoragePath);
+    }
+  }
+
+  const existingStorageSet = await verifyOnlineStoreStoragePathsExist(
+    params.adminClient,
+    params.tenant.id,
+    store.id,
+    candidatePaths
+  );
+
+  // 1. Optional Config Restore (hanya field tampilan/operasional; KUNCI id, tenant_id, target_branch_id, slug, slug_locked)
+  if (params.applyConfig && params.config && typeof params.config === 'object' && chunkIndex === 0) {
+    const cfg = params.config;
+    const updatePayload: Record<string, unknown> = {
+      updated_by_user_id: params.actorUserId,
+      updated_by_email: params.actorEmail,
+    };
+
+    const incomingTpl = String(cfg.templateCode || '').trim().toLowerCase();
+    if (incomingTpl) {
+      const { data: tplRow } = await params.adminClient
+        .from('online_store_templates')
+        .select('code, is_active')
+        .eq('code', incomingTpl)
+        .maybeSingle();
+      if (tplRow && (tplRow.is_active !== false || incomingTpl === store.templateCode)) {
+        updatePayload.template_code = incomingTpl;
+      } else {
+        warnings.push(
+          `Template "${incomingTpl}" tidak aktif/tidak tersedia; mempertahankan template "${store.templateCode}".`
+        );
+      }
+    }
+
+    if (cfg.themePreset !== undefined) {
+      updatePayload.theme_preset = normalizeOnlineStoreThemePreset(cfg.themePreset);
+    }
+    if (typeof cfg.storeDisplayName === 'string') {
+      const cleanName = sanitizePlainText(cfg.storeDisplayName, 80);
+      if (cleanName) updatePayload.store_display_name = cleanName;
+    }
+    if (typeof cfg.tagline === 'string') {
+      updatePayload.tagline = sanitizePlainText(cfg.tagline, 140);
+    }
+    if (typeof cfg.whatsappNumber === 'string') {
+      const normWa = normalizeWhatsappNumber(cfg.whatsappNumber);
+      if (!normWa || (normWa.length >= 10 && normWa.length <= 16)) {
+        updatePayload.whatsapp_number = normWa;
+      }
+    }
+    if (typeof cfg.pickupAddress === 'string') {
+      updatePayload.pickup_address = sanitizePlainText(cfg.pickupAddress, 240);
+    }
+    if (typeof cfg.openHours === 'string') {
+      updatePayload.open_hours = sanitizePlainText(cfg.openHours, 100);
+    }
+    if (typeof cfg.isPublished === 'boolean') {
+      updatePayload.is_published = cfg.isPublished;
+    }
+    if (typeof cfg.isOpen === 'boolean') {
+      updatePayload.is_open = cfg.isOpen;
+    }
+    if (typeof cfg.closedMessage === 'string') {
+      updatePayload.closed_message = sanitizePlainText(cfg.closedMessage, 220);
+    }
+    if (typeof cfg.checkoutNote === 'string') {
+      updatePayload.checkout_note = sanitizePlainText(cfg.checkoutNote, 260);
+    }
+
+    const nextAllowPickup =
+      typeof cfg.allowPickup === 'boolean' ? cfg.allowPickup : store.allowPickup;
+    const nextAllowDelivery =
+      typeof cfg.allowDelivery === 'boolean' ? cfg.allowDelivery : store.allowDelivery;
+    updatePayload.allow_pickup = !nextAllowPickup && !nextAllowDelivery ? true : nextAllowPickup;
+    updatePayload.allow_delivery = nextAllowDelivery;
+
+    const logoEval = evaluateBackupAssetReference({
+      rawStoragePath: cfg.logoStoragePath,
+      rawExternalUrl: cfg.logoExternalUrl ?? cfg.logoUrl,
+      tenantId: params.tenant.id,
+      storeId: store.id,
+      existingStorageSet,
+    });
+    if (logoEval.status === 'verified_storage' && logoEval.storagePath) {
+      updatePayload.logo_storage_path = logoEval.storagePath;
+      updatePayload.logo_url =
+        (await resolveStoreLogoBucketUrl(params.adminClient, logoEval.storagePath, '')) || null;
+    } else if (logoEval.status === 'external_url' && logoEval.externalUrl) {
+      updatePayload.logo_storage_path = null;
+      updatePayload.logo_url = logoEval.externalUrl;
+    } else {
+      updatePayload.logo_storage_path = null;
+      updatePayload.logo_url = null;
+      if (logoEval.status === 'invalid_storage_path' || logoEval.status === 'missing_storage') {
+        skippedInvalidAssets += 1;
+      }
+    }
+
+    const bannerEval = evaluateBackupAssetReference({
+      rawStoragePath: cfg.bannerStoragePath,
+      rawExternalUrl: cfg.bannerExternalUrl ?? cfg.bannerUrl,
+      tenantId: params.tenant.id,
+      storeId: store.id,
+      existingStorageSet,
+    });
+    if (bannerEval.status === 'verified_storage' && bannerEval.storagePath) {
+      updatePayload.banner_storage_path = bannerEval.storagePath;
+      updatePayload.banner_url =
+        (await resolveStoreLogoBucketUrl(params.adminClient, bannerEval.storagePath, '')) || null;
+    } else if (bannerEval.status === 'external_url' && bannerEval.externalUrl) {
+      updatePayload.banner_storage_path = null;
+      updatePayload.banner_url = bannerEval.externalUrl;
+    } else {
+      updatePayload.banner_storage_path = null;
+      updatePayload.banner_url = null;
+      if (bannerEval.status === 'invalid_storage_path' || bannerEval.status === 'missing_storage') {
+        skippedInvalidAssets += 1;
+      }
+    }
+
+    const { error: updErr } = await params.adminClient
+      .from('tenant_online_stores')
+      .update(updatePayload)
+      .eq('id', store.id)
+      .eq('tenant_id', params.tenant.id);
+
+    if (updErr) {
+      return { ok: false, status: 500, error: `Gagal memulihkan pengaturan etalase: ${updErr.message}` };
+    }
+    configUpdated = true;
+  }
+
+  // 2. Optional Replace Existing Curation (HANYA menghapus baris kurasi tenant_online_store_products toko ini)
+  if (params.replaceExistingCuration === true && chunkIndex === 0) {
+    const { error: clearErr } = await params.adminClient
+      .from('tenant_online_store_products')
+      .delete()
+      .eq('store_id', store.id)
+      .eq('tenant_id', params.tenant.id);
+
+    if (clearErr) {
+      return {
+        ok: false,
+        status: 500,
+        error: `Gagal membersihkan kurasi produk lama: ${clearErr.message}`,
+      };
+    }
+    clearedPreviousCuration = true;
+  }
+
+  // 3. Chunked Upsert Curated Products (Re-validasi product_id cabang target & prefix storagePath di server)
+  if (rawItems.length > 0) {
+    const dedupByProductId = new Map<number, Record<string, unknown>>();
+    for (const item of rawItems) {
+      const pid = Number(item?.matchedProductId ?? item?.productId);
+      if (!Number.isInteger(pid) || pid <= 0) {
+        skippedInvalidProducts += 1;
+        continue;
+      }
+      dedupByProductId.set(pid, item);
+    }
+
+    const candidateProductIds = Array.from(dedupByProductId.keys());
+    if (candidateProductIds.length > 0) {
+      const { data: validProducts, error: checkErr } = await params.adminClient
+        .from('products')
+        .select('id')
+        .eq('tenant_id', params.tenant.id)
+        .eq('branch_id', store.targetBranchId)
+        .in('id', candidateProductIds);
+
+      if (checkErr) {
+        return { ok: false, status: 500, error: checkErr.message };
+      }
+
+      const validIdSet = new Set(
+        (validProducts || []).map((r) => Number((r as Record<string, unknown>).id))
+      );
+
+      const verifiedPathsForSigning: string[] = [];
+      const preparedEntries: Array<{
+        productId: number;
+        item: Record<string, unknown>;
+        storagePath: string | null;
+        externalUrl: string;
+      }> = [];
+
+      for (const [productId, item] of dedupByProductId.entries()) {
+        if (!validIdSet.has(productId)) {
+          skippedInvalidProducts += 1;
+          continue;
+        }
+        const imgEval = evaluateBackupAssetReference({
+          rawStoragePath: item.imageStoragePath,
+          rawExternalUrl: item.imageExternalUrl ?? item.imageUrl,
+          tenantId: params.tenant.id,
+          storeId: store.id,
+          existingStorageSet,
+        });
+        if (imgEval.status === 'invalid_storage_path' || imgEval.status === 'missing_storage') {
+          skippedInvalidAssets += 1;
+        }
+        if (imgEval.storagePath) {
+          verifiedPathsForSigning.push(imgEval.storagePath);
+        }
+        preparedEntries.push({
+          productId,
+          item,
+          storagePath: imgEval.storagePath,
+          externalUrl: imgEval.externalUrl,
+        });
+      }
+
+      const signedUrlsMap = await resolveStoreBucketUrlsBatch(
+        params.adminClient,
+        verifiedPathsForSigning
+      );
+
+      const nowIso = new Date().toISOString();
+      const rowsToUpsert = preparedEntries.map(({ productId, item, storagePath, externalUrl }) => {
+        const minQtyNum = Number(item.minQty);
+        const resolvedUrl = storagePath
+          ? signedUrlsMap.get(storagePath) || null
+          : externalUrl || null;
+        return {
+          tenant_id: params.tenant.id,
+          store_id: store.id,
+          product_id: productId,
+          is_published: Boolean(item.isPublished),
+          display_order: Number.isFinite(Number(item.displayOrder))
+            ? Math.max(0, Math.min(99999, Math.trunc(Number(item.displayOrder))))
+            : 100,
+          public_title: sanitizePlainText(item.publicTitle, 100) || null,
+          public_description: sanitizePlainText(item.publicDescription, 300),
+          image_url: resolvedUrl,
+          image_storage_path: storagePath,
+          allow_custom_size: item.allowCustomSize !== false,
+          min_qty: Number.isFinite(minQtyNum) && minQtyNum > 0 ? Math.min(100000, minQtyNum) : 1,
+          updated_at: nowIso,
+        };
+      });
+
+      const dbBatchSize = 200;
+      for (let i = 0; i < rowsToUpsert.length; i += dbBatchSize) {
+        const sub = rowsToUpsert.slice(i, i + dbBatchSize);
+        const { error: upsertErr } = await params.adminClient
+          .from('tenant_online_store_products')
+          .upsert(sub, { onConflict: 'store_id,product_id' });
+        if (upsertErr) {
+          return {
+            ok: false,
+            status: 500,
+            error: `Gagal menyimpan batch kurasi produk: ${upsertErr.message}`,
+          };
+        }
+        savedCount += sub.length;
+      }
+    }
+  }
+
+  const { count: publishedCount } = await params.adminClient
+    .from('tenant_online_store_products')
+    .select('id', { count: 'exact', head: true })
+    .eq('store_id', store.id)
+    .eq('tenant_id', params.tenant.id)
+    .eq('is_published', true);
+
+  return {
+    ok: true,
+    configUpdated,
+    clearedPreviousCuration,
+    savedCount,
+    skippedInvalidProducts,
+    skippedInvalidAssets,
+    publishedCount: Number(publishedCount || 0),
+    warnings,
+  };
+}
+

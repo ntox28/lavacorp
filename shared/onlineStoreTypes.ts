@@ -741,3 +741,158 @@ export function formatOnlineStoreOrderForWhatsapp(params: {
 
   return lines.join('\n');
 }
+
+// ============================================================================
+// ONLINE STORE JSON BACKUP & RESTORE CONTRACTS (Terisolasi dari Restore POS)
+// ============================================================================
+
+export const ONLINE_STORE_BACKUP_FORMAT = 'nalamedia-online-store-backup' as const;
+export const ONLINE_STORE_BACKUP_SCHEMA_VERSION = 1 as const;
+export const ONLINE_STORE_BACKUP_MAX_PRODUCTS = 5000;
+export const ONLINE_STORE_BACKUP_CHUNK_SIZE = 200;
+
+export interface OnlineStoreBackupConfigSnapshot {
+  templateCode: OnlineStoreTemplateCode;
+  themePreset: OnlineStoreThemePresetId;
+  storeDisplayName: string;
+  tagline: string;
+  logoStoragePath: string | null;
+  logoExternalUrl: string;
+  bannerStoragePath: string | null;
+  bannerExternalUrl: string;
+  whatsappNumber: string;
+  pickupAddress: string;
+  openHours: string;
+  isPublished: boolean;
+  isOpen: boolean;
+  closedMessage: string;
+  allowPickup: boolean;
+  allowDelivery: boolean;
+  checkoutNote: string;
+}
+
+export interface OnlineStoreBackupProductSnapshot {
+  productId: number;
+  productName: string;
+  category: string;
+  isPublished: boolean;
+  displayOrder: number;
+  publicTitle: string;
+  publicDescription: string;
+  imageStoragePath: string | null;
+  imageExternalUrl: string;
+  allowCustomSize: boolean;
+  minQty: number;
+}
+
+export interface OnlineStoreBackupPayload {
+  format: typeof ONLINE_STORE_BACKUP_FORMAT;
+  schemaVersion: typeof ONLINE_STORE_BACKUP_SCHEMA_VERSION;
+  exportedAt: string;
+  meta: {
+    tenantName: string;
+    storeSlugSnapshot: string;
+    targetBranchNameSnapshot: string;
+    curatedCount: number;
+    publishedCount: number;
+  };
+  config: OnlineStoreBackupConfigSnapshot;
+  products: OnlineStoreBackupProductSnapshot[];
+}
+
+export type OnlineStoreRestoreMatchStrategy =
+  | 'id_and_name'
+  | 'name_and_category'
+  | 'name_only'
+  | 'id_only'
+  | 'unmatched';
+
+export type OnlineStoreRestoreAssetStatus =
+  | 'verified_storage'
+  | 'missing_storage'
+  | 'invalid_storage_path'
+  | 'external_url'
+  | 'none';
+
+export interface OnlineStoreRestoreReadyItem {
+  sourceIndex: number;
+  backupProductId: number | null;
+  backupProductName: string;
+  backupCategory: string;
+  matchedProductId: number;
+  matchedProductName: string;
+  matchedCategory: string;
+  matchStrategy: Exclude<OnlineStoreRestoreMatchStrategy, 'unmatched'>;
+  isPublished: boolean;
+  displayOrder: number;
+  publicTitle: string;
+  publicDescription: string;
+  allowCustomSize: boolean;
+  minQty: number;
+  imageStoragePath: string | null;
+  imageExternalUrl: string;
+  assetStatus: OnlineStoreRestoreAssetStatus;
+  warning: string | null;
+}
+
+export interface OnlineStoreRestoreUnmatchedSample {
+  sourceIndex: number;
+  backupProductId: number | null;
+  backupProductName: string;
+  backupCategory: string;
+  reason: string;
+}
+
+export interface OnlineStoreRestorePreviewResult {
+  ok: true;
+  storeId: string;
+  storeSlug: string;
+  targetBranchId: string;
+  targetBranchName: string;
+  backupMeta: {
+    exportedAt: string | null;
+    tenantName: string;
+    storeSlugSnapshot: string;
+    targetBranchNameSnapshot: string;
+  };
+  configPreview: {
+    hasConfig: boolean;
+    templateCodeResolved: string;
+    templateFallbackFrom: string | null;
+    themePresetResolved: OnlineStoreThemePresetId;
+    storeDisplayName: string;
+    logoAssetStatus: OnlineStoreRestoreAssetStatus;
+    bannerAssetStatus: OnlineStoreRestoreAssetStatus;
+    warnings: string[];
+  };
+  summary: {
+    totalInBackup: number;
+    matchedCount: number;
+    matchedByIdAndName: number;
+    matchedByNameAndCategory: number;
+    matchedByNameOnly: number;
+    matchedByIdOnly: number;
+    unmatchedCount: number;
+    verifiedStorageAssets: number;
+    missingStorageAssets: number;
+    invalidStorageAssets: number;
+    externalUrlAssets: number;
+    currentCuratedCount: number;
+    currentPosProductCount: number;
+  };
+  readyItems: OnlineStoreRestoreReadyItem[];
+  unmatchedSamples: OnlineStoreRestoreUnmatchedSample[];
+  warnings: string[];
+}
+
+export interface OnlineStoreRestoreChunkResult {
+  ok: true;
+  configUpdated: boolean;
+  clearedPreviousCuration: boolean;
+  savedCount: number;
+  skippedInvalidProducts: number;
+  skippedInvalidAssets: number;
+  publishedCount: number;
+  warnings: string[];
+}
+

@@ -979,6 +979,9 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
                   Hanya menghapus data produk, pelanggan, transaksi, piutang, stok, SDM, dan laporan keuangan milik
                   cabang <strong>{activeBranchTitle}</strong> agar tidak terjadi data ganda. Cabang lain, akun login
                   tim, nama/logo toko, warna tema, dan paket langganan tidak dihapus.
+                  <span className="block mt-1 text-amber-800 font-medium">
+                    Info Online Store: reset cabang target ikut mereset kurasi produk Online Store (disarankan backup Online Store JSON terlebih dahulu).
+                  </span>
                 </span>
               </span>
             </label>
@@ -1159,6 +1162,9 @@ const BackupImportPanel: React.FC<BackupImportPanelProps> = ({
               Kosongkan seluruh data operasional khusus cabang <strong>{activeBranchTitle}</strong> (produk, pelanggan,
               transaksi, piutang, stok, pembelian, SDM, dan keuangan) agar bersih seperti awal. Cabang lain, profil
               toko, akun tim, warna tema, dan paket langganan tidak akan dihapus.
+            </p>
+            <p className="text-[11px] text-amber-800 font-medium">
+              Info Online Store: reset cabang target ikut mereset kurasi produk Online Store (disarankan backup Online Store JSON terlebih dahulu).
             </p>
           </div>
           {!showResetForm && (

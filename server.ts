@@ -153,6 +153,8 @@ import {
 import {
   checkPublicStorefrontOrderStatuses,
   deleteTenantOnlineStoreAsset,
+  executeTenantOnlineStoreRestoreChunk,
+  exportTenantOnlineStoreBackup,
   getPublicStorefrontBySlug,
   getTenantOnlineStoreBundle,
   initializeTenantOnlineStore,
@@ -161,6 +163,7 @@ import {
   listTenantOnlineStoreAssets,
   listTenantOnlineStoreOrders,
   listTenantOnlineStoreProducts,
+  previewTenantOnlineStoreRestore,
   processOnlineStoreMidtransWebhook,
   saveTenantOnlineStoreConfig,
   saveTenantOnlineStoreProductsBatch,
@@ -9180,6 +9183,123 @@ export function createApiApp(): express.Express {
       console.error('[PUT /api/tenant/online-store/products] error:', err);
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal menyimpan kurasi produk publik.',
+      });
+    }
+  });
+
+  // Backup & Restore JSON Khusus Online Store (Terisolasi dari Restore POS & Aplikasi Lama)
+  app.get('/api/tenant/online-store/backup/export', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const exportRes = await exportTenantOnlineStoreBackup({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          name: ctx.tenant.name,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+      });
+
+      if (exportRes.ok === false) {
+        return res.status(exportRes.status).json({ error: exportRes.error });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(exportRes);
+    } catch (err: unknown) {
+      console.error('[GET /api/tenant/online-store/backup/export] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menyiapkan file backup Online Store.',
+      });
+    }
+  });
+
+  app.post('/api/tenant/online-store/backup/preview', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false });
+      if (!ctx) return;
+      if (!ctx.isOwner) {
+        return res.status(403).json({
+          error: 'Hanya Owner Toko yang dapat melakukan pemulihan konfigurasi & katalog Online Store.',
+        });
+      }
+
+      const rawBackup =
+        req.body && typeof req.body === 'object' && 'backup' in req.body
+          ? (req.body as { backup: unknown }).backup
+          : req.body;
+
+      const previewRes = await previewTenantOnlineStoreRestore({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        rawBackup,
+      });
+
+      if (previewRes.ok === false) {
+        return res.status(previewRes.status).json({ error: previewRes.error });
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(previewRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/tenant/online-store/backup/preview] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memvalidasi file backup Online Store.',
+      });
+    }
+  });
+
+  app.post('/api/tenant/online-store/backup/restore', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false });
+      if (!ctx) return;
+      if (!ctx.isOwner) {
+        return res.status(403).json({
+          error: 'Hanya Owner Toko yang dapat melakukan pemulihan konfigurasi & katalog Online Store.',
+        });
+      }
+
+      const body =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+
+      const restoreRes = await executeTenantOnlineStoreRestoreChunk({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        actorUserId: ctx.callerUser.id,
+        actorEmail: ctx.callerUser.email || '',
+        applyConfig: body.applyConfig === true,
+        config:
+          body.config && typeof body.config === 'object' && !Array.isArray(body.config)
+            ? (body.config as Record<string, unknown>)
+            : null,
+        replaceExistingCuration: body.replaceExistingCuration === true,
+        chunkIndex: Number(body.chunkIndex ?? 0),
+        items: Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : [],
+      });
+
+      if (restoreRes.ok === false) {
+        return res.status(restoreRes.status).json({ error: restoreRes.error });
+      }
+      return res.json(restoreRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/tenant/online-store/backup/restore] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memulihkan batch backup Online Store.',
       });
     }
   });

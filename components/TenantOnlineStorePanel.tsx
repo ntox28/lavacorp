@@ -1,12 +1,17 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import QRCode from 'qrcode';
 import type { BranchItem } from '../types';
 import {
   BUILTIN_ONLINE_STORE_TEMPLATES,
+  ONLINE_STORE_BACKUP_CHUNK_SIZE,
+  ONLINE_STORE_BACKUP_FORMAT,
   ONLINE_STORE_THEME_PRESETS,
   buildOnlineStorePublicUrl,
   isCategoryAreaBased,
   type OnlineStoreAssetCategory,
+  type OnlineStoreBackupPayload,
+  type OnlineStoreRestoreAssetStatus,
+  type OnlineStoreRestorePreviewResult,
   type OnlineStoreStorageAssetItem,
   type OnlineStoreTemplateCode,
   type OnlineStoreTemplateMeta,
@@ -177,10 +182,33 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogFilter, setCatalogFilter] = useState<'all' | 'published' | 'hidden'>('all');
   const [expandedProductId, setExpandedProductId] = useState<number | null>(null);
-  const [activeSubSection, setActiveSubSection] = useState<'setup' | 'catalog'>('setup');
+  const [activeSubSection, setActiveSubSection] = useState<'setup' | 'catalog' | 'backup'>('setup');
   const [productPhotoNotice, setProductPhotoNotice] = useState<{
     productId: number;
     type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Online Store JSON Backup & Restore state (terisolasi dari Restore POS / Aplikasi Lama)
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isExportingBackup, setIsExportingBackup] = useState(false);
+  const [backupFileName, setBackupFileName] = useState('');
+  const [parsedBackupJson, setParsedBackupJson] = useState<OnlineStoreBackupPayload | null>(null);
+  const [isPreviewingRestore, setIsPreviewingRestore] = useState(false);
+  const [restorePreview, setRestorePreview] = useState<OnlineStoreRestorePreviewResult | null>(null);
+  const [restoreApplyConfig, setRestoreApplyConfig] = useState(true);
+  const [restoreApplyProducts, setRestoreApplyProducts] = useState(true);
+  const [restoreReplaceCuration, setRestoreReplaceCuration] = useState(false);
+  const [restoreConfirmed, setRestoreConfirmed] = useState(false);
+  const [isExecutingRestore, setIsExecutingRestore] = useState(false);
+  const [restoreProgress, setRestoreProgress] = useState<{
+    currentBatch: number;
+    totalBatches: number;
+    savedCount: number;
+    totalTarget: number;
+  } | null>(null);
+  const [backupFeedback, setBackupFeedback] = useState<{
+    type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
 
@@ -975,6 +1003,300 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     }
   };
 
+  const formatAssetStatusLabel = (status: OnlineStoreRestoreAssetStatus): string => {
+    switch (status) {
+      case 'verified_storage':
+        return 'Terverifikasi di Storage';
+      case 'missing_storage':
+        return 'File tidak ada di Storage (akan dikosongkan)';
+      case 'invalid_storage_path':
+        return 'Path lintas toko (ditolak aman)';
+      case 'external_url':
+        return 'URL eksternal aman';
+      default:
+        return 'Kosong / tidak dipasang';
+    }
+  };
+
+  const handleExportOnlineStoreBackup = async () => {
+    if (isDemoMode || isExportingBackup || !store) return;
+    setIsExportingBackup(true);
+    setBackupFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) {
+        setBackupFeedback({ type: 'error', text: 'Sesi login berakhir. Silakan muat ulang halaman.' });
+        return;
+      }
+      const res = await fetch('/api/tenant/online-store/backup/export', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok || !data?.backup) {
+        setBackupFeedback({
+          type: 'error',
+          text: data?.error || 'Gagal mengunduh backup Online Store.',
+        });
+        return;
+      }
+      const jsonText = JSON.stringify(data.backup, null, 2);
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = String(data.fileName || `Backup_OnlineStore_${store.slug}.json`);
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+
+      const curatedCount = Number(data.backup?.meta?.curatedCount || 0);
+      setBackupFeedback({
+        type: 'success',
+        text: `Backup Online Store berhasil diunduh (${curatedCount.toLocaleString('id-ID')} produk terkurasi + pengaturan etalase).`,
+      });
+    } catch (err: unknown) {
+      setBackupFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menghubungi server untuk ekspor backup.',
+      });
+    } finally {
+      setIsExportingBackup(false);
+    }
+  };
+
+  const handleSelectBackupJsonFile = async (file: File | null) => {
+    setBackupFeedback(null);
+    setRestorePreview(null);
+    setParsedBackupJson(null);
+    setRestoreConfirmed(false);
+    setRestoreProgress(null);
+    setBackupFileName(file ? file.name : '');
+
+    if (!file) return;
+    if (!/\.json$/i.test(file.name)) {
+      setBackupFeedback({
+        type: 'error',
+        text: 'Format file harus .json hasil ekspor dari Backup Online Store.',
+      });
+      return;
+    }
+    if (file.size > 3.5 * 1024 * 1024) {
+      setBackupFeedback({
+        type: 'error',
+        text: 'Ukuran file JSON terlalu besar (maks. 3,5 MB).',
+      });
+      return;
+    }
+
+    setIsPreviewingRestore(true);
+    try {
+      const text = await file.text();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        setBackupFeedback({
+          type: 'error',
+          text: 'Isi file JSON tidak valid atau rusak. Pastikan file tidak dimodifikasi secara tidak sah.',
+        });
+        return;
+      }
+
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        (parsed as { format?: unknown }).format !== ONLINE_STORE_BACKUP_FORMAT
+      ) {
+        setBackupFeedback({
+          type: 'error',
+          text: 'File ini bukan file backup khusus Online Store NalaMedia.',
+        });
+        return;
+      }
+
+      const token = await getAccessToken();
+      if (!token) {
+        setBackupFeedback({ type: 'error', text: 'Sesi login berakhir. Silakan muat ulang halaman.' });
+        return;
+      }
+
+      const res = await fetch('/api/tenant/online-store/backup/preview', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ backup: parsed }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setBackupFeedback({
+          type: 'error',
+          text: data?.error || 'Gagal memvalidasi file backup Online Store.',
+        });
+        return;
+      }
+
+      const previewResult = data as OnlineStoreRestorePreviewResult;
+      setParsedBackupJson(parsed as OnlineStoreBackupPayload);
+      setRestorePreview(previewResult);
+      setRestoreApplyConfig(previewResult.configPreview.hasConfig);
+      setRestoreApplyProducts(previewResult.summary.matchedCount > 0);
+      setRestoreReplaceCuration(false);
+    } catch (err: unknown) {
+      setBackupFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal membaca & memvalidasi file backup.',
+      });
+    } finally {
+      setIsPreviewingRestore(false);
+    }
+  };
+
+  const handleExecuteOnlineStoreRestore = async () => {
+    if (
+      !isTenantOwner ||
+      !restorePreview ||
+      !parsedBackupJson ||
+      !restoreConfirmed ||
+      isExecutingRestore
+    ) {
+      return;
+    }
+    const itemsToSend = restoreApplyProducts ? restorePreview.readyItems : [];
+    const shouldApplyConfig = restoreApplyConfig && restorePreview.configPreview.hasConfig;
+    if (!shouldApplyConfig && itemsToSend.length === 0) {
+      setBackupFeedback({
+        type: 'error',
+        text: 'Pilih minimal pengaturan etalase atau kurasi produk yang cocok untuk dipulihkan.',
+      });
+      return;
+    }
+
+    setIsExecutingRestore(true);
+    setBackupFeedback(null);
+
+    const chunks: typeof itemsToSend[] = [];
+    for (let i = 0; i < itemsToSend.length; i += ONLINE_STORE_BACKUP_CHUNK_SIZE) {
+      chunks.push(itemsToSend.slice(i, i + ONLINE_STORE_BACKUP_CHUNK_SIZE));
+    }
+    const totalBatches = Math.max(1, chunks.length);
+    setRestoreProgress({
+      currentBatch: 0,
+      totalBatches,
+      savedCount: 0,
+      totalTarget: itemsToSend.length,
+    });
+
+    let totalSaved = 0;
+    let totalSkippedProducts = 0;
+    let totalSkippedAssets = 0;
+    let configWasUpdated = false;
+    let lastPublishedCount = 0;
+
+    try {
+      for (let batchIdx = 0; batchIdx < totalBatches; batchIdx += 1) {
+        const token = await getAccessToken();
+        if (!token) {
+          setBackupFeedback({
+            type: 'error',
+            text: 'Sesi login berakhir di tengah proses pemulihan. Silakan muat ulang halaman.',
+          });
+          return;
+        }
+
+        const chunkItems = chunks[batchIdx] || [];
+        const res = await fetch('/api/tenant/online-store/backup/restore', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            chunkIndex: batchIdx,
+            applyConfig: batchIdx === 0 && shouldApplyConfig,
+            config: batchIdx === 0 && shouldApplyConfig ? parsedBackupJson.config : null,
+            replaceExistingCuration:
+              batchIdx === 0 &&
+              restoreApplyProducts &&
+              restoreReplaceCuration &&
+              itemsToSend.length > 0,
+            items: chunkItems.map((item) => ({
+              matchedProductId: item.matchedProductId,
+              isPublished: item.isPublished,
+              displayOrder: item.displayOrder,
+              publicTitle: item.publicTitle,
+              publicDescription: item.publicDescription,
+              allowCustomSize: item.allowCustomSize,
+              minQty: item.minQty,
+              imageStoragePath: item.imageStoragePath,
+              imageExternalUrl: item.imageExternalUrl,
+            })),
+          }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          setBackupFeedback({
+            type: 'error',
+            text:
+              data?.error ||
+              `Pemulihan terhenti pada batch ${batchIdx + 1}/${totalBatches}. (${totalSaved} produk sempat tersimpan).`,
+          });
+          return;
+        }
+
+        totalSaved += Number(data.savedCount || 0);
+        totalSkippedProducts += Number(data.skippedInvalidProducts || 0);
+        totalSkippedAssets += Number(data.skippedInvalidAssets || 0);
+        if (data.configUpdated) configWasUpdated = true;
+        if (typeof data.publishedCount === 'number') lastPublishedCount = data.publishedCount;
+
+        setRestoreProgress({
+          currentBatch: batchIdx + 1,
+          totalBatches,
+          savedCount: totalSaved,
+          totalTarget: itemsToSend.length,
+        });
+      }
+
+      const parts: string[] = [];
+      if (configWasUpdated) parts.push('pengaturan etalase diperbarui');
+      if (itemsToSend.length > 0) {
+        parts.push(
+          `${totalSaved.toLocaleString('id-ID')} kurasi produk dipulihkan (${lastPublishedCount.toLocaleString('id-ID')} tampil di etalase)`
+        );
+      }
+      if (totalSkippedProducts > 0) {
+        parts.push(`${totalSkippedProducts} item tidak cocok dilewati`);
+      }
+      if (totalSkippedAssets > 0) {
+        parts.push(`${totalSkippedAssets} tautan foto tidak tersedia dikosongkan aman`);
+      }
+
+      setBackupFeedback({
+        type: 'success',
+        text: `Pemulihan Online Store selesai: ${parts.join(' · ')}. Slug & cabang target tetap terkunci aman.`,
+      });
+      setRestorePreview(null);
+      setParsedBackupJson(null);
+      setRestoreConfirmed(false);
+      setBackupFileName('');
+      if (backupFileInputRef.current) backupFileInputRef.current.value = '';
+
+      await loadConfig();
+    } catch (err: unknown) {
+      setBackupFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Koneksi terputus saat memulihkan backup Online Store.',
+      });
+    } finally {
+      setIsExecutingRestore(false);
+    }
+  };
+
   const handleCopyPublicUrl = async () => {
     if (!store?.slug) return;
     const url = buildOnlineStorePublicUrl(store.slug);
@@ -1310,8 +1632,8 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             </div>
           </div>
 
-          {/* Sub-section Tabs: Setup vs Curated Catalog */}
-          <div className="flex items-center gap-2 border-b border-gray-200">
+          {/* Sub-section Tabs: Setup vs Curated Catalog vs Backup & Restore */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-gray-200">
             <button
               type="button"
               onClick={() => setActiveSubSection('setup')}
@@ -1333,6 +1655,17 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
               }`}
             >
               2. Katalog Produk Publik ({publishedCount}/{catalogRows.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSubSection('backup')}
+              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
+                activeSubSection === 'backup'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-gray-500 hover:text-gray-800'
+              }`}
+            >
+              3. Backup &amp; Restore (JSON)
             </button>
           </div>
 
@@ -2134,6 +2467,360 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                   </button>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* SUB-SECTION 3: Backup & Restore Khusus Online Store (JSON, Terisolasi dari Restore POS) */}
+          {activeSubSection === 'backup' && (
+            <div className="space-y-4">
+              {backupFeedback && (
+                <div
+                  className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+                    backupFeedback.type === 'success'
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : backupFeedback.type === 'error'
+                        ? 'border-red-200 bg-red-50 text-red-700'
+                        : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                  }`}
+                >
+                  {backupFeedback.text}
+                </div>
+              )}
+
+              {/* Kartu Ekspor Backup JSON */}
+              <div className="bg-white border border-gray-200 rounded-xl p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                <div className="space-y-1 max-w-2xl">
+                  <h4 className="text-sm font-bold text-gray-900">
+                    Cadangkan Konfigurasi &amp; Katalog Online Store (JSON)
+                  </h4>
+                  <p className="text-xs text-gray-600 leading-relaxed">
+                    Menyimpan pengaturan etalase, template, profil toko, serta seluruh kurasi katalog
+                    produk (judul publik, deskripsi, urutan tampil, status tayang, dan referensi foto di
+                    Storage) tanpa menyentuh transaksi POS, <span className="font-mono">/cek-order</span>,
+                    maupun file di Storage.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isExportingBackup || isExecutingRestore}
+                  onClick={() => void handleExportOnlineStoreBackup()}
+                  className="px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {isExportingBackup ? 'Menyiapkan JSON...' : 'Unduh Backup (.json)'}
+                </button>
+              </div>
+
+              {/* Kartu Restore JSON dengan Dry-Run Preview & Chunked Batch */}
+              <div className="bg-white border border-gray-200 rounded-xl p-5 space-y-4">
+                <div className="space-y-1">
+                  <h4 className="text-sm font-bold text-gray-900">
+                    Pulihkan Backup Online Store (Pratinjau &amp; Pemetaan Otomatis)
+                  </h4>
+                  <p className="text-xs text-gray-600 leading-relaxed">
+                    Cocokkan ratusan produk secara otomatis berdasarkan ID maupun Nama + Kategori
+                    (tahan perubahan ID produk pasca-restore POS). Slug{' '}
+                    <span className="font-mono font-semibold text-gray-800">{store.slug}</span> dan
+                    cabang target tetap terkunci aman.
+                  </p>
+                </div>
+
+                {!isTenantOwner ? (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+                    Pemulihan konfigurasi &amp; katalog Online Store hanya dapat dijalankan oleh{' '}
+                    <strong>Owner Toko</strong>.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 text-xs font-bold hover:bg-indigo-100 cursor-pointer">
+                        <span>
+                          {isPreviewingRestore ? 'Memvalidasi File...' : 'Pilih File Backup (.json)'}
+                        </span>
+                        <input
+                          ref={backupFileInputRef}
+                          type="file"
+                          accept=".json,application/json"
+                          disabled={isPreviewingRestore || isExecutingRestore}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            void handleSelectBackupJsonFile(f);
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                      {backupFileName && (
+                        <span className="text-xs text-gray-700 font-mono truncate max-w-xs">
+                          {backupFileName}
+                        </span>
+                      )}
+                      {restorePreview && !isExecutingRestore && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRestorePreview(null);
+                            setParsedBackupJson(null);
+                            setRestoreConfirmed(false);
+                            setBackupFileName('');
+                            setRestoreProgress(null);
+                            if (backupFileInputRef.current) backupFileInputRef.current.value = '';
+                          }}
+                          className="text-xs font-semibold text-gray-500 hover:text-gray-800"
+                        >
+                          Reset Pilihan
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Ringkasan Dry-Run Preview */}
+                    {restorePreview && (
+                      <div className="space-y-4 pt-3 border-t border-gray-200">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                          <div className="rounded-lg border border-gray-200 bg-gray-50 p-3">
+                            <p className="text-[11px] text-gray-500">Produk di Backup</p>
+                            <p className="text-base font-bold text-gray-900 tabular-nums mt-0.5">
+                              {restorePreview.summary.totalInBackup.toLocaleString('id-ID')}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3">
+                            <p className="text-[11px] text-emerald-700">Cocok &amp; Siap Pulih</p>
+                            <p className="text-base font-bold text-emerald-800 tabular-nums mt-0.5">
+                              {restorePreview.summary.matchedCount.toLocaleString('id-ID')}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3">
+                            <p className="text-[11px] text-amber-800">Tidak Cocok / Lewati</p>
+                            <p className="text-base font-bold text-amber-900 tabular-nums mt-0.5">
+                              {restorePreview.summary.unmatchedCount.toLocaleString('id-ID')}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-3">
+                            <p className="text-[11px] text-indigo-700">Foto Terverifikasi</p>
+                            <p className="text-base font-bold text-indigo-900 tabular-nums mt-0.5">
+                              {restorePreview.summary.verifiedStorageAssets.toLocaleString('id-ID')}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-gray-200 bg-gray-50/70 p-3.5 text-xs text-gray-700 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              Cabang target aktif:{' '}
+                              <strong className="text-gray-900">
+                                {restorePreview.targetBranchName}
+                              </strong>{' '}
+                              ({restorePreview.summary.currentPosProductCount.toLocaleString('id-ID')}{' '}
+                              produk POS · {restorePreview.summary.currentCuratedCount.toLocaleString('id-ID')}{' '}
+                              kurasi aktif)
+                            </span>
+                            {restorePreview.backupMeta.exportedAt && (
+                              <span className="text-[11px] text-gray-500">
+                                Backup:{' '}
+                                {new Date(restorePreview.backupMeta.exportedAt).toLocaleString('id-ID')}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-gray-600 flex flex-wrap gap-x-4 gap-y-1">
+                            <span>
+                              ID+Nama: <strong>{restorePreview.summary.matchedByIdAndName}</strong>
+                            </span>
+                            <span>
+                              Nama+Kategori:{' '}
+                              <strong>{restorePreview.summary.matchedByNameAndCategory}</strong>
+                            </span>
+                            <span>
+                              Nama saja: <strong>{restorePreview.summary.matchedByNameOnly}</strong>
+                            </span>
+                            <span>
+                              ID saja: <strong>{restorePreview.summary.matchedByIdOnly}</strong>
+                            </span>
+                          </div>
+                          {restorePreview.configPreview.hasConfig && (
+                            <div className="pt-1.5 border-t border-gray-200 text-[11px] text-gray-600 flex flex-wrap gap-x-4 gap-y-1">
+                              <span>
+                                Etalase: <strong>{restorePreview.configPreview.storeDisplayName}</strong>
+                              </span>
+                              <span>
+                                Template:{' '}
+                                <strong className="font-mono">
+                                  {restorePreview.configPreview.templateCodeResolved}
+                                </strong>
+                              </span>
+                              <span>
+                                Logo: <strong>{formatAssetStatusLabel(restorePreview.configPreview.logoAssetStatus)}</strong>
+                              </span>
+                              <span>
+                                Banner: <strong>{formatAssetStatusLabel(restorePreview.configPreview.bannerAssetStatus)}</strong>
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {(restorePreview.warnings.length > 0 ||
+                          restorePreview.configPreview.warnings.length > 0) && (
+                          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-1 text-[11px] text-amber-900">
+                            <p className="font-bold">Catatan Validasi:</p>
+                            {[
+                              ...restorePreview.warnings,
+                              ...restorePreview.configPreview.warnings,
+                            ].map((w, idx) => (
+                              <p key={idx}>• {w}</p>
+                            ))}
+                          </div>
+                        )}
+
+                        {restorePreview.unmatchedSamples.length > 0 && (
+                          <details className="rounded-lg border border-gray-200 bg-white">
+                            <summary className="px-3.5 py-2 text-xs font-semibold text-gray-700 cursor-pointer select-none">
+                              Lihat Produk yang Dilewati ({restorePreview.summary.unmatchedCount} item
+                              {restorePreview.summary.unmatchedCount >
+                              restorePreview.unmatchedSamples.length
+                                ? `, menampilkan ${restorePreview.unmatchedSamples.length} pertama`
+                                : ''}
+                              )
+                            </summary>
+                            <div className="max-h-44 overflow-y-auto divide-y divide-gray-100 border-t border-gray-100 text-[11px]">
+                              {restorePreview.unmatchedSamples.map((u) => (
+                                <div key={`${u.sourceIndex}-${u.backupProductName}`} className="px-3.5 py-2">
+                                  <span className="font-semibold text-gray-900">
+                                    {u.backupProductName}
+                                  </span>
+                                  {u.backupCategory && (
+                                    <span className="text-gray-500"> ({u.backupCategory})</span>
+                                  )}
+                                  <span className="text-gray-600"> — {u.reason}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
+
+                        {/* Opsi Cakupan Pemulihan */}
+                        <div className="rounded-lg border border-gray-200 bg-gray-50 p-3.5 space-y-2.5 text-xs text-gray-800">
+                          {restorePreview.configPreview.hasConfig && (
+                            <label className="flex items-start gap-2 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={restoreApplyConfig}
+                                disabled={isExecutingRestore}
+                                onChange={(e) => setRestoreApplyConfig(e.target.checked)}
+                                className="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                              />
+                              <span>
+                                <strong>Pulihkan pengaturan etalase</strong> (template, warna, profil,
+                                WA, jam buka, catatan, &amp; logo/banner terverifikasi; slug &amp;
+                                cabang tetap terkunci).
+                              </span>
+                            </label>
+                          )}
+
+                          <label className="flex items-start gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={restoreApplyProducts}
+                              disabled={
+                                isExecutingRestore || restorePreview.summary.matchedCount === 0
+                              }
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setRestoreApplyProducts(checked);
+                                if (!checked) setRestoreReplaceCuration(false);
+                              }}
+                              className="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <span>
+                              <strong>
+                                Pulihkan {restorePreview.summary.matchedCount.toLocaleString('id-ID')}{' '}
+                                kurasi produk cocok
+                              </strong>{' '}
+                              secara bertahap ({ONLINE_STORE_BACKUP_CHUNK_SIZE} produk per batch).
+                            </span>
+                          </label>
+
+                          {restoreApplyProducts && restorePreview.summary.matchedCount > 0 && (
+                            <label className="flex items-start gap-2 cursor-pointer pl-5 text-[11px] text-gray-700">
+                              <input
+                                type="checkbox"
+                                checked={restoreReplaceCuration}
+                                disabled={isExecutingRestore}
+                                onChange={(e) => setRestoreReplaceCuration(e.target.checked)}
+                                className="mt-0.5 rounded border-gray-300 text-amber-600 focus:ring-amber-500"
+                              />
+                              <span>
+                                Ganti seluruh kurasi Online Store lama sebelum memulihkan (hanya
+                                mengosongkan daftar kurasi etalase; <strong>tidak</strong> menghapus
+                                produk POS maupun file foto di Storage).
+                              </span>
+                            </label>
+                          )}
+
+                          <label className="flex items-start gap-2 cursor-pointer pt-2 border-t border-gray-200">
+                            <input
+                              type="checkbox"
+                              checked={restoreConfirmed}
+                              disabled={isExecutingRestore}
+                              onChange={(e) => setRestoreConfirmed(e.target.checked)}
+                              className="mt-0.5 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <span>
+                              Saya telah memeriksa pratinjau di atas dan siap memulihkan data Online
+                              Store ke toko <strong>{store.storeDisplayName}</strong>.
+                            </span>
+                          </label>
+                        </div>
+
+                        {restoreProgress && (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] text-gray-700">
+                              <span>
+                                Memulihkan batch {restoreProgress.currentBatch}/
+                                {restoreProgress.totalBatches}...
+                              </span>
+                              <span className="font-mono">
+                                {restoreProgress.savedCount.toLocaleString('id-ID')} /{' '}
+                                {restoreProgress.totalTarget.toLocaleString('id-ID')} produk
+                              </span>
+                            </div>
+                            <div className="w-full h-2 bg-gray-100 rounded-full overflow-hidden">
+                              <div
+                                className="h-full bg-indigo-600 transition-all duration-300"
+                                style={{
+                                  width: `${Math.min(
+                                    100,
+                                    Math.round(
+                                      (restoreProgress.currentBatch /
+                                        Math.max(1, restoreProgress.totalBatches)) *
+                                        100
+                                    )
+                                  )}%`,
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            disabled={
+                              !restoreConfirmed ||
+                              isExecutingRestore ||
+                              (!restoreApplyConfig &&
+                                (!restoreApplyProducts ||
+                                  restorePreview.summary.matchedCount === 0))
+                            }
+                            onClick={() => void handleExecuteOnlineStoreRestore()}
+                            className="px-5 py-2.5 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            {isExecutingRestore
+                              ? 'Sedang Memulihkan...'
+                              : 'Mulai Pulihkan Online Store'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </>
