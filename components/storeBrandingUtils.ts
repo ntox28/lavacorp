@@ -1,11 +1,12 @@
 import type { ReceiptFooterConfig, StoreInfo } from '../types';
+import { getPlatformDefaultReceiptSubtitle } from '../shared/platformDomainConfig';
 
 export const DEFAULT_STORE_FULL_NAME = 'Percetakan Anda';
 export const DEFAULT_STORE_SHORT_TITLE = 'Toko Cetak';
 export const DEFAULT_STORE_SLOGAN = 'Slogan Percetakan Anda';
 export const MAX_STORE_SHORT_TITLE_LENGTH = 15;
 export const DEFAULT_RECEIPT_FOOTER_TITLE = 'Kritik dan saran';
-export const DEFAULT_RECEIPT_FOOTER_SUBTITLE = 'www.nalamedia.com';
+export const DEFAULT_RECEIPT_FOOTER_SUBTITLE = getPlatformDefaultReceiptSubtitle();
 
 export interface ResolvedReceiptFooter {
   enabled: boolean;
@@ -35,7 +36,7 @@ export function resolveReceiptFooter(options?: {
   const subtitle =
     (storeCfg?.subtitle || '').trim() ||
     (platformCfg?.subtitle || '').trim() ||
-    DEFAULT_RECEIPT_FOOTER_SUBTITLE;
+    getPlatformDefaultReceiptSubtitle();
 
   return {
     enabled,

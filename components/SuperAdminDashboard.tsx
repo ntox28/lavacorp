@@ -103,6 +103,19 @@ import {
   type PlatformBrandingAssetKey,
   type PlatformBrandingAssets,
 } from '../shared/platformBrandingConfig';
+import {
+  DEFAULT_PLATFORM_APP_URL,
+  DEFAULT_PLATFORM_MARKETING_URL,
+  DEFAULT_PLATFORM_ORDER_URL,
+  buildPlatformLoginUrl,
+  getPlatformDefaultReceiptSubtitle,
+  getPlatformOrderDomain,
+  getPlatformPromptGeneratorUrl,
+  getPlatformTrackingBaseUrl,
+  sanitizePlatformDomainConfig,
+  validatePlatformDomainConfigPayload,
+  type PlatformDomainConfig,
+} from '../shared/platformDomainConfig';
 
 const mergeLegacyLogoIntoBrandingAssets = (
   branding?: Partial<PlatformBranding> | null
@@ -661,6 +674,13 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [isSavingBrandingAssets, setIsSavingBrandingAssets] = useState(false);
   const [brandingAssetsHasUnsavedChanges, setBrandingAssetsHasUnsavedChanges] = useState(false);
 
+  // Domain & Tautan Platform Global (runtime overrides di platform_settings['branding'].domains)
+  const [domainsForm, setDomainsForm] = useState<PlatformDomainConfig>(() =>
+    sanitizePlatformDomainConfig(platformBranding.domains)
+  );
+  const [isSavingDomains, setIsSavingDomains] = useState(false);
+  const [domainsHasUnsavedChanges, setDomainsHasUnsavedChanges] = useState(false);
+
   // Global Login Background Form (dikelola di dalam tab Brand Platform)
   const [loginBgForm, setLoginBgForm] = useState<LoginBackgroundConfig>(() =>
     sanitizeLoginBackgroundConfig(platformBranding.loginBackground)
@@ -685,6 +705,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   useEffect(() => {
     const nextLoginBg = sanitizeLoginBackgroundConfig(platformBranding.loginBackground);
     const nextAssets = mergeLegacyLogoIntoBrandingAssets(platformBranding);
+    const nextDomains = sanitizePlatformDomainConfig(platformBranding.domains);
     setBrandingForm({
       platformName: platformBranding.platformName || DEFAULT_PLATFORM_APP_NAME,
       platformSlogan: platformBranding.platformSlogan || '',
@@ -693,6 +714,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       appName: platformBranding.appName || '',
       shortName: platformBranding.shortName || '',
       assets: nextAssets,
+      domains: nextDomains,
       supportContact: platformBranding.supportContact || '',
       visibility: normalizeBrandingVisibility(platformBranding.visibility),
       loginBackground: nextLoginBg,
@@ -700,6 +722,8 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setBrandingAssetsForm(nextAssets);
     setDiscardedBrandingAssetPaths([]);
     setBrandingAssetsHasUnsavedChanges(false);
+    setDomainsForm(nextDomains);
+    setDomainsHasUnsavedChanges(false);
     setLoginBgForm(nextLoginBg);
     setLoginAccentHexInput(nextLoginBg.accentColor || '');
     setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
@@ -763,6 +787,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     if (overviewJson.platformBranding) {
       const nextLoginBg = sanitizeLoginBackgroundConfig(overviewJson.platformBranding.loginBackground);
       const nextAssets = mergeLegacyLogoIntoBrandingAssets(overviewJson.platformBranding);
+      const nextDomains = sanitizePlatformDomainConfig(overviewJson.platformBranding.domains);
       setBrandingForm({
         platformName: overviewJson.platformBranding.platformName || DEFAULT_PLATFORM_APP_NAME,
         platformSlogan: overviewJson.platformBranding.platformSlogan || '',
@@ -771,6 +796,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         appName: overviewJson.platformBranding.appName || '',
         shortName: overviewJson.platformBranding.shortName || '',
         assets: nextAssets,
+        domains: nextDomains,
         supportContact: overviewJson.platformBranding.supportContact || '',
         visibility: normalizeBrandingVisibility(overviewJson.platformBranding.visibility),
         loginBackground: nextLoginBg,
@@ -778,6 +804,8 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       setBrandingAssetsForm(nextAssets);
       setDiscardedBrandingAssetPaths([]);
       setBrandingAssetsHasUnsavedChanges(false);
+      setDomainsForm(nextDomains);
+      setDomainsHasUnsavedChanges(false);
       setLoginBgForm(nextLoginBg);
       setLoginAccentHexInput(nextLoginBg.accentColor || '');
       setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
@@ -2125,6 +2153,86 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     });
   };
 
+  const executeSaveDomains = async (validatedDomains: PlatformDomainConfig) => {
+    setIsSavingDomains(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch('/api/super-admin/branding', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          domains: validatedDomains,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal menyimpan konfigurasi domain (HTTP ${res.status}).`);
+      }
+      if (json.platformBranding) {
+        onPlatformBrandingUpdated(json.platformBranding);
+      }
+      setDomainsHasUnsavedChanges(false);
+      setSuccessMsg(
+        'Konfigurasi Domain & Tautan Platform berhasil disimpan dan langsung aktif untuk seluruh tautan runtime aplikasi.'
+      );
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi domain platform.');
+    } finally {
+      setIsSavingDomains(false);
+    }
+  };
+
+  const handleSaveDomains = (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+
+    const validation = validatePlatformDomainConfigPayload(domainsForm);
+    if ('error' in validation) {
+      setErrorMsg(validation.error);
+      return;
+    }
+
+    const nextDomains = validation.value;
+    setConfirmDialog({
+      title: 'Simpan Domain & Tautan Platform?',
+      description:
+        'Perubahan ini akan langsung menyelaraskan tautan login tenant, link publik Online Store, base URL QR /cek-order, tombol Prompt Generator, tautan /register, dan footer struk default tanpa mengubah skema database.',
+      details: [
+        {
+          label: 'Aplikasi POS (Login)',
+          value: buildPlatformLoginUrl(nextDomains),
+        },
+        {
+          label: 'Online Store',
+          value: `https://${getPlatformOrderDomain(nextDomains)}/<slug>`,
+        },
+        {
+          label: 'Base QR Cek Order',
+          value: `${getPlatformTrackingBaseUrl(nextDomains)}/cek-order`,
+        },
+        {
+          label: 'Prompt Generator',
+          value: getPlatformPromptGeneratorUrl(nextDomains),
+        },
+        {
+          label: 'Default Footer Struk',
+          value: getPlatformDefaultReceiptSubtitle(nextDomains),
+        },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Simpan Domain & Tautan',
+      onConfirm: () => executeSaveDomains(nextDomains),
+    });
+  };
+
   const handleToggleBrandingVisibility = (key: keyof PlatformBrandingVisibility) => {
     setBrandingForm((prev) => {
       const current = normalizeBrandingVisibility(prev.visibility);
@@ -2813,10 +2921,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const loginUrl =
-                      typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
-                        ? `${window.location.origin}/login`
-                        : 'https://app.nalamedia.com/login';
+                    const loginUrl = buildPlatformLoginUrl(platformBranding?.domains);
                     const text = [
                       `Halo ${createdCredentialBanner.ownerName}, akun ${createdCredentialBanner.storeName} Anda sudah aktif.`,
                       `Link Login: ${loginUrl}`,
@@ -2840,12 +2945,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               </div>
             </div>
             <div className="bg-slate-950 rounded-lg p-3 text-xs font-mono text-slate-300 space-y-1 break-all">
-              <p>
-                Link Login:{' '}
-                {typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
-                  ? `${window.location.origin}/login`
-                  : 'https://app.nalamedia.com/login'}
-              </p>
+              <p>Link Login: {buildPlatformLoginUrl(platformBranding?.domains)}</p>
               <p>Email: {createdCredentialBanner.email}</p>
               <p>Password: {createdCredentialBanner.password}</p>
             </div>
@@ -2867,10 +2967,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const loginUrl =
-                      typeof window !== 'undefined' && window.location.hostname !== 'admin.nalamedia.com'
-                        ? `${window.location.origin}/login`
-                        : 'https://app.nalamedia.com/login';
+                    const loginUrl = buildPlatformLoginUrl(platformBranding?.domains);
                     const text = [
                       `Halo ${resetOwnerResultBanner.ownerName}, password akun Admin/Owner ${resetOwnerResultBanner.tenantName} telah direset oleh Tim Developer.`,
                       `Link Login: ${loginUrl}`,
@@ -4926,6 +5023,180 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Kartu Konfigurasi Domain & Tautan Platform */}
+            <form
+              onSubmit={handleSaveDomains}
+              className="bg-white rounded-xl border border-gray-200 p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold text-gray-900">Domain &amp; Tautan Platform</h3>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Atur URL aplikasi POS, Online Store, website utama, base QR <code className="px-1 py-0.5 rounded bg-gray-100">/cek-order</code>, dan tombol Prompt Generator tanpa mengubah kode React. Kolom yang dikosongkan otomatis memakai konfigurasi environment atau bawaan aman.
+                  </p>
+                </div>
+                {domainsHasUnsavedChanges && (
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                    Belum disimpan
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">
+                    URL Aplikasi POS (<code className="text-xs font-mono text-gray-500">appUrl</code>)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={domainsForm.appUrl || ''}
+                    onChange={(e) => {
+                      setDomainsForm((prev) => ({ ...prev, appUrl: e.target.value }));
+                      setDomainsHasUnsavedChanges(true);
+                    }}
+                    placeholder={DEFAULT_PLATFORM_APP_URL}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg font-mono"
+                  />
+                  <p className="text-[11px] text-gray-500 mt-1">
+                    Digunakan untuk link login WhatsApp tenant, fallback <code className="font-mono">/register</code>, dan QR <code className="font-mono">/cek-order</code>.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">
+                    URL Online Store (<code className="text-xs font-mono text-gray-500">orderUrl</code>)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={domainsForm.orderUrl || ''}
+                    onChange={(e) => {
+                      setDomainsForm((prev) => ({ ...prev, orderUrl: e.target.value }));
+                      setDomainsHasUnsavedChanges(true);
+                    }}
+                    placeholder={DEFAULT_PLATFORM_ORDER_URL}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg font-mono"
+                  />
+                  <p className="text-[11px] text-gray-500 mt-1">
+                    Digunakan pada generator tautan &amp; label publik etalase Add-on Online Store.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">
+                    URL Website Utama / Landing (<code className="text-xs font-mono text-gray-500">marketingUrl</code>)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={domainsForm.marketingUrl || ''}
+                    onChange={(e) => {
+                      setDomainsForm((prev) => ({ ...prev, marketingUrl: e.target.value }));
+                      setDomainsHasUnsavedChanges(true);
+                    }}
+                    placeholder={DEFAULT_PLATFORM_MARKETING_URL}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg font-mono"
+                  />
+                  <p className="text-[11px] text-gray-500 mt-1">
+                    Menjadi sumber tautan <code className="font-mono">/register</code>, redirect <code className="font-mono">/cek-order</code>, dan subtitle default footer struk.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">
+                    URL Base QR Cek Order (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={domainsForm.trackingBaseUrl || ''}
+                    onChange={(e) => {
+                      setDomainsForm((prev) => ({ ...prev, trackingBaseUrl: e.target.value }));
+                      setDomainsHasUnsavedChanges(true);
+                    }}
+                    placeholder="Kosongkan untuk otomatis (Env / appUrl / origin)"
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg font-mono"
+                  />
+                  <p className="text-[11px] text-gray-500 mt-1">
+                    Fallback aman: kolom ini &rarr; <code className="font-mono">VITE_LANDING_PAGE_URL</code> &rarr; <code className="font-mono">appUrl</code> &rarr; origin aktif.
+                  </p>
+                </div>
+
+                <div className="md:col-span-2">
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">
+                    URL Tombol Prompt Generator (Opsional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={domainsForm.promptGeneratorUrl || ''}
+                    onChange={(e) => {
+                      setDomainsForm((prev) => ({ ...prev, promptGeneratorUrl: e.target.value }));
+                      setDomainsHasUnsavedChanges(true);
+                    }}
+                    placeholder="Kosongkan untuk otomatis mengikuti Website Utama (marketingUrl)"
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* Ringkasan URL Efektif */}
+              <div className="rounded-xl border border-gray-200 bg-slate-50/70 p-4 space-y-2 text-[11px]">
+                <p className="font-bold uppercase tracking-wider text-gray-500">Pratinjau Tautan Efektif Saat Ini</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1.5 text-gray-700">
+                  <div className="truncate">
+                    <span className="text-gray-500">Login Tenant: </span>
+                    <code className="font-mono font-semibold">{buildPlatformLoginUrl(domainsForm)}</code>
+                  </div>
+                  <div className="truncate">
+                    <span className="text-gray-500">Online Store: </span>
+                    <code className="font-mono font-semibold">https://{getPlatformOrderDomain(domainsForm)}/&lt;slug&gt;</code>
+                  </div>
+                  <div className="truncate">
+                    <span className="text-gray-500">Base Cek Order: </span>
+                    <code className="font-mono font-semibold">{getPlatformTrackingBaseUrl(domainsForm)}/cek-order</code>
+                  </div>
+                  <div className="truncate">
+                    <span className="text-gray-500">Prompt Generator: </span>
+                    <code className="font-mono font-semibold">{getPlatformPromptGeneratorUrl(domainsForm)}</code>
+                  </div>
+                  <div className="truncate">
+                    <span className="text-gray-500">Default Footer Struk: </span>
+                    <code className="font-mono font-semibold">{getPlatformDefaultReceiptSubtitle(domainsForm)}</code>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-100">
+                <p className="text-[11px] text-gray-500">
+                  Catatan migrasi subdomain: untuk pengenalan hostname awal saat boot (<code className="px-1 py-0.5 rounded bg-gray-100">app</code> / <code className="px-1 py-0.5 rounded bg-gray-100">admin</code> / <code className="px-1 py-0.5 rounded bg-gray-100">order</code>) &amp; isolasi sesi Developer, perbarui variabel <code className="px-1 py-0.5 rounded bg-gray-100">VITE_APP_URL</code>, <code className="px-1 py-0.5 rounded bg-gray-100">VITE_ADMIN_URL</code>, <code className="px-1 py-0.5 rounded bg-gray-100">VITE_ORDER_URL</code> (dan alias <code className="px-1 py-0.5 rounded bg-gray-100">VITE_*_HOSTS</code> bila masa transisi) di Environment Variables Vercel.
+                </p>
+                <div className="flex items-center gap-2 shrink-0">
+                  {Object.values(domainsForm).some((v) => typeof v === 'string' && Boolean(v.trim())) && (
+                    <button
+                      type="button"
+                      disabled={isSavingDomains}
+                      onClick={() => {
+                        setDomainsForm({});
+                        setDomainsHasUnsavedChanges(true);
+                      }}
+                      className="px-3.5 py-2.5 rounded-lg border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      Reset Bawaan
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={isSavingDomains}
+                    className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50"
+                  >
+                    {isSavingDomains ? 'Menyimpan...' : 'Simpan Domain & Tautan'}
+                  </button>
+                </div>
+              </div>
+            </form>
 
             {/* Kartu Pengaturan Latar Belakang Layar Login Global */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

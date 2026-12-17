@@ -8,6 +8,7 @@ import {
 } from '../shared/tenantAiTypes';
 import OwnerMidtransSettingsPanel from './OwnerMidtransSettingsPanel';
 import TenantOnlineStorePanel from './TenantOnlineStorePanel';
+import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
 
 interface TenantAddonsHubPanelProps {
   initialAddonCode?: AddonCode;
@@ -389,7 +390,7 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
                   </p>
                   <p className="text-xs text-gray-600 mt-1 leading-relaxed">
                     Online Store adalah website katalog publik di{' '}
-                    <span className="font-mono">order.nalamedia.com/&lt;nama-toko&gt;-xxxx</span>{' '}
+                    <span className="font-mono">{getPlatformOrderDomain()}/&lt;nama-toko&gt;-xxxx</span>{' '}
                     tempat pelanggan memilih produk sendiri. Output WA dari Online Store juga 100%
                     kompatibel ditempel ke parser Online Order ini.
                   </p>

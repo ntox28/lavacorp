@@ -140,6 +140,13 @@ import {
   sanitizePlatformBrandingAssets,
 } from './shared/platformBrandingConfig';
 import {
+  isAdminHostname,
+  isAppHostname,
+  isOrderHostname,
+  sanitizePlatformDomainConfig,
+  setRuntimePlatformDomains,
+} from './shared/platformDomainConfig';
+import {
   buildWorkspaceCacheKey,
   clearWorkspaceSessionCache,
   getWorkspaceSessionCache,
@@ -704,9 +711,9 @@ const App: React.FC = () => {
 
   const currentHostname =
     typeof window !== 'undefined' ? window.location.hostname.toLowerCase() : '';
-  const isAdminDomain = currentHostname === 'admin.nalamedia.com';
-  const isAppDomain = currentHostname === 'app.nalamedia.com';
-  const isOrderDomain = currentHostname === 'order.nalamedia.com';
+  const isAdminDomain = isAdminHostname(currentHostname);
+  const isAppDomain = isAppHostname(currentHostname);
+  const isOrderDomain = isOrderHostname(currentHostname);
 
   const isDevPath =
     currentPathname === '/dev' ||
@@ -917,16 +924,19 @@ const App: React.FC = () => {
         if (cancelled || !data?.value) return;
         const rawVal = data.value as Partial<PlatformBranding>;
         const sanitizedAssets = sanitizePlatformBrandingAssets(rawVal?.assets);
+        const sanitizedDomains = sanitizePlatformDomainConfig(rawVal?.domains);
         const merged: PlatformBranding = {
           ...DEFAULT_PLATFORM_BRANDING,
           ...rawVal,
           assets: sanitizedAssets,
+          domains: sanitizedDomains,
           platformLogoUrl: sanitizedAssets.logoFull?.url || rawVal?.platformLogoUrl || '',
           visibility: {
             ...DEFAULT_PLATFORM_BRANDING.visibility!,
             ...(rawVal?.visibility || {}),
           },
         };
+        setRuntimePlatformDomains(sanitizedDomains);
         setPlatformBranding(merged);
       } catch {
         // Fallback silently to DEFAULT_PLATFORM_BRANDING if table not created yet
@@ -938,6 +948,7 @@ const App: React.FC = () => {
   }, [isDemoMode]);
 
   useEffect(() => {
+    setRuntimePlatformDomains(platformBranding?.domains);
     const icon192 = resolvePlatformAssetUrl(platformBranding, 'pwa192');
     const badge96 = resolvePlatformAssetUrl(platformBranding, 'pwaBadgeMonochrome96');
     setRuntimeDeviceNotificationBranding({ iconUrl: icon192, badgeUrl: badge96 });
@@ -12325,16 +12336,19 @@ const App: React.FC = () => {
 
   const handlePlatformBrandingUpdated = useCallback((nextBranding: PlatformBranding) => {
     const sanitizedAssets = sanitizePlatformBrandingAssets(nextBranding?.assets);
+    const sanitizedDomains = sanitizePlatformDomainConfig(nextBranding?.domains);
     const merged: PlatformBranding = {
       ...DEFAULT_PLATFORM_BRANDING,
       ...nextBranding,
       assets: sanitizedAssets,
+      domains: sanitizedDomains,
       platformLogoUrl: sanitizedAssets.logoFull?.url || nextBranding?.platformLogoUrl || '',
       visibility: {
         ...DEFAULT_PLATFORM_BRANDING.visibility!,
         ...(nextBranding?.visibility || {}),
       },
     };
+    setRuntimePlatformDomains(sanitizedDomains);
     setPlatformBranding(merged);
   }, []);
 

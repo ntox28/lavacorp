@@ -9,6 +9,7 @@ import {
   TrashIcon,
 } from './Icons';
 import DevConfirmDialog from './DevConfirmDialog';
+import { getPlatformPlaceholderEmail } from '../shared/platformDomainConfig';
 
 const DEV_TEAM_SWR_TTL_MS = 30_000;
 
@@ -528,7 +529,7 @@ const DevTeamTab: React.FC<DevTeamTabProps> = ({
                     required
                     value={addForm.email}
                     onChange={(e) => setAddForm((p) => ({ ...p, email: e.target.value }))}
-                    placeholder="support@nalamedia.com"
+                    placeholder={getPlatformPlaceholderEmail('support')}
                     className="w-full px-3 min-h-[42px] text-sm border border-gray-300 rounded-lg"
                   />
                 </div>

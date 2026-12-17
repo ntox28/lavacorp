@@ -7,6 +7,7 @@ import {
   type EffectiveAddonAccess,
   type TenantAddonRecord,
 } from '../shared/tenantAiTypes';
+import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
 import {
   ArrowPathIcon,
   CheckCircleIcon,
@@ -1150,7 +1151,7 @@ const DevAiControlTab: React.FC<DevAiControlTabProps> = ({
             {summaryStats.onlineStoreActiveCount}
             <span className="text-xs font-normal text-gray-400"> / {summaryStats.totalTenants}</span>
           </p>
-          <p className="text-[11px] text-gray-500 mt-1">order.nalamedia.com</p>
+          <p className="text-[11px] text-gray-500 mt-1">{getPlatformOrderDomain()}</p>
         </div>
 
         <div className="bg-white rounded-xl border border-gray-200 p-4">

@@ -622,6 +622,7 @@ export interface PlatformBranding {
   appName?: string;
   shortName?: string;
   assets?: import('./shared/platformBrandingConfig').PlatformBrandingAssets;
+  domains?: import('./shared/platformDomainConfig').PlatformDomainConfig;
   supportContact?: string;
   visibility?: PlatformBrandingVisibility;
   loginBackground?: import('./shared/loginBackgroundConfig').LoginBackgroundConfig;

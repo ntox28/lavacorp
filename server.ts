@@ -67,6 +67,10 @@ import {
   validatePlatformBrandingAssetsPayload,
 } from './shared/platformBrandingConfig.js';
 import {
+  sanitizePlatformDomainConfig,
+  validatePlatformDomainConfigPayload,
+} from './shared/platformDomainConfig.js';
+import {
   canRoleAccessChatRoom,
   evaluateEffectiveAiAccess,
   evaluateEffectiveOnlineOrderAccess,
@@ -229,6 +233,7 @@ const DEFAULT_PLATFORM_BRANDING = {
   appName: DEFAULT_PLATFORM_APP_NAME,
   shortName: DEFAULT_PLATFORM_SHORT_NAME,
   assets: {},
+  domains: {},
   supportContact: '',
   visibility: { ...DEFAULT_PLATFORM_BRANDING_VISIBILITY },
 };
@@ -3989,6 +3994,7 @@ export function createApiApp(): express.Express {
         appName: typeof rawBranding.appName === 'string' ? rawBranding.appName.trim() : '',
         shortName: typeof rawBranding.shortName === 'string' ? rawBranding.shortName.trim() : '',
         assets: sanitizedAssets,
+        domains: sanitizePlatformDomainConfig(rawBranding.domains),
         supportContact: typeof rawBranding.supportContact === 'string' ? rawBranding.supportContact.trim() : '',
         visibility: sanitizePlatformBrandingVisibility(rawBranding.visibility),
         loginBackground: sanitizeLoginBackgroundConfig(rawBranding.loginBackground),
@@ -4331,6 +4337,7 @@ export function createApiApp(): express.Express {
       const existingLoginBg = sanitizeLoginBackgroundConfig(existingBranding.loginBackground);
       const existingVisibility = sanitizePlatformBrandingVisibility(existingBranding.visibility);
       const existingAssets = sanitizePlatformBrandingAssets(existingBranding.assets);
+      const existingDomains = sanitizePlatformDomainConfig(existingBranding.domains);
 
       let nextVisibility = existingVisibility;
       if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'visibility')) {
@@ -4443,6 +4450,15 @@ export function createApiApp(): express.Express {
         nextLoginBackground = bgValidation.value;
       }
 
+      let nextDomains = existingDomains;
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'domains')) {
+        const domainValidation = validatePlatformDomainConfigPayload(req.body.domains);
+        if ('error' in domainValidation) {
+          return res.status(400).json({ error: domainValidation.error });
+        }
+        nextDomains = domainValidation.value;
+      }
+
       const nextBranding = {
         platformName,
         platformSlogan,
@@ -4451,6 +4467,7 @@ export function createApiApp(): express.Express {
         appName,
         shortName,
         assets: nextAssets,
+        domains: nextDomains,
         supportContact,
         visibility: nextVisibility,
         loginBackground: nextLoginBackground || DEFAULT_LOGIN_BACKGROUND_CONFIG,
@@ -4548,6 +4565,7 @@ export function createApiApp(): express.Express {
           supportContact,
           hasLogo: Boolean(platformLogoUrl),
           customAssetSlots: Object.keys(nextAssets),
+          configuredDomainKeys: Object.keys(nextDomains),
           visibility: nextVisibility,
           loginBackgroundMode: nextBranding.loginBackground.mode,
           loginBackgroundTotal: nextBranding.loginBackground.items.length,

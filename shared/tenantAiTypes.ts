@@ -233,7 +233,7 @@ export const ADDON_METADATA: Record<
     code: 'online_store',
     label: 'Online Store (Toko Publik)',
     shortLabel: 'Online Store',
-    roleTag: 'Website Publik — order.nalamedia.com',
+    roleTag: 'Website Publik — Etalase Toko Online',
     description: 'Etalase katalog & pemesanan online mandiri untuk pembeli umum dengan template resmi ringan.',
   },
 };

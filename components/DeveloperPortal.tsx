@@ -8,6 +8,7 @@ import {
 } from '../types';
 import SuperAdminDashboard from './SuperAdminDashboard';
 import { EyeIcon, EyeSlashIcon, ShieldCheckIcon, ExclamationTriangleIcon } from './Icons';
+import { getPlatformPlaceholderEmail } from '../shared/platformDomainConfig';
 
 interface DeveloperPortalProps {
   platformBranding: PlatformBranding;
@@ -231,7 +232,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="developer@nalamedia.com"
+                placeholder={getPlatformPlaceholderEmail('developer', platformBranding?.domains)}
                 className="w-full px-3.5 min-h-[44px] text-sm bg-slate-950 border border-slate-700 rounded-lg text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-pink-500 focus:border-pink-500"
               />
             </div>

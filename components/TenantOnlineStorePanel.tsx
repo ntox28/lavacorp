@@ -15,6 +15,7 @@ import {
   type TenantOnlineStoreProductAdminRow,
 } from '../shared/onlineStoreTypes';
 import type { EffectiveAddonAccess } from '../shared/tenantAiTypes';
+import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
 
 interface TenantOnlineStorePanelProps {
   branches: BranchItem[];
@@ -1048,7 +1049,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             </h3>
             <p className="text-xs text-gray-500 mt-0.5">
               Website katalog publik khusus toko Anda di{' '}
-              <span className="font-mono text-gray-700">order.nalamedia.com/&lt;nama-toko&gt;-xxxx</span>{' '}
+              <span className="font-mono text-gray-700">{getPlatformOrderDomain()}/&lt;nama-toko&gt;-xxxx</span>{' '}
               menggunakan template resmi yang ringan & cepat di HP pelanggan.
             </p>
           </div>
@@ -1154,7 +1155,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             <div className="rounded-lg border border-gray-100 bg-gray-50 p-3">
               <p className="text-xs font-semibold text-gray-800">URL Unik & Stabil</p>
               <p className="text-[11px] text-gray-500 mt-1">
-                Format <span className="font-mono">order.nalamedia.com/nama-toko-xxxx</span> dibuat otomatis dengan kode acak unik.
+                Format <span className="font-mono">{getPlatformOrderDomain()}/nama-toko-xxxx</span> dibuat otomatis dengan kode acak unik.
               </p>
             </div>
             <div className="rounded-lg border border-gray-100 bg-gray-50 p-3">
@@ -1188,7 +1189,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             <p className="text-xs text-gray-600 mt-1 leading-relaxed">
               Sistem akan membuat alamat publik unik{' '}
               <span className="font-mono text-gray-800">
-                order.nalamedia.com/&lt;nama-toko&gt;-xxxx
+                {getPlatformOrderDomain()}/&lt;nama-toko&gt;-xxxx
               </span>{' '}
               secara otomatis. Link ini bersifat permanen agar QR Code yang sudah dicetak pada nota,
               banner, atau bio media sosial tidak pernah rusak.

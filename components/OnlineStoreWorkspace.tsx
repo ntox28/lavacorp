@@ -9,6 +9,7 @@ import {
   type OnlineStoreOrderStatus,
   type TenantOnlineStoreConfig,
 } from '../shared/onlineStoreTypes';
+import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
 import type {
   CategoryData,
   CustomerData,
@@ -1027,7 +1028,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               Toko Online Belum Diinisialisasi
             </p>
             <p className="text-xs text-gray-500 max-w-md mx-auto">
-              Buat link toko online permanen (<code className="font-mono">order.nalamedia.com/nama-toko-xxxx</code>),
+              Buat link toko online permanen (<code className="font-mono">{getPlatformOrderDomain()}/nama-toko-xxxx</code>),
               pilih template ringan, dan tampilkan produk katalog Anda terlebih dahulu.
             </p>
             {isTenantOwner && (

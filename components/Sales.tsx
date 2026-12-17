@@ -23,6 +23,7 @@ import {
   printViaRawBT,
 } from '../src/utils/pdfAndThermalPrint';
 import SalesPriceAssistantPanel, { type PriceAssistantDecision } from './SalesPriceAssistantPanel';
+import { getPlatformPromptGeneratorUrl } from '../shared/platformDomainConfig';
 import {
   NALA_SIM_NEW_CUSTOMER_VALUE,
   NALA_SIM_REGISTERED_VALUE,
@@ -2370,7 +2371,7 @@ const Sales: React.FC<SalesProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => window.open('https://nalamedia.com/', '_blank', 'noopener,noreferrer')}
+                onClick={() => window.open(getPlatformPromptGeneratorUrl(), '_blank', 'noopener,noreferrer')}
                 title="Bantu menyusun prompt teks untuk kebutuhan desain atau cetak."
                 className={`${canAccessLegacyInput ? 'col-span-2' : ''} min-h-[36px] px-2.5 py-1.5 rounded-lg border border-gray-200 bg-gray-50 text-gray-700 hover:bg-purple-50 hover:text-purple-700 hover:border-purple-200 text-xs font-semibold text-center leading-tight transition-colors`}
               >
@@ -2396,7 +2397,7 @@ const Sales: React.FC<SalesProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => window.open('https://nalamedia.com/', '_blank', 'noopener,noreferrer')}
+                onClick={() => window.open(getPlatformPromptGeneratorUrl(), '_blank', 'noopener,noreferrer')}
                 title="Bantu menyusun prompt teks untuk kebutuhan desain atau cetak."
                 className="flex-1 min-w-[130px] py-2 text-sm font-semibold rounded-md transition-all duration-300 text-gray-600 hover:bg-white hover:text-purple-600 hover:shadow"
               >

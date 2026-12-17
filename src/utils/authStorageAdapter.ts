@@ -1,4 +1,5 @@
 import type { SupportedStorage } from '@supabase/supabase-js';
+import { isAdminHostname, isAppHostname } from '../../shared/platformDomainConfig';
 
 export const REMEMBER_DEVICE_KEY = 'nalamedia_remember_device';
 export const CLIENT_DEVICE_ID_KEY = 'nalamedia_device_id';
@@ -150,10 +151,10 @@ export function isDeveloperPortalContext(): boolean {
   const hostname = (window.location.hostname || '').toLowerCase();
   const pathname = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
 
-  if (hostname === 'admin.nalamedia.com') {
+  if (isAdminHostname(hostname)) {
     return true;
   }
-  if (hostname !== 'app.nalamedia.com') {
+  if (!isAppHostname(hostname)) {
     if (pathname === '/dev' || pathname === '/dev/admin' || pathname.startsWith('/dev/')) {
       return true;
     }

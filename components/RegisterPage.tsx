@@ -9,6 +9,10 @@ import {
 } from '../src/demo/demoSessionManager';
 import { resetDemoDatabase } from '../src/demo/demoSupabaseAdapter';
 import { resolvePlatformAssetUrl } from '../shared/platformBrandingConfig';
+import {
+  buildPlatformMarketingAppUrl,
+  getPlatformMarketingDomain,
+} from '../shared/platformDomainConfig';
 
 interface PublicPlanItem {
   code: string;
@@ -239,10 +243,11 @@ const RegisterPage: React.FC<RegisterPageProps> = ({ platformBranding, onEnterDe
   ): string => {
     const businessPart = cleanBusiness ? ` (${cleanBusiness})` : '';
     const code = plan.code.toLowerCase();
+    const marketingDomain = getPlatformMarketingDomain(platformBranding?.domains);
     if (code === 'trial') {
-      return `Halo, nama saya ${cleanName} dari kota ${cleanCity}${businessPart} ingin mencoba paket Trial / melihat demo aplikasi digital printing yang saya lihat di nalamedia.com`;
+      return `Halo, nama saya ${cleanName} dari kota ${cleanCity}${businessPart} ingin mencoba paket Trial / melihat demo aplikasi digital printing yang saya lihat di ${marketingDomain}`;
     }
-    return `Halo, nama saya ${cleanName} dari kota ${cleanCity}${businessPart} ingin mendaftar dan berlangganan paket ${plan.name} (${formatIdr(plan.priceMonthly)}/bulan) aplikasi digital printing yang saya lihat di nalamedia.com`;
+    return `Halo, nama saya ${cleanName} dari kota ${cleanCity}${businessPart} ingin mendaftar dan berlangganan paket ${plan.name} (${formatIdr(plan.priceMonthly)}/bulan) aplikasi digital printing yang saya lihat di ${marketingDomain}`;
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -308,10 +313,10 @@ const RegisterPage: React.FC<RegisterPageProps> = ({ platformBranding, onEnterDe
               Masuk / Login
             </a>
             <a
-              href="https://nalamedia.com/aplikasi"
+              href={buildPlatformMarketingAppUrl(platformBranding?.domains)}
               className="text-xs sm:text-sm font-semibold text-slate-600 hover:text-slate-900 transition-colors hidden sm:inline"
             >
-              nalamedia.com
+              {getPlatformMarketingDomain(platformBranding?.domains)}
             </a>
           </div>
         </div>

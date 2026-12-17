@@ -5,6 +5,7 @@ import {
   type OnlineStoreThemePresetId,
 } from '../shared/onlineStoreTypes';
 import { ArrowPathIcon, CheckCircleIcon, ExclamationTriangleIcon } from './Icons';
+import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
 
 interface DevOnlineStoreTemplatesPanelProps {
   getAccessToken: () => Promise<string | null>;
@@ -153,7 +154,7 @@ const DevOnlineStoreTemplatesPanel: React.FC<DevOnlineStoreTemplatesPanelProps> 
             Katalog Template Resmi &amp; Pantauan Online Store
           </h2>
           <p className="text-xs text-gray-500 mt-0.5">
-            Kelola template resmi ringan untuk <span className="font-mono">order.nalamedia.com/&lt;slug&gt;</span> tanpa merusak toko yang sudah terbit.
+            Kelola template resmi ringan untuk <span className="font-mono">{getPlatformOrderDomain()}/&lt;slug&gt;</span> tanpa merusak toko yang sudah terbit.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -355,7 +356,7 @@ const DevOnlineStoreTemplatesPanel: React.FC<DevOnlineStoreTemplatesPanelProps> 
                           rel="noreferrer"
                           className="text-pink-700 hover:underline"
                         >
-                          order.nalamedia.com/{s.slug}
+                          {getPlatformOrderDomain()}/{s.slug}
                         </a>
                       </td>
                       <td className="px-3 py-2 text-gray-600">

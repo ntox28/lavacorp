@@ -23,6 +23,7 @@ import {
   printViaRawBT,
 } from '../src/utils/pdfAndThermalPrint';
 import TenantOrderMidtransPanel from './TenantOrderMidtransPanel';
+import { getPlatformTrackingBaseUrl } from '../shared/platformDomainConfig';
 import type { TenantOrderMidtransAvailabilityResponse } from '../shared/tenantAiTypes';
 
 const ITEMS_PER_PAGE = 20;
@@ -3497,9 +3498,7 @@ const Receivables: React.FC<ReceivablesProps> = ({
     if (isDemoMode || itemIsLegacy) return null;
     const slugSource = (tenantPublicSlug || storeName || '').trim();
     if (!slugSource) return null;
-    const baseLanding = typeof import.meta.env?.VITE_LANDING_PAGE_URL === 'string' && import.meta.env.VITE_LANDING_PAGE_URL.trim()
-      ? import.meta.env.VITE_LANDING_PAGE_URL.trim()
-      : 'https://app.nalamedia.com';
+    const baseLanding = getPlatformTrackingBaseUrl(platformBranding?.domains);
     return `${baseLanding.replace(/\/+$/, '')}/cek-order?toko=${encodeURIComponent(slugSource)}&inv=${encodeURIComponent(invoiceId)}`;
   };
   const storeShortTitle = storeBrand.receiptHeaderTitle;

@@ -7,8 +7,12 @@ import type {
   TenantMidtransFeeConfig,
   TenantMidtransPaymentMethodCode,
 } from './tenantAiTypes';
+import {
+  getPlatformOrderDomain,
+  getPlatformOrderOrigin,
+} from './platformDomainConfig.js';
 
-export const ONLINE_STORE_BASE_DOMAIN = 'order.nalamedia.com';
+export const ONLINE_STORE_BASE_DOMAIN = getPlatformOrderDomain();
 export const ONLINE_STORE_STORAGE_BUCKET = 'store-logos';
 export const ONLINE_STORE_STORAGE_ROOT_PREFIX = 'online-stores';
 
@@ -462,7 +466,7 @@ export function isValidOnlineStoreSlug(raw: unknown): boolean {
 
 export function buildOnlineStorePublicUrl(slug: string): string {
   const clean = String(slug || '').trim().toLowerCase();
-  return `https://${ONLINE_STORE_BASE_DOMAIN}/${clean}`;
+  return `${getPlatformOrderOrigin()}/${clean}`;
 }
 
 export function isSafeOnlineStoreStoragePath(

@@ -33,9 +33,7 @@ import {
   isSafeMidtransRedirectUrl,
   loadMidtransSnapScript,
 } from '../src/utils/midtransSnap';
-
-const PRIMARY_CEK_ORDER_REDIRECT_URL = 'https://nalamedia.com/cek-order';
-const FALLBACK_CEK_ORDER_REDIRECT_URL = 'https://app.nalamedia.com/register';
+import { buildPlatformCekOrderRedirectConfig } from '../shared/platformDomainConfig';
 
 const CLIENT_FORBIDDEN_ERROR_PATTERNS = [
   /developer/i,
@@ -69,21 +67,22 @@ const sanitizeCustomerUiError = (raw: unknown, fallback: string): string => {
 };
 
 const resolveStandaloneRedirectUrl = (): string | null => {
-  if (typeof window === 'undefined') return PRIMARY_CEK_ORDER_REDIRECT_URL;
+  const { primaryUrl, fallbackUrl, marketingHost, appHost } = buildPlatformCekOrderRedirectConfig();
+  if (typeof window === 'undefined') return primaryUrl;
   const host = (window.location.hostname || '').toLowerCase();
   const normalizedPath = (window.location.pathname || '/').replace(/\/+$/, '').toLowerCase() || '/';
 
-  const isPrimaryHost = host === 'nalamedia.com' || host === 'www.nalamedia.com';
+  const isPrimaryHost = host === marketingHost || host === `www.${marketingHost}`;
   const isPrimaryPath = normalizedPath === '/cek-order' || normalizedPath.startsWith('/cek-order/');
   if (isPrimaryHost && isPrimaryPath) {
-    return FALLBACK_CEK_ORDER_REDIRECT_URL;
+    return fallbackUrl;
   }
 
-  if (host === 'app.nalamedia.com' && normalizedPath === '/register') {
+  if (host === appHost && normalizedPath === '/register') {
     return null;
   }
 
-  return PRIMARY_CEK_ORDER_REDIRECT_URL;
+  return primaryUrl;
 };
 
 const readInitialLinkParams = (): { toko: string; inv: string; hasValidLink: boolean } => {
@@ -642,7 +641,7 @@ export const PublicOrderTrackingView: React.FC<PublicOrderTrackingViewProps> = (
 
   // Jalur 2 (Mandiri = OFF): tampilkan layar pengalihan bersih tanpa form pencarian mandiri
   if (!hasValidLink) {
-    const fallbackHref = standaloneRedirectTarget || FALLBACK_CEK_ORDER_REDIRECT_URL;
+    const fallbackHref = standaloneRedirectTarget || buildPlatformCekOrderRedirectConfig().fallbackUrl;
     return (
       <LoginBackgroundShell loginBackground={loginBackground}>
         {({ hasBackgroundImage }) => (

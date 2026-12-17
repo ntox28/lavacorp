@@ -5,6 +5,7 @@ import {
   formatUnitShort,
   type StorefrontTemplateProps,
 } from './storefrontTypes';
+import { getPlatformOrderDomain } from '../../shared/platformDomainConfig';
 
 const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
   payload,
@@ -36,7 +37,7 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
       {isPreviewMode && (
         <div className="bg-slate-900 text-white text-xs text-center py-1.5 px-3">
           Pratinjau Pemilik · Etalase Cepat ·{' '}
-          <span className="font-mono text-slate-300">order.nalamedia.com/{store.slug}</span>
+          <span className="font-mono text-slate-300">{getPlatformOrderDomain()}/{store.slug}</span>
         </div>
       )}
 

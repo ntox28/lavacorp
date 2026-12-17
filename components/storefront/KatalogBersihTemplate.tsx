@@ -5,6 +5,7 @@ import {
   formatUnitShort,
   type StorefrontTemplateProps,
 } from './storefrontTypes';
+import { getPlatformOrderDomain } from '../../shared/platformDomainConfig';
 
 const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
   payload,
@@ -37,7 +38,7 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
       {isPreviewMode && (
         <div className="bg-slate-900 text-white text-xs text-center py-2 px-4">
           Mode Pratinjau Pemilik · Tampilan publik untuk{' '}
-          <span className="font-mono text-slate-300">order.nalamedia.com/{store.slug}</span>
+          <span className="font-mono text-slate-300">{getPlatformOrderDomain()}/{store.slug}</span>
         </div>
       )}
 
