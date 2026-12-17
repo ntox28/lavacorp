@@ -16,7 +16,6 @@ import {
 } from '../src/utils/authStorageAdapter';
 import { registerCurrentDeviceSession } from '../src/utils/linkedDevicesClient';
 import LoginBackgroundShell from './LoginBackgroundShell';
-import { generatePaletteTriplets, isColorLight } from './themeUtils';
 
 interface LoginProps {
   selectedTenant: SelectedTenant;
@@ -161,10 +160,7 @@ const Login: React.FC<LoginProps> = ({
 
   return (
     <LoginBackgroundShell loginBackground={platformBranding?.loginBackground}>
-      {({ hasBackgroundImage, accentColor }) => {
-        const accentPalette = accentColor ? generatePaletteTriplets(accentColor) : null;
-        const accentIsLight = accentColor ? isColorLight(accentColor) : false;
-        return (
+      {({ hasBackgroundImage }) => (
         <div className="w-full max-w-md">
           <div
             className={`bg-white rounded-xl border p-6 sm:p-8 space-y-6 ${
@@ -237,12 +233,7 @@ const Login: React.FC<LoginProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowForgotInfo((prev) => !prev)}
-                  style={accentPalette ? { color: `rgb(${accentPalette['700']})` } : undefined}
-                  className={
-                    accentPalette
-                      ? 'text-xs font-medium hover:underline'
-                      : 'text-xs font-medium text-pink-600 hover:text-pink-700'
-                  }
+                  className="text-xs font-medium text-pink-600 hover:text-pink-700 hover:underline"
                 >
                   Lupa Password?
                 </button>
@@ -269,7 +260,7 @@ const Login: React.FC<LoginProps> = ({
               </div>
               {showForgotInfo && (
                 <div className="mt-2.5 rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 leading-relaxed">
-                  Silahkan hubungi CS Aplikasi Printing Digital untuk mendapatkan password kembali.
+                  Silahkan hubungi CS NALAMEDIA untuk mendapatkan password kembali.
                 </div>
               )}
             </div>
@@ -285,7 +276,7 @@ const Login: React.FC<LoginProps> = ({
                   type="checkbox"
                   checked={rememberDevice}
                   onChange={(e) => setRememberDevice(e.target.checked)}
-                  style={accentPalette ? { accentColor: `rgb(${accentPalette['600']})` } : undefined}
+                  style={{ accentColor: 'rgb(var(--brand-600))' }}
                   className="mt-0.5 h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500"
                 />
                 <span className="text-xs leading-snug text-gray-700">
@@ -307,27 +298,11 @@ const Login: React.FC<LoginProps> = ({
               <button
                 type="submit"
                 disabled={isSubmitting}
-                style={
-                  accentPalette
-                    ? {
-                        backgroundColor: `rgb(${accentPalette['600']})`,
-                        color: accentIsLight ? '#0f172a' : '#ffffff',
-                      }
-                    : undefined
-                }
-                className={
-                  accentPalette
-                    ? 'w-full flex justify-center items-center gap-2 py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-60 transition-all'
-                    : 'w-full flex justify-center items-center gap-2 py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-pink-600 hover:bg-pink-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:bg-pink-400 transition-colors'
-                }
+                className="w-full flex justify-center items-center gap-2 py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-pink-600 hover:bg-pink-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:opacity-60 transition-colors"
               >
                 {isSubmitting && (
                   <span
-                    className={`h-4 w-4 rounded-full border-2 animate-spin ${
-                      accentPalette && accentIsLight
-                        ? 'border-slate-900/30 border-t-slate-900'
-                        : 'border-white/40 border-t-white'
-                    }`}
+                    className="h-4 w-4 rounded-full border-2 border-current/35 border-t-current animate-spin"
                     aria-hidden="true"
                   />
                 )}
@@ -342,8 +317,7 @@ const Login: React.FC<LoginProps> = ({
           </form>
         </div>
       </div>
-        );
-      }}
+      )}
     </LoginBackgroundShell>
   );
 };

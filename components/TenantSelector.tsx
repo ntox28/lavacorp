@@ -14,7 +14,6 @@ import {
   type SelectedTenant,
 } from '../src/utils/tenantSelection';
 import LoginBackgroundShell from './LoginBackgroundShell';
-import { generatePaletteTriplets, isColorLight } from './themeUtils';
 
 interface TenantSelectorProps {
   platformBranding?: PlatformBranding;
@@ -38,7 +37,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
   const showPlatformSlogan = platformBranding?.visibility?.showPlatformSlogan !== false;
   const showSupportContact = platformBranding?.visibility?.showSupportContact !== false;
 
-  const brandName = platformBranding?.platformName?.trim() || 'Aplikasi Digital Printing';
+  const brandName = platformBranding?.platformName?.trim() || 'NALAMEDIA';
   const brandSlogan = platformBranding?.platformSlogan?.trim() || '';
   const supportContact = platformBranding?.supportContact?.trim() || '';
   const rawCustomLogo = platformBranding?.platformLogoUrl?.trim() || '';
@@ -100,10 +99,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
 
   return (
     <LoginBackgroundShell loginBackground={platformBranding?.loginBackground}>
-      {({ hasBackgroundImage, accentColor }) => {
-        const accentPalette = accentColor ? generatePaletteTriplets(accentColor) : null;
-        const accentIsLight = accentColor ? isColorLight(accentColor) : false;
-        return (
+      {({ hasBackgroundImage }) => (
         <div className="w-full max-w-md">
           {showPlatformLogo && (
             <div className="flex flex-col items-center mb-6">
@@ -165,7 +161,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
                     setTenantQuery(e.target.value);
                     if (error) setError('');
                   }}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-blue-500 focus:border-blue-500"
+                  className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-pink-500/40 focus:border-pink-500"
                 />
               </div>
             </div>
@@ -180,19 +176,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
               <button
                 type="submit"
                 disabled={isSubmitting}
-                style={
-                  accentPalette
-                    ? {
-                        backgroundColor: `rgb(${accentPalette['600']})`,
-                        color: accentIsLight ? '#0f172a' : '#ffffff',
-                      }
-                    : undefined
-                }
-                className={
-                  accentPalette
-                    ? 'w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-60 transition-all'
-                    : 'w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:bg-blue-300 transition-colors'
-                }
+                className="w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-pink-600 hover:bg-pink-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:opacity-60 transition-colors"
               >
                 {isSubmitting ? 'Memeriksa...' : 'Lanjutkan'}
               </button>
@@ -200,19 +184,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
                 type="button"
                 onClick={handleRegisterClick}
                 disabled={isSubmitting}
-                style={
-                  accentPalette
-                    ? {
-                        borderColor: `rgb(${accentPalette['600']})`,
-                        color: `rgb(${accentPalette['700']})`,
-                      }
-                    : undefined
-                }
-                className={
-                  accentPalette
-                    ? 'w-full flex justify-center items-center py-2.5 px-4 border rounded-md shadow-sm text-sm font-semibold bg-white hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-60 transition-colors'
-                    : 'w-full flex justify-center items-center py-2.5 px-4 border border-blue-600 rounded-md shadow-sm text-sm font-semibold text-blue-600 bg-white hover:bg-blue-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 disabled:opacity-60 transition-colors'
-                }
+                className="w-full flex justify-center items-center py-2.5 px-4 border border-pink-600 rounded-md shadow-sm text-sm font-semibold text-pink-700 bg-white hover:bg-pink-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:opacity-60 transition-colors"
               >
                 Daftar Akun
               </button>
@@ -227,7 +199,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
               onClick={handleQuickDemoClick}
               className="w-full py-2.5 px-4 rounded-lg bg-pink-50 hover:bg-pink-100 border border-pink-300 text-pink-700 text-sm font-bold transition-colors flex items-center justify-center gap-2 shadow-sm"
             >
-              <SparklesIcon className="h-4 w-4" />
+              <SparklesIcon className="h-4 w-4 text-[#F08519]" />
               <span>Coba Demo Cepat (1 Jam)</span>
             </button>
             <p className="text-[11px] text-amber-700 font-medium leading-relaxed">
@@ -244,8 +216,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
           )}
         </div>
       </div>
-        );
-      }}
+      )}
     </LoginBackgroundShell>
   );
 };

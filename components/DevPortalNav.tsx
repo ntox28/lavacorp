@@ -223,7 +223,7 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
 
   const isDrawerMenuActive = isMobileDrawerOpen || !mobilePrimaryKeySet.has(activeTab);
 
-  const platformName = platformBranding.platformName || 'Nala Media';
+  const platformName = platformBranding.platformName || 'NALAMEDIA';
   const displayName = callerFullName || (callerRole === 'super_admin' ? 'Super Admin' : 'Admin Support');
   const userInitials = getInitials(displayName || callerEmail, 'DV');
   const isOwnerRole = callerRole === 'super_admin';

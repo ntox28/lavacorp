@@ -198,7 +198,7 @@ const RegisterPage: React.FC<RegisterPageProps> = ({ onEnterDemoMode }) => {
 
   const handleCopyDemoCreds = () => {
     if (!demoCreds) return;
-    const text = `KREDENSIAL DEMO 1 JAM (Aplikasi Digital Printing)\nEmail: ${demoCreds.email}\nPassword: ${demoCreds.password}\nMasa Berlaku: Tepat 1 Jam\nSilakan masuk melalui halaman login aplikasi.`;
+    const text = `KREDENSIAL DEMO 1 JAM (NALAMEDIA)\nEmail: ${demoCreds.email}\nPassword: ${demoCreds.password}\nMasa Berlaku: Tepat 1 Jam\nSilakan masuk melalui halaman login aplikasi.`;
     navigator.clipboard.writeText(text).then(() => {
       setDemoCopied(true);
       setTimeout(() => setDemoCopied(false), 3000);
@@ -497,7 +497,7 @@ const RegisterPage: React.FC<RegisterPageProps> = ({ onEnterDemoMode }) => {
                               Populer
                             </span>
                           ) : isTrial ? (
-                            <span className="text-xs font-bold uppercase tracking-wide text-sky-700">
+                            <span className="text-xs font-bold uppercase tracking-wide text-[#F08519]">
                               Uji Coba
                             </span>
                           ) : null}

@@ -37,6 +37,8 @@ export const DEFAULT_LOGIN_OVERLAY_COLOR = '#020617';
 export const DEFAULT_LOGIN_OVERLAY_OPACITY = 35;
 export const LOGIN_OVERLAY_OPACITY_MIN = 0;
 export const LOGIN_OVERLAY_OPACITY_MAX = 75;
+export const DEFAULT_PLATFORM_ACCENT_COLOR = '#091323';
+export const NALA_ORANGE_ACCENT_COLOR = '#f08519';
 
 export const DEFAULT_LOGIN_BACKGROUND_CONFIG: LoginBackgroundConfig = {
   mode: 'single',

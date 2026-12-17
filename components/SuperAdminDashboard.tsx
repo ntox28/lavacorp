@@ -61,9 +61,11 @@ import {
 import {
   DEFAULT_LOGIN_OVERLAY_COLOR,
   DEFAULT_LOGIN_OVERLAY_OPACITY,
+  DEFAULT_PLATFORM_ACCENT_COLOR,
   LOGIN_BACKGROUND_MAX_ITEMS,
   LOGIN_OVERLAY_OPACITY_MAX,
   LOGIN_OVERLAY_OPACITY_MIN,
+  NALA_ORANGE_ACCENT_COLOR,
   buildLoginOverlayGradient,
   isSafeLoginBackgroundUrl,
   isValidLoginHexColor,
@@ -87,7 +89,7 @@ import {
 const LOGIN_COLOUR_VIEWER_SWATCHES: string[][] = [
   ['#be185d', '#db2777', '#ec4899', '#f472b6', '#fbcfe8'],
   ['#b91c1c', '#dc2626', '#ef4444', '#f87171', '#fecaca'],
-  ['#c2410c', '#ea580c', '#f97316', '#fb923c', '#fed7aa'],
+  ['#c2410c', '#ea580c', NALA_ORANGE_ACCENT_COLOR, '#fb923c', '#fed7aa'],
   ['#b45309', '#d97706', '#f59e0b', '#fbbf24', '#fde68a'],
   ['#047857', '#059669', '#10b981', '#34d399', '#a7f3d0'],
   ['#0f766e', '#0d9488', '#14b8a6', '#2dd4bf', '#99f6e4'],
@@ -95,7 +97,13 @@ const LOGIN_COLOUR_VIEWER_SWATCHES: string[][] = [
   ['#1d4ed8', '#2563eb', '#3b82f6', '#60a5fa', '#bfdbfe'],
   ['#4338ca', '#4f46e5', '#6366f1', '#818cf8', '#c7d2fe'],
   ['#6d28d9', '#7c3aed', '#8b5cf6', '#a78bfa', '#ddd6fe'],
-  ['#1e293b', '#334155', '#475569', '#64748b', '#cbd5e1'],
+  [DEFAULT_PLATFORM_ACCENT_COLOR, '#1e293b', '#334155', '#64748b', '#cbd5e1'],
+];
+
+const DEVELOPER_THEME_PRESETS = [
+  { id: 'nala-navy', name: 'NALA Navy (Bawaan)', category: 'Logo', hex: DEFAULT_PLATFORM_ACCENT_COLOR },
+  { id: 'nala-orange', name: 'NALA Orange', category: 'Logo', hex: NALA_ORANGE_ACCENT_COLOR },
+  ...THEME_PRESETS,
 ];
 
 const LOGIN_SHADOW_PRESETS: Array<{
@@ -156,6 +164,7 @@ interface SuperAdminDashboardProps {
   currentTenantId?: string | null;
   platformBranding: PlatformBranding;
   onPlatformBrandingUpdated: (branding: PlatformBranding) => void;
+  onPreviewAccentColorChange?: (hex: string | null | undefined) => void;
   onCurrentTenantUpdated?: (tenant: TenantInfo) => void;
   developerRole?: DeveloperRole;
   developerFullName?: string;
@@ -368,6 +377,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   currentTenantId,
   platformBranding,
   onPlatformBrandingUpdated,
+  onPreviewAccentColorChange,
   onCurrentTenantUpdated,
   developerRole: propRole,
   developerFullName: propFullName,
@@ -581,7 +591,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 
   // Platform Branding Form
   const [brandingForm, setBrandingForm] = useState<PlatformBranding>({
-    platformName: platformBranding.platformName || 'PrintSaaS',
+    platformName: platformBranding.platformName || 'NALAMEDIA',
     platformSlogan: platformBranding.platformSlogan || '',
     platformLogoUrl: platformBranding.platformLogoUrl || '',
     supportContact: platformBranding.supportContact || '',
@@ -614,7 +624,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   useEffect(() => {
     const nextLoginBg = sanitizeLoginBackgroundConfig(platformBranding.loginBackground);
     setBrandingForm({
-      platformName: platformBranding.platformName || 'PrintSaaS',
+      platformName: platformBranding.platformName || 'NALAMEDIA',
       platformSlogan: platformBranding.platformSlogan || '',
       platformLogoUrl: platformBranding.platformLogoUrl || '',
       supportContact: platformBranding.supportContact || '',
@@ -626,6 +636,21 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
     setLoginBgHasUnsavedChanges(false);
   }, [platformBranding]);
+
+  useEffect(() => {
+    if (!onPreviewAccentColorChange) return;
+    if (loginBgHasUnsavedChanges) {
+      onPreviewAccentColorChange(loginBgForm.accentColor ?? null);
+    } else {
+      onPreviewAccentColorChange(undefined);
+    }
+  }, [loginBgHasUnsavedChanges, loginBgForm.accentColor, onPreviewAccentColorChange]);
+
+  useEffect(() => {
+    return () => {
+      onPreviewAccentColorChange?.(undefined);
+    };
+  }, [onPreviewAccentColorChange]);
 
   const buildOverviewUrl = useCallback(
     (page: number, search: string, status: string, plan: string) => {
@@ -669,7 +694,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     if (overviewJson.platformBranding) {
       const nextLoginBg = sanitizeLoginBackgroundConfig(overviewJson.platformBranding.loginBackground);
       setBrandingForm({
-        platformName: overviewJson.platformBranding.platformName || 'PrintSaaS',
+        platformName: overviewJson.platformBranding.platformName || 'NALAMEDIA',
         platformSlogan: overviewJson.platformBranding.platformSlogan || '',
         platformLogoUrl: overviewJson.platformBranding.platformLogoUrl || '',
         supportContact: overviewJson.platformBranding.supportContact || '',
@@ -2156,7 +2181,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          platformName: brandingForm.platformName.trim() || platformBranding.platformName || 'PrintSaaS',
+          platformName: brandingForm.platformName.trim() || platformBranding.platformName || 'NALAMEDIA',
           platformSlogan: brandingForm.platformSlogan.trim(),
           platformLogoUrl: (brandingForm.platformLogoUrl || '').trim(),
           supportContact: (brandingForm.supportContact || '').trim(),
@@ -2191,13 +2216,13 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     const overlayColorVal = normalizeLoginHexColor(loginBgForm.overlayColor, DEFAULT_LOGIN_OVERLAY_COLOR);
     const accentColorVal = loginBgForm.accentColor && isValidLoginHexColor(loginBgForm.accentColor)
       ? loginBgForm.accentColor.toUpperCase()
-      : 'Bawaan Sistem';
+      : `Bawaan (${DEFAULT_PLATFORM_ACCENT_COLOR.toUpperCase()})`;
     setConfirmDialog({
-      title: 'Simpan Latar & Tema Layar Login?',
+      title: 'Simpan Latar & Tema Platform?',
       description:
         activeCount === 0
-          ? 'Tidak ada latar gambar yang aktif, sehingga layar Login menggunakan latar polos bawaan dengan warna tombol pilihan Anda.'
-          : 'Pengaturan latar belakang, shadow background, dan warna tombol ini akan langsung diterapkan pada layar Login Nama Toko dan Login Akun.',
+          ? 'Tidak ada latar gambar yang aktif, sehingga layar Login menggunakan latar polos bawaan dengan warna tema platform pilihan Anda.'
+          : 'Pengaturan latar belakang, shadow background, dan warna tema ini akan langsung diselaraskan pada Portal Developer, Layar Login (/), Halaman Daftar, dan Cek Order.',
       details: [
         {
           label: 'Mode Tampilan',
@@ -4138,10 +4163,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           loginBgForm.accentColor && isValidLoginHexColor(loginBgForm.accentColor)
             ? loginBgForm.accentColor.toLowerCase()
             : null;
-        const previewAccentPalette = activeAccentHex
-          ? generatePaletteTriplets(activeAccentHex)
-          : null;
-        const previewAccentIsLight = activeAccentHex ? isColorLight(activeAccentHex) : false;
+        const effectivePreviewAccentHex = activeAccentHex || DEFAULT_PLATFORM_ACCENT_COLOR;
+        const previewAccentPalette = generatePaletteTriplets(effectivePreviewAccentHex);
+        const previewAccentIsLight = isColorLight(effectivePreviewAccentHex);
         const brandingVisibility = normalizeBrandingVisibility(brandingForm.visibility);
         const hasAnyVisibleIdentityPreview =
           brandingVisibility.showPlatformLogo ||
@@ -4308,12 +4332,12 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     )}
                     {brandingVisibility.showPlatformName && (
                       <h4 className="text-xl font-extrabold text-gray-900">
-                        {brandingForm.platformName || 'PrintSaaS'}
+                        {brandingForm.platformName || 'NALAMEDIA'}
                       </h4>
                     )}
                     {brandingVisibility.showPlatformSlogan && (
                       <p className="text-xs text-gray-600">
-                        {brandingForm.platformSlogan || 'Sistem POS & Produksi Percetakan'}
+                        {brandingForm.platformSlogan || 'Digital Printing Management'}
                       </p>
                     )}
                     {brandingVisibility.showSupportContact && brandingForm.supportContact && (
@@ -4690,7 +4714,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           Highlight Warna Tombol &amp; Colour Viewer
                         </p>
                         <p className="text-[11px] text-gray-500">
-                          Mengatur warna tombol utama pada layar Pilih Toko (Lanjutkan &amp; Daftar) dan layar Login (Masuk).
+                          Menyelaraskan warna Portal Developer, Layar Login (/), Halaman Daftar, dan Cek Order (tidak memengaruhi tema aplikasi toko tenant).
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
@@ -4701,7 +4725,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                               <strong>{previewAccentIsLight ? 'Gelap Otomatis' : 'Putih'}</strong>
                             </>
                           ) : (
-                            <>Warna Tombol: <strong>Bawaan Sistem</strong></>
+                            <>
+                              Bawaan: <strong className="font-mono uppercase">{DEFAULT_PLATFORM_ACCENT_COLOR}</strong>
+                            </>
                           )}
                         </span>
                         {activeAccentHex && (
@@ -4717,9 +4743,12 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     </div>
 
                     {/* Preset Cepat seperti di Pengaturan Tema Aplikasi */}
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-                      {THEME_PRESETS.map((preset) => {
-                        const isActive = activeAccentHex === preset.hex.toLowerCase();
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                      {DEVELOPER_THEME_PRESETS.map((preset) => {
+                        const isActive =
+                          preset.hex.toLowerCase() === DEFAULT_PLATFORM_ACCENT_COLOR
+                            ? !activeAccentHex || activeAccentHex === DEFAULT_PLATFORM_ACCENT_COLOR
+                            : activeAccentHex === preset.hex.toLowerCase();
                         return (
                           <button
                             key={preset.id}
@@ -4786,7 +4815,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                           <span>Custom Picker:</span>
                           <input
                             type="color"
-                            value={activeAccentHex || '#2563eb'}
+                            value={effectivePreviewAccentHex}
                             onChange={(e) => handleSelectLoginAccentColor(e.target.value)}
                             className="w-10 h-8 p-0.5 border border-gray-300 rounded cursor-pointer bg-white"
                           />
@@ -4797,7 +4826,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                             type="text"
                             value={loginAccentHexInput}
                             onChange={(e) => handleLoginAccentHexChange(e.target.value)}
-                            placeholder="Bawaan"
+                            placeholder={DEFAULT_PLATFORM_ACCENT_COLOR.toUpperCase()}
                             maxLength={7}
                             className="w-28 px-2.5 py-1.5 border border-gray-300 rounded-md font-mono text-xs uppercase bg-white"
                           />
@@ -4872,7 +4901,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                         <div className="space-y-0.5">
                           {brandingVisibility.showPlatformName && (
                             <div className="text-[11px] font-bold text-gray-900 truncate">
-                              {brandingForm.platformName.trim() || 'Aplikasi Digital Printing'}
+                              {brandingForm.platformName.trim() || 'NALAMEDIA'}
                             </div>
                           )}
                           {brandingVisibility.showPlatformSlogan && brandingForm.platformSlogan.trim() && (
@@ -4894,35 +4923,34 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                         <div className="h-6 rounded bg-gray-100 border border-gray-200" />
                         <div className="grid grid-cols-2 gap-1.5">
                           <div
-                            style={
-                              previewAccentPalette
-                                ? {
-                                    backgroundColor: `rgb(${previewAccentPalette['600']})`,
-                                    color: previewAccentIsLight ? '#0f172a' : '#ffffff',
-                                  }
-                                : undefined
-                            }
-                            className={`h-6 rounded text-[10px] font-semibold flex items-center justify-center ${
-                              previewAccentPalette ? '' : 'bg-blue-600/90 text-white'
-                            }`}
+                            style={{
+                              backgroundColor: `rgb(${previewAccentPalette['600']})`,
+                              color: previewAccentIsLight ? '#0f172a' : '#ffffff',
+                            }}
+                            className="h-6 rounded text-[10px] font-semibold flex items-center justify-center"
                           >
                             Lanjutkan
                           </div>
                           <div
-                            style={
-                              previewAccentPalette
-                                ? {
-                                    borderColor: `rgb(${previewAccentPalette['600']})`,
-                                    color: `rgb(${previewAccentPalette['700']})`,
-                                  }
-                                : undefined
-                            }
-                            className={`h-6 rounded border text-[10px] font-semibold flex items-center justify-center bg-white ${
-                              previewAccentPalette ? '' : 'border-blue-600 text-blue-600'
-                            }`}
+                            style={{
+                              borderColor: `rgb(${previewAccentPalette['600']})`,
+                              color: `rgb(${previewAccentPalette['700']})`,
+                            }}
+                            className="h-6 rounded border text-[10px] font-semibold flex items-center justify-center bg-white"
                           >
                             Daftar
                           </div>
+                        </div>
+                        <div
+                          style={{
+                            backgroundColor: `rgb(${previewAccentPalette['50']})`,
+                            borderColor: `rgb(${previewAccentPalette['300']})`,
+                            color: `rgb(${previewAccentPalette['700']})`,
+                          }}
+                          className="h-5 rounded border text-[9px] font-semibold flex items-center justify-center gap-1"
+                        >
+                          <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#F08519]" />
+                          <span>Coba Demo Cepat</span>
                         </div>
                         {brandingVisibility.showSupportContact && brandingForm.supportContact?.trim() && (
                           <div className="pt-1.5 border-t border-slate-100 text-[9px] text-slate-500 truncate">
@@ -4943,9 +4971,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                         currentOverlayOpacity === 0
                           ? '0% (cerah asli)'
                           : `${currentOverlayColor.toUpperCase()} (${currentOverlayOpacity}%)`
-                      } · Tombol ${activeAccentHex ? activeAccentHex.toUpperCase() : 'bawaan'}.`
-                    : `Tidak ada latar aktif (latar polos bawaan) · Tombol ${
-                        activeAccentHex ? activeAccentHex.toUpperCase() : 'bawaan'
+                      } · Tema ${effectivePreviewAccentHex.toUpperCase()}${activeAccentHex ? '' : ' (bawaan)'}.`
+                    : `Tidak ada latar aktif (latar polos bawaan) · Tema ${effectivePreviewAccentHex.toUpperCase()}${
+                        activeAccentHex ? '' : ' (bawaan)'
                       }.`}
                 </p>
               </div>

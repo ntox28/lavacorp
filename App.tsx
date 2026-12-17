@@ -125,6 +125,10 @@ import { isMenuAllowed, isMenuHiddenByDeveloper, isTabAllowed } from './src/util
 import { sanitizeTenantMenuOverrides } from './shared/menuPermissionKeys';
 import { applyThemeToDocument, DEFAULT_THEME_SETTINGS } from './components/themeUtils';
 import {
+  DEFAULT_PLATFORM_ACCENT_COLOR,
+  isValidLoginHexColor,
+} from './shared/loginBackgroundConfig';
+import {
   buildWorkspaceCacheKey,
   clearWorkspaceSessionCache,
   getWorkspaceSessionCache,
@@ -342,8 +346,8 @@ const DEFAULT_STORE_INFO: StoreInfo = {
 };
 
 const DEFAULT_PLATFORM_BRANDING: PlatformBranding = {
-    platformName: "Aplikasi Digital Printing",
-    platformSlogan: "Sistem POS & Produksi Percetakan",
+    platformName: "NALAMEDIA",
+    platformSlogan: "Digital Printing Management",
     platformLogoUrl: "",
     supportContact: "",
     visibility: {
@@ -360,7 +364,7 @@ const formatPlatformDocumentTitle = (branding: PlatformBranding): string => {
     const parts: string[] = [];
     if (showName && branding.platformName?.trim()) parts.push(branding.platformName.trim());
     if (showSlogan && branding.platformSlogan?.trim()) parts.push(branding.platformSlogan.trim());
-    return parts.length > 0 ? parts.join(' - ') : 'Aplikasi Digital Printing';
+    return parts.length > 0 ? parts.join(' - ') : 'NALAMEDIA';
 };
 
 const prepareLogoBlob = async (file: File): Promise<{ blob: Blob; ext: string; contentType: string; dataUriFallback?: string }> => {
@@ -639,6 +643,7 @@ const App: React.FC = () => {
   const [storeInfo, setStoreInfo] = useState<StoreInfo>(DEFAULT_STORE_INFO);
   const [resolvedLogoUrl, setResolvedLogoUrl] = useState<string>('');
   const [themeSettings, setThemeSettings] = useState<ThemeSettings>(DEFAULT_THEME_SETTINGS);
+  const [devAccentPreviewHex, setDevAccentPreviewHex] = useState<string | null | undefined>(undefined);
   const [tenantInfo, setTenantInfo] = useState<TenantInfo | null>(null);
   const [branches, setBranches] = useState<BranchItem[]>([]);
   const [activeBranchId, setActiveBranchId] = useState<string | null>(null);
@@ -859,9 +864,35 @@ const App: React.FC = () => {
     tenantIdRef.current = profile?.tenantId || null;
   }, [profile?.tenantId]);
 
+  const isPlatformThemeScope =
+    !isOnlineStoreRoute &&
+    (isDevRoute || isRegisterRoute || isCekOrderRoute || !session);
+
   useEffect(() => {
+    if (isOnlineStoreRoute) return;
+    if (isPlatformThemeScope) {
+      const candidateAccent =
+        isDevRoute && devAccentPreviewHex !== undefined
+          ? devAccentPreviewHex
+          : platformBranding?.loginBackground?.accentColor || null;
+      const platformHex = isValidLoginHexColor(candidateAccent)
+        ? candidateAccent.trim().toLowerCase()
+        : DEFAULT_PLATFORM_ACCENT_COLOR;
+      applyThemeToDocument({
+        primaryHex: platformHex,
+        presetId: 'platform',
+      });
+      return;
+    }
     applyThemeToDocument(themeSettings);
-  }, [themeSettings]);
+  }, [
+    isOnlineStoreRoute,
+    isPlatformThemeScope,
+    isDevRoute,
+    devAccentPreviewHex,
+    platformBranding?.loginBackground?.accentColor,
+    themeSettings,
+  ]);
 
   useEffect(() => {
     if (isDemoMode || !isSupabaseConfigured || !prodSupabase) return;
@@ -12457,6 +12488,7 @@ const App: React.FC = () => {
         <DeveloperPortal
           platformBranding={platformBranding}
           onPlatformBrandingUpdated={handlePlatformBrandingUpdated}
+          onPreviewAccentColorChange={setDevAccentPreviewHex}
           currentTenantId={isDemoMode ? null : tenantInfo?.id}
           onCurrentTenantUpdated={(updated) => {
             if (!isDemoMode && updated?.id && updated.id === tenantIdRef.current) {

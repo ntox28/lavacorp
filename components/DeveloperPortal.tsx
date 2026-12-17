@@ -12,6 +12,7 @@ import { EyeIcon, EyeSlashIcon, ShieldCheckIcon, ExclamationTriangleIcon } from 
 interface DeveloperPortalProps {
   platformBranding: PlatformBranding;
   onPlatformBrandingUpdated: (branding: PlatformBranding) => void;
+  onPreviewAccentColorChange?: (hex: string | null | undefined) => void;
   currentTenantId?: string | null;
   onCurrentTenantUpdated?: (tenant: TenantInfo) => void;
 }
@@ -19,6 +20,7 @@ interface DeveloperPortalProps {
 const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
   platformBranding,
   onPlatformBrandingUpdated,
+  onPreviewAccentColorChange,
   currentTenantId,
   onCurrentTenantUpdated,
 }) => {
@@ -215,7 +217,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
           </div>
           <h1 className="text-xl font-bold text-center text-white">Portal Tim Developer</h1>
           <p className="text-xs text-slate-400 text-center mt-1 mb-6">
-            Akses terisolasi khusus Super Admin &amp; Tim Support {platformBranding.platformName || 'PrintSaaS'}
+            Akses terisolasi khusus Super Admin &amp; Tim Support {platformBranding.platformName || 'NALAMEDIA'}
           </p>
 
           <form onSubmit={handleDeveloperLogin} className="space-y-4" autoComplete="off">
@@ -335,6 +337,7 @@ const DeveloperPortal: React.FC<DeveloperPortalProps> = ({
       currentTenantId={currentTenantId}
       platformBranding={platformBranding}
       onPlatformBrandingUpdated={onPlatformBrandingUpdated}
+      onPreviewAccentColorChange={onPreviewAccentColorChange}
       onCurrentTenantUpdated={onCurrentTenantUpdated}
       developerRole={developerRole}
       developerFullName={developerFullName}

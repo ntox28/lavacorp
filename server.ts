@@ -208,8 +208,8 @@ const DEFAULT_PLATFORM_BRANDING_VISIBILITY = {
   showPlatformLogo: true,
 };
 const DEFAULT_PLATFORM_BRANDING = {
-  platformName: 'Aplikasi Digital Printing',
-  platformSlogan: 'Sistem POS & Produksi Percetakan',
+  platformName: 'NALAMEDIA',
+  platformSlogan: 'Digital Printing Management',
   platformLogoUrl: '',
   supportContact: '',
   visibility: { ...DEFAULT_PLATFORM_BRANDING_VISIBILITY },

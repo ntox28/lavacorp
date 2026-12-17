@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "Aplikasi Digital Printing",
-  "short_name": "APD",
-  "description": "Aplikasi POS, Produksi & Keuangan Percetakan",
+  "name": "NALAMEDIA",
+  "short_name": "NALA",
+  "description": "Digital Printing Management",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
