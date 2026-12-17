@@ -4,7 +4,6 @@ import { type PlatformBranding } from '../types';
 import { EyeIcon, EyeSlashIcon } from './Icons';
 import { clearAllDemoStorage } from '../src/demo/demoSessionManager';
 import { resetDemoDatabase } from '../src/demo/demoSupabaseAdapter';
-import { isSafeImageUrl } from './storeBrandingUtils';
 import {
   clearSelectedTenant,
   sanitizeTenantLogoUrl,
@@ -16,6 +15,7 @@ import {
 } from '../src/utils/authStorageAdapter';
 import { registerCurrentDeviceSession } from '../src/utils/linkedDevicesClient';
 import LoginBackgroundShell from './LoginBackgroundShell';
+import { resolvePlatformAssetUrl } from '../shared/platformBrandingConfig';
 
 interface LoginProps {
   selectedTenant: SelectedTenant;
@@ -49,11 +49,8 @@ const Login: React.FC<LoginProps> = ({
   }, [selectedTenant.id, selectedTenant.logo_url]);
 
   const showPlatformLogo = platformBranding?.visibility?.showPlatformLogo !== false;
-  const rawPlatformLogo = platformBranding?.platformLogoUrl?.trim() || '';
   const defaultPlatformLogoUrl = showPlatformLogo
-    ? Boolean(rawPlatformLogo) && isSafeImageUrl(rawPlatformLogo)
-      ? rawPlatformLogo
-      : '/logo-full.svg'
+    ? resolvePlatformAssetUrl(platformBranding, 'logoFull')
     : '';
 
   const safeTenantLogo = sanitizeTenantLogoUrl(selectedTenant.logo_url);

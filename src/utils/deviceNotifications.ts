@@ -256,6 +256,32 @@ export const clearAppBadge = async (): Promise<void> => {
   }
 };
 
+const DEFAULT_NOTIFICATION_ICON_URL = '/pwa-192x192.png';
+const DEFAULT_NOTIFICATION_BADGE_URL = '/pwa-badge-monochrome-96x96.png';
+
+let runtimeNotificationIconUrl = DEFAULT_NOTIFICATION_ICON_URL;
+let runtimeNotificationBadgeUrl = DEFAULT_NOTIFICATION_BADGE_URL;
+
+const isSafeRuntimeNotifUrl = (url?: string): boolean => {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/')) return !trimmed.startsWith('//');
+  return /^https?:\/\//i.test(trimmed);
+};
+
+export const setRuntimeDeviceNotificationBranding = (config: {
+  iconUrl?: string | null;
+  badgeUrl?: string | null;
+}): void => {
+  runtimeNotificationIconUrl = isSafeRuntimeNotifUrl(config.iconUrl || undefined)
+    ? String(config.iconUrl).trim()
+    : DEFAULT_NOTIFICATION_ICON_URL;
+  runtimeNotificationBadgeUrl = isSafeRuntimeNotifUrl(config.badgeUrl || undefined)
+    ? String(config.badgeUrl).trim()
+    : DEFAULT_NOTIFICATION_BADGE_URL;
+};
+
 export const dispatchDeviceNotification = async (params: {
   eventType: DeviceNotificationEventType;
   title: string;
@@ -291,8 +317,8 @@ export const dispatchDeviceNotification = async (params: {
     } else {
       const options: NotificationOptions & { vibrate?: number[] } = {
         body,
-        icon: '/pwa-192x192.png',
-        badge: '/pwa-badge-monochrome-96x96.png',
+        icon: runtimeNotificationIconUrl || DEFAULT_NOTIFICATION_ICON_URL,
+        badge: runtimeNotificationBadgeUrl || DEFAULT_NOTIFICATION_BADGE_URL,
         tag: tag || `nala-${eventType}`,
         vibrate: prefs.vibrateEnabled ? VIBRATION_PATTERNS[eventType] : undefined,
       };

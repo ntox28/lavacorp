@@ -12,6 +12,8 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
 
     if (vercelSpecial === 'robots.txt') {
       req.url = '/robots.txt';
+    } else if (vercelSpecial === 'manifest.json') {
+      req.url = '/manifest.json';
     } else if (vercelPath !== null) {
       parsed.searchParams.delete('__vercel_path');
       const cleanPath = vercelPath.replace(/^\/+/, '');

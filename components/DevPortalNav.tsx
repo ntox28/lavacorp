@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { type DeveloperPermissions, type DeveloperRole, type PlatformBranding } from '../types';
+import { resolvePlatformAssetUrl } from '../shared/platformBrandingConfig';
 import {
   ArrowPathIcon,
   CircleStackIcon,
@@ -224,6 +225,7 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
   const isDrawerMenuActive = isMobileDrawerOpen || !mobilePrimaryKeySet.has(activeTab);
 
   const platformName = platformBranding.platformName || 'NALAMEDIA';
+  const squareLogoUrl = resolvePlatformAssetUrl(platformBranding, 'logoSquare');
   const displayName = callerFullName || (callerRole === 'super_admin' ? 'Super Admin' : 'Admin Support');
   const userInitials = getInitials(displayName || callerEmail, 'DV');
   const isOwnerRole = callerRole === 'super_admin';
@@ -284,8 +286,14 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
         <div className="h-16 px-4 flex items-center gap-3 border-b border-gray-100 shrink-0">
           <div className="h-10 w-10 p-1.5 rounded-xl bg-slate-50 border border-gray-200 flex items-center justify-center shrink-0">
             <img
-              src="/logo-square.svg"
+              src={squareLogoUrl}
               alt={platformName}
+              referrerPolicy="no-referrer"
+              onError={(e) => {
+                if (!e.currentTarget.src.endsWith('/logo-square.svg')) {
+                  e.currentTarget.src = '/logo-square.svg';
+                }
+              }}
               className="h-full w-full object-contain"
             />
           </div>
@@ -358,8 +366,14 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="h-9 w-9 p-1 rounded-lg bg-slate-50 border border-gray-200 flex items-center justify-center shrink-0">
                 <img
-                  src="/logo-square.svg"
+                  src={squareLogoUrl}
                   alt={platformName}
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    if (!e.currentTarget.src.endsWith('/logo-square.svg')) {
+                      e.currentTarget.src = '/logo-square.svg';
+                    }
+                  }}
                   className="h-full w-full object-contain"
                 />
               </div>
@@ -431,8 +445,14 @@ const DevPortalNav: React.FC<DevPortalNavProps> = ({
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="h-10 w-10 p-1.5 rounded-xl bg-slate-50 border border-gray-200 flex items-center justify-center shrink-0">
                   <img
-                    src="/logo-square.svg"
+                    src={squareLogoUrl}
                     alt={platformName}
+                    referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      if (!e.currentTarget.src.endsWith('/logo-square.svg')) {
+                        e.currentTarget.src = '/logo-square.svg';
+                      }
+                    }}
                     className="h-full w-full object-contain"
                   />
                 </div>

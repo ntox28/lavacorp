@@ -3,6 +3,7 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "rewrites": [
+    { "source": "/manifest.json", "destination": "/api/index?__vercel_special=manifest.json" },
     { "source": "/api/(.*)", "destination": "/api/index?__vercel_path=$1" },
     { "source": "/((?!\\.well-known(?:/|$)).*)", "destination": "/index.html" }
   ],

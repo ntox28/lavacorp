@@ -129,6 +129,17 @@ import {
   isValidLoginHexColor,
 } from './shared/loginBackgroundConfig';
 import {
+  DEFAULT_PLATFORM_APP_NAME,
+  DEFAULT_PLATFORM_SHORT_NAME,
+  DEFAULT_PLATFORM_SLOGAN,
+  resolvePlatformAssetMimeType,
+  resolvePlatformAssetUrl,
+  resolvePlatformPageTitle,
+  resolvePlatformShortName,
+  resolvePlatformTagline,
+  sanitizePlatformBrandingAssets,
+} from './shared/platformBrandingConfig';
+import {
   buildWorkspaceCacheKey,
   clearWorkspaceSessionCache,
   getWorkspaceSessionCache,
@@ -272,6 +283,7 @@ import {
   dispatchDeviceNotification,
   getAllowedDeviceNotificationEvents,
   loadDeviceNotificationPrefs,
+  setRuntimeDeviceNotificationBranding,
   syncAppBadge,
   type DeviceNotificationPrefs,
 } from './src/utils/deviceNotifications';
@@ -346,9 +358,13 @@ const DEFAULT_STORE_INFO: StoreInfo = {
 };
 
 const DEFAULT_PLATFORM_BRANDING: PlatformBranding = {
-    platformName: "NALAMEDIA",
-    platformSlogan: "Digital Printing Management",
+    platformName: DEFAULT_PLATFORM_APP_NAME,
+    platformSlogan: DEFAULT_PLATFORM_SLOGAN,
     platformLogoUrl: "",
+    pageTitle: "",
+    appName: DEFAULT_PLATFORM_APP_NAME,
+    shortName: DEFAULT_PLATFORM_SHORT_NAME,
+    assets: {},
     supportContact: "",
     visibility: {
         showPlatformName: true,
@@ -358,14 +374,8 @@ const DEFAULT_PLATFORM_BRANDING: PlatformBranding = {
     },
 };
 
-const formatPlatformDocumentTitle = (branding: PlatformBranding): string => {
-    const showName = branding.visibility?.showPlatformName !== false;
-    const showSlogan = branding.visibility?.showPlatformSlogan !== false;
-    const parts: string[] = [];
-    if (showName && branding.platformName?.trim()) parts.push(branding.platformName.trim());
-    if (showSlogan && branding.platformSlogan?.trim()) parts.push(branding.platformSlogan.trim());
-    return parts.length > 0 ? parts.join(' - ') : 'NALAMEDIA';
-};
+const formatPlatformDocumentTitle = (branding: PlatformBranding): string =>
+    resolvePlatformPageTitle(branding);
 
 const prepareLogoBlob = async (file: File): Promise<{ blob: Blob; ext: string; contentType: string; dataUriFallback?: string }> => {
     if (file.type === 'image/svg+xml') {
@@ -905,18 +915,19 @@ const App: React.FC = () => {
           .eq('key', 'branding')
           .maybeSingle();
         if (cancelled || !data?.value) return;
+        const rawVal = data.value as Partial<PlatformBranding>;
+        const sanitizedAssets = sanitizePlatformBrandingAssets(rawVal?.assets);
         const merged: PlatformBranding = {
           ...DEFAULT_PLATFORM_BRANDING,
-          ...(data.value as Partial<PlatformBranding>),
+          ...rawVal,
+          assets: sanitizedAssets,
+          platformLogoUrl: sanitizedAssets.logoFull?.url || rawVal?.platformLogoUrl || '',
           visibility: {
             ...DEFAULT_PLATFORM_BRANDING.visibility!,
-            ...((data.value as Partial<PlatformBranding>)?.visibility || {}),
+            ...(rawVal?.visibility || {}),
           },
         };
         setPlatformBranding(merged);
-        if (typeof document !== 'undefined' && !isCekOrderRoute && !isOnlineStoreRoute) {
-          document.title = formatPlatformDocumentTitle(merged);
-        }
       } catch {
         // Fallback silently to DEFAULT_PLATFORM_BRANDING if table not created yet
       }
@@ -924,7 +935,55 @@ const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [isDemoMode, isCekOrderRoute, isOnlineStoreRoute]);
+  }, [isDemoMode]);
+
+  useEffect(() => {
+    const icon192 = resolvePlatformAssetUrl(platformBranding, 'pwa192');
+    const badge96 = resolvePlatformAssetUrl(platformBranding, 'pwaBadgeMonochrome96');
+    setRuntimeDeviceNotificationBranding({ iconUrl: icon192, badgeUrl: badge96 });
+
+    if (typeof document === 'undefined' || isOnlineStoreRoute) return;
+
+    const resolvedTitle = formatPlatformDocumentTitle(platformBranding);
+    const resolvedShortName = resolvePlatformShortName(platformBranding);
+    const resolvedTagline = resolvePlatformTagline(platformBranding);
+    const resolvedFavicon = resolvePlatformAssetUrl(platformBranding, 'favicon');
+    const resolvedFaviconType = resolvePlatformAssetMimeType(platformBranding, 'favicon');
+    const resolvedAppleTouch = resolvePlatformAssetUrl(platformBranding, 'appleTouchIcon');
+
+    if (!isCekOrderRoute) {
+      document.title = resolvedTitle;
+    }
+
+    const ogTitle = document.querySelector('meta[property="og:title"]');
+    if (ogTitle) ogTitle.setAttribute('content', resolvedTitle);
+
+    const metaDesc = document.querySelector('meta[name="description"]');
+    if (metaDesc && platformBranding.platformSlogan?.trim()) {
+      metaDesc.setAttribute('content', resolvedTagline);
+    }
+
+    const appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+    if (appleTitle) appleTitle.setAttribute('content', resolvedShortName);
+
+    let faviconLink = document.querySelector('link[rel="icon"]') as HTMLLinkElement | null;
+    if (!faviconLink) {
+      faviconLink = document.createElement('link');
+      faviconLink.rel = 'icon';
+      document.head.appendChild(faviconLink);
+    }
+    faviconLink.type = resolvedFaviconType;
+    faviconLink.href = resolvedFavicon;
+
+    let appleTouchLink = document.querySelector('link[rel="apple-touch-icon"]') as HTMLLinkElement | null;
+    if (!appleTouchLink) {
+      appleTouchLink = document.createElement('link');
+      appleTouchLink.rel = 'apple-touch-icon';
+      appleTouchLink.setAttribute('sizes', '180x180');
+      document.head.appendChild(appleTouchLink);
+    }
+    appleTouchLink.href = resolvedAppleTouch;
+  }, [platformBranding, isCekOrderRoute, isOnlineStoreRoute]);
 
   useEffect(() => {
     let cancelled = false;
@@ -12265,18 +12324,18 @@ const App: React.FC = () => {
   }, [fetchBranches, getAccessToken, isDemoMode]);
 
   const handlePlatformBrandingUpdated = useCallback((nextBranding: PlatformBranding) => {
+    const sanitizedAssets = sanitizePlatformBrandingAssets(nextBranding?.assets);
     const merged: PlatformBranding = {
       ...DEFAULT_PLATFORM_BRANDING,
       ...nextBranding,
+      assets: sanitizedAssets,
+      platformLogoUrl: sanitizedAssets.logoFull?.url || nextBranding?.platformLogoUrl || '',
       visibility: {
         ...DEFAULT_PLATFORM_BRANDING.visibility!,
         ...(nextBranding?.visibility || {}),
       },
     };
     setPlatformBranding(merged);
-    if (typeof document !== 'undefined') {
-      document.title = formatPlatformDocumentTitle(merged);
-    }
   }, []);
 
   const resolveFirstAccessibleMenu = useCallback((): MenuKey | null => {
@@ -12563,8 +12622,7 @@ const App: React.FC = () => {
     const overlayLogoUrl =
       resolvedLogoUrl ||
       selectedTenant?.logo_url ||
-      platformBranding.platformLogoUrl ||
-      '/logo-square.svg';
+      resolvePlatformAssetUrl(platformBranding, 'logoSquare');
 
     return (
       <WorkspaceInitOverlay
@@ -12589,7 +12647,11 @@ const App: React.FC = () => {
         <div className="bg-white rounded-xl shadow-lg max-w-lg w-full p-6 sm:p-8 space-y-4 text-center">
           {platformBranding.visibility?.showPlatformLogo !== false && (
             <div className="flex justify-center">
-              <img src={platformBranding.platformLogoUrl || '/logo-full.svg'} alt={`${platformBranding.platformName} Logo`} className="h-14 w-auto" />
+              <img
+                src={resolvePlatformAssetUrl(platformBranding, 'logoFull')}
+                alt={`${platformBranding.platformName} Logo`}
+                className="h-14 w-auto"
+              />
             </div>
           )}
           <h1 className="text-xl font-bold text-gray-800">

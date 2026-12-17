@@ -618,6 +618,10 @@ export interface PlatformBranding {
   platformName: string;
   platformSlogan: string;
   platformLogoUrl?: string;
+  pageTitle?: string;
+  appName?: string;
+  shortName?: string;
+  assets?: import('./shared/platformBrandingConfig').PlatformBrandingAssets;
   supportContact?: string;
   visibility?: PlatformBrandingVisibility;
   loginBackground?: import('./shared/loginBackgroundConfig').LoginBackgroundConfig;

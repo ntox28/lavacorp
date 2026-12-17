@@ -7,13 +7,13 @@ import {
   getDemoSession,
 } from '../src/demo/demoSessionManager';
 import { resetDemoDatabase } from '../src/demo/demoSupabaseAdapter';
-import { isSafeImageUrl } from './storeBrandingUtils';
 import {
   resolveTenantByQuery,
   saveSelectedTenant,
   type SelectedTenant,
 } from '../src/utils/tenantSelection';
 import LoginBackgroundShell from './LoginBackgroundShell';
+import { resolvePlatformAssetUrl } from '../shared/platformBrandingConfig';
 
 interface TenantSelectorProps {
   platformBranding?: PlatformBranding;
@@ -40,9 +40,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
   const brandName = platformBranding?.platformName?.trim() || 'NALAMEDIA';
   const brandSlogan = platformBranding?.platformSlogan?.trim() || '';
   const supportContact = platformBranding?.supportContact?.trim() || '';
-  const rawCustomLogo = platformBranding?.platformLogoUrl?.trim() || '';
-  const hasCustomLogo = Boolean(rawCustomLogo) && isSafeImageUrl(rawCustomLogo);
-  const brandLogoUrl = hasCustomLogo ? rawCustomLogo : '/logo-full.svg';
+  const brandLogoUrl = resolvePlatformAssetUrl(platformBranding, 'logoFull');
 
   const handleQuickDemoClick = () => {
     setError('');

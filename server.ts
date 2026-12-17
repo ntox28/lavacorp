@@ -53,6 +53,20 @@ import {
   validateLoginBackgroundConfigPayload,
 } from './shared/loginBackgroundConfig.js';
 import {
+  DEFAULT_PLATFORM_APP_NAME,
+  DEFAULT_PLATFORM_SHORT_NAME,
+  PLATFORM_BRANDING_ASSET_MAX_BINARY_BYTES,
+  PLATFORM_BRANDING_ASSET_MAX_SVG_BYTES,
+  PLATFORM_BRANDING_ASSET_STORAGE_BUCKET,
+  PLATFORM_BRANDING_ASSET_STORAGE_PREFIX,
+  buildDynamicWebManifest,
+  isPlatformBrandingAssetKey,
+  isSafePlatformBrandingStoragePath,
+  isSafeSvgMarkup,
+  sanitizePlatformBrandingAssets,
+  validatePlatformBrandingAssetsPayload,
+} from './shared/platformBrandingConfig.js';
+import {
   canRoleAccessChatRoom,
   evaluateEffectiveAiAccess,
   evaluateEffectiveOnlineOrderAccess,
@@ -208,9 +222,13 @@ const DEFAULT_PLATFORM_BRANDING_VISIBILITY = {
   showPlatformLogo: true,
 };
 const DEFAULT_PLATFORM_BRANDING = {
-  platformName: 'NALAMEDIA',
+  platformName: DEFAULT_PLATFORM_APP_NAME,
   platformSlogan: 'Digital Printing Management',
   platformLogoUrl: '',
+  pageTitle: '',
+  appName: DEFAULT_PLATFORM_APP_NAME,
+  shortName: DEFAULT_PLATFORM_SHORT_NAME,
+  assets: {},
   supportContact: '',
   visibility: { ...DEFAULT_PLATFORM_BRANDING_VISIBILITY },
 };
@@ -357,6 +375,36 @@ function detectSafeLoginBackgroundImageType(
     buf[5] === 0x61
   ) {
     return { mimeType: 'image/gif', ext: 'gif' };
+  }
+
+  return null;
+}
+
+function detectSafeBrandingAssetType(
+  buf: Buffer
+): {
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/x-icon' | 'image/svg+xml';
+  ext: 'jpg' | 'png' | 'webp' | 'ico' | 'svg';
+} | null {
+  if (!buf || buf.length < 4) return null;
+
+  // Raster magic bytes (JPEG/PNG/WEBP)
+  const raster = detectSafeLoginBackgroundImageType(buf);
+  if (raster && raster.mimeType !== 'image/gif' && raster.ext !== 'gif') {
+    return { mimeType: raster.mimeType, ext: raster.ext };
+  }
+
+  // ICO: 00 00 01 00
+  if (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00) {
+    return { mimeType: 'image/x-icon', ext: 'ico' };
+  }
+
+  // SVG (UTF-8 XML text, strictly sanitized)
+  if (buf.length <= PLATFORM_BRANDING_ASSET_MAX_SVG_BYTES) {
+    const text = buf.toString('utf8').replace(/^\uFEFF/, '').trim();
+    if (text.startsWith('<') && isSafeSvgMarkup(text)) {
+      return { mimeType: 'image/svg+xml', ext: 'svg' };
+    }
   }
 
   return null;
@@ -1279,6 +1327,44 @@ export function createApiApp(): express.Express {
   app.get('/robots.txt', (_req: Request, res: Response) => {
     res.type('text/plain').send('User-agent: *\nDisallow: /\n');
   });
+
+  const serveDynamicManifest = async (_req: Request, res: Response) => {
+    try {
+      let rawBranding: Record<string, unknown> | null = null;
+      const { client: adminClient } = getSupabaseAdmin();
+      if (adminClient) {
+        const { data } = await adminClient
+          .from('platform_settings')
+          .select('value')
+          .eq('key', 'branding')
+          .maybeSingle();
+        if (data?.value && typeof data.value === 'object' && !Array.isArray(data.value)) {
+          rawBranding = data.value as Record<string, unknown>;
+        }
+      }
+      const manifestPayload = buildDynamicWebManifest({
+        platformName: typeof rawBranding?.platformName === 'string' ? rawBranding.platformName : undefined,
+        platformSlogan: typeof rawBranding?.platformSlogan === 'string' ? rawBranding.platformSlogan : undefined,
+        platformLogoUrl: typeof rawBranding?.platformLogoUrl === 'string' ? rawBranding.platformLogoUrl : undefined,
+        pageTitle: typeof rawBranding?.pageTitle === 'string' ? rawBranding.pageTitle : undefined,
+        appName: typeof rawBranding?.appName === 'string' ? rawBranding.appName : undefined,
+        shortName: typeof rawBranding?.shortName === 'string' ? rawBranding.shortName : undefined,
+        assets: sanitizePlatformBrandingAssets(rawBranding?.assets),
+        loginBackground: sanitizeLoginBackgroundConfig(rawBranding?.loginBackground),
+      });
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      return res.status(200).send(JSON.stringify(manifestPayload, null, 2));
+    } catch {
+      const fallbackManifest = buildDynamicWebManifest(null);
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=60');
+      return res.status(200).send(JSON.stringify(fallbackManifest, null, 2));
+    }
+  };
+
+  app.get('/manifest.json', serveDynamicManifest);
+  app.get('/api/manifest.json', serveDynamicManifest);
 
   app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
     const candidates =
@@ -3887,6 +3973,10 @@ export function createApiApp(): express.Express {
       };
 
       const rawBranding = (brandingRes.data?.value || {}) as Record<string, unknown>;
+      const sanitizedAssets = sanitizePlatformBrandingAssets(rawBranding.assets);
+      const rawPlatformLogoUrl =
+        typeof rawBranding.platformLogoUrl === 'string' ? rawBranding.platformLogoUrl.trim() : '';
+      const resolvedLogoFullUrl = sanitizedAssets.logoFull?.url || rawPlatformLogoUrl;
       const platformBranding = {
         platformName: typeof rawBranding.platformName === 'string' && rawBranding.platformName.trim()
           ? rawBranding.platformName.trim()
@@ -3894,7 +3984,11 @@ export function createApiApp(): express.Express {
         platformSlogan: typeof rawBranding.platformSlogan === 'string' && rawBranding.platformSlogan.trim()
           ? rawBranding.platformSlogan.trim()
           : DEFAULT_PLATFORM_BRANDING.platformSlogan,
-        platformLogoUrl: typeof rawBranding.platformLogoUrl === 'string' ? rawBranding.platformLogoUrl.trim() : '',
+        platformLogoUrl: resolvedLogoFullUrl,
+        pageTitle: typeof rawBranding.pageTitle === 'string' ? rawBranding.pageTitle.trim() : '',
+        appName: typeof rawBranding.appName === 'string' ? rawBranding.appName.trim() : '',
+        shortName: typeof rawBranding.shortName === 'string' ? rawBranding.shortName.trim() : '',
+        assets: sanitizedAssets,
         supportContact: typeof rawBranding.supportContact === 'string' ? rawBranding.supportContact.trim() : '',
         visibility: sanitizePlatformBrandingVisibility(rawBranding.visibility),
         loginBackground: sanitizeLoginBackgroundConfig(rawBranding.loginBackground),
@@ -4236,6 +4330,7 @@ export function createApiApp(): express.Express {
       const existingBranding = (existingRow?.value || {}) as Record<string, unknown>;
       const existingLoginBg = sanitizeLoginBackgroundConfig(existingBranding.loginBackground);
       const existingVisibility = sanitizePlatformBrandingVisibility(existingBranding.visibility);
+      const existingAssets = sanitizePlatformBrandingAssets(existingBranding.assets);
 
       let nextVisibility = existingVisibility;
       if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'visibility')) {
@@ -4256,16 +4351,63 @@ export function createApiApp(): express.Express {
         : typeof existingBranding.platformSlogan === 'string'
           ? existingBranding.platformSlogan.trim()
           : DEFAULT_PLATFORM_BRANDING.platformSlogan;
-      const platformLogoUrl = typeof req.body?.platformLogoUrl === 'string'
-        ? req.body.platformLogoUrl.trim()
-        : typeof existingBranding.platformLogoUrl === 'string'
-          ? existingBranding.platformLogoUrl.trim()
+      const pageTitle = typeof req.body?.pageTitle === 'string'
+        ? req.body.pageTitle.trim()
+        : typeof existingBranding.pageTitle === 'string'
+          ? existingBranding.pageTitle.trim()
+          : '';
+      const appName = typeof req.body?.appName === 'string'
+        ? req.body.appName.trim()
+        : typeof existingBranding.appName === 'string'
+          ? existingBranding.appName.trim()
+          : '';
+      const shortName = typeof req.body?.shortName === 'string'
+        ? req.body.shortName.trim()
+        : typeof existingBranding.shortName === 'string'
+          ? existingBranding.shortName.trim()
           : '';
       const supportContact = typeof req.body?.supportContact === 'string'
         ? req.body.supportContact.trim()
         : typeof existingBranding.supportContact === 'string'
           ? existingBranding.supportContact.trim()
           : '';
+
+      const hasAssetsInBody = Boolean(req.body && Object.prototype.hasOwnProperty.call(req.body, 'assets'));
+      let nextAssets = existingAssets;
+      if (hasAssetsInBody) {
+        const assetsValidation = validatePlatformBrandingAssetsPayload(req.body.assets);
+        if ('error' in assetsValidation) {
+          return res.status(400).json({ error: assetsValidation.error });
+        }
+        nextAssets = assetsValidation.value;
+      }
+
+      // Sinkronkan platformLogoUrl dengan assets.logoFull agar backward-compatible
+      let platformLogoUrl = typeof req.body?.platformLogoUrl === 'string'
+        ? req.body.platformLogoUrl.trim()
+        : typeof existingBranding.platformLogoUrl === 'string'
+          ? existingBranding.platformLogoUrl.trim()
+          : '';
+
+      if (hasAssetsInBody) {
+        platformLogoUrl = nextAssets.logoFull?.url || '';
+      } else if (
+        typeof req.body?.platformLogoUrl === 'string' &&
+        req.body.platformLogoUrl.trim() !== (existingAssets.logoFull?.url || '')
+      ) {
+        if (platformLogoUrl) {
+          nextAssets = {
+            ...nextAssets,
+            logoFull: {
+              url: platformLogoUrl,
+              updatedAt: new Date().toISOString(),
+            },
+          };
+        } else {
+          const { logoFull: _removed, ...restAssets } = nextAssets;
+          nextAssets = restAssets;
+        }
+      }
 
       if (nextVisibility.showPlatformName && !platformName) {
         return res.status(400).json({ error: 'Nama platform SaaS wajib diisi saat status tampilan aktif (maks 60 karakter).' });
@@ -4274,7 +4416,16 @@ export function createApiApp(): express.Express {
         return res.status(400).json({ error: 'Nama platform SaaS maksimal 60 karakter.' });
       }
       if (platformSlogan.length > 120) {
-        return res.status(400).json({ error: 'Slogan platform maksimal 120 karakter.' });
+        return res.status(400).json({ error: 'Tagline / slogan platform maksimal 120 karakter.' });
+      }
+      if (pageTitle.length > 120) {
+        return res.status(400).json({ error: 'Judul halaman maksimal 120 karakter.' });
+      }
+      if (appName.length > 60) {
+        return res.status(400).json({ error: 'Nama aplikasi (manifest name) maksimal 60 karakter.' });
+      }
+      if (shortName.length > 20) {
+        return res.status(400).json({ error: 'Short name aplikasi (manifest short_name) maksimal 20 karakter.' });
       }
       if (supportContact.length > 100) {
         return res.status(400).json({ error: 'Kontak dukungan maksimal 100 karakter.' });
@@ -4296,6 +4447,10 @@ export function createApiApp(): express.Express {
         platformName,
         platformSlogan,
         platformLogoUrl,
+        pageTitle,
+        appName,
+        shortName,
+        assets: nextAssets,
         supportContact,
         visibility: nextVisibility,
         loginBackground: nextLoginBackground || DEFAULT_LOGIN_BACKGROUND_CONFIG,
@@ -4341,6 +4496,32 @@ export function createApiApp(): express.Express {
           }
         }
       }
+
+      // Bersihkan file unggahan 8 aset branding lama yang diganti/direset (prefix platform-branding/)
+      const activeBrandingAssetPaths = new Set(
+        Object.values(nextAssets)
+          .map((entry) => entry?.storagePath)
+          .filter((p): p is string => isSafePlatformBrandingStoragePath(p))
+      );
+      for (const prevEntry of Object.values(existingAssets)) {
+        if (
+          isSafePlatformBrandingStoragePath(prevEntry?.storagePath) &&
+          !activeBrandingAssetPaths.has(prevEntry.storagePath)
+        ) {
+          candidatesToCleanup.add(prevEntry.storagePath);
+        }
+      }
+      if (Array.isArray(req.body?.discardedBrandingAssetPaths)) {
+        for (const rawPath of req.body.discardedBrandingAssetPaths) {
+          if (
+            isSafePlatformBrandingStoragePath(rawPath) &&
+            !activeBrandingAssetPaths.has(rawPath)
+          ) {
+            candidatesToCleanup.add(rawPath);
+          }
+        }
+      }
+
       if (candidatesToCleanup.size > 0) {
         try {
           await adminClient.storage
@@ -4361,8 +4542,12 @@ export function createApiApp(): express.Express {
         afterData: {
           platformName,
           platformSlogan,
+          pageTitle,
+          appName,
+          shortName,
           supportContact,
           hasLogo: Boolean(platformLogoUrl),
+          customAssetSlots: Object.keys(nextAssets),
           visibility: nextVisibility,
           loginBackgroundMode: nextBranding.loginBackground.mode,
           loginBackgroundTotal: nextBranding.loginBackground.items.length,
@@ -4374,6 +4559,104 @@ export function createApiApp(): express.Express {
       return res.json({ platformBranding: nextBranding });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Terjadi kesalahan server.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Unggah salah satu dari 8 aset branding global (khusus Super Admin Owner)
+  app.post('/api/super-admin/branding-assets/upload', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateSuperAdmin(req, res, { requiredRole: 'super_admin' });
+      if (!ctx) return;
+      const { adminClient } = ctx;
+
+      const slot = req.body?.slot;
+      if (!isPlatformBrandingAssetKey(slot)) {
+        return res.status(400).json({ error: 'Slot aset branding tidak dikenal.' });
+      }
+
+      const rawBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64.trim() : '';
+      if (!rawBase64) {
+        return res.status(400).json({ error: 'File aset branding tidak ditemukan.' });
+      }
+
+      const strippedBase64 = rawBase64.includes(',')
+        ? rawBase64.slice(rawBase64.indexOf(',') + 1).trim()
+        : rawBase64;
+
+      if (!strippedBase64 || strippedBase64.length > 900_000) {
+        return res.status(400).json({
+          error: 'Ukuran file terlalu besar. Maksimal 600 KB untuk PNG/WEBP/JPG/ICO atau 250 KB untuk SVG.',
+        });
+      }
+
+      const buffer = Buffer.from(strippedBase64, 'base64');
+      if (!buffer.length) {
+        return res.status(400).json({ error: 'Isi file aset tidak valid.' });
+      }
+
+      const detected = detectSafeBrandingAssetType(buffer);
+      if (!detected) {
+        return res.status(400).json({
+          error: 'Format file tidak didukung atau mengandung konten tidak aman. Gunakan PNG, SVG bersih, WEBP, JPG, atau ICO.',
+        });
+      }
+
+      const svgAllowedSlots = new Set(['logoFull', 'logoSquare', 'favicon']);
+      if (detected.mimeType === 'image/svg+xml' && !svgAllowedSlots.has(slot)) {
+        return res.status(400).json({
+          error: 'Slot ikon PWA / Apple Touch membutuhkan format gambar raster (PNG/WEBP) agar kompatibel di Android/iOS/TWA.',
+        });
+      }
+
+      if (detected.mimeType === 'image/svg+xml') {
+        if (buffer.length > PLATFORM_BRANDING_ASSET_MAX_SVG_BYTES) {
+          return res.status(400).json({ error: 'Ukuran file SVG maksimal 250 KB.' });
+        }
+      } else if (buffer.length > PLATFORM_BRANDING_ASSET_MAX_BINARY_BYTES) {
+        return res.status(400).json({ error: 'Ukuran file gambar maksimal 600 KB.' });
+      }
+
+      const safeSlotSlug = slot.replace(/[^a-zA-Z0-9_-]/g, '');
+      const storagePath = `${PLATFORM_BRANDING_ASSET_STORAGE_PREFIX}${safeSlotSlug}-${Date.now()}-${crypto.randomUUID()}.${detected.ext}`;
+
+      const { error: uploadError } = await adminClient.storage
+        .from(PLATFORM_BRANDING_ASSET_STORAGE_BUCKET)
+        .upload(storagePath, buffer, {
+          contentType: detected.mimeType,
+          cacheControl: '31536000',
+          upsert: false,
+        });
+
+      if (uploadError) {
+        const lowerMsg = String(uploadError.message || '').toLowerCase();
+        if (lowerMsg.includes('bucket') && lowerMsg.includes('not found')) {
+          return res.status(503).json({
+            error: 'Penyimpanan aset publik (landing-assets) belum siap. Pastikan bucket sudah aktif atau gunakan tautan URL HTTPS.',
+          });
+        }
+        return res.status(500).json({ error: `Gagal mengunggah aset branding: ${uploadError.message}` });
+      }
+
+      const { data: publicUrlData } = adminClient.storage
+        .from(PLATFORM_BRANDING_ASSET_STORAGE_BUCKET)
+        .getPublicUrl(storagePath);
+
+      const publicUrl = publicUrlData?.publicUrl || '';
+      if (!publicUrl) {
+        return res.status(500).json({ error: 'Gagal membuat tautan publik untuk file aset yang diunggah.' });
+      }
+
+      return res.json({
+        slot,
+        url: publicUrl,
+        storagePath,
+        mimeType: detected.mimeType,
+        sizeBytes: buffer.length,
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Gagal memproses unggahan aset branding.';
       return res.status(500).json({ error: msg });
     }
   });

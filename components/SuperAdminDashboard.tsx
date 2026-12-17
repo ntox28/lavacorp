@@ -85,6 +85,49 @@ import {
   formatFileSizeShort,
   processLoginBackgroundFile,
 } from '../src/utils/loginBackgroundImage';
+import {
+  DEFAULT_PLATFORM_APP_NAME,
+  DEFAULT_PLATFORM_SHORT_NAME,
+  DEFAULT_PLATFORM_SLOGAN,
+  PLATFORM_BRANDING_ASSET_MAX_BINARY_BYTES,
+  PLATFORM_BRANDING_ASSET_MAX_SVG_BYTES,
+  PLATFORM_BRANDING_ASSET_SPECS,
+  PLATFORM_BRANDING_ASSET_SPEC_MAP,
+  isSafePlatformBrandingAssetUrl,
+  isSafePlatformBrandingStoragePath,
+  resolvePlatformAppName,
+  resolvePlatformAssetUrl,
+  resolvePlatformPageTitle,
+  resolvePlatformShortName,
+  sanitizePlatformBrandingAssets,
+  type PlatformBrandingAssetKey,
+  type PlatformBrandingAssets,
+} from '../shared/platformBrandingConfig';
+
+const mergeLegacyLogoIntoBrandingAssets = (
+  branding?: Partial<PlatformBranding> | null
+): PlatformBrandingAssets => {
+  const sanitized = sanitizePlatformBrandingAssets(branding?.assets);
+  const legacyUrl = typeof branding?.platformLogoUrl === 'string' ? branding.platformLogoUrl.trim() : '';
+  if (!sanitized.logoFull && legacyUrl && isSafePlatformBrandingAssetUrl(legacyUrl)) {
+    sanitized.logoFull = { url: legacyUrl };
+  }
+  return sanitized;
+};
+
+const readFileAsDataUrl = (file: File): Promise<string> =>
+  new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Gagal membaca file aset.'));
+      }
+    };
+    reader.onerror = () => reject(new Error('Gagal membaca file aset.'));
+    reader.readAsDataURL(file);
+  });
 
 const LOGIN_COLOUR_VIEWER_SWATCHES: string[][] = [
   ['#be185d', '#db2777', '#ec4899', '#f472b6', '#fbcfe8'],
@@ -591,14 +634,32 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 
   // Platform Branding Form
   const [brandingForm, setBrandingForm] = useState<PlatformBranding>({
-    platformName: platformBranding.platformName || 'NALAMEDIA',
+    platformName: platformBranding.platformName || DEFAULT_PLATFORM_APP_NAME,
     platformSlogan: platformBranding.platformSlogan || '',
     platformLogoUrl: platformBranding.platformLogoUrl || '',
+    pageTitle: platformBranding.pageTitle || '',
+    appName: platformBranding.appName || '',
+    shortName: platformBranding.shortName || '',
+    assets: mergeLegacyLogoIntoBrandingAssets(platformBranding),
     supportContact: platformBranding.supportContact || '',
     visibility: normalizeBrandingVisibility(platformBranding.visibility),
     loginBackground: sanitizeLoginBackgroundConfig(platformBranding.loginBackground),
   });
   const [isSavingBranding, setIsSavingBranding] = useState(false);
+
+  // 8 Aset Branding Global (dikelola terpusat di tab Brand Platform)
+  const [brandingAssetsForm, setBrandingAssetsForm] = useState<PlatformBrandingAssets>(() =>
+    mergeLegacyLogoIntoBrandingAssets(platformBranding)
+  );
+  const [uploadingAssetSlot, setUploadingAssetSlot] = useState<PlatformBrandingAssetKey | null>(null);
+  const [expandedAssetUrlSlot, setExpandedAssetUrlSlot] = useState<PlatformBrandingAssetKey | null>(null);
+  const [assetUrlDrafts, setAssetUrlDrafts] = useState<Partial<Record<PlatformBrandingAssetKey, string>>>({});
+  const [assetPreviewBgMode, setAssetPreviewBgMode] = useState<
+    Partial<Record<PlatformBrandingAssetKey, 'light' | 'dark' | 'checker'>>
+  >({});
+  const [discardedBrandingAssetPaths, setDiscardedBrandingAssetPaths] = useState<string[]>([]);
+  const [isSavingBrandingAssets, setIsSavingBrandingAssets] = useState(false);
+  const [brandingAssetsHasUnsavedChanges, setBrandingAssetsHasUnsavedChanges] = useState(false);
 
   // Global Login Background Form (dikelola di dalam tab Brand Platform)
   const [loginBgForm, setLoginBgForm] = useState<LoginBackgroundConfig>(() =>
@@ -623,14 +684,22 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 
   useEffect(() => {
     const nextLoginBg = sanitizeLoginBackgroundConfig(platformBranding.loginBackground);
+    const nextAssets = mergeLegacyLogoIntoBrandingAssets(platformBranding);
     setBrandingForm({
-      platformName: platformBranding.platformName || 'NALAMEDIA',
+      platformName: platformBranding.platformName || DEFAULT_PLATFORM_APP_NAME,
       platformSlogan: platformBranding.platformSlogan || '',
-      platformLogoUrl: platformBranding.platformLogoUrl || '',
+      platformLogoUrl: nextAssets.logoFull?.url || platformBranding.platformLogoUrl || '',
+      pageTitle: platformBranding.pageTitle || '',
+      appName: platformBranding.appName || '',
+      shortName: platformBranding.shortName || '',
+      assets: nextAssets,
       supportContact: platformBranding.supportContact || '',
       visibility: normalizeBrandingVisibility(platformBranding.visibility),
       loginBackground: nextLoginBg,
     });
+    setBrandingAssetsForm(nextAssets);
+    setDiscardedBrandingAssetPaths([]);
+    setBrandingAssetsHasUnsavedChanges(false);
     setLoginBgForm(nextLoginBg);
     setLoginAccentHexInput(nextLoginBg.accentColor || '');
     setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
@@ -693,14 +762,22 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
     if (overviewJson.platformBranding) {
       const nextLoginBg = sanitizeLoginBackgroundConfig(overviewJson.platformBranding.loginBackground);
+      const nextAssets = mergeLegacyLogoIntoBrandingAssets(overviewJson.platformBranding);
       setBrandingForm({
-        platformName: overviewJson.platformBranding.platformName || 'NALAMEDIA',
+        platformName: overviewJson.platformBranding.platformName || DEFAULT_PLATFORM_APP_NAME,
         platformSlogan: overviewJson.platformBranding.platformSlogan || '',
-        platformLogoUrl: overviewJson.platformBranding.platformLogoUrl || '',
+        platformLogoUrl: nextAssets.logoFull?.url || overviewJson.platformBranding.platformLogoUrl || '',
+        pageTitle: overviewJson.platformBranding.pageTitle || '',
+        appName: overviewJson.platformBranding.appName || '',
+        shortName: overviewJson.platformBranding.shortName || '',
+        assets: nextAssets,
         supportContact: overviewJson.platformBranding.supportContact || '',
         visibility: normalizeBrandingVisibility(overviewJson.platformBranding.visibility),
         loginBackground: nextLoginBg,
       });
+      setBrandingAssetsForm(nextAssets);
+      setDiscardedBrandingAssetPaths([]);
+      setBrandingAssetsHasUnsavedChanges(false);
       setLoginBgForm(nextLoginBg);
       setLoginAccentHexInput(nextLoginBg.accentColor || '');
       setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
@@ -1831,17 +1908,221 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     });
   };
 
-  const handleBrandingFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadBrandingAsset = async (
+    slot: PlatformBrandingAssetKey,
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+
     setErrorMsg('');
-    try {
-      const encoded = await compressImageFile(file, 512);
-      setBrandingForm((prev) => ({ ...prev, platformLogoUrl: encoded }));
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Gagal memproses logo platform.');
+    setSuccessMsg('');
+
+    const spec = PLATFORM_BRANDING_ASSET_SPEC_MAP[slot];
+    const isSvg =
+      file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
+    const svgAllowed = slot === 'logoFull' || slot === 'logoSquare' || slot === 'favicon';
+
+    if (isSvg && !svgAllowed) {
+      setErrorMsg(
+        `Slot "${spec.label}" memerlukan format raster (PNG/WEBP) agar kompatibel dengan Android/iOS/TWA.`
+      );
+      return;
     }
+
+    const maxBytes = isSvg
+      ? PLATFORM_BRANDING_ASSET_MAX_SVG_BYTES
+      : PLATFORM_BRANDING_ASSET_MAX_BINARY_BYTES;
+    if (file.size > maxBytes) {
+      setErrorMsg(
+        `Ukuran file "${spec.label}" terlalu besar (${formatFileSizeShort(file.size)}). Maksimal ${formatFileSizeShort(maxBytes)}.`
+      );
+      return;
+    }
+
+    setUploadingAssetSlot(slot);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const fileBase64 = await readFileAsDataUrl(file);
+      const res = await fetch('/api/super-admin/branding-assets/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ slot, fileBase64 }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal mengunggah ${spec.label} (HTTP ${res.status}).`);
+      }
+
+      const prevStoragePath = brandingAssetsForm[slot]?.storagePath;
+      if (isSafePlatformBrandingStoragePath(prevStoragePath) && prevStoragePath !== json.storagePath) {
+        setDiscardedBrandingAssetPaths((prev) =>
+          prev.includes(prevStoragePath) ? prev : [...prev, prevStoragePath]
+        );
+      }
+
+      const nextEntry = {
+        url: String(json.url || ''),
+        storagePath: isSafePlatformBrandingStoragePath(json.storagePath) ? json.storagePath : undefined,
+        mimeType: typeof json.mimeType === 'string' ? json.mimeType : undefined,
+        updatedAt: typeof json.updatedAt === 'string' ? json.updatedAt : new Date().toISOString(),
+      };
+
+      setBrandingAssetsForm((prev) => ({
+        ...prev,
+        [slot]: nextEntry,
+      }));
+      if (slot === 'logoFull') {
+        setBrandingForm((prev) => ({ ...prev, platformLogoUrl: nextEntry.url }));
+      }
+      setBrandingAssetsHasUnsavedChanges(true);
+      setSuccessMsg(
+        `File "${spec.label}" (${formatFileSizeShort(Number(json.sizeBytes || file.size))}) berhasil diunggah. Klik "Simpan 8 Aset Branding" untuk menerapkan secara global.`
+      );
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : `Gagal mengunggah ${spec.label}.`);
+    } finally {
+      setUploadingAssetSlot(null);
+    }
+  };
+
+  const handleToggleAssetUrlEditor = (slot: PlatformBrandingAssetKey) => {
+    setExpandedAssetUrlSlot((prev) => {
+      if (prev === slot) return null;
+      setAssetUrlDrafts((drafts) => ({
+        ...drafts,
+        [slot]: brandingAssetsForm[slot]?.url || '',
+      }));
+      return slot;
+    });
+  };
+
+  const handleApplyBrandingAssetUrl = (slot: PlatformBrandingAssetKey) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    const spec = PLATFORM_BRANDING_ASSET_SPEC_MAP[slot];
+    const trimmed = (assetUrlDrafts[slot] || '').trim();
+    if (!trimmed) {
+      handleResetBrandingAsset(slot);
+      setExpandedAssetUrlSlot(null);
+      return;
+    }
+    if (!isSafePlatformBrandingAssetUrl(trimmed)) {
+      setErrorMsg(
+        `URL untuk "${spec.label}" tidak valid. Gunakan tautan https:// atau jalur relatif /... yang aman.`
+      );
+      return;
+    }
+
+    const prevStoragePath = brandingAssetsForm[slot]?.storagePath;
+    if (isSafePlatformBrandingStoragePath(prevStoragePath)) {
+      setDiscardedBrandingAssetPaths((prev) =>
+        prev.includes(prevStoragePath) ? prev : [...prev, prevStoragePath]
+      );
+    }
+
+    const nextEntry = {
+      url: trimmed,
+      updatedAt: new Date().toISOString(),
+    };
+    setBrandingAssetsForm((prev) => ({
+      ...prev,
+      [slot]: nextEntry,
+    }));
+    if (slot === 'logoFull') {
+      setBrandingForm((prev) => ({ ...prev, platformLogoUrl: trimmed }));
+    }
+    setBrandingAssetsHasUnsavedChanges(true);
+    setExpandedAssetUrlSlot(null);
+  };
+
+  const handleResetBrandingAsset = (slot: PlatformBrandingAssetKey) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    const prevStoragePath = brandingAssetsForm[slot]?.storagePath;
+    if (isSafePlatformBrandingStoragePath(prevStoragePath)) {
+      setDiscardedBrandingAssetPaths((prev) =>
+        prev.includes(prevStoragePath) ? prev : [...prev, prevStoragePath]
+      );
+    }
+    setBrandingAssetsForm((prev) => {
+      const next = { ...prev };
+      delete next[slot];
+      return next;
+    });
+    if (slot === 'logoFull') {
+      setBrandingForm((prev) => ({ ...prev, platformLogoUrl: '' }));
+    }
+    setAssetUrlDrafts((prev) => ({ ...prev, [slot]: '' }));
+    setBrandingAssetsHasUnsavedChanges(true);
+  };
+
+  const executeSaveBrandingAssets = async () => {
+    setIsSavingBrandingAssets(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch('/api/super-admin/branding', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          assets: brandingAssetsForm,
+          discardedBrandingAssetPaths,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal menyimpan 8 aset branding (HTTP ${res.status}).`);
+      }
+      if (json.platformBranding) {
+        onPlatformBrandingUpdated(json.platformBranding);
+      }
+      setDiscardedBrandingAssetPaths([]);
+      setBrandingAssetsHasUnsavedChanges(false);
+      setSuccessMsg(
+        '8 Aset Branding & Ikon PWA/TWA berhasil disimpan. Favicon, logo, notifikasi perangkat, dan /manifest.json kini otomatis memakai konfigurasi terbaru.'
+      );
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan 8 aset branding.');
+    } finally {
+      setIsSavingBrandingAssets(false);
+    }
+  };
+
+  const handleSaveBrandingAssets = () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    const customSlots = PLATFORM_BRANDING_ASSET_SPECS.filter((spec) => Boolean(brandingAssetsForm[spec.key]?.url));
+    setConfirmDialog({
+      title: 'Simpan 8 Aset Branding Global?',
+      description:
+        'Aset kustom yang disimpan akan langsung menyelaraskan logo UI, favicon, Apple Touch Icon, ikon notifikasi perangkat, dan /manifest.json (PWA/TWA) dengan fallback aman ke aset bawaan.',
+      details: [
+        {
+          label: 'Slot Kustom Aktif',
+          value: `${customSlots.length} dari ${PLATFORM_BRANDING_ASSET_SPECS.length} aset`,
+        },
+        {
+          label: 'Daftar Slot Kustom',
+          value: customSlots.length > 0 ? customSlots.map((s) => s.label).join(', ') : 'Semua memakai aset bawaan',
+        },
+      ],
+      tone: 'primary',
+      confirmLabel: 'Ya, Simpan 8 Aset Branding',
+      onConfirm: () => executeSaveBrandingAssets(),
+    });
   };
 
   const handleToggleBrandingVisibility = (key: keyof PlatformBrandingVisibility) => {
@@ -1873,7 +2154,9 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         body: JSON.stringify({
           platformName: name,
           platformSlogan: brandingForm.platformSlogan.trim(),
-          platformLogoUrl: (brandingForm.platformLogoUrl || '').trim(),
+          pageTitle: (brandingForm.pageTitle || '').trim(),
+          appName: (brandingForm.appName || '').trim(),
+          shortName: (brandingForm.shortName || '').trim(),
           supportContact: (brandingForm.supportContact || '').trim(),
           visibility: nextVisibility,
         }),
@@ -1885,7 +2168,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       if (json.platformBranding) {
         onPlatformBrandingUpdated(json.platformBranding);
       }
-      setSuccessMsg('Brand platform SaaS berhasil diperbarui secara global.');
+      setSuccessMsg('Identitas global platform, judul halaman, tagline, dan metadata PWA/TWA berhasil diperbarui.');
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan brand platform.');
     } finally {
@@ -1900,38 +2183,74 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 
     const visibility = normalizeBrandingVisibility(brandingForm.visibility);
     const name = brandingForm.platformName.trim();
+    const pageTitle = (brandingForm.pageTitle || '').trim();
+    const appName = (brandingForm.appName || '').trim();
+    const shortName = (brandingForm.shortName || '').trim();
+
     if (visibility.showPlatformName && !name) {
       setErrorMsg('Nama platform SaaS wajib diisi saat status tampilan aktif.');
       return;
     }
-    if (brandingForm.platformLogoUrl && !isSafeImageUrl(brandingForm.platformLogoUrl)) {
-      setErrorMsg('URL logo platform tidak valid. Gunakan HTTPS, jalur /, atau unggah gambar.');
+    if (pageTitle.length > 120) {
+      setErrorMsg('Judul halaman maksimal 120 karakter.');
+      return;
+    }
+    if (appName.length > 60) {
+      setErrorMsg('Nama aplikasi PWA/TWA maksimal 60 karakter.');
+      return;
+    }
+    if (shortName.length > 20) {
+      setErrorMsg('Short Name maksimal 20 karakter.');
       return;
     }
 
+    const previewResolvedTitle = resolvePlatformPageTitle({
+      ...brandingForm,
+      platformName: name,
+      pageTitle,
+      appName,
+      shortName,
+    });
+    const previewResolvedAppName = resolvePlatformAppName({
+      ...brandingForm,
+      platformName: name,
+      appName,
+    });
+    const previewResolvedShortName = resolvePlatformShortName({
+      ...brandingForm,
+      platformName: name,
+      appName,
+      shortName,
+    });
+
     setConfirmDialog({
-      title: 'Simpan Brand Platform Global?',
-      description: 'Perubahan identitas dan status tampil/sembunyi ini akan langsung diterapkan di seluruh tampilan aplikasi SaaS.',
+      title: 'Simpan Identitas Global Platform?',
+      description:
+        'Perubahan identitas, judul tab browser, tagline, serta nama PWA/TWA pada /manifest.json akan langsung diterapkan secara global.',
       details: [
         {
           label: 'Nama Platform',
           value: visibility.showPlatformName ? name || '-' : 'Disembunyikan',
         },
         {
-          label: 'Slogan',
+          label: 'Tagline / Slogan',
           value: visibility.showPlatformSlogan ? brandingForm.platformSlogan.trim() || '-' : 'Disembunyikan',
         },
         {
-          label: 'Kontak Dukungan',
-          value: visibility.showSupportContact ? (brandingForm.supportContact || '').trim() || '-' : 'Disembunyikan',
+          label: 'Judul Halaman (Tab)',
+          value: previewResolvedTitle,
+        },
+        {
+          label: 'PWA / TWA Name · Short Name',
+          value: `${previewResolvedAppName} · ${previewResolvedShortName}`,
         },
         {
           label: 'Logo Platform',
-          value: visibility.showPlatformLogo ? 'Aktif (Ditampilkan)' : 'Disembunyikan',
+          value: visibility.showPlatformLogo ? 'Aktif (dari slot Logo Full)' : 'Disembunyikan',
         },
       ],
       tone: 'primary',
-      confirmLabel: 'Ya, Simpan Brand Platform',
+      confirmLabel: 'Ya, Simpan Identitas Global',
       onConfirm: () => executeSaveBranding(name),
     });
   };
@@ -2181,10 +2500,6 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          platformName: brandingForm.platformName.trim() || platformBranding.platformName || 'NALAMEDIA',
-          platformSlogan: brandingForm.platformSlogan.trim(),
-          platformLogoUrl: (brandingForm.platformLogoUrl || '').trim(),
-          supportContact: (brandingForm.supportContact || '').trim(),
           loginBackground: sanitizedBg,
           discardedStoragePaths: discardedLoginBgPaths,
         }),
@@ -2437,10 +2752,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     }
   };
 
-  const previewLogoUrl =
-    brandingForm.platformLogoUrl && isSafeImageUrl(brandingForm.platformLogoUrl)
-      ? brandingForm.platformLogoUrl
-      : '/logo-full.svg';
+  const previewLogoUrl = resolvePlatformAssetUrl(
+    { ...brandingForm, assets: brandingAssetsForm },
+    'logoFull'
+  );
 
   const effectiveEmail = callerEmail || sessionEmail || '';
 
@@ -4215,7 +4530,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                 <div>
                   <h3 className="text-lg font-bold text-gray-900">Identitas Global Platform SaaS</h3>
                   <p className="text-xs text-gray-500 mt-1">
-                    Atur isi sekaligus aktif/nonaktifkan tampilan masing-masing elemen identitas pada layar Login, judul tab browser, dan info layanan terkait.
+                    Atur nama, tagline, judul tab browser, serta nama aplikasi PWA/TWA yang otomatis tersinkron ke seluruh UI dan <code className="px-1 py-0.5 rounded bg-gray-100 text-gray-700">/manifest.json</code>.
                   </p>
                 </div>
 
@@ -4233,6 +4548,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                       required={brandingVisibility.showPlatformName}
                       value={brandingForm.platformName}
                       onChange={(e) => setBrandingForm((p) => ({ ...p, platformName: e.target.value }))}
+                      placeholder={DEFAULT_PLATFORM_APP_NAME}
                       className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
                     />
                   </div>
@@ -4255,54 +4571,73 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
 
                 <div className={brandingVisibility.showPlatformSlogan ? '' : 'opacity-70'}>
                   <div className="flex items-center justify-between gap-2 mb-1">
-                    <label className="block text-sm font-semibold text-gray-700">Slogan Platform</label>
-                    {renderVisibilityToggle('showPlatformSlogan', 'Slogan Platform')}
+                    <label className="block text-sm font-semibold text-gray-700">Tagline / Slogan Platform</label>
+                    {renderVisibilityToggle('showPlatformSlogan', 'Tagline / Slogan Platform')}
                   </div>
                   <input
                     type="text"
                     maxLength={120}
                     value={brandingForm.platformSlogan}
                     onChange={(e) => setBrandingForm((p) => ({ ...p, platformSlogan: e.target.value }))}
+                    placeholder={DEFAULT_PLATFORM_SLOGAN}
                     className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
                   />
                 </div>
 
-                <div className={brandingVisibility.showPlatformLogo ? '' : 'opacity-70'}>
-                  <div className="flex items-center justify-between gap-2 mb-1">
-                    <label className="block text-sm font-semibold text-gray-700">Logo Platform</label>
-                    {renderVisibilityToggle('showPlatformLogo', 'Logo Platform')}
-                  </div>
-                  <div className="flex flex-col sm:flex-row gap-3">
+                <div>
+                  <label className="block text-sm font-semibold text-gray-700 mb-1">
+                    Judul Halaman (<code className="text-xs font-mono text-gray-500">document.title</code>)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={120}
+                    value={brandingForm.pageTitle || ''}
+                    onChange={(e) => setBrandingForm((p) => ({ ...p, pageTitle: e.target.value }))}
+                    placeholder={`${DEFAULT_PLATFORM_APP_NAME} - ${DEFAULT_PLATFORM_SLOGAN} (kosongkan untuk otomatis)`}
+                    className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                  />
+                  <p className="text-[11px] text-gray-500 mt-1">
+                    Tampil pada judul tab browser. Jika dikosongkan, otomatis mengikuti format Nama Platform &amp; Tagline.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 mb-1">
+                      Nama Aplikasi PWA/TWA (<code className="text-xs font-mono text-gray-500">name</code>)
+                    </label>
                     <input
                       type="text"
-                      value={brandingForm.platformLogoUrl || ''}
-                      onChange={(e) => setBrandingForm((p) => ({ ...p, platformLogoUrl: e.target.value }))}
-                      placeholder="Kosongkan untuk logo default, atau isi https://..."
-                      className="flex-1 px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                      maxLength={60}
+                      value={brandingForm.appName || ''}
+                      onChange={(e) => setBrandingForm((p) => ({ ...p, appName: e.target.value }))}
+                      placeholder={brandingForm.platformName.trim() || DEFAULT_PLATFORM_APP_NAME}
+                      className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
                     />
-                    <label className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-800 text-sm font-semibold cursor-pointer border border-gray-300">
-                      <PhotoIcon className="h-4 w-4" />
-                      Upload Logo
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp,image/svg+xml"
-                        onChange={handleBrandingFileChange}
-                        className="hidden"
-                      />
-                    </label>
-                    {brandingForm.platformLogoUrl && (
-                      <button
-                        type="button"
-                        onClick={() => setBrandingForm((p) => ({ ...p, platformLogoUrl: '' }))}
-                        className="px-3 py-2 rounded-lg border border-gray-300 text-xs font-semibold text-gray-600 hover:bg-gray-50"
-                      >
-                        Reset Default
-                      </button>
-                    )}
                   </div>
-                  <p className="text-[11px] text-gray-500 mt-1.5 leading-relaxed">
-                    Disarankan format PNG, SVG, atau WebP transparan dengan rasio horizontal (mis. 400&times;120 px) atau persegi (512&times;512 px), ukuran file maks 200 KB agar tampil tajam di layar Login.
-                  </p>
+                  <div>
+                    <label className="block text-sm font-semibold text-gray-700 mb-1">
+                      Short Name (<code className="text-xs font-mono text-gray-500">short_name</code>)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={20}
+                      value={brandingForm.shortName || ''}
+                      onChange={(e) => setBrandingForm((p) => ({ ...p, shortName: e.target.value }))}
+                      placeholder={DEFAULT_PLATFORM_SHORT_NAME}
+                      className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-gray-50 px-3.5 py-2.5">
+                  <div className="min-w-0">
+                    <span className="text-xs font-semibold text-gray-800">Tampilkan Logo Platform di Layar Login &amp; Daftar</span>
+                    <p className="text-[11px] text-gray-500">
+                      File logo utama dikelola terpusat pada slot <strong>Logo Full</strong> di panel 8 Aset Branding di bawah.
+                    </p>
+                  </div>
+                  {renderVisibilityToggle('showPlatformLogo', 'Logo Platform')}
                 </div>
 
                 <div className="pt-2 flex justify-end">
@@ -4311,33 +4646,37 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     disabled={isSavingBranding}
                     className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50"
                   >
-                    {isSavingBranding ? 'Menyimpan...' : 'Simpan Brand Platform'}
+                    {isSavingBranding ? 'Menyimpan...' : 'Simpan Identitas Global'}
                   </button>
                 </div>
               </form>
 
-              <div className="bg-white rounded-xl border border-gray-200 p-6 flex flex-col justify-between">
-                <div>
+              <div className="bg-white rounded-xl border border-gray-200 p-6 flex flex-col justify-between space-y-4">
+                <div className="space-y-4">
                   <p className="text-xs font-bold uppercase tracking-wider text-gray-400">Pratinjau Identitas</p>
-                  <div className="mt-4 rounded-xl border border-gray-200 bg-gray-50 p-6 text-center space-y-3">
+                  <div className="rounded-xl border border-gray-200 bg-gray-50 p-5 text-center space-y-2.5">
                     {brandingVisibility.showPlatformLogo && (
-                      <div className="h-16 flex items-center justify-center">
+                      <div className="h-14 flex items-center justify-center">
                         <img
                           src={previewLogoUrl}
                           alt={brandingForm.platformName || 'Platform Logo'}
                           referrerPolicy="no-referrer"
-                          className="max-h-16 max-w-full w-auto mx-auto object-contain"
+                          onError={(e) => {
+                            if (e.currentTarget.src.endsWith('/logo-full.svg')) return;
+                            e.currentTarget.src = '/logo-full.svg';
+                          }}
+                          className="max-h-14 max-w-full w-auto mx-auto object-contain"
                         />
                       </div>
                     )}
                     {brandingVisibility.showPlatformName && (
-                      <h4 className="text-xl font-extrabold text-gray-900">
-                        {brandingForm.platformName || 'NALAMEDIA'}
+                      <h4 className="text-lg font-extrabold text-gray-900">
+                        {brandingForm.platformName || DEFAULT_PLATFORM_APP_NAME}
                       </h4>
                     )}
                     {brandingVisibility.showPlatformSlogan && (
                       <p className="text-xs text-gray-600">
-                        {brandingForm.platformSlogan || 'Digital Printing Management'}
+                        {brandingForm.platformSlogan || DEFAULT_PLATFORM_SLOGAN}
                       </p>
                     )}
                     {brandingVisibility.showSupportContact && brandingForm.supportContact && (
@@ -4351,10 +4690,240 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                       </p>
                     )}
                   </div>
+
+                  <div className="rounded-xl border border-gray-200 bg-slate-50/70 p-3.5 space-y-2 text-[11px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold uppercase tracking-wider text-gray-500">Metadata Tab &amp; PWA/TWA</span>
+                      <a
+                        href="/manifest.json"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-semibold text-pink-700 hover:underline"
+                      >
+                        Lihat /manifest.json &rarr;
+                      </a>
+                    </div>
+                    <div className="space-y-1 text-gray-700">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-gray-500 shrink-0">Tab Title:</span>
+                        <span className="font-semibold text-right truncate">
+                          {resolvePlatformPageTitle(brandingForm)}
+                        </span>
+                      </div>
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-gray-500 shrink-0">App Name:</span>
+                        <span className="font-semibold text-right truncate">
+                          {resolvePlatformAppName(brandingForm)}
+                        </span>
+                      </div>
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="text-gray-500 shrink-0">Short Name:</span>
+                        <span className="font-semibold text-right truncate">
+                          {resolvePlatformShortName(brandingForm)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
                 </div>
-                <p className="text-[11px] text-gray-500 mt-4">
+                <p className="text-[11px] text-gray-500">
                   Catatan: Branding tiap toko tetap diatur oleh Owner di Pengaturan &rarr; Toko &amp; Tema Warna.
                 </p>
+              </div>
+            </div>
+
+            {/* Kartu Manajemen 8 Aset Branding & Ikon PWA/TWA */}
+            <div className="bg-white rounded-xl border border-gray-200 p-6 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold text-gray-900">8 Aset Branding &amp; Ikon PWA/TWA</h3>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Kelola logo, favicon, ikon iOS/Android, badge notifikasi, dan ikon PWA/TWA langsung dari sini tanpa mengubah kode. Jika sebuah slot dikosongkan, sistem otomatis memakai file bawaan yang aman.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                    {PLATFORM_BRANDING_ASSET_SPECS.filter((s) => Boolean(brandingAssetsForm[s.key]?.url)).length} / {PLATFORM_BRANDING_ASSET_SPECS.length} kustom
+                  </span>
+                  {brandingAssetsHasUnsavedChanges && (
+                    <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                      Belum disimpan
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                {PLATFORM_BRANDING_ASSET_SPECS.map((spec) => {
+                  const customEntry = brandingAssetsForm[spec.key];
+                  const isCustom = Boolean(customEntry?.url);
+                  const resolvedPreviewUrl = resolvePlatformAssetUrl(
+                    { ...brandingForm, assets: brandingAssetsForm },
+                    spec.key
+                  );
+                  const bgMode = assetPreviewBgMode[spec.key] || spec.defaultPreviewBg;
+                  const isUploadingThis = uploadingAssetSlot === spec.key;
+                  const isUrlEditorOpen = expandedAssetUrlSlot === spec.key;
+                  const previewBgClass =
+                    bgMode === 'dark'
+                      ? 'bg-slate-900 border-slate-700'
+                      : bgMode === 'light'
+                        ? 'bg-white border-gray-200'
+                        : 'bg-[radial-gradient(#cbd5e1_1px,transparent_1px)] [background-size:10px_10px] bg-slate-50 border-gray-200';
+
+                  return (
+                    <div
+                      key={spec.key}
+                      className="rounded-xl border border-gray-200 bg-white p-3.5 flex flex-col justify-between gap-3 hover:border-gray-300 transition-colors"
+                    >
+                      <div className="space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h4 className="text-xs font-bold text-gray-900 truncate">{spec.label}</h4>
+                            <code className="text-[10px] font-mono text-gray-500 block truncate">
+                              {spec.filename}
+                            </code>
+                          </div>
+                          <span
+                            className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                              isCustom
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-gray-100 text-gray-600 border-gray-200'
+                            }`}
+                          >
+                            {isCustom ? 'Kustom' : 'Bawaan'}
+                          </span>
+                        </div>
+
+                        {/* Kotak Pratinjau + Pengalih Kontras Latar */}
+                        <div className={`relative h-24 rounded-lg border flex items-center justify-center p-3 overflow-hidden ${previewBgClass}`}>
+                          <img
+                            src={resolvedPreviewUrl}
+                            alt={spec.label}
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              if (e.currentTarget.src.endsWith(spec.defaultPath)) return;
+                              e.currentTarget.src = spec.defaultPath;
+                            }}
+                            className="max-h-16 max-w-full w-auto object-contain"
+                          />
+                          <div className="absolute bottom-1.5 right-1.5 inline-flex rounded-md overflow-hidden border border-gray-300/80 bg-white/90 shadow-sm text-[9px] font-semibold">
+                            {(['light', 'checker', 'dark'] as const).map((mode) => (
+                              <button
+                                key={mode}
+                                type="button"
+                                onClick={() =>
+                                  setAssetPreviewBgMode((prev) => ({ ...prev, [spec.key]: mode }))
+                                }
+                                title={
+                                  mode === 'light'
+                                    ? 'Latar Terang'
+                                    : mode === 'dark'
+                                      ? 'Latar Gelap (untuk ikon terang/monokrom)'
+                                      : 'Latar Transparan'
+                                }
+                                className={`px-1.5 py-0.5 transition-colors ${
+                                  bgMode === mode
+                                    ? 'bg-slate-900 text-white'
+                                    : 'text-gray-600 hover:bg-gray-100'
+                                }`}
+                              >
+                                {mode === 'light' ? 'T' : mode === 'dark' ? 'G' : 'K'}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="space-y-0.5">
+                          <p className="text-[11px] font-medium text-gray-700">{spec.recommendedSize}</p>
+                          <p className="text-[10px] text-gray-500 leading-snug">{spec.purpose}</p>
+                        </div>
+
+                        {isUrlEditorOpen && (
+                          <div className="pt-1 space-y-1.5">
+                            <input
+                              type="text"
+                              value={assetUrlDrafts[spec.key] ?? ''}
+                              onChange={(e) =>
+                                setAssetUrlDrafts((prev) => ({ ...prev, [spec.key]: e.target.value }))
+                              }
+                              placeholder="https://... atau /aset.png"
+                              className="w-full px-2.5 py-1.5 text-[11px] border border-gray-300 rounded-lg"
+                            />
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedAssetUrlSlot(null)}
+                                className="px-2 py-1 text-[10px] font-semibold text-gray-600 hover:bg-gray-100 rounded"
+                              >
+                                Batal
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleApplyBrandingAssetUrl(spec.key)}
+                                className="px-2.5 py-1 text-[10px] font-semibold bg-pink-600 hover:bg-pink-700 text-white rounded"
+                              >
+                                Terapkan URL
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 pt-2 border-t border-gray-100">
+                        <label
+                          className={`flex-1 inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                            isUploadingThis
+                              ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-wait'
+                              : 'bg-gray-100 hover:bg-gray-200 text-gray-800 border-gray-300 cursor-pointer'
+                          }`}
+                        >
+                          <PhotoIcon className="h-3.5 w-3.5 shrink-0" />
+                          <span>{isUploadingThis ? 'Mengunggah...' : 'Unggah'}</span>
+                          <input
+                            type="file"
+                            accept={spec.accept}
+                            disabled={isUploadingThis || isSavingBrandingAssets}
+                            onChange={(e) => handleUploadBrandingAsset(spec.key, e)}
+                            className="hidden"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleAssetUrlEditor(spec.key)}
+                          disabled={isUploadingThis || isSavingBrandingAssets}
+                          className="px-2.5 py-1.5 rounded-lg border border-gray-300 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                        >
+                          URL
+                        </button>
+                        {isCustom && (
+                          <button
+                            type="button"
+                            onClick={() => handleResetBrandingAsset(spec.key)}
+                            disabled={isUploadingThis || isSavingBrandingAssets}
+                            title="Kembalikan ke aset bawaan"
+                            className="px-2 py-1.5 rounded-lg border border-red-200 text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-100">
+                <p className="text-[11px] text-gray-500">
+                  Tip kontras pratinjau: klik tombol <strong>T</strong> (Terang), <strong>K</strong> (Transparan), atau <strong>G</strong> (Gelap) di pojok pratinjau untuk memeriksa ikon terang/monokrom. Untuk pembaruan aplikasi Android TWA, cukup bangun ulang APK/AAB dari <code className="px-1 py-0.5 rounded bg-gray-100">/manifest.json</code> tanpa menyentuh <code className="px-1 py-0.5 rounded bg-gray-100">assetlinks.json</code>.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleSaveBrandingAssets}
+                  disabled={isSavingBrandingAssets || Boolean(uploadingAssetSlot)}
+                  className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50 shrink-0"
+                >
+                  {isSavingBrandingAssets ? 'Menyimpan Aset...' : 'Simpan 8 Aset Branding'}
+                </button>
               </div>
             </div>
 

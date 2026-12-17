@@ -8,6 +8,7 @@ import {
   type DemoSessionRecord,
 } from '../src/demo/demoSessionManager';
 import { resetDemoDatabase } from '../src/demo/demoSupabaseAdapter';
+import { resolvePlatformAssetUrl } from '../shared/platformBrandingConfig';
 
 interface PublicPlanItem {
   code: string;
@@ -111,7 +112,9 @@ const formatIdr = (amount: number): string =>
     minimumFractionDigits: 0,
   }).format(Math.round(amount || 0));
 
-const RegisterPage: React.FC<RegisterPageProps> = ({ onEnterDemoMode }) => {
+const RegisterPage: React.FC<RegisterPageProps> = ({ platformBranding, onEnterDemoMode }) => {
+  const brandLogoUrl = resolvePlatformAssetUrl(platformBranding, 'logoFull');
+  const brandName = platformBranding?.platformName?.trim() || 'NALAMEDIA';
   const [plans, setPlans] = useState<PublicPlanItem[]>(FALLBACK_PLANS);
   const [selectedPlanCode, setSelectedPlanCode] = useState<string | null>(null);
   const [name, setName] = useState('');
@@ -285,7 +288,17 @@ const RegisterPage: React.FC<RegisterPageProps> = ({ onEnterDemoMode }) => {
       <header className="bg-white border-b border-slate-200">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between gap-4">
           <div className="flex items-center">
-            <img src="/logo-full.svg" alt="Nala Media" className="h-10 w-auto object-contain" />
+            <img
+              src={brandLogoUrl}
+              alt={brandName}
+              referrerPolicy="no-referrer"
+              onError={(e) => {
+                if (!e.currentTarget.src.endsWith('/logo-full.svg')) {
+                  e.currentTarget.src = '/logo-full.svg';
+                }
+              }}
+              className="h-10 w-auto object-contain"
+            />
           </div>
           <div className="flex items-center gap-3">
             <a
