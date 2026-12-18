@@ -158,6 +158,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   const [openHours, setOpenHours] = useState('');
   const [allowPickup, setAllowPickup] = useState(true);
   const [allowDelivery, setAllowDelivery] = useState(true);
+  const [customerAccountsEnabled, setCustomerAccountsEnabled] = useState(false);
   const [checkoutNote, setCheckoutNote] = useState('');
   const [isPublished, setIsPublished] = useState(false);
   const [isOpen, setIsOpen] = useState(true);
@@ -258,6 +259,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       setOpenHours(cfg.openHours || storeOpenHours || '');
       setAllowPickup(cfg.allowPickup !== false);
       setAllowDelivery(cfg.allowDelivery !== false);
+      setCustomerAccountsEnabled(cfg.customerAccountsEnabled === true);
       setCheckoutNote(cfg.checkoutNote || '');
       setIsPublished(Boolean(cfg.isPublished));
       setIsOpen(cfg.isOpen !== false);
@@ -497,6 +499,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
           openHours,
           allowPickup,
           allowDelivery,
+          customerAccountsEnabled,
           checkoutNote,
           isPublished,
           isOpen,
@@ -869,6 +872,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
               openHours,
               allowPickup,
               allowDelivery,
+              customerAccountsEnabled,
               checkoutNote,
               isPublished,
               isOpen,
@@ -2089,6 +2093,21 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                       />
                       Bisa Kirim Kurir / Ekspedisi
                     </label>
+                    <div className="pt-2 border-t border-gray-100 space-y-1">
+                      <label className="flex items-center gap-2 text-xs text-gray-800">
+                        <input
+                          type="checkbox"
+                          disabled={!isTenantOwner}
+                          checked={customerAccountsEnabled}
+                          onChange={(e) => setCustomerAccountsEnabled(e.target.checked)}
+                          className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <strong>Aktifkan Akun &amp; Harga Level Pelanggan</strong>
+                      </label>
+                      <p className="text-[11px] text-gray-500 pl-6">
+                        Pembeli dapat mendaftar/login (verifikasi di menu Online Store) untuk harga sesuai 5 level resmi POS.
+                      </p>
+                    </div>
                   </div>
 
                   <div className="space-y-2.5">

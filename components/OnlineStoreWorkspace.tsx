@@ -21,6 +21,7 @@ import type {
   SavedOrder,
 } from '../types';
 import OnlineStoreProcessModal from './OnlineStoreProcessModal';
+import OnlineStoreCustomerVerificationPanel from './OnlineStoreCustomerVerificationPanel';
 
 interface OnlineStoreWorkspaceProps {
   activeBranchId?: string | null;
@@ -173,6 +174,8 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   const [schemaNotReady, setSchemaNotReady] = useState(false);
   const [activePrimaryTab, setActivePrimaryTab] = useState<OrderPrimaryTab>('action_required');
   const [actionSubFilter, setActionSubFilter] = useState<ActionSubFilter>('action_required');
+  const [workspaceSection, setWorkspaceSection] = useState<'orders' | 'customers'>('orders');
+  const [pendingCustomerCount, setPendingCustomerCount] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
@@ -201,6 +204,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
 
   useEffect(() => {
     if (!focusPreset) return;
+    setWorkspaceSection('orders');
     setActivePrimaryTab('action_required');
     setActionSubFilter(focusPreset.subFilter || 'paid_unconfirmed');
     if (typeof focusPreset.query === 'string') {
@@ -291,6 +295,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         if (summaryRes && summaryRes.ok && summaryData?.ok) {
           setStore(summaryData.store || null);
           setPublishedProductCount(Number(summaryData.publishedProductCount || 0));
+          setPendingCustomerCount(Number(summaryData.pendingCustomerAccountsCount || 0));
         }
 
         if (ordersRes.ok && ordersData?.ok) {
@@ -774,6 +779,66 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         </div>
       </div>
 
+      {/* Navigasi Satu Pintu Online Store: Pesanan Etalase vs Verifikasi Pelanggan */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-gray-200 pb-2.5">
+        <button
+          type="button"
+          onClick={() => setWorkspaceSection('orders')}
+          className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors inline-flex items-center gap-2 ${
+            workspaceSection === 'orders'
+              ? 'bg-gray-900 text-white border-gray-900 shadow-xs'
+              : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+          }`}
+        >
+          <span>Pesanan Etalase</span>
+          {counts.actionRequired > 0 && (
+            <span
+              className={`px-1.5 py-0.5 rounded-md text-[10px] font-extrabold tabular-nums ${
+                workspaceSection === 'orders'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-rose-100 text-rose-700'
+              }`}
+            >
+              {counts.actionRequired}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setWorkspaceSection('customers')}
+          className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors inline-flex items-center gap-2 ${
+            workspaceSection === 'customers'
+              ? 'bg-gray-900 text-white border-gray-900 shadow-xs'
+              : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+          }`}
+        >
+          <span>Verifikasi Pelanggan</span>
+          {pendingCustomerCount > 0 && (
+            <span
+              className={`px-1.5 py-0.5 rounded-md text-[10px] font-extrabold tabular-nums ${
+                workspaceSection === 'customers'
+                  ? 'bg-amber-400 text-gray-950'
+                  : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {pendingCustomerCount}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {workspaceSection === 'customers' ? (
+        <OnlineStoreCustomerVerificationPanel
+          isTenantOwner={isTenantOwner}
+          isDemoMode={isDemoMode}
+          getAccessToken={getAccessToken}
+          onOpenOnlineStoreSettings={onOpenOnlineStoreSettings}
+          onPendingCountChanged={setPendingCustomerCount}
+          onPosDataChanged={onPosDataChanged}
+        />
+      ) : (
+        <>
+
       {schemaNotReady && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
           <strong>Migrasi Database Diperlukan:</strong> Pastikan file migrasi{' '}
@@ -1106,6 +1171,11 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                             Nota POS: #{order.linkedPosOrderId}
                           </span>
                         )}
+                        {order.appliedPriceLevel && order.appliedPriceLevel !== 'End Customer' && (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-indigo-50 text-indigo-800 border-indigo-200">
+                            Level: {order.appliedPriceLevel}
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-gray-500">
                         Masuk: {formatDateTimeId(order.createdAt)}
@@ -1370,6 +1440,8 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           </div>
         )}
       </div>
+        </>
+      )}
 
       {processingModalOrder && onSaveOrderToPos && onAddCustomer && (
         <OnlineStoreProcessModal

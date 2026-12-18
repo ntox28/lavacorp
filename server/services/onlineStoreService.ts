@@ -16,6 +16,7 @@ import {
   isCategoryAreaBased,
   isSafeOnlineStoreStoragePath,
   isValidOnlineStoreSlug,
+  normalizeOnlineStoreCustomerPriceLevel,
   normalizeOnlineStorePrefix,
   normalizeOnlineStoreThemePreset,
   normalizeStorefrontCustomerPhone,
@@ -25,6 +26,7 @@ import {
   type OnlineStoreBackupConfigSnapshot,
   type OnlineStoreBackupPayload,
   type OnlineStoreBackupProductSnapshot,
+  type OnlineStoreCustomerPriceLevel,
   type OnlineStoreOrderFilterBucket,
   type OnlineStoreOrderItemSnapshot,
   type OnlineStoreOrderRecord,
@@ -42,6 +44,7 @@ import {
   type OnlineStoreThemePresetId,
   type PublicOrderStatusCheckRequestItem,
   type PublicOrderStatusSnapshot,
+  type PublicStorefrontCustomerSession,
   type PublicStorefrontFinishing,
   type PublicStorefrontPayload,
   type PublicStorefrontProduct,
@@ -71,6 +74,7 @@ import {
   createTenantMidtransSnapTransaction,
   verifyTenantMidtransWebhookSignature,
 } from '../payments/tenantMidtransClient.js';
+import { isMissingCustomerAccountsSchemaError } from './onlineStoreCustomerAuthService.js';
 
 const ONLINE_STORE_TABLE_NAMES = [
   'online_store_templates',
@@ -165,6 +169,44 @@ function extractEndCustomerPrice(rawPrice: unknown): number {
     if (Number.isFinite(num) && num > 0) return num;
   }
   return 0;
+}
+
+/**
+ * Mengambil 1 harga efektif sesuai 5 level resmi POS (`End Customer`, `Retail`, `Grosir`, `Reseller`, `Corporate`).
+ * Harga level lain TIDAK pernah dikirim ke browser pembeli.
+ */
+function extractProductPriceForLevel(
+  rawPrice: unknown,
+  level: OnlineStoreCustomerPriceLevel
+): number {
+  if (level === 'End Customer') {
+    return extractEndCustomerPrice(rawPrice);
+  }
+  if (typeof rawPrice === 'number' && Number.isFinite(rawPrice)) {
+    return Math.max(0, rawPrice);
+  }
+  if (!rawPrice || typeof rawPrice !== 'object') return 0;
+  const obj = rawPrice as Record<string, unknown>;
+
+  const keyMap: Record<OnlineStoreCustomerPriceLevel, string[]> = {
+    'End Customer': ['endCustomer', 'End Customer', 'end_customer'],
+    Retail: ['retail', 'Retail'],
+    Grosir: ['grosir', 'Grosir'],
+    Reseller: ['reseller', 'Reseller'],
+    Corporate: ['corporate', 'Corporate'],
+  };
+
+  const levelKeys = keyMap[level] || [];
+  for (const key of levelKeys) {
+    const val = obj[key];
+    if (val === undefined || val === null || val === '') continue;
+    const num = Number(val);
+    if (Number.isFinite(num) && num > 0) {
+      return num;
+    }
+  }
+  // Fallback aman jika harga tier tertentu belum diisi (0) di Master Data POS
+  return extractEndCustomerPrice(rawPrice);
 }
 
 function normalizeTemplateRow(
@@ -380,6 +422,7 @@ function normalizeStoreRow(raw: Record<string, unknown>): TenantOnlineStoreConfi
       'Toko sedang tutup sementara. Silakan hubungi kami melalui WhatsApp.',
     allowPickup: raw.allow_pickup !== false,
     allowDelivery: raw.allow_delivery !== false,
+    customerAccountsEnabled: raw.customer_accounts_enabled === true,
     checkoutNote: String(raw.checkout_note || '').trim(),
     updatedByEmail:
       typeof raw.updated_by_email === 'string' && raw.updated_by_email.trim()
@@ -504,6 +547,11 @@ function normalizeOrderRow(raw: Record<string, unknown>): OnlineStoreOrderRecord
       typeof raw.pos_customer_name === 'string' && raw.pos_customer_name.trim()
         ? raw.pos_customer_name.trim()
         : null,
+    customerAccountId:
+      typeof raw.customer_account_id === 'string' && raw.customer_account_id.trim()
+        ? raw.customer_account_id.trim()
+        : null,
+    appliedPriceLevel: normalizeOnlineStoreCustomerPriceLevel(raw.applied_price_level),
     createdAt: String(raw.created_at || ''),
     updatedAt: String(raw.updated_at || ''),
   };
@@ -776,6 +824,7 @@ export async function getTenantOnlineStoreBundle(params: {
   publishedProductCount: number;
   pendingOrdersCount: number;
   paidUnconfirmedCount: number;
+  pendingCustomerAccountsCount: number;
 }> {
   const includeExtras = params.includeTemplatesAndBranches !== false;
 
@@ -823,6 +872,7 @@ export async function getTenantOnlineStoreBundle(params: {
         publishedProductCount: 0,
         pendingOrdersCount: 0,
         paidUnconfirmedCount: 0,
+        pendingCustomerAccountsCount: 0,
       };
     }
     throw storeRes.error;
@@ -836,6 +886,7 @@ export async function getTenantOnlineStoreBundle(params: {
   let publishedProductCount = 0;
   let pendingOrdersCount = 0;
   let paidUnconfirmedCount = 0;
+  let pendingCustomerAccountsCount = 0;
 
   if (rawStore) {
     const buildOrderCountQuery = () => {
@@ -849,28 +900,42 @@ export async function getTenantOnlineStoreBundle(params: {
       return q;
     };
 
-    const [resolvedStore, prodCountRes, unconvertedActionRes, paidUnconfirmedRes] =
-      await Promise.all([
-        resolveStoreAssetsUrls(params.adminClient, rawStore, { skipBanner: !includeExtras }),
-        params.adminClient
-          .from('tenant_online_store_products')
-          .select('id', { count: 'exact', head: true })
-          .eq('store_id', rawStore.id)
-          .eq('is_published', true),
-        buildOrderCountQuery()
-          .neq('status', 'cancelled')
-          .neq('status', 'converted_to_pos')
-          .neq('payment_status', 'paid')
-          .is('linked_pos_order_id', null),
-        buildOrderCountQuery()
-          .eq('status', 'converted_to_pos')
-          .eq('payment_status', 'paid')
-          .not('linked_pos_order_id', 'is', null)
-          .is('handled_at', null),
-      ]);
+    const [
+      resolvedStore,
+      prodCountRes,
+      unconvertedActionRes,
+      paidUnconfirmedRes,
+      pendingCustAccRes,
+    ] = await Promise.all([
+      resolveStoreAssetsUrls(params.adminClient, rawStore, { skipBanner: !includeExtras }),
+      params.adminClient
+        .from('tenant_online_store_products')
+        .select('id', { count: 'exact', head: true })
+        .eq('store_id', rawStore.id)
+        .eq('is_published', true),
+      buildOrderCountQuery()
+        .neq('status', 'cancelled')
+        .neq('status', 'converted_to_pos')
+        .neq('payment_status', 'paid')
+        .is('linked_pos_order_id', null),
+      buildOrderCountQuery()
+        .eq('status', 'converted_to_pos')
+        .eq('payment_status', 'paid')
+        .not('linked_pos_order_id', 'is', null)
+        .is('handled_at', null),
+      params.adminClient
+        .from('online_store_customer_accounts')
+        .select('id', { count: 'exact', head: true })
+        .eq('tenant_id', params.tenant.id)
+        .eq('branch_id', rawStore.targetBranchId)
+        .eq('status', 'pending'),
+    ]);
 
     store = resolvedStore;
     publishedProductCount = prodCountRes.count || 0;
+    if (!pendingCustAccRes.error) {
+      pendingCustomerAccountsCount = Number(pendingCustAccRes.count || 0);
+    }
     if (
       unconvertedActionRes.error &&
       isMissingOnlineStorePaymentColumnsError(unconvertedActionRes.error)
@@ -897,6 +962,7 @@ export async function getTenantOnlineStoreBundle(params: {
     publishedProductCount,
     pendingOrdersCount,
     paidUnconfirmedCount,
+    pendingCustomerAccountsCount,
   };
 }
 
@@ -1159,6 +1225,9 @@ export async function saveTenantOnlineStoreConfig(params: {
   if (typeof params.patch.allowDelivery === 'boolean') {
     updatePayload.allow_delivery = params.patch.allowDelivery;
   }
+  if (typeof params.patch.customerAccountsEnabled === 'boolean') {
+    updatePayload.customer_accounts_enabled = params.patch.customerAccountsEnabled;
+  }
   if (typeof params.patch.checkoutNote === 'string') {
     updatePayload.checkout_note = sanitizePlainText(params.patch.checkoutNote, 260);
   }
@@ -1240,13 +1309,35 @@ export async function saveTenantOnlineStoreConfig(params: {
     };
   }
 
-  const { data: saved, error: updateErr } = await params.adminClient
+  let { data: saved, error: updateErr } = await params.adminClient
     .from('tenant_online_stores')
     .update(updatePayload)
     .eq('id', current.id)
     .eq('tenant_id', params.tenant.id)
     .select('*')
     .single();
+
+  if (updateErr && isMissingCustomerAccountsSchemaError(updateErr)) {
+    if (params.patch.customerAccountsEnabled === true) {
+      return {
+        ok: false,
+        status: 503,
+        error:
+          'Skema Akun Pelanggan Online Store belum dijalankan di Supabase. Jalankan migrasi supabase_stage3_31_online_store_customer_accounts.sql terlebih dahulu.',
+      };
+    }
+    const fallbackPayload = { ...updatePayload };
+    delete fallbackPayload.customer_accounts_enabled;
+    const retry = await params.adminClient
+      .from('tenant_online_stores')
+      .update(fallbackPayload)
+      .eq('id', current.id)
+      .eq('tenant_id', params.tenant.id)
+      .select('*')
+      .single();
+    saved = retry.data;
+    updateErr = retry.error;
+  }
 
   if (updateErr || !saved) {
     return {
@@ -2232,7 +2323,11 @@ export async function updateTenantOnlineStoreOrderStatus(params: {
 export async function getPublicStorefrontBySlug(
   adminClient: SupabaseClient,
   rawSlug: string,
-  options?: { allowUnpublishedPreviewForTenantId?: string | null }
+  options?: {
+    allowUnpublishedPreviewForTenantId?: string | null;
+    effectivePriceLevel?: OnlineStoreCustomerPriceLevel;
+    customerSession?: PublicStorefrontCustomerSession | null;
+  }
 ): Promise<
   | { ok: true; payload: PublicStorefrontPayload }
   | {
@@ -2385,6 +2480,11 @@ export async function getPublicStorefrontBySlug(
     }
   }
 
+  const appliedPriceLevel: OnlineStoreCustomerPriceLevel =
+    store.customerAccountsEnabled && options?.effectivePriceLevel
+      ? normalizeOnlineStoreCustomerPriceLevel(options.effectivePriceLevel)
+      : 'End Customer';
+
   const products: PublicStorefrontProduct[] = [];
   const categorySet = new Set<string>();
 
@@ -2404,7 +2504,7 @@ export async function getPublicStorefrontBySlug(
       categoryId: catMeta?.id ?? null,
       unitType,
       isAreaBased: isCategoryAreaBased(unitType),
-      unitPrice: extractEndCustomerPrice(prod.price),
+      unitPrice: extractProductPriceForLevel(prod.price, appliedPriceLevel),
       description: String(cur.public_description || '').trim(),
       imageUrl: sanitizeSafeHttpUrl(cur.image_url),
       allowCustomSize: cur.allow_custom_size !== false,
@@ -2483,6 +2583,8 @@ export async function getPublicStorefrontBySlug(
         closedMessage: store.closedMessage,
         allowPickup: store.allowPickup,
         allowDelivery: store.allowDelivery,
+        customerAccountsEnabled: store.customerAccountsEnabled,
+        appliedPriceLevel,
         checkoutNote: store.checkoutNote,
         branchName: String(branchRow.name || 'Cabang Pusat'),
         midtransAvailable,
@@ -2498,6 +2600,7 @@ export async function getPublicStorefrontBySlug(
       categories: Array.from(categorySet),
       products: resolvedProducts,
       finishings,
+      customerSession: store.customerAccountsEnabled ? options?.customerSession ?? null : null,
     },
   };
 }
@@ -2647,6 +2750,11 @@ export async function submitPublicStorefrontOrder(params: {
   slug: string;
   body: Record<string, unknown>;
   clientIp: string;
+  authenticatedCustomer?: {
+    accountId: string;
+    effectivePriceLevel: OnlineStoreCustomerPriceLevel;
+    mustChangePassword: boolean;
+  } | null;
 }): Promise<
   | PublicOnlineStoreOrderSubmitSuccess
   | { ok: false; status: number; code: string; error: string }
@@ -2661,7 +2769,23 @@ export async function submitPublicStorefrontOrder(params: {
     };
   }
 
-  const storefrontRes = await getPublicStorefrontBySlug(params.adminClient, params.slug);
+  // Pelanggan yang masih wajib ganti sandi sementara harus menyelesaikan ganti sandi dulu
+  if (params.authenticatedCustomer?.mustChangePassword) {
+    return {
+      ok: false,
+      status: 403,
+      code: 'PASSWORD_CHANGE_REQUIRED',
+      error: 'Ganti kata sandi sementara terlebih dahulu di menu Akun sebelum memesan dengan akun Anda.',
+    };
+  }
+
+  const appliedPriceLevel: OnlineStoreCustomerPriceLevel = params.authenticatedCustomer
+    ? normalizeOnlineStoreCustomerPriceLevel(params.authenticatedCustomer.effectivePriceLevel)
+    : 'End Customer';
+
+  const storefrontRes = await getPublicStorefrontBySlug(params.adminClient, params.slug, {
+    effectivePriceLevel: appliedPriceLevel,
+  });
   if (storefrontRes.ok === false) {
     return {
       ok: false,
@@ -3159,9 +3283,27 @@ export async function submitPublicStorefrontOrder(params: {
     client_ip_hash: ipHash,
   };
 
+  const customerAccountExtraCols: Record<string, unknown> =
+    store.customerAccountsEnabled && params.authenticatedCustomer
+      ? {
+          customer_account_id: params.authenticatedCustomer.accountId,
+          applied_price_level: store.appliedPriceLevel || appliedPriceLevel,
+        }
+      : {
+          applied_price_level: 'End Customer',
+        };
+
   let { error: insertErr } = await params.adminClient
     .from('online_store_orders')
-    .insert({ ...baseInsertPayload, ...paymentExtraCols });
+    .insert({ ...baseInsertPayload, ...paymentExtraCols, ...customerAccountExtraCols });
+
+  // Kompatibilitas bila kolom customer_account_id/applied_price_level (Stage 3.31) belum dijalankan
+  if (insertErr && isMissingCustomerAccountsSchemaError(insertErr)) {
+    const retryWithoutAccCols = await params.adminClient
+      .from('online_store_orders')
+      .insert({ ...baseInsertPayload, ...paymentExtraCols });
+    insertErr = retryWithoutAccCols.error;
+  }
 
   // Kompatibilitas bila migrasi Stage 3.27 belum dijalankan di Supabase untuk mode WhatsApp
   if (insertErr && isMissingOnlineStorePaymentColumnsError(insertErr)) {

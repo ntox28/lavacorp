@@ -24,6 +24,9 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
   onQuickAddProduct,
   onOpenCart,
   onOpenHistory,
+  customerAccountsEnabled = false,
+  customerSession = null,
+  onOpenAccount,
 }) => {
   const { store } = payload;
   const [failedImages, setFailedImages] = useState<Record<number, boolean>>({});
@@ -81,6 +84,33 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                 >
                   WA
                 </a>
+              )}
+              {customerAccountsEnabled && onOpenAccount && (
+                <button
+                  type="button"
+                  onClick={onOpenAccount}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap ${
+                    customerSession?.mustChangePassword
+                      ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                      : customerSession?.authenticated
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <span className="max-w-[68px] truncate">
+                    {customerSession?.authenticated
+                      ? customerSession.displayName.split(' ')[0] || 'Akun'
+                      : 'Akun'}
+                  </span>
+                  {customerSession?.mustChangePassword ? (
+                    <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                  ) : customerSession?.authenticated &&
+                    customerSession.effectivePriceLevel !== 'End Customer' ? (
+                    <span className="hidden sm:inline px-1 py-0.2 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
+                      {customerSession.effectivePriceLevel}
+                    </span>
+                  ) : null}
+                </button>
               )}
               <button
                 type="button"

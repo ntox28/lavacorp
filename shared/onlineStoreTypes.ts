@@ -207,6 +207,7 @@ export interface TenantOnlineStoreConfig {
   allowPickup: boolean;
   allowDelivery: boolean;
   checkoutNote: string;
+  customerAccountsEnabled?: boolean;
   updatedByEmail: string | null;
   createdAt: string | null;
   updatedAt: string | null;
@@ -270,6 +271,8 @@ export interface PublicStorefrontPayload {
     allowDelivery: boolean;
     checkoutNote: string;
     branchName: string;
+    customerAccountsEnabled?: boolean;
+    appliedPriceLevel?: OnlineStoreCustomerPriceLevel;
     midtransAvailable?: boolean;
     midtransEnvironment?: TenantMidtransEnvironment;
     midtransClientKey?: string;
@@ -279,6 +282,7 @@ export interface PublicStorefrontPayload {
   categories: string[];
   products: PublicStorefrontProduct[];
   finishings: PublicStorefrontFinishing[];
+  customerSession?: PublicStorefrontCustomerSession | null;
 }
 
 export type OnlineStoreOrderStatus =
@@ -352,6 +356,8 @@ export interface OnlineStoreOrderRecord {
   paymentExpiresAt: string | null;
   posAutoCreatedAt: string | null;
   posCustomerName: string | null;
+  customerAccountId?: string | null;
+  appliedPriceLevel?: OnlineStoreCustomerPriceLevel;
   createdAt: string;
   updatedAt: string;
 }
@@ -409,6 +415,140 @@ export interface PublicOrderStatusSnapshot {
   paymentExpiresAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+// ============================================================================
+// AKUN PELANGGAN, AUDIT DUPLIKAT OFFLINE, & APPROVAL ONLINE STORE (Stage 3.31)
+// ============================================================================
+
+export const ONLINE_STORE_CUSTOMER_PRICE_LEVELS = [
+  'End Customer',
+  'Retail',
+  'Grosir',
+  'Reseller',
+  'Corporate',
+] as const;
+
+export type OnlineStoreCustomerPriceLevel =
+  (typeof ONLINE_STORE_CUSTOMER_PRICE_LEVELS)[number];
+
+export function normalizeOnlineStoreCustomerPriceLevel(
+  raw: unknown
+): OnlineStoreCustomerPriceLevel {
+  const cleaned = String(raw ?? '').trim().toLowerCase();
+  if (cleaned === 'retail') return 'Retail';
+  if (cleaned === 'grosir') return 'Grosir';
+  if (cleaned === 'reseller') return 'Reseller';
+  if (cleaned === 'corporate') return 'Corporate';
+  return 'End Customer';
+}
+
+export type OnlineStoreCustomerAccountStatus =
+  | 'pending'
+  | 'active'
+  | 'rejected'
+  | 'suspended';
+
+export type OnlineStoreOfflineMatchStatus =
+  | 'none'
+  | 'matched_existing'
+  | 'multiple_candidates'
+  | 'linked';
+
+export interface OnlineStoreOfflineCustomerCandidate {
+  id: number;
+  name: string;
+  contact: string;
+  level: OnlineStoreCustomerPriceLevel;
+  joinDate: string;
+}
+
+export interface OnlineStoreCustomerAccountAdminItem {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  storeId: string;
+  phoneNormalized: string;
+  phoneDisplay: string;
+  displayName: string;
+  status: OnlineStoreCustomerAccountStatus;
+  approvedLevel: OnlineStoreCustomerPriceLevel;
+  effectivePosLevel: OnlineStoreCustomerPriceLevel;
+  linkedCustomerId: number | null;
+  linkedCustomer: OnlineStoreOfflineCustomerCandidate | null;
+  matchedOfflineCustomerId: number | null;
+  offlineMatchStatus: OnlineStoreOfflineMatchStatus;
+  offlineCandidates: OnlineStoreOfflineCustomerCandidate[];
+  mustChangePassword: boolean;
+  tempPasswordExpiresAt: string | null;
+  hasPassword: boolean;
+  lastLoginAt: string | null;
+  rejectionReason: string;
+  adminNote: string;
+  reviewedByEmail: string | null;
+  reviewedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OnlineStoreCustomerAccountCounts {
+  total: number;
+  pending: number;
+  active: number;
+  rejected: number;
+  suspended: number;
+}
+
+export interface OnlineStoreTempPasswordDelivery {
+  accountId: string;
+  displayName: string;
+  phoneNormalized: string;
+  approvedLevel: OnlineStoreCustomerPriceLevel;
+  tempPassword: string;
+  expiresAt: string;
+  storeUrl: string;
+  whatsappMessageText: string;
+  whatsappDirectUrl: string;
+}
+
+export interface PublicStorefrontCustomerSession {
+  authenticated: boolean;
+  accountId: string;
+  displayName: string;
+  phoneNormalized: string;
+  phoneDisplay: string;
+  status: OnlineStoreCustomerAccountStatus;
+  effectivePriceLevel: OnlineStoreCustomerPriceLevel;
+  mustChangePassword: boolean;
+  tempPasswordExpiresAt: string | null;
+}
+
+export interface PublicCustomerAccountOrderItem {
+  orderCode: string;
+  createdAt: string;
+  updatedAt: string;
+  status: OnlineStoreOrderStatus;
+  appliedPriceLevel: OnlineStoreCustomerPriceLevel;
+  deliveryMethod: 'pickup' | 'delivery';
+  deliveryAddress: string;
+  designLink: string;
+  generalNote: string;
+  items: OnlineStoreOrderItemSnapshot[];
+  estimatedTotal: number;
+  principalAmount: number;
+  customerFeeAmount: number;
+  totalChargedAmount: number;
+  paidAmount: number;
+  discountAmount: number;
+  paymentMode: OnlineStorePaymentMode;
+  paymentStatus: OnlineStorePaymentStatus;
+  paymentChannel: string | null;
+  paidAt: string | null;
+  paymentExpiresAt: string | null;
+  linkedPosOrderId: string | null;
+  posProductionStatus: string | null;
+  posPaymentStatus: string | null;
+  deliveryDate: string | null;
 }
 
 // ============================================================================

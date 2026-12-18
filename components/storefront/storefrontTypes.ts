@@ -1,5 +1,6 @@
 import type {
   OnlineStoreThemePreset,
+  PublicStorefrontCustomerSession,
   PublicStorefrontFinishing,
   PublicStorefrontPayload,
   PublicStorefrontProduct,
@@ -44,6 +45,9 @@ export interface StorefrontTemplateProps {
   onQuickAddProduct: (product: PublicStorefrontProduct) => void;
   onOpenCart: () => void;
   onOpenHistory: () => void;
+  customerAccountsEnabled?: boolean;
+  customerSession?: PublicStorefrontCustomerSession | null;
+  onOpenAccount?: () => void;
 }
 
 export function formatRupiah(amount: number): string {
