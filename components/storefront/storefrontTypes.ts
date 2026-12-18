@@ -47,6 +47,7 @@ export interface StorefrontTemplateProps {
   onOpenHistory: () => void;
   customerAccountsEnabled?: boolean;
   customerSession?: PublicStorefrontCustomerSession | null;
+  hasPendingAccountRegistration?: boolean;
   onOpenAccount?: () => void;
 }
 

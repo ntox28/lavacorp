@@ -113,8 +113,34 @@ interface StoredBuyerOrderHistoryEntry extends SubmittedOrderResult {
   updatedAt: string;
 }
 
+interface StoredPendingAccountRegistration {
+  maskedPhone: string;
+  displayName: string;
+  submittedAt: string;
+  cooldownUntil: number;
+}
+
 const MAX_LOCAL_ORDER_HISTORY = 15;
 const WA_COOLDOWN_SECONDS = 15;
+const PENDING_REG_COOLDOWN_MS = 5 * 60 * 1000;
+const PENDING_REG_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+function maskStorefrontPhone(rawPhone: string): string {
+  const parsed = normalizeStorefrontCustomerPhone(rawPhone);
+  const base = parsed.whatsapp62 || String(rawPhone || '').replace(/[^0-9]/g, '');
+  if (!base) return '628****';
+  if (base.length <= 7) {
+    return `${base.slice(0, 3)}****`;
+  }
+  return `${base.slice(0, 5)}****${base.slice(-4)}`;
+}
+
+function formatCooldownMmSs(totalSeconds: number): string {
+  const safe = Math.max(0, Math.ceil(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
 
 function formatHistoryTimestamp(iso: string): string {
   const d = new Date(iso);
@@ -242,6 +268,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   // Cart & Checkout drawer state (isolated per slug in localStorage)
   const cartStorageKey = slug ? `nala_store_cart_v1:${slug}` : '';
   const historyStorageKey = slug ? `nala_store_orders_v1:${slug}` : '';
+  const pendingRegStorageKey = slug ? `nala_store_pending_reg_v1:${slug}` : '';
   const [cart, setCart] = useState<StorefrontCartItem[]>(() => {
     if (!cartStorageKey || typeof window === 'undefined') return [];
     try {
@@ -324,6 +351,32 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   const [accountOrders, setAccountOrders] = useState<PublicCustomerAccountOrderItem[]>([]);
   const [isLoadingAccountOrders, setIsLoadingAccountOrders] = useState(false);
   const [accountOrdersError, setAccountOrdersError] = useState<string | null>(null);
+  const [pendingRegistration, setPendingRegistration] =
+    useState<StoredPendingAccountRegistration | null>(() => {
+      if (!pendingRegStorageKey || typeof window === 'undefined') return null;
+      try {
+        const raw = window.localStorage.getItem(pendingRegStorageKey);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as Partial<StoredPendingAccountRegistration> | null;
+        if (!parsed || typeof parsed.maskedPhone !== 'string' || !parsed.submittedAt) return null;
+        const submittedMs = new Date(parsed.submittedAt).getTime();
+        if (!Number.isFinite(submittedMs) || Date.now() - submittedMs > PENDING_REG_MAX_AGE_MS) {
+          window.localStorage.removeItem(pendingRegStorageKey);
+          return null;
+        }
+        return {
+          maskedPhone: parsed.maskedPhone,
+          displayName: typeof parsed.displayName === 'string' ? parsed.displayName.slice(0, 50) : '',
+          submittedAt: parsed.submittedAt,
+          cooldownUntil: Number.isFinite(Number(parsed.cooldownUntil))
+            ? Number(parsed.cooldownUntil)
+            : 0,
+        };
+      } catch {
+        return null;
+      }
+    });
+  const [pendingRegCooldownSec, setPendingRegCooldownSec] = useState<number>(0);
 
   // Persist cart per slug
   useEffect(() => {
@@ -347,6 +400,40 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
       // Ignore storage quota errors
     }
   }, [historyStorageKey, orderHistory]);
+
+  // Persist non-sensitive pending registration marker per slug
+  useEffect(() => {
+    if (!pendingRegStorageKey || typeof window === 'undefined') return;
+    try {
+      if (pendingRegistration) {
+        window.localStorage.setItem(pendingRegStorageKey, JSON.stringify(pendingRegistration));
+      } else {
+        window.localStorage.removeItem(pendingRegStorageKey);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [pendingRegStorageKey, pendingRegistration]);
+
+  // Cooldown ticker untuk mencegah kirim ulang pendaftaran berulang (5 menit)
+  useEffect(() => {
+    const until = pendingRegistration?.cooldownUntil || 0;
+    if (until <= Date.now()) {
+      setPendingRegCooldownSec(0);
+      return;
+    }
+    const updateLeft = () => {
+      const left = Math.ceil((until - Date.now()) / 1000);
+      if (left <= 0) {
+        setPendingRegCooldownSec(0);
+      } else {
+        setPendingRegCooldownSec(left);
+      }
+    };
+    updateLeft();
+    const timer = window.setInterval(updateLeft, 1000);
+    return () => window.clearInterval(timer);
+  }, [pendingRegistration?.cooldownUntil]);
 
   // 15-second WhatsApp send button cooldown ticker
   useEffect(() => {
@@ -456,6 +543,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
         }
 
         if (nextSession?.authenticated) {
+          setPendingRegistration(null);
           if (nextSession.mustChangePassword) {
             setIsAccountOpen(true);
           } else {
@@ -592,8 +680,18 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   const handleAccountRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!slug || isAccountBusy) return;
+    if (pendingRegistration && pendingRegistration.cooldownUntil > Date.now()) {
+      const leftSec = Math.ceil((pendingRegistration.cooldownUntil - Date.now()) / 1000);
+      setAccountFeedback({
+        type: 'info',
+        text: `Pengajuan akun (${pendingRegistration.maskedPhone}) sudah dikirim. Mohon tunggu ${formatCooldownMmSs(leftSec)} sebelum mengirim ulang atau klik Reset jika salah ketik nomor.`,
+      });
+      return;
+    }
     setIsAccountBusy(true);
     setAccountFeedback(null);
+    const submittedName = registerName.trim();
+    const submittedPhone = registerPhone.trim();
     try {
       const res = await fetch(`/api/public/store/${encodeURIComponent(slug)}/auth/register`, {
         method: 'POST',
@@ -603,8 +701,8 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
           'X-Requested-With': 'XMLHttpRequest',
         },
         body: JSON.stringify({
-          displayName: registerName,
-          phone: registerPhone,
+          displayName: submittedName,
+          phone: submittedPhone,
           website: registerWebsiteTrap,
         }),
       });
@@ -616,6 +714,12 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
         });
         return;
       }
+      setPendingRegistration({
+        maskedPhone: maskStorefrontPhone(submittedPhone),
+        displayName: submittedName.slice(0, 50),
+        submittedAt: new Date().toISOString(),
+        cooldownUntil: Date.now() + PENDING_REG_COOLDOWN_MS,
+      });
       setRegisterName('');
       setRegisterPhone('');
       setAccountFeedback({
@@ -1440,6 +1544,9 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
           onOpenHistory={handleOpenHistoryDrawer}
           customerAccountsEnabled={Boolean(payload.store.customerAccountsEnabled)}
           customerSession={payload.customerSession ?? null}
+          hasPendingAccountRegistration={Boolean(
+            !payload.customerSession?.authenticated && pendingRegistration
+          )}
           onOpenAccount={handleOpenAccountModal}
         />
       </Suspense>
@@ -2919,6 +3026,55 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
               ) : (
                 /* Mode 3: Guest — Tab Masuk & Daftar Akun */
                 <div className="space-y-4">
+                  {pendingRegistration && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
+                            <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                            <span>Pengajuan Akun Menunggu Verifikasi</span>
+                          </p>
+                          <p className="text-[11px] text-amber-900 mt-0.5">
+                            Nomor: <strong className="font-mono">{pendingRegistration.maskedPhone}</strong>
+                            {pendingRegistration.submittedAt
+                              ? ` · ${formatHistoryTimestamp(pendingRegistration.submittedAt)}`
+                              : ''}
+                          </p>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-amber-900/90 leading-relaxed">
+                        Admin toko akan mengirimkan sandi sementara ke WhatsApp Anda setelah disetujui.
+                        Sambil menunggu, Anda tetap bisa berbelanja dengan harga umum.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {accountTab !== 'login' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAccountTab('login');
+                              setAccountFeedback(null);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-amber-900 text-white text-[11px] font-bold hover:bg-amber-950"
+                          >
+                            Sudah Dapat Sandi? Masuk
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingRegistration(null);
+                            setPendingRegCooldownSec(0);
+                            setAccountFeedback(null);
+                            setAccountTab('register');
+                          }}
+                          className="px-2.5 py-1 rounded-lg border border-amber-300 bg-white text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                        >
+                          Salah Ketik Nomor? Reset
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-stone-100 p-1">
                     <button
                       type="button"
@@ -3015,10 +3171,11 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                           required
                           minLength={2}
                           maxLength={80}
+                          disabled={pendingRegCooldownSec > 0}
                           value={registerName}
                           onChange={(e) => setRegisterName(e.target.value)}
                           placeholder="Contoh: Budi Santoso / Toko Maju"
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                          className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm disabled:bg-stone-100 disabled:text-slate-400"
                         />
                       </div>
                       <div>
@@ -3028,10 +3185,11 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                         <input
                           type="tel"
                           required
+                          disabled={pendingRegCooldownSec > 0}
                           value={registerPhone}
                           onChange={(e) => setRegisterPhone(e.target.value)}
                           placeholder="081234567890"
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                          className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm disabled:bg-stone-100 disabled:text-slate-400"
                         />
                         <p className="text-[11px] text-slate-500 mt-1">
                           Admin akan mengirimkan info login ke nomor WhatsApp ini setelah disetujui.
@@ -3039,11 +3197,15 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                       </div>
                       <button
                         type="submit"
-                        disabled={isAccountBusy}
-                        className="w-full py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-50"
+                        disabled={isAccountBusy || pendingRegCooldownSec > 0}
+                        className="w-full py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-50 tabular-nums"
                         style={{ backgroundColor: theme.accentHex }}
                       >
-                        {isAccountBusy ? 'Mengirim Pengajuan...' : 'Ajukan Pendaftaran Akun'}
+                        {isAccountBusy
+                          ? 'Mengirim Pengajuan...'
+                          : pendingRegCooldownSec > 0
+                            ? `Pengajuan Terkirim · Tunggu ${formatCooldownMmSs(pendingRegCooldownSec)}`
+                            : 'Ajukan Pendaftaran Akun'}
                       </button>
                     </form>
                   )}

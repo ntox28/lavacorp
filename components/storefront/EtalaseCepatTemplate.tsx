@@ -26,6 +26,7 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
   onOpenHistory,
   customerAccountsEnabled = false,
   customerSession = null,
+  hasPendingAccountRegistration = false,
   onOpenAccount,
 }) => {
   const { store } = payload;
@@ -90,7 +91,8 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                   type="button"
                   onClick={onOpenAccount}
                   className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap ${
-                    customerSession?.mustChangePassword
+                    customerSession?.mustChangePassword ||
+                    (!customerSession?.authenticated && hasPendingAccountRegistration)
                       ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
                       : customerSession?.authenticated
                         ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
@@ -104,6 +106,11 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                   </span>
                   {customerSession?.mustChangePassword ? (
                     <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                  ) : !customerSession?.authenticated && hasPendingAccountRegistration ? (
+                    <span
+                      className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                      title="Pengajuan akun menunggu verifikasi"
+                    />
                   ) : customerSession?.authenticated &&
                     customerSession.effectivePriceLevel !== 'End Customer' ? (
                     <span className="hidden sm:inline px-1 py-0.2 rounded bg-white/80 text-[10px] font-bold text-emerald-800">

@@ -26,6 +26,7 @@ import {
   loadTenantAddonsRows,
   type TenantSubscriptionSnapshot,
 } from './addonEntitlementService.js';
+import { evaluateTenantOnlineStoreAccess } from './onlineStoreService.js';
 
 const CUSTOMER_ACCOUNT_TABLES = [
   'online_store_customer_accounts',
@@ -1493,17 +1494,7 @@ export async function evaluateOnlineStoreCustomerApprovalRbac(params: {
     return { canView: false, canManage: false };
   }
 
-  if (level === 'Admin' || level === 'Office') {
-    return { canView: true, canManage: true };
-  }
-
-  if (level === 'Kasir') {
-    // Kasir default hanya lihat/tanpa ubah level kecuali secara eksplisit diberi izin khusus
-    const explicitGrant = Boolean(rolePerms && rolePerms.includes('onlineStore/customerApproval'));
-    return { canView: true, canManage: explicitGrant };
-  }
-
-  return { canView: false, canManage: false };
+  return { canView: true, canManage: true };
 }
 
 async function loadTenantStoreForAdmin(
@@ -1525,11 +1516,9 @@ async function loadTenantStoreForAdmin(
     }
   | { ok: false; status: number; error: string; schemaNotReady?: boolean }
 > {
-  const addonsRes = await loadTenantAddonsRows(adminClient, tenant.id);
-  const access = evaluateAddonAccess({
-    addonCode: 'online_store',
-    tenant,
-    record: addonsRes.records.online_store,
+  const { access } = await evaluateTenantOnlineStoreAccess(adminClient, tenant, {
+    bypassCache: false,
+    allowStaleFallbackOnError: true,
   });
   if (!access.canAccess) {
     return {
@@ -1885,7 +1874,12 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
   syncLevelToPosCustomer?: boolean;
   adminNote?: string;
 }): Promise<
-  | { ok: true; delivery: OnlineStoreTempPasswordDelivery; linkedCustomerId: number | null }
+  | {
+      ok: true;
+      delivery: OnlineStoreTempPasswordDelivery;
+      linkedCustomerId: number | null;
+      createdCustomer?: OnlineStoreOfflineCustomerCandidate | null;
+    }
   | { ok: false; status: number; error: string }
 > {
   const rbac = await evaluateOnlineStoreCustomerApprovalRbac({
@@ -1898,7 +1892,7 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
     return {
       ok: false,
       status: 403,
-      error: 'Hanya Owner, Admin, atau Office yang berwenang menyetujui akun & menetapkan level harga.',
+      error: 'Anda tidak memiliki izin akses untuk menyetujui akun pelanggan Online Store.',
     };
   }
 
@@ -1913,15 +1907,18 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
   }
   const { store } = storeRes;
 
-  const rawLevel = String(params.approvedLevel || '').trim();
-  if (!ONLINE_STORE_CUSTOMER_PRICE_LEVELS.includes(rawLevel as OnlineStoreCustomerPriceLevel)) {
-    return {
-      ok: false,
-      status: 400,
-      error: 'Level harga tidak valid. Pilih salah satu level resmi POS.',
-    };
+  let approvedLevel: OnlineStoreCustomerPriceLevel = 'End Customer';
+  if (params.linkMode !== 'existing') {
+    const rawLevel = String(params.approvedLevel || '').trim();
+    if (!ONLINE_STORE_CUSTOMER_PRICE_LEVELS.includes(rawLevel as OnlineStoreCustomerPriceLevel)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Level harga tidak valid. Pilih salah satu level resmi POS.',
+      };
+    }
+    approvedLevel = rawLevel as OnlineStoreCustomerPriceLevel;
   }
-  const approvedLevel = rawLevel as OnlineStoreCustomerPriceLevel;
 
   const { data: accRow, error: accErr } = await params.adminClient
     .from('online_store_customer_accounts')
@@ -1943,6 +1940,7 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
 
   let finalLinkedCustomerId: number | null = null;
   let finalOfflineMatchStatus: OnlineStoreOfflineMatchStatus = 'none';
+  let createdCustomer: OnlineStoreOfflineCustomerCandidate | null = null;
 
   if (params.linkMode === 'existing') {
     const cid = Number(params.linkedCustomerId);
@@ -1959,17 +1957,12 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
     if (!custRow) {
       return { ok: false, status: 404, error: 'Data pelanggan cabang tidak ditemukan.' };
     }
+    // Kunci level harga mengikuti data master pelanggan POS (tidak menimpa public.customers)
+    approvedLevel = normalizeOnlineStoreCustomerPriceLevel(
+      (custRow as Record<string, unknown>).level
+    );
     finalLinkedCustomerId = cid;
     finalOfflineMatchStatus = 'linked';
-
-    if (params.syncLevelToPosCustomer !== false && String(custRow.level || '') !== approvedLevel) {
-      await params.adminClient
-        .from('customers')
-        .update({ level: approvedLevel })
-        .eq('id', cid)
-        .eq('tenant_id', store.tenantId)
-        .eq('branch_id', store.targetBranchId);
-    }
   } else if (params.linkMode === 'create_new') {
     // Audit ulang sebelum insert ke `customers` agar tidak menciptakan duplikat ganda
     const existingOffline = await findOfflineCustomersByPhone62({
@@ -2003,7 +1996,7 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
         level: approvedLevel,
         joinDate: todayJakarta,
       })
-      .select('id')
+      .select('id, name, contact, level, joinDate')
       .single();
 
     if (createCustErr || !createdCust) {
@@ -2013,8 +2006,16 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
         error: createCustErr?.message || 'Gagal mendaftarkan pelanggan ke data POS cabang.',
       };
     }
-    finalLinkedCustomerId = Number((createdCust as Record<string, unknown>).id);
+    const createdRow = createdCust as Record<string, unknown>;
+    finalLinkedCustomerId = Number(createdRow.id);
     finalOfflineMatchStatus = 'linked';
+    createdCustomer = {
+      id: finalLinkedCustomerId,
+      name: String(createdRow.name || displayName),
+      contact: String(createdRow.contact || phoneDisplay || phoneNormalized),
+      level: normalizeOnlineStoreCustomerPriceLevel(createdRow.level || approvedLevel),
+      joinDate: String(createdRow.joinDate || todayJakarta),
+    };
   }
 
   const tempPassword = generateTemporaryPassword(8);
@@ -2059,6 +2060,7 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
   return {
     ok: true,
     linkedCustomerId: finalLinkedCustomerId,
+    createdCustomer,
     delivery: buildTempPasswordDelivery({
       accountId: params.accountId,
       displayName,
@@ -2096,7 +2098,7 @@ export async function resetTenantOnlineStoreCustomerPassword(params: {
     return {
       ok: false,
       status: 403,
-      error: 'Hanya Owner, Admin, atau Office yang berwenang mereset sandi sementara pelanggan.',
+      error: 'Anda tidak memiliki izin akses untuk mereset sandi sementara pelanggan.',
     };
   }
 
@@ -2206,7 +2208,7 @@ export async function updateTenantOnlineStoreCustomerAccount(params: {
     return {
       ok: false,
       status: 403,
-      error: 'Hanya Owner, Admin, atau Office yang berwenang mengubah status atau level pelanggan.',
+      error: 'Anda tidak memiliki izin akses untuk mengubah status atau level pelanggan.',
     };
   }
 
@@ -2268,22 +2270,6 @@ export async function updateTenantOnlineStoreCustomerAccount(params: {
     patch.failed_login_count = 0;
     patch.locked_until = null;
   } else if (params.action === 'update_link_level') {
-    const nextLevel =
-      params.approvedLevel !== undefined
-        ? (() => {
-            const raw = String(params.approvedLevel || '').trim();
-            if (!ONLINE_STORE_CUSTOMER_PRICE_LEVELS.includes(raw as OnlineStoreCustomerPriceLevel)) {
-              return null;
-            }
-            return raw as OnlineStoreCustomerPriceLevel;
-          })()
-        : normalizeOnlineStoreCustomerPriceLevel(acc.approved_level);
-
-    if (!nextLevel) {
-      return { ok: false, status: 400, error: 'Level harga tidak valid.' };
-    }
-    patch.approved_level = nextLevel;
-
     let nextLinkedId: number | null =
       acc.linked_customer_id !== null && acc.linked_customer_id !== undefined
         ? Number(acc.linked_customer_id)
@@ -2299,29 +2285,43 @@ export async function updateTenantOnlineStoreCustomerAccount(params: {
         if (!Number.isInteger(cid) || cid <= 0) {
           return { ok: false, status: 400, error: 'ID pelanggan POS tidak valid.' };
         }
-        const { data: custRow } = await params.adminClient
-          .from('customers')
-          .select('id')
-          .eq('id', cid)
-          .eq('tenant_id', store.tenantId)
-          .eq('branch_id', store.targetBranchId)
-          .maybeSingle();
-        if (!custRow) {
-          return { ok: false, status: 404, error: 'Data pelanggan cabang tidak ditemukan.' };
-        }
         nextLinkedId = cid;
         patch.linked_customer_id = cid;
         patch.offline_match_status = 'linked';
       }
     }
 
-    if (nextLinkedId && params.syncLevelToPosCustomer !== false) {
-      await params.adminClient
+    if (nextLinkedId) {
+      // Kunci level mengikuti data pelanggan POS cabang (tidak mengubah tabel customers POS)
+      const { data: custRow } = await params.adminClient
         .from('customers')
-        .update({ level: nextLevel })
+        .select('id, level')
         .eq('id', nextLinkedId)
         .eq('tenant_id', store.tenantId)
-        .eq('branch_id', store.targetBranchId);
+        .eq('branch_id', store.targetBranchId)
+        .maybeSingle();
+      if (!custRow) {
+        return { ok: false, status: 404, error: 'Data pelanggan cabang tidak ditemukan.' };
+      }
+      patch.approved_level = normalizeOnlineStoreCustomerPriceLevel(
+        (custRow as Record<string, unknown>).level
+      );
+    } else {
+      const nextLevel =
+        params.approvedLevel !== undefined
+          ? (() => {
+              const raw = String(params.approvedLevel || '').trim();
+              if (!ONLINE_STORE_CUSTOMER_PRICE_LEVELS.includes(raw as OnlineStoreCustomerPriceLevel)) {
+                return null;
+              }
+              return raw as OnlineStoreCustomerPriceLevel;
+            })()
+          : normalizeOnlineStoreCustomerPriceLevel(acc.approved_level);
+
+      if (!nextLevel) {
+        return { ok: false, status: 400, error: 'Level harga tidak valid.' };
+      }
+      patch.approved_level = nextLevel;
     }
   }
 

@@ -3,10 +3,12 @@ import {
   buildOnlineStorePublicUrl,
   formatOnlineStoreOrderForWhatsapp,
   normalizeStorefrontCustomerPhone,
+  type OnlineStoreOfflineCustomerCandidate,
   type OnlineStoreOrderFilterBucket,
   type OnlineStoreOrderRecord,
   type OnlineStoreOrdersBucketCounts,
   type OnlineStoreOrderStatus,
+  type OnlineStoreTempPasswordDelivery,
   type TenantOnlineStoreConfig,
 } from '../shared/onlineStoreTypes';
 import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
@@ -45,6 +47,7 @@ interface OnlineStoreWorkspaceProps {
   onOpenOnlineStoreSettings: () => void;
   onOpenReceivableByNota?: (notaId: string) => void;
   onPosDataChanged?: () => void;
+  onPosCustomerCreated?: (customer: OnlineStoreOfflineCustomerCandidate) => void;
   focusPreset?: {
     query?: string;
     subFilter?: 'action_required' | 'paid_unconfirmed';
@@ -159,6 +162,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   onOpenOnlineStoreSettings,
   onOpenReceivableByNota,
   onPosDataChanged,
+  onPosCustomerCreated,
   focusPreset = null,
   onClearFocusPreset,
   onAttentionCountChanged,
@@ -176,6 +180,8 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   const [actionSubFilter, setActionSubFilter] = useState<ActionSubFilter>('action_required');
   const [workspaceSection, setWorkspaceSection] = useState<'orders' | 'customers'>('orders');
   const [pendingCustomerCount, setPendingCustomerCount] = useState(0);
+  const [tempDelivery, setTempDelivery] = useState<OnlineStoreTempPasswordDelivery | null>(null);
+  const [copiedDelivery, setCopiedDelivery] = useState<'message' | 'password' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
@@ -194,6 +200,39 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   const requestSeqRef = useRef(0);
   const hasLoadedOnceRef = useRef(false);
   const lastLocalMutationAtRef = useRef(0);
+  const pendingCustomerCountRef = useRef(0);
+  const actionRequiredCountRef = useRef(0);
+
+  const reportCombinedAttention = useCallback(
+    (nextActionRequired: number, nextPendingCustomers: number) => {
+      actionRequiredCountRef.current = Math.max(0, nextActionRequired);
+      pendingCustomerCountRef.current = Math.max(0, nextPendingCustomers);
+      onAttentionCountChanged?.(actionRequiredCountRef.current + pendingCustomerCountRef.current);
+    },
+    [onAttentionCountChanged]
+  );
+
+  const handlePendingCustomersChanged = useCallback(
+    (nextPending: number) => {
+      const normalized = Math.max(0, Number(nextPending) || 0);
+      setPendingCustomerCount(normalized);
+      reportCombinedAttention(actionRequiredCountRef.current, normalized);
+    },
+    [reportCombinedAttention]
+  );
+
+  const handleCopyDeliveryText = useCallback(async (text: string, kind: 'message' | 'password') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedDelivery(kind);
+      window.setTimeout(() => setCopiedDelivery(null), 2500);
+    } catch {
+      setFeedback({
+        type: 'error',
+        text: 'Browser memblokir salin otomatis. Silakan blok lalu salin teks secara manual.',
+      });
+    }
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -292,10 +331,13 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           setSchemaNotReady(false);
         }
 
+        let nextPendingCustomers = pendingCustomerCountRef.current;
         if (summaryRes && summaryRes.ok && summaryData?.ok) {
           setStore(summaryData.store || null);
           setPublishedProductCount(Number(summaryData.publishedProductCount || 0));
-          setPendingCustomerCount(Number(summaryData.pendingCustomerAccountsCount || 0));
+          nextPendingCustomers = Math.max(0, Number(summaryData.pendingCustomerAccountsCount || 0));
+          setPendingCustomerCount(nextPendingCustomers);
+          pendingCustomerCountRef.current = nextPendingCustomers;
         }
 
         if (ordersRes.ok && ordersData?.ok) {
@@ -320,7 +362,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               converted: Number(ordersData.counts.converted || 0),
               cancelled: Number(ordersData.counts.cancelled || 0),
             });
-            onAttentionCountChanged?.(nextActionRequired);
+            reportCombinedAttention(nextActionRequired, nextPendingCustomers);
           }
         } else if (!ordersData?.schemaNotReady) {
           setFeedback({
@@ -348,8 +390,8 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
       effectiveBucket,
       getAccessToken,
       isDemoMode,
-      onAttentionCountChanged,
       orders.length,
+      reportCombinedAttention,
     ]
   );
 
@@ -384,12 +426,43 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         });
       }, 350);
     };
+    let customerTimer: number | null = null;
+    const handleCustomersChanged = () => {
+      if (customerTimer !== null) {
+        window.clearTimeout(customerTimer);
+      }
+      customerTimer = window.setTimeout(async () => {
+        customerTimer = null;
+        try {
+          const token = await getAccessToken();
+          if (!token) return;
+          const summaryQuery = activeBranchId
+            ? `?branchId=${encodeURIComponent(activeBranchId)}`
+            : '';
+          const res = await fetch(`/api/tenant/online-store/summary${summaryQuery}`, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data?.ok) {
+            handlePendingCustomersChanged(Number(data.pendingCustomerAccountsCount || 0));
+          }
+        } catch {
+          // Non-blocking
+        }
+      }, 450);
+    };
     window.addEventListener('nalamedia:online-store-orders-changed', handleOrdersChanged);
+    window.addEventListener('nalamedia:online-store-customers-changed', handleCustomersChanged);
     return () => {
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
       }
+      if (customerTimer !== null) {
+        window.clearTimeout(customerTimer);
+      }
       window.removeEventListener('nalamedia:online-store-orders-changed', handleOrdersChanged);
+      window.removeEventListener('nalamedia:online-store-customers-changed', handleCustomersChanged);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDemoMode, activeBranchId, effectiveBucket, debouncedSearch]);
@@ -441,7 +514,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         paidUnconfirmed: Math.max(0, prev.paidUnconfirmed - 1),
         actionRequired: Math.max(0, prev.actionRequired - 1),
       }));
-      onAttentionCountChanged?.(nextActionRequired);
+      reportCombinedAttention(nextActionRequired, pendingCustomerCountRef.current);
 
       setFeedback({
         type: 'success',
@@ -833,8 +906,12 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           isDemoMode={isDemoMode}
           getAccessToken={getAccessToken}
           onOpenOnlineStoreSettings={onOpenOnlineStoreSettings}
-          onPendingCountChanged={setPendingCustomerCount}
-          onPosDataChanged={onPosDataChanged}
+          onPendingCountChanged={handlePendingCustomersChanged}
+          onPosCustomerCreated={onPosCustomerCreated}
+          onTempPasswordIssued={(delivery) => {
+            setTempDelivery(delivery);
+            setCopiedDelivery(null);
+          }}
         />
       ) : (
         <>
@@ -1471,6 +1548,88 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
             void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
           }}
         />
+      )}
+
+      {/* Modal Info Sandi Sementara (Di-host di level Workspace agar kebal terhadap reload tab/daftar) */}
+      {tempDelivery && (
+        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-lg p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-extrabold text-emerald-900">
+                  Sandi Sementara Siap Dikirim
+                </h3>
+                <p className="text-xs text-gray-600 mt-0.5">
+                  {tempDelivery.displayName} · Level: <strong>{tempDelivery.approvedLevel}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTempDelivery(null)}
+                className="text-xs font-bold text-gray-500 hover:text-gray-800"
+              >
+                Tutup
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-semibold text-amber-800">
+                  Sandi Sementara (Hanya Tampil 1 Kali):
+                </p>
+                <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all">
+                  {tempDelivery.tempPassword}
+                </p>
+                <p className="text-[11px] text-amber-800 mt-0.5">
+                  Berlaku s/d {formatDateTimeId(tempDelivery.expiresAt)} · Wajib ganti saat login pertama
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCopyDeliveryText(tempDelivery.tempPassword, 'password')}
+                className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold text-amber-900 hover:bg-amber-100"
+              >
+                {copiedDelivery === 'password' ? 'Sandi Tersalin!' : 'Salin Sandi'}
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-bold text-gray-800">Template Pesan WhatsApp:</p>
+              <pre className="whitespace-pre-wrap rounded-xl border border-gray-200 bg-gray-50 p-3 text-xs text-gray-800 font-sans leading-relaxed max-h-56 overflow-y-auto">
+                {tempDelivery.whatsappMessageText}
+              </pre>
+              <p className="text-[11px] text-gray-500">
+                Demi keamanan, tombol Buka WA tidak menaruh sandi di URL. Klik{' '}
+                <strong>Salin Info</strong> lalu tempelkan langsung di chat pelanggan.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => void handleCopyDeliveryText(tempDelivery.whatsappMessageText, 'message')}
+                className="px-3.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700"
+              >
+                {copiedDelivery === 'message' ? 'Info WA Tersalin!' : 'Salin Info'}
+              </button>
+              <a
+                href={tempDelivery.whatsappDirectUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
+              >
+                Buka WA ({tempDelivery.phoneNormalized})
+              </a>
+              <button
+                type="button"
+                onClick={() => setTempDelivery(null)}
+                className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50"
+              >
+                Selesai
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

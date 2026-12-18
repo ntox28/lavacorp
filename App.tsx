@@ -4666,6 +4666,11 @@ const App: React.FC = () => {
                     window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
                 }
                 break;
+            case 'online_store_customer_accounts':
+                if (!isDemoMode && typeof window !== 'undefined') {
+                    window.dispatchEvent(new Event('nalamedia:online-store-customers-changed'));
+                }
+                break;
         }
     };
 
@@ -12123,65 +12128,89 @@ const App: React.FC = () => {
   const handleUpdateDebt = (d: DebtItem) => genericUpdateHandler('debts', d);
   const handleDeleteDebt = (id: number) => genericDeleteHandler('debts', id);
   
-  const refreshOnlineStoreAddonVisibility = useCallback(async () => {
-    if (isDemoMode || !session || !tenantInfo?.id) {
-      setIsOnlineStoreAddonActive(false);
-      setOnlineStoreAttentionCount(0);
-      return;
-    }
-    try {
-      const token = await getAccessToken();
-      if (!token) {
-        setIsOnlineStoreAddonActive(false);
-        setOnlineStoreAttentionCount(0);
+  const refreshOnlineStoreAddonVisibility = useCallback(
+    async (options?: { backgroundOnly?: boolean }) => {
+      const backgroundOnly = Boolean(options?.backgroundOnly);
+      if (isDemoMode || !session || !tenantInfo?.id) {
+        if (!backgroundOnly) {
+          setIsOnlineStoreAddonActive(false);
+          setOnlineStoreAttentionCount(0);
+        }
         return;
       }
-      const query = activeBranchId ? `?branchId=${encodeURIComponent(activeBranchId)}` : '';
-      const res = await fetch(`/api/tenant/online-store/summary${query}`, {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: 'no-store',
-      });
-      const data = await res.json().catch(() => ({}));
-      const canAccess = Boolean(res.ok && data?.ok && data?.addonAccess?.canAccess);
-      setIsOnlineStoreAddonActive(canAccess);
-      setOnlineStoreAttentionCount(
-        canAccess ? Math.max(0, Number(data?.pendingOrdersCount || 0)) : 0
-      );
-      if (!canAccess && activeMenuRef.current === 'onlineStore') {
-        setActiveMenu('dashboard');
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          if (!backgroundOnly) {
+            setIsOnlineStoreAddonActive(false);
+            setOnlineStoreAttentionCount(0);
+          }
+          return;
+        }
+        const query = activeBranchId ? `?branchId=${encodeURIComponent(activeBranchId)}` : '';
+        const res = await fetch(`/api/tenant/online-store/summary${query}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          // Non-blocking: pertahankan state terakhir bila server/jaringan sementara bermasalah
+          return;
+        }
+        const canAccess = Boolean(data?.addonAccess?.canAccess);
+        const totalAttention =
+          Math.max(0, Number(data?.pendingOrdersCount || 0)) +
+          Math.max(0, Number(data?.pendingCustomerAccountsCount || 0));
+
+        if (backgroundOnly) {
+          if (canAccess) {
+            setIsOnlineStoreAddonActive(true);
+            setOnlineStoreAttentionCount(totalAttention);
+          }
+          return;
+        }
+
+        setIsOnlineStoreAddonActive(canAccess);
+        setOnlineStoreAttentionCount(canAccess ? totalAttention : 0);
+        if (!canAccess && data?.addonAccess && activeMenuRef.current === 'onlineStore') {
+          setActiveMenu('dashboard');
+        }
+      } catch {
+        // Non-blocking: pertahankan state terakhir bila jaringan sementara gangguan
       }
-    } catch {
-      // Non-blocking: pertahankan state terakhir bila jaringan sementara gangguan
-    }
-  }, [activeBranchId, getAccessToken, isDemoMode, session, tenantInfo?.id]);
+    },
+    [activeBranchId, getAccessToken, isDemoMode, session, tenantInfo?.id]
+  );
 
   useEffect(() => {
-    void refreshOnlineStoreAddonVisibility();
+    void refreshOnlineStoreAddonVisibility({ backgroundOnly: false });
   }, [refreshOnlineStoreAddonVisibility]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
     let debounceTimer: number | null = null;
     const handleAddonEvent = () => {
-      void refreshOnlineStoreAddonVisibility();
+      void refreshOnlineStoreAddonVisibility({ backgroundOnly: false });
     };
-    const handleOrdersChangedEvent = () => {
+    const handleBackgroundAttentionEvent = () => {
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
       }
       debounceTimer = window.setTimeout(() => {
         debounceTimer = null;
-        void refreshOnlineStoreAddonVisibility();
+        void refreshOnlineStoreAddonVisibility({ backgroundOnly: true });
       }, 350);
     };
     window.addEventListener('nalamedia:online-store-addon-changed', handleAddonEvent);
-    window.addEventListener('nalamedia:online-store-orders-changed', handleOrdersChangedEvent);
+    window.addEventListener('nalamedia:online-store-orders-changed', handleBackgroundAttentionEvent);
+    window.addEventListener('nalamedia:online-store-customers-changed', handleBackgroundAttentionEvent);
     return () => {
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
       }
       window.removeEventListener('nalamedia:online-store-addon-changed', handleAddonEvent);
-      window.removeEventListener('nalamedia:online-store-orders-changed', handleOrdersChangedEvent);
+      window.removeEventListener('nalamedia:online-store-orders-changed', handleBackgroundAttentionEvent);
+      window.removeEventListener('nalamedia:online-store-customers-changed', handleBackgroundAttentionEvent);
     };
   }, [refreshOnlineStoreAddonVisibility]);
 
@@ -12509,7 +12538,7 @@ const App: React.FC = () => {
       case 'cashFlow': return <CashFlow allOrders={allOrders} unprocessedOrders={unprocessedOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} storeInfo={displayStoreInfo} ownerMonthlyClosings={ownerMonthlyClosings} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddCashTransfer={handleAddCashTransfer} onUpdateCashTransfer={handleUpdateCashTransfer} onDeleteCashTransfer={handleDeleteCashTransfer} onSaveAccountBalanceMeta={handleSaveAccountBalanceMeta} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} />;
       case 'ownerFinance': return <OwnerFinance config={ownerFinanceConfig} transactions={ownerTransactions} monthlyClosings={ownerMonthlyClosings} allOrders={allOrders} receivables={receivables} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} userLevel={profile?.level} isTenantOwner={isTenantOwner} activeBranchId={activeBranch?.id || activeBranchId} activeBranchName={activeBranch?.name} getAccessToken={getAccessToken} serverCashBalances={serverCashBalances} serverMonthlySummary={serverOwnerMonthlySummary} isLoadingServerMonthlySummary={isLoadingServerOwnerMonthlySummary} onRefreshServerMonthlySummary={() => void fetchServerOwnerMonthlySummary(true)} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onNavigateMenu={handleMenuClick} payrollRecords={payrollRecords} assets={assets} debts={debts} suppliers={suppliers} legacyReceivables={legacyReceivables} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} wasteRecords={wasteRecords} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} unprocessedOrders={unprocessedOrders} inventory={inventory} menuPermissions={userPermissions} storeInfo={displayStoreInfo} onSaveConfig={handleSaveOwnerFinanceConfig} onPaySalary={handlePayOwnerSalary} onAccrueSalary={handleAccrueOwnerSalary} onCloseMonth={handleCloseOwnerMonth} onDeleteMonthlyClosing={handleDeleteOwnerMonthlyClosing} onPayoutBonus={handlePayoutOwnerBonus} onWithdrawPrive={handleWithdrawOwnerPrive} onUseAllocationBucket={handleUseOwnerAllocationBucket} onUpdateTransaction={handleUpdateOwnerTransaction} onDeleteTransaction={handleDeleteOwnerTransaction} onAddCashTransfer={handleAddCashTransfer} onAddAsset={handleAddAsset} onUpdateAsset={handleUpdateAsset} onDeleteAsset={handleDeleteAsset} onAddDebt={handleAddDebt} onUpdateDebt={handleUpdateDebt} onDeleteDebt={handleDeleteDebt} />;
       case 'sales': return <Sales unprocessedOrders={unprocessedOrders} onSaveOrder={handleSaveOrder} onUpdateOrder={handleUpdateOrder} onProcessOrder={handleProcessOrder} onDeleteOrder={handleDeleteOrder} products={products} categories={categories} finishings={finishings} customers={customers} onAddCustomer={handleAddCustomer} allOrders={allOrders} boardData={boardData} noteCounter={noteCounter} notePrefix={notePrefix} onUpdateNoteSettings={handleUpdateNoteSettings} receivables={receivables} profile={profile} onSaveLegacyOrder={handleSaveLegacyOrder} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} storeInfo={displayStoreInfo} paymentMethods={paymentMethods} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} tenantPlan={tenantInfo?.plan} activeBranchId={activeBranch?.id || activeBranchId} getAccessToken={getAccessToken} isFullHistoryLoaded={isFullHistoryLoaded} tenantAiSettings={tenantAiSettings} pendingOnlineStoreOrderForPos={pendingOnlineStoreOrderForPos} onClearPendingOnlineStoreOrderForPos={() => setPendingOnlineStoreOrderForPos(null)} onOpenOnlineStoreOrder={(preset) => { setOnlineStoreFocusPreset({ query: preset?.query, subFilter: preset?.subFilter || 'paid_unconfirmed', nonce: Date.now() }); handleMenuClick('onlineStore'); }} />;
-      case 'onlineStore': return <OnlineStoreWorkspace activeBranchId={activeBranch?.id || activeBranchId} activeBranchName={activeBranch?.name} storeName={displayStoreInfo.name} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} getAccessToken={getAccessToken} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} onAddCustomer={handleAddCustomer} onSaveOrderToPos={handleSaveOnlineStoreOrderToPos} onSendOrderToPos={(order) => { setPendingOnlineStoreOrderForPos(order); handleMenuClick('sales'); }} onOpenOnlineStoreSettings={() => { setSettingsInitialTab('addons'); setActiveMenu('settings'); }} onOpenReceivableByNota={handleOpenReceivableSearch} onPosDataChanged={() => void handleManualSyncWorkspace('Menyinkronkan order POS Online Store...')} focusPreset={onlineStoreFocusPreset} onClearFocusPreset={() => setOnlineStoreFocusPreset(null)} onAttentionCountChanged={(nextCount) => setOnlineStoreAttentionCount(Math.max(0, nextCount))} />;
+      case 'onlineStore': return <OnlineStoreWorkspace activeBranchId={activeBranch?.id || activeBranchId} activeBranchName={activeBranch?.name} storeName={displayStoreInfo.name} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} getAccessToken={getAccessToken} products={products} categories={categories} finishings={finishings} customers={customers} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} onAddCustomer={handleAddCustomer} onSaveOrderToPos={handleSaveOnlineStoreOrderToPos} onSendOrderToPos={(order) => { setPendingOnlineStoreOrderForPos(order); handleMenuClick('sales'); }} onOpenOnlineStoreSettings={() => { setSettingsInitialTab('addons'); setActiveMenu('settings'); }} onOpenReceivableByNota={handleOpenReceivableSearch} onPosDataChanged={() => void handleManualSyncWorkspace('Menyinkronkan order POS Online Store...')} onPosCustomerCreated={(created) => { setCustomers((prev) => prev.some((c) => c.id === created.id) ? prev : [...prev, { id: created.id, name: created.name, contact: created.contact, level: created.level, joinDate: created.joinDate }]); }} focusPreset={onlineStoreFocusPreset} onClearFocusPreset={() => setOnlineStoreFocusPreset(null)} onAttentionCountChanged={(nextCount) => setOnlineStoreAttentionCount(Math.max(0, nextCount))} />;
       case 'receivables': return <Receivables receivables={receivables} unprocessedOrders={unprocessedOrders} legacyReceivables={legacyReceivables} allOrders={allOrders} boardData={boardData} products={products} finishings={finishings} customers={customers} categories={categories} onProcessPayment={handleProcessPayment} onPayUnprocessedOrder={handlePayUnprocessedOrder} onPayLegacyReceivable={handlePayLegacyReceivable} onBulkProcessPayment={handleBulkProcessPayment} onUpdatePaidPayments={handleUpdateReceivablePayments} onRefreshReceivable={handleRefreshSingleReceivable} getAccessToken={getAccessToken} expenses={expenses} expenseMetadata={expenseMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} initialCash={initialCash} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeCashSnapshot={liveStoreCashSnapshot} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateInitialCash={handleUpdateInitialCash} onUpdateCashDrawerInitial={handleUpdateCashDrawerInitial} onSetorCash={handleSetorCash} onUpdateCashDrawerLog={handleUpdateCashDrawerLog} onDeleteCashDrawerLog={handleDeleteCashDrawerLog} paymentMethods={paymentMethods} storeInfo={displayStoreInfo} platformBranding={platformBranding} tenantPublicSlug={isDemoMode ? null : tenantInfo?.publicSlug} onUpdateDueDate={handleUpdateReceivableDueDate} onBulkUpdateDueDate={handleBulkUpdateReceivableDueDate} notificationSettings={notificationSettings} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} externalSearchPreset={receivablesSearchPreset} onSearchHistory={handleSearchReceivablesHistory} onOpenQRScanner={handleOpenQRScannerFromReceivables} />;
       case 'expenses': return <Expenses expenses={expenses} expenseMetadata={expenseMetadata} suppliers={suppliers} supplierBills={supplierBills} debts={debts} bankInstallments={bankInstallments} privateExpenses={privateExpenses} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} storeInfo={displayStoreInfo} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} onSearchExpensesHistory={handleSearchExpensesHistory} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} onAddExpense={handleAddExpense} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onAddSupplierBill={handleAddSupplierBill} onAddSupplierBillsBatch={handleAddSupplierBillsBatch} onUpdateSupplierBill={handleUpdateSupplierBill} onPaySupplierBill={handlePaySupplierBill} onBulkPaySupplierBills={handleBulkPaySupplierBills} onUpdateSupplierBillPayment={handleUpdateSupplierBillPayment} onDeleteSupplierBillPayment={handleDeleteSupplierBillPayment} onDeleteSupplierBill={handleDeleteSupplierBill} onAddBankInstallment={handleAddBankInstallment} onUpdateBankInstallment={handleUpdateBankInstallment} onPayBankInstallment={handlePayBankInstallment} onUpdateBankInstallmentPayment={handleUpdateBankInstallmentPayment} onDeleteBankInstallmentPayment={handleDeleteBankInstallmentPayment} onDeleteBankInstallment={handleDeleteBankInstallment} onAddPrivateExpense={handleAddPrivateExpense} onUpdatePrivateExpense={handleUpdatePrivateExpense} onToggleReimbursePrivateExpense={handleToggleReimbursePrivateExpense} onDeletePrivateExpense={handleDeletePrivateExpense} />;
       case 'purchases': return <Purchases purchases={purchases} suppliers={suppliers} supplierBills={supplierBills} expenseMetadata={expenseMetadata} inventory={inventory} inventoryMetadata={inventoryMetadata} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} currentUserName={profile?.name} userLevel={profile?.level} isTenantOwner={isTenantOwner} onAddPurchase={handleAddPurchase} onUpdatePurchasePayment={handleUpdatePurchasePayment} onDeletePurchase={handleDeletePurchase} onAddInventoryItem={handleAddInventoryItem} isDemoMode={isDemoMode} isFullPurchasesLoaded={isFullPurchasesLoaded} loadedCutoffYmd={purchasesLoadedCutoffYmd} loadedPurchaseRanges={loadedPurchaseRanges} onLoadPurchasesPeriod={handleLoadPurchasesPeriod} />;

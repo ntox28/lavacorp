@@ -125,7 +125,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         href="#"
         title={
           attentionCount > 0
-            ? `${item.label} (${attentionCount} pesanan perlu ditindaklanjuti)`
+            ? `${item.label} (${attentionCount} pesanan & verifikasi pelanggan menunggu tindakan)`
             : item.label
         }
         onClick={(e) => {

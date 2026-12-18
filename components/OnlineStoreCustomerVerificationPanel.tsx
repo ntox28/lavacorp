@@ -15,7 +15,8 @@ interface OnlineStoreCustomerVerificationPanelProps {
   getAccessToken: () => Promise<string | null>;
   onOpenOnlineStoreSettings: () => void;
   onPendingCountChanged?: (pendingCount: number) => void;
-  onPosDataChanged?: () => void;
+  onPosCustomerCreated?: (customer: OnlineStoreOfflineCustomerCandidate) => void;
+  onTempPasswordIssued?: (delivery: OnlineStoreTempPasswordDelivery) => void;
 }
 
 type StatusFilterKey = 'pending' | 'active' | 'rejected' | 'suspended' | 'all';
@@ -71,7 +72,8 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
   getAccessToken,
   onOpenOnlineStoreSettings,
   onPendingCountChanged,
-  onPosDataChanged,
+  onPosCustomerCreated,
+  onTempPasswordIssued,
 }) => {
   const [accounts, setAccounts] = useState<OnlineStoreCustomerAccountAdminItem[]>([]);
   const [counts, setCounts] = useState<OnlineStoreCustomerAccountCounts>(EMPTY_COUNTS);
@@ -97,7 +99,6 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
   const [modalLevel, setModalLevel] = useState<OnlineStoreCustomerPriceLevel>('End Customer');
   const [modalLinkMode, setModalLinkMode] = useState<'existing' | 'create_new' | 'none'>('none');
   const [modalLinkedCustomerId, setModalLinkedCustomerId] = useState<number | null>(null);
-  const [modalSyncPosLevel, setModalSyncPosLevel] = useState(true);
   const [modalAdminNote, setModalAdminNote] = useState('');
   const [branchSearchQuery, setBranchSearchQuery] = useState('');
   const [branchCandidates, setBranchCandidates] = useState<OnlineStoreOfflineCustomerCandidate[]>(
@@ -112,7 +113,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
   );
   const [rejectReason, setRejectReason] = useState('');
 
-  // Modal Pengiriman Sandi Sementara (Sekali Tampil)
+  // Fallback Modal Pengiriman Sandi Sementara (bila tidak di-host di OnlineStoreWorkspace)
   const [tempDelivery, setTempDelivery] = useState<OnlineStoreTempPasswordDelivery | null>(null);
   const [copiedDelivery, setCopiedDelivery] = useState<'message' | 'password' | null>(null);
 
@@ -187,6 +188,23 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
     void loadAccounts(false);
   }, [loadAccounts]);
 
+  useEffect(() => {
+    if (isDemoMode || typeof window === 'undefined') return;
+    let timer: number | null = null;
+    const handleCustomersChanged = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        void loadAccounts(true);
+      }, 450);
+    };
+    window.addEventListener('nalamedia:online-store-customers-changed', handleCustomersChanged);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      window.removeEventListener('nalamedia:online-store-customers-changed', handleCustomersChanged);
+    };
+  }, [isDemoMode, loadAccounts]);
+
   const searchBranchCustomers = useCallback(
     async (query: string) => {
       if (isDemoMode) return;
@@ -222,18 +240,20 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
     setModalMode(mode);
     setModalAccount(acc);
     setModalAdminNote(acc.adminNote || '');
-    setModalSyncPosLevel(true);
 
     const firstOffline = acc.offlineCandidates[0] || null;
     if (acc.linkedCustomer) {
       setModalLinkMode('existing');
       setModalLinkedCustomerId(acc.linkedCustomer.id);
-      setModalLevel(acc.approvedLevel || acc.linkedCustomer.level);
-      setBranchCandidates([acc.linkedCustomer, ...acc.offlineCandidates.filter((c) => c.id !== acc.linkedCustomer?.id)]);
+      setModalLevel(acc.linkedCustomer.level);
+      setBranchCandidates([
+        acc.linkedCustomer,
+        ...acc.offlineCandidates.filter((c) => c.id !== acc.linkedCustomer?.id),
+      ]);
     } else if (firstOffline) {
       setModalLinkMode('existing');
       setModalLinkedCustomerId(firstOffline.id);
-      setModalLevel(mode === 'approve' ? firstOffline.level : acc.approvedLevel);
+      setModalLevel(firstOffline.level);
       setBranchCandidates(acc.offlineCandidates);
     } else {
       setModalLinkMode(mode === 'approve' ? 'create_new' : 'none');
@@ -261,6 +281,20 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
       const token = await getAccessToken();
       if (!token) return;
 
+      const selectedExistingCandidate =
+        modalLinkMode === 'existing'
+          ? branchCandidates.find((c) => c.id === modalLinkedCustomerId) ||
+            (modalAccount.linkedCustomer?.id === modalLinkedCustomerId
+              ? modalAccount.linkedCustomer
+              : null) ||
+            modalAccount.offlineCandidates.find((c) => c.id === modalLinkedCustomerId) ||
+            null
+          : null;
+      const effectiveLevelToSubmit =
+        modalLinkMode === 'existing' && selectedExistingCandidate
+          ? selectedExistingCandidate.level
+          : modalLevel;
+
       if (modalMode === 'approve') {
         const res = await fetch(
           `/api/tenant/online-store/customers/${encodeURIComponent(modalAccount.id)}/approve`,
@@ -271,10 +305,10 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
               Authorization: `Bearer ${token}`,
             },
             body: JSON.stringify({
-              approvedLevel: modalLevel,
+              approvedLevel: effectiveLevelToSubmit,
               linkMode: modalLinkMode,
               linkedCustomerId: modalLinkMode === 'existing' ? modalLinkedCustomerId : null,
-              syncLevelToPosCustomer: modalSyncPosLevel,
+              syncLevelToPosCustomer: false,
               adminNote: modalAdminNote,
             }),
           }
@@ -288,18 +322,28 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
           return;
         }
 
+        const delivery = data.delivery as OnlineStoreTempPasswordDelivery | undefined;
+        const resolvedLevel = delivery?.approvedLevel || effectiveLevelToSubmit;
+
         setModalMode(null);
         setModalAccount(null);
-        if (data.delivery) {
-          setTempDelivery(data.delivery as OnlineStoreTempPasswordDelivery);
-          setCopiedDelivery(null);
+        if (delivery) {
+          if (onTempPasswordIssued) {
+            onTempPasswordIssued(delivery);
+          } else {
+            setTempDelivery(delivery);
+            setCopiedDelivery(null);
+          }
         }
         setFeedback({
           type: 'success',
-          text: `Akun ${modalAccount.displayName} disetujui (Level: ${modalLevel}). Salin info login dan kirim ke WhatsApp pelanggan.`,
+          text: `Akun ${modalAccount.displayName} disetujui (Level: ${resolvedLevel}). Salin info login dan kirim ke WhatsApp pelanggan.`,
         });
-        if (modalLinkMode === 'create_new' || (modalLinkMode === 'existing' && modalSyncPosLevel)) {
-          onPosDataChanged?.();
+        if (data.createdCustomer && onPosCustomerCreated) {
+          onPosCustomerCreated(data.createdCustomer as OnlineStoreOfflineCustomerCandidate);
+        }
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('nalamedia:online-store-customers-changed'));
         }
         await loadAccounts(true);
       } else {
@@ -313,9 +357,9 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
             },
             body: JSON.stringify({
               action: 'update_link_level',
-              approvedLevel: modalLevel,
+              approvedLevel: effectiveLevelToSubmit,
               linkedCustomerId: modalLinkMode === 'existing' ? modalLinkedCustomerId : null,
-              syncLevelToPosCustomer: modalSyncPosLevel,
+              syncLevelToPosCustomer: false,
               adminNote: modalAdminNote,
             }),
           }
@@ -332,11 +376,8 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         setModalAccount(null);
         setFeedback({
           type: 'success',
-          text: `Level harga & tautan POS untuk ${modalAccount.displayName} berhasil diperbarui.`,
+          text: `Pengaturan level & tautan POS untuk ${modalAccount.displayName} berhasil diperbarui.`,
         });
-        if (modalLinkMode === 'existing' && modalSyncPosLevel) {
-          onPosDataChanged?.();
-        }
         await loadAccounts(true);
       }
     } catch (err: unknown) {
@@ -372,8 +413,13 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         return;
       }
       if (data.delivery) {
-        setTempDelivery(data.delivery as OnlineStoreTempPasswordDelivery);
-        setCopiedDelivery(null);
+        const delivery = data.delivery as OnlineStoreTempPasswordDelivery;
+        if (onTempPasswordIssued) {
+          onTempPasswordIssued(delivery);
+        } else {
+          setTempDelivery(delivery);
+          setCopiedDelivery(null);
+        }
       }
       setFeedback({
         type: 'success',
@@ -434,6 +480,9 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
               ? `Akun ${acc.displayName} dinonaktifkan dan sesi login dicabut.`
               : `Akun ${acc.displayName} diaktifkan kembali.`,
       });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('nalamedia:online-store-customers-changed'));
+      }
       await loadAccounts(true);
     } catch (err: unknown) {
       setFeedback({
@@ -499,8 +548,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
 
       {!schemaNotReady && !canManage && (
         <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
-          Mode Lihat Saja: Persetujuan akun, penetapan 5 level harga POS, dan reset sandi sementara
-          hanya dapat dilakukan oleh <strong>Owner, Admin, atau Office</strong>.
+          Mode Lihat Saja: Akun Anda belum memiliki izin pengelolaan verifikasi pelanggan Online Store.
         </div>
       )}
 
@@ -825,26 +873,59 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
             </div>
 
             <form onSubmit={handleSubmitModal} className="space-y-4">
-              {/* Pilih 5 Level Resmi POS */}
-              <div>
-                <label className="block text-xs font-bold text-gray-800 mb-1.5">
-                  Level Harga Resmi POS
-                </label>
-                <select
-                  value={modalLevel}
-                  onChange={(e) => setModalLevel(e.target.value as OnlineStoreCustomerPriceLevel)}
-                  className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-semibold focus:border-indigo-500 focus:ring-indigo-500"
-                >
-                  {ONLINE_STORE_CUSTOMER_PRICE_LEVELS.map((lvl) => (
-                    <option key={lvl} value={lvl}>
-                      {lvl}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[11px] text-gray-500 mt-1">
-                  Harga etalase pembeli akan dihitung otomatis di server sesuai level yang dipilih.
-                </p>
-              </div>
+              {/* Level Harga Resmi POS (Terkunci mengikuti POS bila tertaut pelanggan lama) */}
+              {(() => {
+                const selectedPosCustomer =
+                  modalLinkMode === 'existing'
+                    ? branchCandidates.find((c) => c.id === modalLinkedCustomerId) ||
+                      (modalAccount.linkedCustomer?.id === modalLinkedCustomerId
+                        ? modalAccount.linkedCustomer
+                        : null) ||
+                      modalAccount.offlineCandidates.find((c) => c.id === modalLinkedCustomerId) ||
+                      null
+                    : null;
+
+                if (modalLinkMode === 'existing') {
+                  return (
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-indigo-950">
+                          Level Harga Resmi POS (Terkunci)
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-white border border-indigo-200 text-xs font-extrabold text-indigo-900">
+                          {selectedPosCustomer ? selectedPosCustomer.level : 'Pilih pelanggan POS'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-indigo-900/80">
+                        Mengikuti level data master POS cabang. Untuk mengubah level pelanggan lama,
+                        ubah melalui menu <strong>Data Master → Pelanggan</strong>.
+                      </p>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div>
+                    <label className="block text-xs font-bold text-gray-800 mb-1.5">
+                      Level Harga Resmi POS
+                    </label>
+                    <select
+                      value={modalLevel}
+                      onChange={(e) => setModalLevel(e.target.value as OnlineStoreCustomerPriceLevel)}
+                      className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs font-semibold focus:border-indigo-500 focus:ring-indigo-500"
+                    >
+                      {ONLINE_STORE_CUSTOMER_PRICE_LEVELS.map((lvl) => (
+                        <option key={lvl} value={lvl}>
+                          {lvl}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[11px] text-gray-500 mt-1">
+                      Harga etalase pembeli akan dihitung otomatis di server sesuai level yang dipilih.
+                    </p>
+                  </div>
+                );
+              })()}
 
               {/* Tautan ke Pelanggan POS Cabang */}
               <div className="space-y-2 border-t border-gray-100 pt-3">
@@ -946,9 +1027,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                                 checked={modalLinkedCustomerId === cand.id}
                                 onChange={() => {
                                   setModalLinkedCustomerId(cand.id);
-                                  if (modalMode === 'approve') {
-                                    setModalLevel(cand.level);
-                                  }
+                                  setModalLevel(cand.level);
                                 }}
                               />
                               <span className="truncate font-semibold">{cand.name}</span>
@@ -963,15 +1042,6 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                         ))
                       )}
                     </div>
-                    <label className="flex items-center gap-2 text-[11px] text-gray-700 pt-1">
-                      <input
-                        type="checkbox"
-                        checked={modalSyncPosLevel}
-                        onChange={(e) => setModalSyncPosLevel(e.target.checked)}
-                        className="rounded border-gray-300 text-indigo-600"
-                      />
-                      Sinkronkan level harga yang dipilih ke data pelanggan POS tersebut
-                    </label>
                   </div>
                 )}
               </div>

@@ -152,6 +152,7 @@ import {
 } from './server/services/linkedDevicesService.js';
 import {
   checkPublicStorefrontOrderStatuses,
+  clearTenantOnlineStoreAccessCache,
   deleteTenantOnlineStoreAsset,
   executeTenantOnlineStoreRestoreChunk,
   exportTenantOnlineStoreBackup,
@@ -9117,6 +9118,10 @@ export function createApiApp(): express.Express {
         return res.status(500).json({ error: updateErr.message || 'Gagal memperbarui status add-on.' });
       }
 
+      if (rawCode === 'online_store') {
+        clearTenantOnlineStoreAccessCache(ctx.tenant.id);
+      }
+
       return res.json({ ok: true, addonCode: rawCode, disabledByOwner: !enabled });
     } catch (err: unknown) {
       return res.status(500).json({
@@ -9709,7 +9714,7 @@ export function createApiApp(): express.Express {
 
   // ============================================================================
   // TENANT ONLINE STORE CUSTOMER VERIFICATION & APPROVAL (Satu Pintu Online Store)
-  // RBAC: Owner, Admin, Office (Kasir default read-only kecuali diizinkan)
+  // RBAC: Mengikuti izin akses halaman Online Store (Owner / menuPermissions)
   // ============================================================================
   app.get('/api/tenant/online-store/customers', async (req: Request, res: Response) => {
     try {
@@ -9820,7 +9825,7 @@ export function createApiApp(): express.Express {
           req.body?.linkedCustomerId !== undefined && req.body?.linkedCustomerId !== null
             ? Number(req.body.linkedCustomerId)
             : null,
-        syncLevelToPosCustomer: req.body?.syncLevelToPosCustomer !== false,
+        syncLevelToPosCustomer: false,
         adminNote: typeof req.body?.adminNote === 'string' ? req.body.adminNote : undefined,
       });
 
@@ -9922,7 +9927,7 @@ export function createApiApp(): express.Express {
             : req.body?.linkedCustomerId === null
               ? null
               : Number(req.body.linkedCustomerId),
-        syncLevelToPosCustomer: req.body?.syncLevelToPosCustomer !== false,
+        syncLevelToPosCustomer: false,
         rejectionReason:
           typeof req.body?.rejectionReason === 'string' ? req.body.rejectionReason : undefined,
         adminNote: typeof req.body?.adminNote === 'string' ? req.body.adminNote : undefined,

@@ -557,23 +557,90 @@ function normalizeOrderRow(raw: Record<string, unknown>): OnlineStoreOrderRecord
   };
 }
 
+interface CachedOnlineStoreEntitlement {
+  key: string;
+  checkedAt: number;
+  addonsSchemaNotReady: boolean;
+  access: EffectiveAddonAccess;
+}
+
+const ONLINE_STORE_ENTITLEMENT_CACHE_TTL_MS = 15_000;
+const ONLINE_STORE_ENTITLEMENT_STALE_FALLBACK_MS = 5 * 60_000;
+const onlineStoreEntitlementCache = new Map<string, CachedOnlineStoreEntitlement>();
+
+function buildEntitlementCacheKey(tenant: TenantSubscriptionSnapshot): string {
+  return [
+    tenant.id,
+    String(tenant.status || '').trim().toLowerCase(),
+    String(tenant.trial_ends_at ?? tenant.trialEndsAt ?? ''),
+    String(tenant.current_period_end ?? tenant.currentPeriodEnd ?? ''),
+  ].join('|');
+}
+
+export function clearTenantOnlineStoreAccessCache(tenantId?: string): void {
+  if (!tenantId) {
+    onlineStoreEntitlementCache.clear();
+    return;
+  }
+  onlineStoreEntitlementCache.delete(tenantId);
+}
+
 export async function evaluateTenantOnlineStoreAccess(
   adminClient: SupabaseClient,
-  tenant: TenantSubscriptionSnapshot
+  tenant: TenantSubscriptionSnapshot,
+  options?: { bypassCache?: boolean; allowStaleFallbackOnError?: boolean }
 ): Promise<{
   addonsSchemaNotReady: boolean;
   access: EffectiveAddonAccess;
 }> {
-  const addonsRes = await loadTenantAddonsRows(adminClient, tenant.id);
-  const access = evaluateAddonAccess({
-    addonCode: 'online_store',
-    tenant,
-    record: addonsRes.records.online_store,
-  });
-  return {
-    addonsSchemaNotReady: addonsRes.schemaNotReady,
-    access,
-  };
+  const cacheKey = buildEntitlementCacheKey(tenant);
+  const nowMs = Date.now();
+  const cached = onlineStoreEntitlementCache.get(tenant.id);
+
+  if (
+    !options?.bypassCache &&
+    cached &&
+    cached.key === cacheKey &&
+    nowMs - cached.checkedAt < ONLINE_STORE_ENTITLEMENT_CACHE_TTL_MS
+  ) {
+    return {
+      addonsSchemaNotReady: cached.addonsSchemaNotReady,
+      access: cached.access,
+    };
+  }
+
+  try {
+    const addonsRes = await loadTenantAddonsRows(adminClient, tenant.id);
+    const access = evaluateAddonAccess({
+      addonCode: 'online_store',
+      tenant,
+      record: addonsRes.records.online_store,
+    });
+    onlineStoreEntitlementCache.set(tenant.id, {
+      key: cacheKey,
+      checkedAt: nowMs,
+      addonsSchemaNotReady: addonsRes.schemaNotReady,
+      access,
+    });
+    return {
+      addonsSchemaNotReady: addonsRes.schemaNotReady,
+      access,
+    };
+  } catch (err) {
+    if (
+      options?.allowStaleFallbackOnError &&
+      cached &&
+      cached.key === cacheKey &&
+      cached.access.canAccess &&
+      nowMs - cached.checkedAt < ONLINE_STORE_ENTITLEMENT_STALE_FALLBACK_MS
+    ) {
+      return {
+        addonsSchemaNotReady: cached.addonsSchemaNotReady,
+        access: cached.access,
+      };
+    }
+    throw err;
+  }
 }
 
 export async function listOnlineStoreTemplates(
@@ -829,7 +896,10 @@ export async function getTenantOnlineStoreBundle(params: {
   const includeExtras = params.includeTemplatesAndBranches !== false;
 
   const [entitlementRes, templatesRes, branchesRes, storeRes] = await Promise.all([
-    evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant),
+    evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant, {
+      bypassCache: includeExtras,
+      allowStaleFallbackOnError: !includeExtras,
+    }),
     includeExtras
       ? listOnlineStoreTemplates(params.adminClient, { includeInactive: false })
       : Promise.resolve({ schemaNotReady: false, templates: [] as OnlineStoreTemplateMeta[] }),
