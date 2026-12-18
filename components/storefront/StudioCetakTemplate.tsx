@@ -25,9 +25,9 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
   onQuickAddProduct,
   onOpenCart,
   onOpenHistory,
+  canOrder = true,
   customerAccountsEnabled = false,
   customerSession = null,
-  hasPendingAccountRegistration = false,
   onOpenAccount,
 }) => {
   const { store } = payload;
@@ -95,17 +95,25 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-shrink-0">
+            {waHref && (
+              <a
+                href={waHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center px-2.5 sm:px-3 py-2 rounded-md border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              >
+                <span className="sm:hidden">WA</span>
+                <span className="hidden sm:inline">WhatsApp</span>
+              </a>
+            )}
             {customerAccountsEnabled && onOpenAccount && (
               <button
                 type="button"
                 onClick={onOpenAccount}
                 className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-md border text-xs font-semibold whitespace-nowrap ${
-                  customerSession?.mustChangePassword ||
-                  (!customerSession?.authenticated && hasPendingAccountRegistration)
-                    ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                    : customerSession?.authenticated
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  customerSession?.authenticated
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                 }`}
               >
                 <span className="max-w-[76px] truncate">
@@ -113,44 +121,41 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
                     ? customerSession.displayName.split(' ')[0] || 'Akun'
                     : 'Akun'}
                 </span>
-                {customerSession?.mustChangePassword ? (
-                  <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
-                ) : !customerSession?.authenticated && hasPendingAccountRegistration ? (
-                  <span
-                    className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
-                    title="Pengajuan akun menunggu verifikasi"
-                  />
-                ) : customerSession?.authenticated &&
-                  customerSession.effectivePriceLevel !== 'End Customer' ? (
-                  <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
-                    {customerSession.effectivePriceLevel}
-                  </span>
-                ) : null}
+                {customerSession?.authenticated &&
+                  customerSession.effectivePriceLevel !== 'End Customer' && (
+                    <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
+                      {customerSession.effectivePriceLevel}
+                    </span>
+                  )}
               </button>
             )}
-            <button
-              type="button"
-              onClick={onOpenHistory}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-md border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-            >
-              <span>Riwayat</span>
-              {historyCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[11px] font-bold text-slate-800 tabular-nums">
-                  {historyCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={onOpenCart}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs sm:text-sm font-bold text-white whitespace-nowrap"
-              style={{ backgroundColor: theme.accentHex }}
-            >
-              <span>Order</span>
-              <span className="px-1.5 py-0.5 rounded bg-black/20 text-xs tabular-nums">
-                {cartCount}
-              </span>
-            </button>
+            {canOrder && (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenHistory}
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-md border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  <span>Riwayat</span>
+                  {historyCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[11px] font-bold text-slate-800 tabular-nums">
+                      {historyCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenCart}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-xs sm:text-sm font-bold text-white whitespace-nowrap"
+                  style={{ backgroundColor: theme.accentHex }}
+                >
+                  <span>Order</span>
+                  <span className="px-1.5 py-0.5 rounded bg-black/20 text-xs tabular-nums">
+                    {cartCount}
+                  </span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       </header>
@@ -342,17 +347,19 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
                           {formatUnitShort(product.unitType, product.isAreaBased)}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={!store.isOpen}
-                          onClick={() => onOpenProduct(product)}
-                          className="px-3 py-1.5 rounded-md text-xs font-bold text-white whitespace-nowrap disabled:opacity-40"
-                          style={{ backgroundColor: theme.accentHex }}
-                        >
-                          {product.isAreaBased ? 'Atur Ukuran' : 'Pesan'}
-                        </button>
-                      </div>
+                      {canOrder && (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!store.isOpen}
+                            onClick={() => onOpenProduct(product)}
+                            className="px-3 py-1.5 rounded-md text-xs font-bold text-white whitespace-nowrap disabled:opacity-40"
+                            style={{ backgroundColor: theme.accentHex }}
+                          >
+                            {product.isAreaBased ? 'Atur Ukuran' : 'Pesan'}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </article>
@@ -362,7 +369,7 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
         )}
       </main>
 
-      {cartCount > 0 && (
+      {canOrder && cartCount > 0 && (
         <div className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 px-4 py-2.5 shadow-lg">
           <button
             type="button"

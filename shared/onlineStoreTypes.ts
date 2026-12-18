@@ -461,6 +461,8 @@ export interface OnlineStoreOfflineCustomerCandidate {
   contact: string;
   level: OnlineStoreCustomerPriceLevel;
   joinDate: string;
+  existingAccountId?: string | null;
+  existingAccountStatus?: OnlineStoreCustomerAccountStatus | null;
 }
 
 export interface OnlineStoreCustomerAccountAdminItem {
@@ -482,6 +484,8 @@ export interface OnlineStoreCustomerAccountAdminItem {
   mustChangePassword: boolean;
   tempPasswordExpiresAt: string | null;
   hasPassword: boolean;
+  failedLoginCount?: number;
+  lockedUntil?: string | null;
   lastLoginAt: string | null;
   rejectionReason: string;
   adminNote: string;
@@ -505,10 +509,29 @@ export interface OnlineStoreTempPasswordDelivery {
   phoneNormalized: string;
   approvedLevel: OnlineStoreCustomerPriceLevel;
   tempPassword: string;
-  expiresAt: string;
+  memberId?: string;
+  expiresAt: string | null;
   storeUrl: string;
   whatsappMessageText: string;
   whatsappDirectUrl: string;
+}
+
+export interface PublicStorefrontMemberCheckResult {
+  found: boolean;
+  maskedName: string;
+  maskedPhone: string;
+  joinedDateLabel: string;
+  hasOnlineAccess: boolean;
+  notice: string;
+}
+
+export interface PublicStorefrontLoginLookupResult {
+  found: boolean;
+  maskedName: string;
+  maskedPhone: string;
+  phoneDisplay: string;
+  confirmationMessage: string;
+  isLocked?: boolean;
 }
 
 export interface PublicStorefrontCustomerSession {

@@ -20,6 +20,8 @@ import {
   type OnlineStoreTempPasswordDelivery,
   type PublicCustomerAccountOrderItem,
   type PublicStorefrontCustomerSession,
+  type PublicStorefrontLoginLookupResult,
+  type PublicStorefrontMemberCheckResult,
 } from '../../shared/onlineStoreTypes.js';
 import {
   evaluateAddonAccess,
@@ -34,21 +36,14 @@ const CUSTOMER_ACCOUNT_TABLES = [
 ];
 
 export const STOREFRONT_CUSTOMER_COOKIE_NAME = 'nala_os_csess';
-const TEMP_PASSWORD_TTL_MS = 48 * 60 * 60 * 1000; // 48 jam
 const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 hari
 const MAX_FAILED_LOGIN_ATTEMPTS = 5;
-const LOGIN_LOCKOUT_MS = 15 * 60 * 1000; // 15 menit
+const LOGIN_LOCKOUT_MS = 30 * 60 * 1000; // 30 menit (ketat untuk proteksi 4 digit acak Nomor ID)
 
 const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const SCRYPT_KEYLEN = 64;
-
-// Karakter jelas (tanpa 0/O/1/l/I agar mudah diketik manual dari pesan WA)
-const TEMP_PW_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-const TEMP_PW_LOWER = 'abcdefghjkmnpqrstuvwxyz';
-const TEMP_PW_DIGITS = '23456789';
-const TEMP_PW_ALL = `${TEMP_PW_UPPER}${TEMP_PW_LOWER}${TEMP_PW_DIGITS}`;
 
 // Dummy hash untuk menyamakan waktu komputasi ketika akun tidak ditemukan
 const DUMMY_PASSWORD_HASH =
@@ -145,23 +140,110 @@ async function verifyPasswordScrypt(password: string, storedHash: string | null 
   }
 }
 
-function generateTemporaryPassword(length = 8): string {
-  const chars: string[] = [
-    TEMP_PW_UPPER[crypto.randomInt(0, TEMP_PW_UPPER.length)],
-    TEMP_PW_LOWER[crypto.randomInt(0, TEMP_PW_LOWER.length)],
-    TEMP_PW_DIGITS[crypto.randomInt(0, TEMP_PW_DIGITS.length)],
-  ];
-  while (chars.length < length) {
-    chars.push(TEMP_PW_ALL[crypto.randomInt(0, TEMP_PW_ALL.length)]);
+/**
+ * Fungsi masking nama terpusat di backend (dipakai bersama oleh Cek Data Member & Login Langkah 1)
+ * agar nama asli tidak pernah keluar ke respons JSON publik.
+ * Contoh: "Antok Sugiyanto" -> "An*** Su*******"
+ */
+export function maskCustomerNameForPublic(rawName: unknown): string {
+  const cleaned = sanitizePlainText(rawName, 80);
+  if (!cleaned) return '***';
+  const tokens = cleaned.split(' ').filter(Boolean);
+  return tokens
+    .map((token) => {
+      if (token.length <= 1) return '*';
+      if (token.length === 2) return `${token.slice(0, 1)}*`;
+      const visible = token.slice(0, 2);
+      const maskedLen = Math.min(Math.max(token.length - 2, 2), 8);
+      return `${visible}${'*'.repeat(maskedLen)}`;
+    })
+    .join(' ');
+}
+
+/**
+ * Fungsi masking nomor HP publik (contoh: 6281234560012 -> 62812****0012).
+ */
+export function maskPhoneForPublic(rawPhoneNormalized: unknown): string {
+  const digits = String(rawPhoneNormalized ?? '').replace(/[^0-9]+/g, '');
+  if (!digits) return '****';
+  if (digits.length <= 6) {
+    return `${digits.slice(0, 2)}****`;
   }
-  // Fisher-Yates shuffle dengan crypto.randomInt
-  for (let i = chars.length - 1; i > 0; i -= 1) {
-    const j = crypto.randomInt(0, i + 1);
-    const tmp = chars[i];
-    chars[i] = chars[j];
-    chars[j] = tmp;
+  const prefix = digits.slice(0, Math.min(5, digits.length - 4));
+  const suffix = digits.slice(-4);
+  const starCount = Math.max(4, digits.length - prefix.length - suffix.length);
+  return `${prefix}${'*'.repeat(starCount)}${suffix}`;
+}
+
+function getCurrentJakartaYear(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+    }).format(new Date());
+  } catch {
+    return String(new Date().getFullYear());
   }
-  return chars.join('');
+}
+
+function extractRegistrationYear4(rawDate: unknown): string {
+  const raw = String(rawDate ?? '').trim();
+  if (raw) {
+    const ymdMatch = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    if (ymdMatch) {
+      const y = Number(ymdMatch[1]);
+      if (y >= 2000 && y <= 2100) return String(y);
+    }
+    const dmyMatch = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (dmyMatch) {
+      const y = Number(dmyMatch[3]);
+      if (y >= 2000 && y <= 2100) return String(y);
+    }
+    const parsed = new Date(raw);
+    if (!Number.isNaN(parsed.getTime())) {
+      const y = parsed.getUTCFullYear();
+      if (y >= 2000 && y <= 2100) return String(y);
+    }
+  }
+  return getCurrentJakartaYear();
+}
+
+function formatDateDdMmYyyy(rawDate: unknown): string {
+  const raw = String(rawDate ?? '').trim();
+  if (!raw) return '-';
+  const ymdMatch = raw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (ymdMatch) {
+    return `${ymdMatch[3].padStart(2, '0')}/${ymdMatch[2].padStart(2, '0')}/${ymdMatch[1]}`;
+  }
+  const dmyMatch = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    return `${dmyMatch[1].padStart(2, '0')}/${dmyMatch[2].padStart(2, '0')}/${dmyMatch[3]}`;
+  }
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return '-';
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(parsed);
+  return parts;
+}
+
+/**
+ * Generator Nomor ID Member 12 digit:
+ * [4 digit acak via crypto.randomInt] + [4 digit tahun daftar] + [4 digit terakhir nomor HP]
+ * Contoh: 123420250012
+ */
+function generateMemberIdCode(params: {
+  joinDate?: string | null;
+  phoneNormalized: string;
+}): string {
+  const random4 = String(crypto.randomInt(0, 10000)).padStart(4, '0');
+  const year4 = extractRegistrationYear4(params.joinDate);
+  const digits = params.phoneNormalized.replace(/[^0-9]+/g, '');
+  const last4 = digits.slice(-4).padStart(4, '0');
+  return `${random4}${year4}${last4}`;
 }
 
 function validateNewCustomerPassword(password: string): { ok: true } | { ok: false; error: string } {
@@ -177,26 +259,12 @@ function validateNewCustomerPassword(password: string): { ok: true } | { ok: fal
   return { ok: true };
 }
 
-function formatExpiryId(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('id-ID', {
-    timeZone: 'Asia/Jakarta',
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }) + ' WIB';
-}
-
-function buildTempPasswordDelivery(params: {
+function buildMemberIdDelivery(params: {
   accountId: string;
   displayName: string;
   phoneNormalized: string;
   approvedLevel: OnlineStoreCustomerPriceLevel;
-  tempPassword: string;
-  expiresAt: string;
+  memberId: string;
   storeDisplayName: string;
   storeSlug: string;
   isReset?: boolean;
@@ -204,18 +272,17 @@ function buildTempPasswordDelivery(params: {
   const storeUrl = buildOnlineStorePublicUrl(params.storeSlug);
   const storeName = params.storeDisplayName || 'Toko Online';
   const heading = params.isReset
-    ? `Halo Kak ${params.displayName}, sandi sementara akun Online Store *${storeName}* Anda telah direset.`
-    : `Halo Kak ${params.displayName}, akun pelanggan Online Store *${storeName}* Anda telah disetujui (Level: *${params.approvedLevel}*).`;
+    ? `Halo Kak ${params.displayName}, Nomor ID akses Online Store *${storeName}* Anda telah diperbarui.`
+    : `Halo Kak ${params.displayName}, akses pemesanan member Online Store *${storeName}* Anda telah aktif (Level: *${params.approvedLevel}*).`;
 
   const lines = [
     heading,
     '',
     `Link Etalase: ${storeUrl}`,
-    `Nomor Login: ${params.phoneNormalized}`,
-    `Sandi Sementara: ${params.tempPassword}`,
-    `Berlaku s/d: ${formatExpiryId(params.expiresAt)}`,
+    `Nomor HP Terdaftar: ${params.phoneNormalized}`,
+    `Nomor ID Member: ${params.memberId}`,
     '',
-    'Silakan masuk di menu Akun lalu segera buat kata sandi pribadi Anda saat login pertama. Jangan bagikan sandi ini kepada siapa pun.',
+    'Silakan klik menu Akun di etalase, masukkan Nomor HP lalu masukkan Nomor ID Anda untuk mulai memesan sesuai harga member. Mohon jaga kerahasiaan Nomor ID ini.',
   ];
 
   return {
@@ -223,11 +290,12 @@ function buildTempPasswordDelivery(params: {
     displayName: params.displayName,
     phoneNormalized: params.phoneNormalized,
     approvedLevel: params.approvedLevel,
-    tempPassword: params.tempPassword,
-    expiresAt: params.expiresAt,
+    tempPassword: params.memberId,
+    memberId: params.memberId,
+    expiresAt: null,
     storeUrl,
     whatsappMessageText: lines.join('\n'),
-    // Penting: JANGAN menaruh sandi mentah di parameter URL wa.me
+    // Penting: JANGAN menaruh Nomor ID mentah di parameter URL wa.me
     whatsappDirectUrl: `https://wa.me/${params.phoneNormalized}`,
   };
 }
@@ -582,32 +650,21 @@ export async function resolveAuthenticatedStorefrontCustomer(params: {
     return null;
   }
 
-  const mustChangePassword = Boolean(a.must_change_password);
-  const tempPasswordExpiresAt =
-    typeof a.temp_password_expires_at === 'string' ? a.temp_password_expires_at : null;
-  if (mustChangePassword && tempPasswordExpiresAt) {
-    const tempExpMs = Date.parse(tempPasswordExpiresAt);
-    if (Number.isFinite(tempExpMs) && tempExpMs <= Date.now()) {
-      return null;
-    }
-  }
-
   const linkedCustomerId =
     a.linked_customer_id !== null && a.linked_customer_id !== undefined
       ? Number(a.linked_customer_id)
       : null;
 
   const approvedLevel = normalizeOnlineStoreCustomerPriceLevel(a.approved_level);
-  // Selama wajib ganti password, harga tetap fallback ke End Customer sampai password diganti
-  const effectivePriceLevel: OnlineStoreCustomerPriceLevel = mustChangePassword
-    ? 'End Customer'
-    : await resolveAuthoritativeEffectiveLevel({
-        adminClient: params.adminClient,
-        tenantId: params.tenantId,
-        branchId: params.branchId,
-        approvedLevel,
-        linkedCustomerId,
-      });
+  // Mode Nomor ID tetap: harga langsung mengikuti level POS otoritatif tanpa wajib ganti sandi
+  const effectivePriceLevel: OnlineStoreCustomerPriceLevel =
+    await resolveAuthoritativeEffectiveLevel({
+      adminClient: params.adminClient,
+      tenantId: params.tenantId,
+      branchId: params.branchId,
+      approvedLevel,
+      linkedCustomerId,
+    });
 
   // Update last_seen_at ringan secara non-blocking
   void params.adminClient
@@ -628,8 +685,8 @@ export async function resolveAuthenticatedStorefrontCustomer(params: {
     approvedLevel,
     effectivePriceLevel,
     linkedCustomerId,
-    mustChangePassword,
-    tempPasswordExpiresAt,
+    mustChangePassword: false,
+    tempPasswordExpiresAt: null,
     sessionVersion: accountSessionVersion,
   };
 }
@@ -686,13 +743,10 @@ export async function resolveAuthenticatedStorefrontCustomerBySlug(params: {
 }
 
 // ============================================================================
-// PUBLIC ENDPOINT HANDLERS: REGISTER, LOGIN, CHANGE PASSWORD, LOGOUT, MY ORDERS
+// PUBLIC ENDPOINT HANDLERS: MEMBER CHECK, 2-STEP LOGIN, LOGOUT, MY ORDERS
 // ============================================================================
 
-const GENERIC_REGISTER_SUCCESS_MESSAGE =
-  'Permintaan pendaftaran akun telah diterima dan menunggu verifikasi admin toko. Sambil menunggu, Anda tetap dapat berbelanja dengan harga umum.';
-
-export async function registerPublicStorefrontCustomer(params: {
+export async function registerPublicStorefrontCustomer(_params: {
   adminClient: SupabaseClient;
   slug: string;
   displayName: unknown;
@@ -701,19 +755,30 @@ export async function registerPublicStorefrontCustomer(params: {
   | { ok: true; message: string; phoneNormalized: string }
   | { ok: false; status: number; code: string; error: string }
 > {
+  return {
+    ok: false,
+    status: 410,
+    code: 'REGISTRATION_DISABLED',
+    error:
+      'Pendaftaran mandiri di etalase publik tidak tersedia. Silakan cek data member Anda lalu hubungi Admin toko untuk mendapatkan Nomor ID.',
+  };
+}
+
+/**
+ * Tab "Cek Data Member": hanya menerima nomor HP, mencocokkan ke member Online Store /
+ * pelanggan POS cabang, dan hanya mengembalikan data tersamar (tanpa nama asli / level harga).
+ */
+export async function checkPublicStorefrontMember(params: {
+  adminClient: SupabaseClient;
+  slug: string;
+  phone: unknown;
+}): Promise<
+  | { ok: true; result: PublicStorefrontMemberCheckResult }
+  | { ok: false; status: number; code: string; error: string }
+> {
   const storeRes = await resolvePublicStoreForAuth(params.adminClient, params.slug);
   if (storeRes.ok === false) return storeRes;
   const { store } = storeRes;
-
-  const displayName = sanitizePlainText(params.displayName, 80);
-  if (displayName.length < 2) {
-    return {
-      ok: false,
-      status: 400,
-      code: 'INVALID_INPUT',
-      error: 'Nama lengkap minimal 2 karakter.',
-    };
-  }
 
   const phoneNorm = normalizeStorefrontCustomerPhone(params.phone);
   if (!phoneNorm.valid || !/^62[0-9]{8,13}$/.test(phoneNorm.whatsapp62)) {
@@ -725,113 +790,186 @@ export async function registerPublicStorefrontCustomer(params: {
     };
   }
 
-  // Cek apakah sudah terdaftar di online_store_customer_accounts untuk cabang toko ini
-  const { data: existingAcc, error: existErr } = await params.adminClient
+  const maskedPhone = maskPhoneForPublic(phoneNorm.whatsapp62);
+
+  const [accRes, offlineMatches] = await Promise.all([
+    params.adminClient
+      .from('online_store_customer_accounts')
+      .select('id, display_name, status, password_hash, linked_customer_id, created_at')
+      .eq('tenant_id', store.tenantId)
+      .eq('branch_id', store.targetBranchId)
+      .eq('store_id', store.id)
+      .eq('phone_normalized', phoneNorm.whatsapp62)
+      .maybeSingle(),
+    findOfflineCustomersByPhone62({
+      adminClient: params.adminClient,
+      tenantId: store.tenantId,
+      branchId: store.targetBranchId,
+      phoneNormalized: phoneNorm.whatsapp62,
+    }),
+  ]);
+
+  const acc = (accRes.data as Record<string, unknown> | null) || null;
+  let linkedOffline: OnlineStoreOfflineCustomerCandidate | null = offlineMatches[0] || null;
+  const linkedId =
+    acc && acc.linked_customer_id !== null && acc.linked_customer_id !== undefined
+      ? Number(acc.linked_customer_id)
+      : null;
+
+  if (!linkedOffline && linkedId && Number.isInteger(linkedId)) {
+    const { data: linkedRow } = await params.adminClient
+      .from('customers')
+      .select('id, name, contact, level, joinDate')
+      .eq('id', linkedId)
+      .eq('tenant_id', store.tenantId)
+      .eq('branch_id', store.targetBranchId)
+      .maybeSingle();
+    if (linkedRow) {
+      const r = linkedRow as Record<string, unknown>;
+      linkedOffline = {
+        id: Number(r.id),
+        name: String(r.name || '').trim(),
+        contact: String(r.contact || '').trim(),
+        level: normalizeOnlineStoreCustomerPriceLevel(r.level),
+        joinDate: String(r.joinDate || ''),
+      };
+    }
+  }
+
+  if (!linkedOffline && (!acc || String(acc.status || '') === 'rejected')) {
+    return {
+      ok: true,
+      result: {
+        found: false,
+        maskedName: '',
+        maskedPhone,
+        joinedDateLabel: '',
+        hasOnlineAccess: false,
+        notice:
+          'Nomor ini belum terdaftar pada data member toko. Silakan hubungi admin toko untuk informasi pendaftaran member.',
+      },
+    };
+  }
+
+  const rawName = linkedOffline?.name || String(acc?.display_name || 'Member');
+  const rawJoinDate = linkedOffline?.joinDate || String(acc?.created_at || '');
+  const hasOnlineAccess = Boolean(
+    acc &&
+      String(acc.status || '') === 'active' &&
+      typeof acc.password_hash === 'string' &&
+      acc.password_hash.length > 0
+  );
+
+  return {
+    ok: true,
+    result: {
+      found: true,
+      maskedName: maskCustomerNameForPublic(rawName),
+      maskedPhone,
+      joinedDateLabel: formatDateDdMmYyyy(rawJoinDate),
+      hasOnlineAccess,
+      notice: 'Silahkan hubungi admin untuk melakukan pemesanan Online.',
+    },
+  };
+}
+
+/**
+ * Login Langkah 1: validasi nomor HP pada akun member Online Store aktif toko ini
+ * dan kembalikan nama tersamar + kalimat konfirmasi sebelum input Nomor ID.
+ */
+export async function lookupPublicStorefrontLoginPhone(params: {
+  adminClient: SupabaseClient;
+  slug: string;
+  phone: unknown;
+}): Promise<
+  | { ok: true; result: PublicStorefrontLoginLookupResult }
+  | { ok: false; status: number; code: string; error: string }
+> {
+  const storeRes = await resolvePublicStoreForAuth(params.adminClient, params.slug);
+  if (storeRes.ok === false) return storeRes;
+  const { store } = storeRes;
+
+  const phoneNorm = normalizeStorefrontCustomerPhone(params.phone);
+  if (!phoneNorm.valid || !/^62[0-9]{8,13}$/.test(phoneNorm.whatsapp62)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'INVALID_INPUT',
+      error: phoneNorm.error || 'Nomor WhatsApp tidak valid (gunakan format 08... atau 628...).',
+    };
+  }
+
+  const { data: accRow, error: accErr } = await params.adminClient
     .from('online_store_customer_accounts')
-    .select('id, status')
+    .select('id, display_name, phone_display, status, password_hash, locked_until')
     .eq('tenant_id', store.tenantId)
     .eq('branch_id', store.targetBranchId)
+    .eq('store_id', store.id)
     .eq('phone_normalized', phoneNorm.whatsapp62)
     .maybeSingle();
 
-  if (existErr) {
-    if (isMissingCustomerAccountsSchemaError(existErr)) {
+  if (accErr) {
+    if (isMissingCustomerAccountsSchemaError(accErr)) {
       return {
         ok: false,
         status: 503,
         code: 'FEATURE_SCHEMA_NOT_READY',
-        error: 'Fitur akun pelanggan sedang disiapkan oleh pengelola toko.',
+        error: 'Fitur akun member sedang disiapkan oleh pengelola toko.',
       };
     }
-    return { ok: false, status: 500, code: 'DB_ERROR', error: 'Gagal memproses pendaftaran.' };
+    return { ok: false, status: 500, code: 'DB_ERROR', error: 'Gagal memeriksa akun member.' };
   }
 
-  // Anti-enumerasi: jika sudah ada dengan status pending/active/suspended, kembalikan pesan generik identik
-  if (existingAcc) {
-    const status = String((existingAcc as Record<string, unknown>).status || '');
-    if (status === 'rejected') {
-      const offlineMatches = await findOfflineCustomersByPhone62({
-        adminClient: params.adminClient,
-        tenantId: store.tenantId,
-        branchId: store.targetBranchId,
-        phoneNormalized: phoneNorm.whatsapp62,
-      });
-      const offlineStatus: OnlineStoreOfflineMatchStatus =
-        offlineMatches.length === 0
-          ? 'none'
-          : offlineMatches.length === 1
-            ? 'matched_existing'
-            : 'multiple_candidates';
+  const maskedPhone = maskPhoneForPublic(phoneNorm.whatsapp62);
+  const a = (accRow as Record<string, unknown> | null) || null;
 
-      await params.adminClient
-        .from('online_store_customer_accounts')
-        .update({
-          display_name: displayName,
-          phone_display: phoneNorm.canonicalLocal,
-          status: 'pending',
-          rejection_reason: '',
-          matched_offline_customer_id: offlineMatches[0]?.id ?? null,
-          offline_match_status: offlineStatus,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', String((existingAcc as Record<string, unknown>).id));
+  if (a) {
+    const lockedUntilMs = a.locked_until ? Date.parse(String(a.locked_until)) : 0;
+    if (Number.isFinite(lockedUntilMs) && lockedUntilMs > Date.now()) {
+      return {
+        ok: false,
+        status: 429,
+        code: 'ACCOUNT_LOCKED',
+        error:
+          'Akun sedang dikunci sementara karena terlalu banyak percobaan Nomor ID salah. Coba lagi dalam 30 menit atau hubungi Admin toko.',
+      };
     }
+  }
 
+  const isActiveWithId = Boolean(
+    a &&
+      String(a.status || '') === 'active' &&
+      typeof a.password_hash === 'string' &&
+      a.password_hash.length > 0
+  );
+
+  if (!isActiveWithId || !a) {
     return {
       ok: true,
-      message: GENERIC_REGISTER_SUCCESS_MESSAGE,
-      phoneNormalized: phoneNorm.whatsapp62,
+      result: {
+        found: false,
+        maskedName: '',
+        maskedPhone,
+        phoneDisplay: phoneNorm.canonicalLocal,
+        confirmationMessage:
+          'Nomor ini belum memiliki akses masuk Online Store. Gunakan menu Cek Data Member lalu hubungi Admin toko untuk mendapatkan Nomor ID.',
+      },
     };
   }
 
-  // Audit duplikat ke tabel `customers` cabang sebelum simpan (TIDAK membuat baris baru di `customers`)
-  const offlineMatches = await findOfflineCustomersByPhone62({
-    adminClient: params.adminClient,
-    tenantId: store.tenantId,
-    branchId: store.targetBranchId,
-    phoneNormalized: phoneNorm.whatsapp62,
-  });
-
-  const offlineStatus: OnlineStoreOfflineMatchStatus =
-    offlineMatches.length === 0
-      ? 'none'
-      : offlineMatches.length === 1
-        ? 'matched_existing'
-        : 'multiple_candidates';
-
-  const { error: insertErr } = await params.adminClient
-    .from('online_store_customer_accounts')
-    .insert({
-      tenant_id: store.tenantId,
-      branch_id: store.targetBranchId,
-      store_id: store.id,
-      phone_normalized: phoneNorm.whatsapp62,
-      phone_display: phoneNorm.canonicalLocal,
-      display_name: displayName,
-      status: 'pending',
-      approved_level: 'End Customer',
-      linked_customer_id: null,
-      matched_offline_customer_id: offlineMatches[0]?.id ?? null,
-      offline_match_status: offlineStatus,
-    });
-
-  if (insertErr) {
-    // Jika terjadi race condition unique constraint, tetap kembalikan pesan generik anti-enumerasi
-    const errCode = String((insertErr as { code?: string }).code || '');
-    if (errCode === '23505') {
-      return {
-        ok: true,
-        message: GENERIC_REGISTER_SUCCESS_MESSAGE,
-        phoneNormalized: phoneNorm.whatsapp62,
-      };
-    }
-    return { ok: false, status: 500, code: 'DB_ERROR', error: 'Gagal menyimpan pendaftaran akun.' };
-  }
+  const maskedName = maskCustomerNameForPublic(a.display_name);
+  const displayPhoneForPrompt = phoneNorm.canonicalLocal;
+  const confirmationMessage = `Akun terdaftar di nomor ${displayPhoneForPrompt} adalah ${maskedName}. Silahkan masukkan Nomor ID Anda. Jika nama di atas bukan nama Anda, silahkan kembali ke login dan memasukkan ulang nomor Anda.`;
 
   return {
     ok: true,
-    message: GENERIC_REGISTER_SUCCESS_MESSAGE,
-    phoneNormalized: phoneNorm.whatsapp62,
+    result: {
+      found: true,
+      maskedName,
+      maskedPhone,
+      phoneDisplay: displayPhoneForPrompt,
+      confirmationMessage,
+    },
   };
 }
 
@@ -852,13 +990,13 @@ export async function loginPublicStorefrontCustomer(params: {
   const { store } = storeRes;
 
   const phoneNorm = normalizeStorefrontCustomerPhone(params.phone);
-  const password = typeof params.password === 'string' ? params.password : '';
-  if (!phoneNorm.valid || !password) {
+  const rawCredential = typeof params.password === 'string' ? params.password.trim() : '';
+  if (!phoneNorm.valid || !rawCredential) {
     return {
       ok: false,
       status: 400,
       code: 'INVALID_CREDENTIALS',
-      error: 'Nomor WhatsApp dan kata sandi wajib diisi.',
+      error: 'Nomor WhatsApp dan Nomor ID wajib diisi.',
     };
   }
 
@@ -866,22 +1004,23 @@ export async function loginPublicStorefrontCustomer(params: {
     ok: false as const,
     status: 401,
     code: 'INVALID_CREDENTIALS',
-    error: 'Nomor WhatsApp atau kata sandi tidak sesuai.',
+    error: 'Nomor WhatsApp atau Nomor ID tidak sesuai.',
   };
 
   const { data: accRow, error: accErr } = await params.adminClient
     .from('online_store_customer_accounts')
     .select(
-      'id, tenant_id, branch_id, store_id, phone_normalized, phone_display, display_name, status, approved_level, linked_customer_id, password_hash, must_change_password, temp_password_expires_at, session_version, failed_login_count, locked_until'
+      'id, tenant_id, branch_id, store_id, phone_normalized, phone_display, display_name, status, approved_level, linked_customer_id, password_hash, session_version, failed_login_count, locked_until'
     )
     .eq('tenant_id', store.tenantId)
     .eq('branch_id', store.targetBranchId)
+    .eq('store_id', store.id)
     .eq('phone_normalized', phoneNorm.whatsapp62)
     .maybeSingle();
 
   if (accErr || !accRow) {
     // Samakan timing komputasi
-    await verifyPasswordScrypt(password, DUMMY_PASSWORD_HASH);
+    await verifyPasswordScrypt(rawCredential, DUMMY_PASSWORD_HASH);
     return genericAuthErr;
   }
 
@@ -892,7 +1031,8 @@ export async function loginPublicStorefrontCustomer(params: {
       ok: false,
       status: 429,
       code: 'ACCOUNT_LOCKED',
-      error: 'Terlalu banyak percobaan masuk gagal. Silakan coba lagi dalam 15 menit.',
+      error:
+        'Terlalu banyak percobaan Nomor ID salah. Akun dikunci sementara selama 30 menit atau hubungi Admin toko.',
     };
   }
 
@@ -900,17 +1040,17 @@ export async function loginPublicStorefrontCustomer(params: {
   const passwordHash = typeof a.password_hash === 'string' ? a.password_hash : null;
 
   if (status !== 'active' || !passwordHash) {
-    await verifyPasswordScrypt(password, DUMMY_PASSWORD_HASH);
+    await verifyPasswordScrypt(rawCredential, DUMMY_PASSWORD_HASH);
     return genericAuthErr;
   }
 
-  const passwordValid = await verifyPasswordScrypt(password, passwordHash);
-  if (!passwordValid) {
+  const credentialValid = await verifyPasswordScrypt(rawCredential, passwordHash);
+  if (!credentialValid) {
     const nextFailed = Number(a.failed_login_count || 0) + 1;
-    const lockUntilIso =
-      nextFailed >= MAX_FAILED_LOGIN_ATTEMPTS
-        ? new Date(Date.now() + LOGIN_LOCKOUT_MS).toISOString()
-        : null;
+    const isNowLocked = nextFailed >= MAX_FAILED_LOGIN_ATTEMPTS;
+    const lockUntilIso = isNowLocked
+      ? new Date(Date.now() + LOGIN_LOCKOUT_MS).toISOString()
+      : null;
     await params.adminClient
       .from('online_store_customer_accounts')
       .update({
@@ -918,23 +1058,17 @@ export async function loginPublicStorefrontCustomer(params: {
         locked_until: lockUntilIso,
       })
       .eq('id', String(a.id));
-    return genericAuthErr;
-  }
 
-  // Cek kedaluwarsa sandi sementara (hanya setelah password cocok agar tidak membocorkan status)
-  const mustChangePassword = Boolean(a.must_change_password);
-  const tempExpiresAt =
-    typeof a.temp_password_expires_at === 'string' ? a.temp_password_expires_at : null;
-  if (mustChangePassword && tempExpiresAt) {
-    const expMs = Date.parse(tempExpiresAt);
-    if (Number.isFinite(expMs) && expMs <= Date.now()) {
+    if (isNowLocked) {
       return {
         ok: false,
-        status: 403,
-        code: 'TEMP_PASSWORD_EXPIRED',
-        error: 'Sandi sementara sudah kedaluwarsa. Silakan hubungi admin toko untuk reset sandi sementara.',
+        status: 429,
+        code: 'ACCOUNT_LOCKED',
+        error:
+          'Terlalu banyak percobaan Nomor ID salah (5x). Akun dikunci sementara selama 30 menit.',
       };
     }
+    return genericAuthErr;
   }
 
   const rawSessionToken = crypto.randomBytes(32).toString('base64url');
@@ -979,15 +1113,14 @@ export async function loginPublicStorefrontCustomer(params: {
       ? Number(a.linked_customer_id)
       : null;
 
-  const effectivePriceLevel: OnlineStoreCustomerPriceLevel = mustChangePassword
-    ? 'End Customer'
-    : await resolveAuthoritativeEffectiveLevel({
-        adminClient: params.adminClient,
-        tenantId: store.tenantId,
-        branchId: store.targetBranchId,
-        approvedLevel: a.approved_level,
-        linkedCustomerId,
-      });
+  const effectivePriceLevel: OnlineStoreCustomerPriceLevel =
+    await resolveAuthoritativeEffectiveLevel({
+      adminClient: params.adminClient,
+      tenantId: store.tenantId,
+      branchId: store.targetBranchId,
+      approvedLevel: a.approved_level,
+      linkedCustomerId,
+    });
 
   return {
     ok: true,
@@ -999,8 +1132,8 @@ export async function loginPublicStorefrontCustomer(params: {
       phoneDisplay: String(a.phone_display || a.phone_normalized || ''),
       status,
       effectivePriceLevel,
-      mustChangePassword,
-      tempPasswordExpiresAt: tempExpiresAt,
+      mustChangePassword: false,
+      tempPasswordExpiresAt: null,
     },
   };
 }
@@ -1627,7 +1760,7 @@ export async function listTenantOnlineStoreCustomerAccounts(params: {
   const { data: allRows, error: accErr } = await params.adminClient
     .from('online_store_customer_accounts')
     .select(
-      'id, tenant_id, branch_id, store_id, phone_normalized, phone_display, display_name, status, approved_level, linked_customer_id, matched_offline_customer_id, offline_match_status, password_hash, must_change_password, temp_password_expires_at, last_login_at, rejection_reason, admin_note, reviewed_by_email, reviewed_at, created_at, updated_at'
+      'id, tenant_id, branch_id, store_id, phone_normalized, phone_display, display_name, status, approved_level, linked_customer_id, matched_offline_customer_id, offline_match_status, password_hash, must_change_password, temp_password_expires_at, failed_login_count, locked_until, last_login_at, rejection_reason, admin_note, reviewed_by_email, reviewed_at, created_at, updated_at'
     )
     .eq('tenant_id', store.tenantId)
     .eq('branch_id', store.targetBranchId)
@@ -1763,6 +1896,8 @@ export async function listTenantOnlineStoreCustomerAccounts(params: {
       tempPasswordExpiresAt:
         typeof r.temp_password_expires_at === 'string' ? r.temp_password_expires_at : null,
       hasPassword: Boolean(typeof r.password_hash === 'string' && r.password_hash.length > 0),
+      failedLoginCount: Math.max(0, Number(r.failed_login_count || 0)),
+      lockedUntil: typeof r.locked_until === 'string' ? r.locked_until : null,
       lastLoginAt: typeof r.last_login_at === 'string' ? r.last_login_at : null,
       rejectionReason: String(r.rejection_reason || ''),
       adminNote: String(r.admin_note || ''),
@@ -1818,20 +1953,51 @@ export async function searchTenantBranchCustomersForLinking(params: {
   const qDigits = q.replace(/[^0-9]+/g, '');
   const qPhone62 = normalizeStorefrontCustomerPhone(q).whatsapp62;
 
-  const { data, error } = await params.adminClient
-    .from('customers')
-    .select('id, name, contact, level, joinDate')
-    .eq('tenant_id', storeRes.store.tenantId)
-    .eq('branch_id', storeRes.store.targetBranchId)
-    .order('name', { ascending: true })
-    .limit(5000);
+  const [{ data, error }, { data: existingAccRows }] = await Promise.all([
+    params.adminClient
+      .from('customers')
+      .select('id, name, contact, level, joinDate')
+      .eq('tenant_id', storeRes.store.tenantId)
+      .eq('branch_id', storeRes.store.targetBranchId)
+      .order('name', { ascending: true })
+      .limit(5000),
+    params.adminClient
+      .from('online_store_customer_accounts')
+      .select('id, status, linked_customer_id, phone_normalized')
+      .eq('tenant_id', storeRes.store.tenantId)
+      .eq('branch_id', storeRes.store.targetBranchId)
+      .limit(2000),
+  ]);
 
   if (error) {
     return { ok: false, status: 500, error: error.message };
   }
 
+  const accByLinkedId = new Map<
+    number,
+    { id: string; status: OnlineStoreCustomerAccountStatus }
+  >();
+  const accByPhone62 = new Map<
+    string,
+    { id: string; status: OnlineStoreCustomerAccountStatus }
+  >();
+  for (const row of (existingAccRows || []) as Array<Record<string, unknown>>) {
+    const entry = {
+      id: String(row.id || ''),
+      status: String(row.status || 'active') as OnlineStoreCustomerAccountStatus,
+    };
+    const cid =
+      row.linked_customer_id !== null && row.linked_customer_id !== undefined
+        ? Number(row.linked_customer_id)
+        : null;
+    if (cid && Number.isInteger(cid)) accByLinkedId.set(cid, entry);
+    const p62 = String(row.phone_normalized || '').trim();
+    if (p62) accByPhone62.set(p62, entry);
+  }
+
   const out: OnlineStoreOfflineCustomerCandidate[] = [];
   for (const row of (data || []) as Array<Record<string, unknown>>) {
+    const id = Number(row.id);
     const name = String(row.name || '').trim();
     const contact = String(row.contact || '').trim();
     const contactNorm62 = normalizeStorefrontCustomerPhone(contact).whatsapp62;
@@ -1846,17 +2012,231 @@ export async function searchTenantBranchCustomersForLinking(params: {
       if (!matched) continue;
     }
 
+    const existingAcc = accByLinkedId.get(id) || (contactNorm62 ? accByPhone62.get(contactNorm62) : undefined);
+
     out.push({
-      id: Number(row.id),
+      id,
       name,
       contact,
       level: normalizeOnlineStoreCustomerPriceLevel(row.level),
       joinDate: String(row.joinDate || ''),
+      existingAccountId: existingAcc?.id ?? null,
+      existingAccountStatus: existingAcc?.status ?? null,
     });
-    if (out.length >= 25) break;
+    if (out.length >= 30) break;
   }
 
   return { ok: true, customers: out };
+}
+
+/**
+ * Generator Nomor ID Member langsung dari data master pelanggan POS cabang (`public.customers`).
+ * - Level harga selalu mengikuti `customers.level` (tidak pernah menimpa tabel `customers`).
+ * - Nomor ID format `[4 digit acak crypto.randomInt][4 digit tahun daftar][4 digit terakhir HP]`.
+ * - Disimpan hanya dalam bentuk hash scrypt + salt; Nomor ID mentah hanya tampil sekali.
+ */
+export async function issueMemberIdFromPosCustomer(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot & { name?: string | null };
+  callerUserId: string;
+  callerEmail: string;
+  callerBranchId: string | null;
+  isOwner: boolean;
+  userLevel: string;
+  customerId: number;
+  adminNote?: string;
+}): Promise<
+  | {
+      ok: true;
+      accountId: string;
+      isReset: boolean;
+      delivery: OnlineStoreTempPasswordDelivery;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const rbac = await evaluateOnlineStoreCustomerApprovalRbac({
+    adminClient: params.adminClient,
+    tenantId: params.tenant.id,
+    isOwner: params.isOwner,
+    userLevel: params.userLevel,
+  });
+  if (!rbac.canManage) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Anda tidak memiliki izin akses untuk membuat Nomor ID member Online Store.',
+    };
+  }
+
+  const storeRes = await loadTenantStoreForAdmin(
+    params.adminClient,
+    params.tenant,
+    params.callerBranchId,
+    params.isOwner
+  );
+  if (storeRes.ok === false) {
+    return { ok: false, status: storeRes.status, error: storeRes.error };
+  }
+  const { store } = storeRes;
+
+  if (!Number.isInteger(params.customerId) || params.customerId <= 0) {
+    return { ok: false, status: 400, error: 'Pelanggan POS cabang tidak valid.' };
+  }
+
+  const { data: custRow, error: custErr } = await params.adminClient
+    .from('customers')
+    .select('id, name, contact, level, joinDate')
+    .eq('id', params.customerId)
+    .eq('tenant_id', store.tenantId)
+    .eq('branch_id', store.targetBranchId)
+    .maybeSingle();
+
+  if (custErr || !custRow) {
+    return { ok: false, status: 404, error: 'Data pelanggan POS cabang tidak ditemukan.' };
+  }
+
+  const cust = custRow as Record<string, unknown>;
+  const displayName = sanitizePlainText(cust.name, 80) || 'Member';
+  const phoneNorm = normalizeStorefrontCustomerPhone(cust.contact);
+  if (!phoneNorm.valid || !/^62[0-9]{8,13}$/.test(phoneNorm.whatsapp62)) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Pelanggan "${displayName}" belum memiliki nomor WhatsApp valid di Data Master POS. Lengkapi nomor WA (min. 10 digit) di menu Data Master → Pelanggan terlebih dahulu.`,
+    };
+  }
+
+  const posLevel = normalizeOnlineStoreCustomerPriceLevel(cust.level);
+  const joinDateRaw = String(cust.joinDate || '');
+
+  // Cek apakah sudah ada akun untuk nomor ini atau linked_customer_id ini pada cabang yang sama
+  const { data: existingByPhone } = await params.adminClient
+    .from('online_store_customer_accounts')
+    .select('id, linked_customer_id, session_version, status')
+    .eq('tenant_id', store.tenantId)
+    .eq('branch_id', store.targetBranchId)
+    .eq('phone_normalized', phoneNorm.whatsapp62)
+    .maybeSingle();
+
+  const existing = (existingByPhone as Record<string, unknown> | null) || null;
+  if (
+    existing &&
+    existing.linked_customer_id !== null &&
+    existing.linked_customer_id !== undefined &&
+    Number(existing.linked_customer_id) !== params.customerId
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      error: `Nomor ${phoneNorm.whatsapp62} sudah tertaut ke akun pelanggan POS lain di cabang ini. Periksa duplikat nomor di Data Master → Pelanggan.`,
+    };
+  }
+
+  const memberId = generateMemberIdCode({
+    joinDate: joinDateRaw,
+    phoneNormalized: phoneNorm.whatsapp62,
+  });
+  const passwordHash = await hashPasswordScrypt(memberId);
+  const nowIso = new Date().toISOString();
+  const cleanNote =
+    typeof params.adminNote === 'string' ? sanitizePlainText(params.adminNote, 300) : undefined;
+
+  let accountId = '';
+  let isReset = false;
+
+  if (existing) {
+    accountId = String(existing.id);
+    isReset = String(existing.status || '') === 'active';
+    const nextSessionVersion = Number(existing.session_version || 1) + 1;
+
+    const { error: updErr } = await params.adminClient
+      .from('online_store_customer_accounts')
+      .update({
+        store_id: store.id,
+        display_name: displayName,
+        phone_display: phoneNorm.canonicalLocal,
+        status: 'active',
+        approved_level: posLevel,
+        linked_customer_id: params.customerId,
+        matched_offline_customer_id: params.customerId,
+        offline_match_status: 'linked',
+        password_hash: passwordHash,
+        must_change_password: false,
+        temp_password_expires_at: null,
+        password_updated_at: nowIso,
+        session_version: nextSessionVersion,
+        failed_login_count: 0,
+        locked_until: null,
+        rejection_reason: '',
+        ...(cleanNote !== undefined ? { admin_note: cleanNote } : {}),
+        reviewed_by_user_id: params.callerUserId,
+        reviewed_by_email: params.callerEmail || null,
+        reviewed_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq('id', accountId);
+
+    if (updErr) {
+      return { ok: false, status: 500, error: updErr.message || 'Gagal memperbarui Nomor ID member.' };
+    }
+
+    await params.adminClient
+      .from('online_store_customer_sessions')
+      .update({ revoked_at: nowIso })
+      .eq('account_id', accountId)
+      .is('revoked_at', null);
+  } else {
+    const { data: inserted, error: insErr } = await params.adminClient
+      .from('online_store_customer_accounts')
+      .insert({
+        tenant_id: store.tenantId,
+        branch_id: store.targetBranchId,
+        store_id: store.id,
+        phone_normalized: phoneNorm.whatsapp62,
+        phone_display: phoneNorm.canonicalLocal,
+        display_name: displayName,
+        status: 'active',
+        approved_level: posLevel,
+        linked_customer_id: params.customerId,
+        matched_offline_customer_id: params.customerId,
+        offline_match_status: 'linked',
+        password_hash: passwordHash,
+        must_change_password: false,
+        temp_password_expires_at: null,
+        password_updated_at: nowIso,
+        session_version: 1,
+        failed_login_count: 0,
+        locked_until: null,
+        rejection_reason: '',
+        admin_note: cleanNote || '',
+        reviewed_by_user_id: params.callerUserId,
+        reviewed_by_email: params.callerEmail || null,
+        reviewed_at: nowIso,
+      })
+      .select('id')
+      .single();
+
+    if (insErr || !inserted) {
+      return { ok: false, status: 500, error: insErr?.message || 'Gagal membuat akun member Online Store.' };
+    }
+    accountId = String((inserted as Record<string, unknown>).id);
+  }
+
+  return {
+    ok: true,
+    accountId,
+    isReset,
+    delivery: buildMemberIdDelivery({
+      accountId,
+      displayName,
+      phoneNormalized: phoneNorm.whatsapp62,
+      approvedLevel: posLevel,
+      memberId,
+      storeDisplayName: store.displayName,
+      storeSlug: store.slug,
+      isReset,
+    }),
+  };
 }
 
 export async function approveTenantOnlineStoreCustomerAccount(params: {
@@ -2018,10 +2398,29 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
     };
   }
 
-  const tempPassword = generateTemporaryPassword(8);
-  const passwordHash = await hashPasswordScrypt(tempPassword);
+  // Ambil tanggal gabung pelanggan POS bila tertaut agar 4 digit tahun pada Nomor ID akurat
+  let joinDateForMemberId = String(acc.created_at || '');
+  if (createdCustomer?.joinDate) {
+    joinDateForMemberId = createdCustomer.joinDate;
+  } else if (finalLinkedCustomerId) {
+    const { data: linkedJoinRow } = await params.adminClient
+      .from('customers')
+      .select('joinDate')
+      .eq('id', finalLinkedCustomerId)
+      .eq('tenant_id', store.tenantId)
+      .eq('branch_id', store.targetBranchId)
+      .maybeSingle();
+    if (linkedJoinRow && (linkedJoinRow as Record<string, unknown>).joinDate) {
+      joinDateForMemberId = String((linkedJoinRow as Record<string, unknown>).joinDate);
+    }
+  }
+
+  const memberId = generateMemberIdCode({
+    joinDate: joinDateForMemberId,
+    phoneNormalized,
+  });
+  const passwordHash = await hashPasswordScrypt(memberId);
   const nowIso = new Date().toISOString();
-  const expiresAtIso = new Date(Date.now() + TEMP_PASSWORD_TTL_MS).toISOString();
   const nextSessionVersion = Number(acc.session_version || 1) + 1;
 
   const { error: updErr } = await params.adminClient
@@ -2032,8 +2431,9 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
       linked_customer_id: finalLinkedCustomerId,
       offline_match_status: finalOfflineMatchStatus,
       password_hash: passwordHash,
-      must_change_password: true,
-      temp_password_expires_at: expiresAtIso,
+      must_change_password: false,
+      temp_password_expires_at: null,
+      password_updated_at: nowIso,
       session_version: nextSessionVersion,
       failed_login_count: 0,
       locked_until: null,
@@ -2061,13 +2461,12 @@ export async function approveTenantOnlineStoreCustomerAccount(params: {
     ok: true,
     linkedCustomerId: finalLinkedCustomerId,
     createdCustomer,
-    delivery: buildTempPasswordDelivery({
+    delivery: buildMemberIdDelivery({
       accountId: params.accountId,
       displayName,
       phoneNormalized,
       approvedLevel,
-      tempPassword,
-      expiresAt: expiresAtIso,
+      memberId,
       storeDisplayName: store.displayName,
       storeSlug: store.slug,
       isReset: false,
@@ -2115,14 +2514,16 @@ export async function resetTenantOnlineStoreCustomerPassword(params: {
 
   const { data: accRow, error: accErr } = await params.adminClient
     .from('online_store_customer_accounts')
-    .select('id, display_name, phone_normalized, approved_level, status, session_version')
+    .select(
+      'id, display_name, phone_normalized, approved_level, linked_customer_id, status, session_version, created_at'
+    )
     .eq('id', params.accountId)
     .eq('tenant_id', store.tenantId)
     .eq('branch_id', store.targetBranchId)
     .maybeSingle();
 
   if (accErr || !accRow) {
-    return { ok: false, status: 404, error: 'Akun pelanggan tidak ditemukan.' };
+    return { ok: false, status: 404, error: 'Akun member tidak ditemukan.' };
   }
 
   const acc = accRow as Record<string, unknown>;
@@ -2130,22 +2531,49 @@ export async function resetTenantOnlineStoreCustomerPassword(params: {
     return {
       ok: false,
       status: 400,
-      error: 'Reset sandi sementara hanya tersedia untuk akun berstatus Aktif.',
+      error: 'Reset Nomor ID hanya tersedia untuk member berstatus Aktif.',
     };
   }
 
-  const tempPassword = generateTemporaryPassword(8);
-  const passwordHash = await hashPasswordScrypt(tempPassword);
+  const phoneNormalized = String(acc.phone_normalized || '');
+  const linkedCustomerId =
+    acc.linked_customer_id !== null && acc.linked_customer_id !== undefined
+      ? Number(acc.linked_customer_id)
+      : null;
+
+  let joinDateRaw = String(acc.created_at || '');
+  let effectiveLevel = normalizeOnlineStoreCustomerPriceLevel(acc.approved_level);
+  if (linkedCustomerId && Number.isInteger(linkedCustomerId)) {
+    const { data: custRow } = await params.adminClient
+      .from('customers')
+      .select('level, joinDate')
+      .eq('id', linkedCustomerId)
+      .eq('tenant_id', store.tenantId)
+      .eq('branch_id', store.targetBranchId)
+      .maybeSingle();
+    if (custRow) {
+      const c = custRow as Record<string, unknown>;
+      if (c.joinDate) joinDateRaw = String(c.joinDate);
+      effectiveLevel = normalizeOnlineStoreCustomerPriceLevel(c.level);
+    }
+  }
+
+  const memberId = generateMemberIdCode({
+    joinDate: joinDateRaw,
+    phoneNormalized,
+  });
+  const passwordHash = await hashPasswordScrypt(memberId);
   const nowIso = new Date().toISOString();
-  const expiresAtIso = new Date(Date.now() + TEMP_PASSWORD_TTL_MS).toISOString();
   const nextSessionVersion = Number(acc.session_version || 1) + 1;
 
   const { error: updErr } = await params.adminClient
     .from('online_store_customer_accounts')
     .update({
+      approved_level: effectiveLevel,
       password_hash: passwordHash,
-      must_change_password: true,
-      temp_password_expires_at: expiresAtIso,
+      must_change_password: false,
+      temp_password_expires_at: null,
+      password_updated_at: nowIso,
       session_version: nextSessionVersion,
       failed_login_count: 0,
       locked_until: null,
@@ -2157,7 +2585,7 @@ export async function resetTenantOnlineStoreCustomerPassword(params: {
     .eq('id', params.accountId);
 
   if (updErr) {
-    return { ok: false, status: 500, error: updErr.message || 'Gagal mereset sandi sementara.' };
+    return { ok: false, status: 500, error: updErr.message || 'Gagal mereset Nomor ID member.' };
   }
 
   await params.adminClient
@@ -2168,13 +2596,12 @@ export async function resetTenantOnlineStoreCustomerPassword(params: {
 
   return {
     ok: true,
-    delivery: buildTempPasswordDelivery({
+    delivery: buildMemberIdDelivery({
       accountId: params.accountId,
-      displayName: String(acc.display_name || 'Pelanggan'),
-      phoneNormalized: String(acc.phone_normalized || ''),
-      approvedLevel: normalizeOnlineStoreCustomerPriceLevel(acc.approved_level),
-      tempPassword,
-      expiresAt: expiresAtIso,
+      displayName: String(acc.display_name || 'Member'),
+      phoneNormalized,
+      approvedLevel: effectiveLevel,
+      memberId,
       storeDisplayName: store.displayName,
       storeSlug: store.slug,
       isReset: true,
@@ -2191,7 +2618,7 @@ export async function updateTenantOnlineStoreCustomerAccount(params: {
   isOwner: boolean;
   userLevel: string;
   accountId: string;
-  action: 'reject' | 'suspend' | 'reactivate' | 'update_link_level';
+  action: 'reject' | 'suspend' | 'reactivate' | 'unlock' | 'update_link_level';
   approvedLevel?: unknown;
   linkedCustomerId?: number | null;
   syncLevelToPosCustomer?: boolean;
@@ -2208,7 +2635,7 @@ export async function updateTenantOnlineStoreCustomerAccount(params: {
     return {
       ok: false,
       status: 403,
-      error: 'Anda tidak memiliki izin akses untuk mengubah status atau level pelanggan.',
+      error: 'Anda tidak memiliki izin akses untuk mengubah status atau tautan member.',
     };
   }
 
@@ -2232,7 +2659,7 @@ export async function updateTenantOnlineStoreCustomerAccount(params: {
     .maybeSingle();
 
   if (!accRow) {
-    return { ok: false, status: 404, error: 'Akun pelanggan tidak ditemukan.' };
+    return { ok: false, status: 404, error: 'Akun member tidak ditemukan.' };
   }
 
   const acc = accRow as Record<string, unknown>;
@@ -2258,12 +2685,15 @@ export async function updateTenantOnlineStoreCustomerAccount(params: {
     patch.status = 'suspended';
     patch.session_version = Number(acc.session_version || 1) + 1;
     revokeSessions = true;
+  } else if (params.action === 'unlock') {
+    patch.failed_login_count = 0;
+    patch.locked_until = null;
   } else if (params.action === 'reactivate') {
     if (!acc.password_hash) {
       return {
         ok: false,
         status: 400,
-        error: 'Akun belum memiliki kata sandi. Gunakan tombol Setujui & Buat Sandi.',
+        error: 'Akun belum memiliki Nomor ID. Buat Nomor ID terlebih dahulu.',
       };
     }
     patch.status = 'active';

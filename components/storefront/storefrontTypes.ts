@@ -45,9 +45,9 @@ export interface StorefrontTemplateProps {
   onQuickAddProduct: (product: PublicStorefrontProduct) => void;
   onOpenCart: () => void;
   onOpenHistory: () => void;
+  canOrder?: boolean;
   customerAccountsEnabled?: boolean;
   customerSession?: PublicStorefrontCustomerSession | null;
-  hasPendingAccountRegistration?: boolean;
   onOpenAccount?: () => void;
 }
 

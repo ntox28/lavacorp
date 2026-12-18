@@ -1055,7 +1055,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
           }`}
         >
-          <span>Verifikasi Pelanggan</span>
+          <span>Member Online Store</span>
           {pendingCustomerCount > 0 && (
             <span
               className={`px-1.5 py-0.5 rounded-md text-[10px] font-extrabold tabular-nums ${
@@ -1725,17 +1725,17 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         />
       )}
 
-      {/* Modal Info Sandi Sementara (Di-host di level Workspace agar kebal terhadap reload tab/daftar) */}
+      {/* Modal Info Nomor ID Member (Di-host di level Workspace agar kebal terhadap reload tab/daftar) */}
       {tempDelivery && (
         <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-lg p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-base font-extrabold text-emerald-900">
-                  Sandi Sementara Siap Dikirim
+                  Nomor ID Member Siap Dikirim
                 </h3>
                 <p className="text-xs text-gray-600 mt-0.5">
-                  {tempDelivery.displayName} · Level: <strong>{tempDelivery.approvedLevel}</strong>
+                  {tempDelivery.displayName} · Level POS: <strong>{tempDelivery.approvedLevel}</strong>
                 </p>
               </div>
               <button
@@ -1750,21 +1750,28 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
             <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <p className="text-[11px] font-semibold text-amber-800">
-                  Sandi Sementara (Hanya Tampil 1 Kali):
+                  Nomor ID Member (12 Digit · Hanya Tampil 1 Kali):
                 </p>
                 <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all">
-                  {tempDelivery.tempPassword}
+                  {tempDelivery.memberId || tempDelivery.tempPassword}
                 </p>
                 <p className="text-[11px] text-amber-800 mt-0.5">
-                  Berlaku s/d {formatDateTimeId(tempDelivery.expiresAt)} · Wajib ganti saat login pertama
+                  {tempDelivery.expiresAt
+                    ? `Berlaku s/d ${formatDateTimeId(tempDelivery.expiresAt)}`
+                    : 'Berlaku permanen hingga direset oleh Admin.'}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => void handleCopyDeliveryText(tempDelivery.tempPassword, 'password')}
+                onClick={() =>
+                  void handleCopyDeliveryText(
+                    tempDelivery.memberId || tempDelivery.tempPassword,
+                    'password'
+                  )
+                }
                 className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold text-amber-900 hover:bg-amber-100"
               >
-                {copiedDelivery === 'password' ? 'Sandi Tersalin!' : 'Salin Sandi'}
+                {copiedDelivery === 'password' ? 'Nomor ID Tersalin!' : 'Salin Nomor ID'}
               </button>
             </div>
 
@@ -1774,7 +1781,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                 {tempDelivery.whatsappMessageText}
               </pre>
               <p className="text-[11px] text-gray-500">
-                Demi keamanan, tombol Buka WA tidak menaruh sandi di URL. Klik{' '}
+                Demi keamanan, tombol Buka WA tidak menaruh Nomor ID di URL. Klik{' '}
                 <strong>Salin Info</strong> lalu tempelkan langsung di chat pelanggan.
               </p>
             </div>

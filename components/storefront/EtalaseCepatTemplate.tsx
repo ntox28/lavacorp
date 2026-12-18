@@ -24,9 +24,9 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
   onQuickAddProduct,
   onOpenCart,
   onOpenHistory,
+  canOrder = true,
   customerAccountsEnabled = false,
   customerSession = null,
-  hasPendingAccountRegistration = false,
   onOpenAccount,
 }) => {
   const { store } = payload;
@@ -81,7 +81,7 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                   href={waHref}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="hidden sm:inline-flex px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  className="inline-flex px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
                 >
                   WA
                 </a>
@@ -91,12 +91,9 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                   type="button"
                   onClick={onOpenAccount}
                   className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap ${
-                    customerSession?.mustChangePassword ||
-                    (!customerSession?.authenticated && hasPendingAccountRegistration)
-                      ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                      : customerSession?.authenticated
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    customerSession?.authenticated
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <span className="max-w-[68px] truncate">
@@ -104,41 +101,38 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                       ? customerSession.displayName.split(' ')[0] || 'Akun'
                       : 'Akun'}
                   </span>
-                  {customerSession?.mustChangePassword ? (
-                    <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
-                  ) : !customerSession?.authenticated && hasPendingAccountRegistration ? (
-                    <span
-                      className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
-                      title="Pengajuan akun menunggu verifikasi"
-                    />
-                  ) : customerSession?.authenticated &&
-                    customerSession.effectivePriceLevel !== 'End Customer' ? (
-                    <span className="hidden sm:inline px-1 py-0.2 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
-                      {customerSession.effectivePriceLevel}
-                    </span>
-                  ) : null}
+                  {customerSession?.authenticated &&
+                    customerSession.effectivePriceLevel !== 'End Customer' && (
+                      <span className="hidden sm:inline px-1 py-0.2 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
+                        {customerSession.effectivePriceLevel}
+                      </span>
+                    )}
                 </button>
               )}
-              <button
-                type="button"
-                onClick={onOpenHistory}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
-              >
-                <span>Riwayat</span>
-                {historyCount > 0 && (
-                  <span className="px-1 py-0.2 rounded bg-slate-100 text-[10px] font-bold text-slate-800 tabular-nums">
-                    {historyCount}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={onOpenCart}
-                className="px-3 py-1.5 rounded-lg text-xs font-bold text-white tabular-nums"
-                style={{ backgroundColor: theme.accentHex }}
-              >
-                Keranjang ({cartCount})
-              </button>
+              {canOrder && (
+                <>
+                  <button
+                    type="button"
+                    onClick={onOpenHistory}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    <span>Riwayat</span>
+                    {historyCount > 0 && (
+                      <span className="px-1 py-0.2 rounded bg-slate-100 text-[10px] font-bold text-slate-800 tabular-nums">
+                        {historyCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenCart}
+                    className="px-3 py-1.5 rounded-lg text-xs font-bold text-white tabular-nums"
+                    style={{ backgroundColor: theme.accentHex }}
+                  >
+                    Keranjang ({cartCount})
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -235,15 +229,17 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                     </div>
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={!store.isOpen}
-                    onClick={() => onOpenProduct(product)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-bold text-white flex-shrink-0 disabled:opacity-40"
-                    style={{ backgroundColor: theme.accentHex }}
-                  >
-                    {needsSpec ? 'Ukuran' : 'Pesan'}
-                  </button>
+                  {canOrder && (
+                    <button
+                      type="button"
+                      disabled={!store.isOpen}
+                      onClick={() => onOpenProduct(product)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-bold text-white flex-shrink-0 disabled:opacity-40"
+                      style={{ backgroundColor: theme.accentHex }}
+                    >
+                      {needsSpec ? 'Ukuran' : 'Pesan'}
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -252,7 +248,7 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
       </main>
 
       {/* Bottom Sticky Cart CTA */}
-      {cartCount > 0 && (
+      {canOrder && cartCount > 0 && (
         <div className="fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 px-4 py-2.5 shadow-lg">
           <div className="max-w-3xl mx-auto">
             <button

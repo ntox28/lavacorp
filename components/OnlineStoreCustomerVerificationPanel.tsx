@@ -97,7 +97,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
     tenantId,
     activeBranchId,
     'onlineStore:customers',
-    'pending::'
+    'active::'
   );
   const initialCached = !isDemoMode
     ? getWorkspaceSessionCache<CachedCustomerVerificationPayload>(initialCacheKey)
@@ -109,7 +109,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
   const [counts, setCounts] = useState<OnlineStoreCustomerAccountCounts>(
     () => initialCached?.counts ?? EMPTY_COUNTS
   );
-  const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('pending');
+  const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('active');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [isLoading, setIsLoading] = useState(() => !isDemoMode && !initialCached);
@@ -153,7 +153,16 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
   );
   const [rejectReason, setRejectReason] = useState('');
 
-  // Fallback Modal Pengiriman Sandi Sementara (bila tidak di-host di OnlineStoreWorkspace)
+  // Generator Nomor ID langsung dari Pelanggan POS Cabang
+  const [posGenQuery, setPosGenQuery] = useState('');
+  const [posGenCandidates, setPosGenCandidates] = useState<OnlineStoreOfflineCustomerCandidate[]>(
+    []
+  );
+  const [isSearchingPosGen, setIsSearchingPosGen] = useState(false);
+  const [hasSearchedPosGen, setHasSearchedPosGen] = useState(false);
+  const [issuingPosCustomerId, setIssuingPosCustomerId] = useState<number | null>(null);
+
+  // Fallback Modal Pengiriman Nomor ID Member (bila tidak di-host di OnlineStoreWorkspace)
   const [tempDelivery, setTempDelivery] = useState<OnlineStoreTempPasswordDelivery | null>(null);
   const [copiedDelivery, setCopiedDelivery] = useState<'message' | 'password' | null>(null);
 
@@ -344,6 +353,98 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
     [getAccessToken, isDemoMode]
   );
 
+  const handleSearchPosForGenerator = useCallback(
+    async (queryOverride?: string) => {
+      if (isDemoMode) return;
+      const q = (queryOverride !== undefined ? queryOverride : posGenQuery).trim();
+      setIsSearchingPosGen(true);
+      setHasSearchedPosGen(true);
+      try {
+        const token = await getAccessToken();
+        if (!token) return;
+        const res = await fetch(
+          `/api/tenant/online-store/customers/branch-candidates?q=${encodeURIComponent(q)}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          setFeedback({
+            type: 'error',
+            text: data?.error || 'Gagal mencari pelanggan POS cabang.',
+          });
+          return;
+        }
+        setPosGenCandidates(Array.isArray(data.customers) ? data.customers : []);
+      } catch (err: unknown) {
+        setFeedback({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Gagal mencari pelanggan POS cabang.',
+        });
+      } finally {
+        setIsSearchingPosGen(false);
+      }
+    },
+    [getAccessToken, isDemoMode, posGenQuery]
+  );
+
+  const handleIssueMemberIdFromPos = async (cand: OnlineStoreOfflineCustomerCandidate) => {
+    if (isDemoMode) return;
+    setIssuingPosCustomerId(cand.id);
+    setFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch('/api/tenant/online-store/customers/issue-from-pos', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          customerId: cand.id,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setFeedback({
+          type: 'error',
+          text: data?.error || 'Gagal menerbitkan Nomor ID member.',
+        });
+        return;
+      }
+
+      if (data.delivery) {
+        const delivery = data.delivery as OnlineStoreTempPasswordDelivery;
+        if (onTempPasswordIssued) {
+          onTempPasswordIssued(delivery);
+        } else {
+          setTempDelivery(delivery);
+          setCopiedDelivery(null);
+        }
+      }
+      setFeedback({
+        type: 'success',
+        text: `Nomor ID untuk ${cand.name} (Level POS: ${cand.level}) siap dikirim ke WhatsApp.`,
+      });
+      invalidateCustomersCache();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('nalamedia:online-store-customers-changed'));
+      }
+      await loadAccounts(true);
+      await handleSearchPosForGenerator(posGenQuery);
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menerbitkan Nomor ID member.',
+      });
+    } finally {
+      setIssuingPosCustomerId(null);
+    }
+  };
+
   const openApproveOrEditModal = (
     acc: OnlineStoreCustomerAccountAdminItem,
     mode: 'approve' | 'edit'
@@ -522,7 +623,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
       if (!res.ok || !data?.ok) {
         setFeedback({
           type: 'error',
-          text: data?.error || 'Gagal mereset sandi sementara.',
+          text: data?.error || 'Gagal mereset Nomor ID member.',
         });
         return;
       }
@@ -537,14 +638,14 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
       }
       setFeedback({
         type: 'success',
-        text: `Sandi sementara baru untuk ${acc.displayName} telah dibuat. Semua sesi login lama dicabut.`,
+        text: `Nomor ID baru untuk ${acc.displayName} telah dibuat. Semua sesi login lama dicabut.`,
       });
       invalidateCustomersCache();
       await loadAccounts(true);
     } catch (err: unknown) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Gagal mereset sandi sementara.',
+        text: err instanceof Error ? err.message : 'Gagal mereset Nomor ID member.',
       });
     } finally {
       setBusyAccountId(null);
@@ -553,7 +654,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
 
   const handleQuickAccountAction = async (
     acc: OnlineStoreCustomerAccountAdminItem,
-    action: 'reject' | 'suspend' | 'reactivate',
+    action: 'reject' | 'suspend' | 'reactivate' | 'unlock',
     reason?: string
   ) => {
     if (isDemoMode) return;
@@ -593,7 +694,9 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
             ? `Pengajuan akun ${acc.displayName} ditolak.`
             : action === 'suspend'
               ? `Akun ${acc.displayName} dinonaktifkan dan sesi login dicabut.`
-              : `Akun ${acc.displayName} diaktifkan kembali.`,
+              : action === 'unlock'
+                ? `Kunci login sementara untuk ${acc.displayName} telah dibuka.`
+                : `Akun ${acc.displayName} diaktifkan kembali.`,
       });
       invalidateCustomersCache();
       if (typeof window !== 'undefined') {
@@ -646,9 +749,9 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
       {hasLoadedOnce && !schemaNotReady && !customerAccountsEnabled && (
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <strong className="text-slate-900">Fitur Akun Pelanggan Online Store masih nonaktif.</strong>{' '}
-            Aktifkan toggle opt-in di Pengaturan Online Store agar pembeli dapat mendaftar &amp; login
-            untuk mendapatkan harga sesuai level POS.
+            <strong className="text-slate-900">Mode Khusus Member (Nomor ID) masih nonaktif.</strong>{' '}
+            Aktifkan di Pengaturan Toko agar etalase publik tampil read-only dan pemesanan hanya
+            untuk member terdaftar dengan harga sesuai level POS.
           </div>
           {isTenantOwner && (
             <button
@@ -664,7 +767,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
 
       {hasLoadedOnce && !schemaNotReady && customerAccountsEnabled && !canManage && (
         <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
-          Mode Lihat Saja: Akun Anda belum memiliki izin pengelolaan verifikasi pelanggan Online Store.
+          Mode Lihat Saja: Akun Anda belum memiliki izin pengelolaan member Online Store.
         </div>
       )}
 
@@ -689,21 +792,147 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         </div>
       )}
 
+      {/* Generator Nomor ID Member langsung dari Data Pelanggan POS Cabang */}
+      {hasLoadedOnce && !schemaNotReady && canManage && (
+        <div className="bg-white border border-indigo-200 rounded-2xl p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-extrabold text-gray-900">
+                Generator Nomor ID Member (dari Pelanggan POS)
+              </h3>
+              <p className="text-[11px] text-gray-500">
+                Cari pelanggan POS cabang lalu terbitkan Nomor ID 12 digit permanen (level harga
+                otomatis terkunci mengikuti POS).
+              </p>
+            </div>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSearchPosForGenerator();
+            }}
+            className="flex flex-wrap items-center gap-2"
+          >
+            <input
+              type="text"
+              value={posGenQuery}
+              onChange={(e) => setPosGenQuery(e.target.value)}
+              placeholder="Cari nama atau nomor WhatsApp pelanggan POS cabang..."
+              className="flex-1 min-w-[220px] rounded-lg border border-gray-300 px-3 py-2 text-xs focus:border-indigo-500 focus:ring-indigo-500"
+            />
+            <button
+              type="submit"
+              disabled={isSearchingPosGen}
+              className="px-4 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {isSearchingPosGen ? 'Mencari...' : 'Cari Pelanggan POS'}
+            </button>
+          </form>
+
+          {hasSearchedPosGen && (
+            <div className="space-y-2">
+              {posGenCandidates.length === 0 ? (
+                <p className="text-xs text-gray-500 py-3 text-center rounded-xl border border-dashed border-gray-200 bg-gray-50">
+                  Pelanggan POS tidak ditemukan pada cabang ini. Pastikan pelanggan sudah tercatat
+                  di menu Data Master → Pelanggan.
+                </p>
+              ) : (
+                <div className="divide-y divide-gray-100 rounded-xl border border-gray-200 bg-gray-50/50 overflow-hidden max-h-64 overflow-y-auto">
+                  {posGenCandidates.map((cand) => {
+                    const isIssuing = issuingPosCustomerId === cand.id;
+                    const alreadyMember = Boolean(cand.existingAccountId);
+                    return (
+                      <div
+                        key={cand.id}
+                        className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 bg-white"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs font-bold text-gray-900 truncate">
+                              {cand.name}
+                            </span>
+                            <span className="font-mono text-[11px] text-gray-600">
+                              {cand.contact || 'Tanpa nomor'}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-800">
+                              {cand.level}
+                            </span>
+                            {alreadyMember && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  cand.existingAccountStatus === 'active'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-gray-100 text-gray-600 border border-gray-200'
+                                }`}
+                              >
+                                {cand.existingAccountStatus === 'active'
+                                  ? 'Sudah Member Aktif'
+                                  : `Akun: ${cand.existingAccountStatus}`}
+                              </span>
+                            )}
+                          </div>
+                          {cand.joinDate && (
+                            <p className="text-[10px] text-gray-400 mt-0.5">
+                              Bergabung: {cand.joinDate}
+                            </p>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={isIssuing || !cand.contact}
+                          onClick={() => void handleIssueMemberIdFromPos(cand)}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 disabled:opacity-40 ${
+                            alreadyMember
+                              ? 'border border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                              : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          }`}
+                        >
+                          {isIssuing
+                            ? 'Memproses...'
+                            : alreadyMember
+                              ? 'Terbitkan Ulang Nomor ID'
+                              : 'Buat Nomor ID'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Filter & Search Bar */}
       <div className="bg-white border border-gray-200 rounded-2xl p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
-                {
-                  key: 'pending',
-                  label: 'Menunggu Verifikasi',
-                  count: counts.pending,
-                  highlight: counts.pending > 0,
-                },
-                { key: 'active', label: 'Aktif', count: counts.active, highlight: false },
-                { key: 'rejected', label: 'Ditolak', count: counts.rejected, highlight: false },
+                { key: 'active', label: 'Member Aktif', count: counts.active, highlight: false },
                 { key: 'suspended', label: 'Nonaktif', count: counts.suspended, highlight: false },
+                ...(counts.pending > 0 || statusFilter === 'pending'
+                  ? [
+                      {
+                        key: 'pending' as const,
+                        label: 'Antrean Lama',
+                        count: counts.pending,
+                        highlight: counts.pending > 0,
+                      },
+                    ]
+                  : []),
+                ...(counts.rejected > 0 || statusFilter === 'rejected'
+                  ? [
+                      {
+                        key: 'rejected' as const,
+                        label: 'Ditolak',
+                        count: counts.rejected,
+                        highlight: false,
+                      },
+                    ]
+                  : []),
                 { key: 'all', label: 'Semua', count: counts.total, highlight: false },
               ] as const
             ).map((tab) => (
@@ -755,16 +984,16 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         {/* Account List */}
         {isLoading ? (
           <div className="py-10 text-center text-xs text-gray-500">
-            Memuat antrean verifikasi pelanggan...
+            Memuat daftar member Online Store...
           </div>
         ) : accounts.length === 0 ? (
           <div className="py-10 text-center space-y-1">
             <p className="text-sm font-semibold text-gray-700">
-              Tidak ada data akun pelanggan pada filter ini.
+              Belum ada member Online Store pada filter ini.
             </p>
             <p className="text-xs text-gray-500">
-              Pendaftaran mandiri pembeli dari etalase publik akan muncul otomatis di sini lengkap
-              dengan audit nomor offline cabang.
+              Gunakan <strong>Generator Nomor ID Member</strong> di atas untuk menerbitkan Nomor ID
+              langsung dari data pelanggan POS cabang.
             </p>
           </div>
         ) : (
@@ -773,14 +1002,17 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
               const stMeta = STATUS_META[acc.status];
               const isBusy = busyAccountId === acc.id;
               const hasOfflineDuplicates = acc.offlineCandidates.length > 0;
+              const isLocked = Boolean(acc.lockedUntil && Date.parse(acc.lockedUntil) > Date.now());
 
               return (
                 <div
                   key={acc.id}
                   className={`rounded-xl border p-4 space-y-3 ${
-                    acc.status === 'pending'
-                      ? 'border-amber-200 bg-amber-50/20'
-                      : 'border-gray-200 bg-gray-50/40'
+                    isLocked
+                      ? 'border-rose-200 bg-rose-50/20'
+                      : acc.status === 'pending'
+                        ? 'border-amber-200 bg-amber-50/20'
+                        : 'border-gray-200 bg-gray-50/40'
                   }`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
@@ -798,16 +1030,16 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                           {stMeta.label}
                         </span>
                         <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-indigo-50 text-indigo-800 border-indigo-200">
-                          Level: {acc.approvedLevel}
+                          Level: {acc.linkedCustomer?.level || acc.approvedLevel}
                         </span>
-                        {acc.status === 'active' && acc.mustChangePassword && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-amber-100 text-amber-900 border-amber-300">
-                            Belum Ganti Sandi Sementara
+                        {isLocked && (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-rose-100 text-rose-800 border-rose-300">
+                            Terkunci ({acc.failedLoginCount}× salah)
                           </span>
                         )}
                       </div>
                       <p className="text-[11px] text-gray-500">
-                        Daftar: {formatDateTimeId(acc.createdAt)}
+                        Dibuat: {formatDateTimeId(acc.createdAt)}
                         {acc.reviewedAt
                           ? ` · Diproses: ${acc.reviewedByEmail || 'Admin'} (${formatDateTimeId(
                               acc.reviewedAt
@@ -819,6 +1051,16 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
 
                     {canManage && (
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {isLocked && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleQuickAccountAction(acc, 'unlock')}
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 disabled:opacity-50"
+                          >
+                            Buka Kunci
+                          </button>
+                        )}
                         {(acc.status === 'pending' || acc.status === 'rejected') && (
                           <button
                             type="button"
@@ -826,7 +1068,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                             onClick={() => openApproveOrEditModal(acc, 'approve')}
                             className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-50"
                           >
-                            Setujui &amp; Buat Sandi
+                            Setujui &amp; Buat Nomor ID
                           </button>
                         )}
                         {acc.status === 'pending' && (
@@ -850,7 +1092,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                               onClick={() => openApproveOrEditModal(acc, 'edit')}
                               className="px-2.5 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-semibold hover:bg-gray-50 disabled:opacity-50"
                             >
-                              Ubah Level / Tautan
+                              Tautan POS
                             </button>
                             <button
                               type="button"
@@ -858,7 +1100,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                               onClick={() => void handleResetPassword(acc)}
                               className="px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 disabled:opacity-50"
                             >
-                              {isBusy ? 'Memproses...' : 'Reset Sandi'}
+                              {isBusy ? 'Memproses...' : 'Reset Nomor ID'}
                             </button>
                             <button
                               type="button"
@@ -886,7 +1128,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                               onClick={() => openApproveOrEditModal(acc, 'edit')}
                               className="px-2.5 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 text-xs font-semibold hover:bg-gray-50 disabled:opacity-50"
                             >
-                              Ubah Level / Tautan
+                              Tautan POS
                             </button>
                           </>
                         )}
@@ -968,8 +1210,8 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
               <div>
                 <h3 className="text-base font-extrabold text-gray-900">
                   {modalMode === 'approve'
-                    ? 'Setujui Akun & Buat Sandi Sementara'
-                    : 'Ubah Level Harga & Tautan POS'}
+                    ? 'Setujui Akun & Buat Nomor ID'
+                    : 'Ubah Tautan POS Member'}
                 </h3>
                 <p className="text-xs text-gray-500 mt-0.5">
                   {modalAccount.displayName} ·{' '}
@@ -1195,7 +1437,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                   {isSubmittingModal
                     ? 'Memproses...'
                     : modalMode === 'approve'
-                      ? 'Setujui & Buat Sandi'
+                      ? 'Setujui & Buat Nomor ID'
                       : 'Simpan Perubahan'}
                 </button>
               </div>
@@ -1251,17 +1493,17 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         </div>
       )}
 
-      {/* Modal Info Sandi Sementara (Sekali Tampil + Salin Info + Buka WA Tanpa Password di URL) */}
+      {/* Modal Info Nomor ID Member (Sekali Tampil + Salin Info + Buka WA Tanpa Nomor ID di URL) */}
       {tempDelivery && (
         <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-lg p-5 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-base font-extrabold text-emerald-900">
-                  Sandi Sementara Siap Dikirim
+                  Nomor ID Member Siap Dikirim
                 </h3>
                 <p className="text-xs text-gray-600 mt-0.5">
-                  {tempDelivery.displayName} · Level: <strong>{tempDelivery.approvedLevel}</strong>
+                  {tempDelivery.displayName} · Level POS: <strong>{tempDelivery.approvedLevel}</strong>
                 </p>
               </div>
               <button
@@ -1276,21 +1518,28 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
             <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <p className="text-[11px] font-semibold text-amber-800">
-                  Sandi Sementara (Hanya Tampil 1 Kali):
+                  Nomor ID Member (12 Digit · Hanya Tampil 1 Kali):
                 </p>
                 <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all">
-                  {tempDelivery.tempPassword}
+                  {tempDelivery.memberId || tempDelivery.tempPassword}
                 </p>
                 <p className="text-[11px] text-amber-800 mt-0.5">
-                  Berlaku s/d {formatDateTimeId(tempDelivery.expiresAt)} · Wajib ganti saat login pertama
+                  {tempDelivery.expiresAt
+                    ? `Berlaku s/d ${formatDateTimeId(tempDelivery.expiresAt)}`
+                    : 'Berlaku permanen hingga direset oleh Admin.'}
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => void handleCopyText(tempDelivery.tempPassword, 'password')}
+                onClick={() =>
+                  void handleCopyText(
+                    tempDelivery.memberId || tempDelivery.tempPassword,
+                    'password'
+                  )
+                }
                 className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold text-amber-900 hover:bg-amber-100"
               >
-                {copiedDelivery === 'password' ? 'Sandi Tersalin!' : 'Salin Sandi'}
+                {copiedDelivery === 'password' ? 'Nomor ID Tersalin!' : 'Salin Nomor ID'}
               </button>
             </div>
 
@@ -1300,7 +1549,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                 {tempDelivery.whatsappMessageText}
               </pre>
               <p className="text-[11px] text-gray-500">
-                Demi keamanan, tombol Buka WA tidak menaruh sandi di URL. Klik{' '}
+                Demi keamanan, tombol Buka WA tidak menaruh Nomor ID di URL. Klik{' '}
                 <strong>Salin Info</strong> lalu tempelkan langsung di chat pelanggan.
               </p>
             </div>

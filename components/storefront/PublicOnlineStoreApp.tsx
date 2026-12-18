@@ -20,6 +20,8 @@ import {
   type PublicCustomerAccountOrderItem,
   type PublicOrderStatusSnapshot,
   type PublicStorefrontCustomerSession,
+  type PublicStorefrontLoginLookupResult,
+  type PublicStorefrontMemberCheckResult,
   type PublicStorefrontPayload,
   type PublicStorefrontProduct,
 } from '../../shared/onlineStoreTypes';
@@ -113,34 +115,8 @@ interface StoredBuyerOrderHistoryEntry extends SubmittedOrderResult {
   updatedAt: string;
 }
 
-interface StoredPendingAccountRegistration {
-  maskedPhone: string;
-  displayName: string;
-  submittedAt: string;
-  cooldownUntil: number;
-}
-
 const MAX_LOCAL_ORDER_HISTORY = 15;
 const WA_COOLDOWN_SECONDS = 15;
-const PENDING_REG_COOLDOWN_MS = 5 * 60 * 1000;
-const PENDING_REG_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
-
-function maskStorefrontPhone(rawPhone: string): string {
-  const parsed = normalizeStorefrontCustomerPhone(rawPhone);
-  const base = parsed.whatsapp62 || String(rawPhone || '').replace(/[^0-9]/g, '');
-  if (!base) return '628****';
-  if (base.length <= 7) {
-    return `${base.slice(0, 3)}****`;
-  }
-  return `${base.slice(0, 5)}****${base.slice(-4)}`;
-}
-
-function formatCooldownMmSs(totalSeconds: number): string {
-  const safe = Math.max(0, Math.ceil(totalSeconds));
-  const mins = Math.floor(safe / 60);
-  const secs = safe % 60;
-  return `${mins}:${String(secs).padStart(2, '0')}`;
-}
 
 function formatHistoryTimestamp(iso: string): string {
   const d = new Date(iso);
@@ -268,7 +244,6 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   // Cart & Checkout drawer state (isolated per slug in localStorage)
   const cartStorageKey = slug ? `nala_store_cart_v1:${slug}` : '';
   const historyStorageKey = slug ? `nala_store_orders_v1:${slug}` : '';
-  const pendingRegStorageKey = slug ? `nala_store_pending_reg_v1:${slug}` : '';
   const [cart, setCart] = useState<StorefrontCartItem[]>(() => {
     if (!cartStorageKey || typeof window === 'undefined') return [];
     try {
@@ -331,18 +306,17 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
     text: string;
   } | null>(null);
 
-  // Customer Account Modal state (Opt-in per store)
+  // Customer Account Modal state (Mode Member dengan Nomor ID)
   const [isAccountOpen, setIsAccountOpen] = useState(false);
-  const [accountTab, setAccountTab] = useState<'login' | 'register'>('login');
+  const [accountTab, setAccountTab] = useState<'login' | 'member-check'>('login');
   const [loginPhone, setLoginPhone] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [registerName, setRegisterName] = useState('');
-  const [registerPhone, setRegisterPhone] = useState('');
-  const [registerWebsiteTrap, setRegisterWebsiteTrap] = useState('');
-  const [currentPasswordInput, setCurrentPasswordInput] = useState('');
-  const [newPasswordInput, setNewPasswordInput] = useState('');
-  const [confirmNewPasswordInput, setConfirmNewPasswordInput] = useState('');
-  const [showProfileChangePw, setShowProfileChangePw] = useState(false);
+  const [loginMemberId, setLoginMemberId] = useState('');
+  const [showMemberIdInput, setShowMemberIdInput] = useState(false);
+  const [loginLookupResult, setLoginLookupResult] =
+    useState<PublicStorefrontLoginLookupResult | null>(null);
+  const [memberCheckPhone, setMemberCheckPhone] = useState('');
+  const [memberCheckResult, setMemberCheckResult] =
+    useState<PublicStorefrontMemberCheckResult | null>(null);
   const [isAccountBusy, setIsAccountBusy] = useState(false);
   const [accountFeedback, setAccountFeedback] = useState<{
     type: 'success' | 'error' | 'info';
@@ -351,32 +325,6 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   const [accountOrders, setAccountOrders] = useState<PublicCustomerAccountOrderItem[]>([]);
   const [isLoadingAccountOrders, setIsLoadingAccountOrders] = useState(false);
   const [accountOrdersError, setAccountOrdersError] = useState<string | null>(null);
-  const [pendingRegistration, setPendingRegistration] =
-    useState<StoredPendingAccountRegistration | null>(() => {
-      if (!pendingRegStorageKey || typeof window === 'undefined') return null;
-      try {
-        const raw = window.localStorage.getItem(pendingRegStorageKey);
-        if (!raw) return null;
-        const parsed = JSON.parse(raw) as Partial<StoredPendingAccountRegistration> | null;
-        if (!parsed || typeof parsed.maskedPhone !== 'string' || !parsed.submittedAt) return null;
-        const submittedMs = new Date(parsed.submittedAt).getTime();
-        if (!Number.isFinite(submittedMs) || Date.now() - submittedMs > PENDING_REG_MAX_AGE_MS) {
-          window.localStorage.removeItem(pendingRegStorageKey);
-          return null;
-        }
-        return {
-          maskedPhone: parsed.maskedPhone,
-          displayName: typeof parsed.displayName === 'string' ? parsed.displayName.slice(0, 50) : '',
-          submittedAt: parsed.submittedAt,
-          cooldownUntil: Number.isFinite(Number(parsed.cooldownUntil))
-            ? Number(parsed.cooldownUntil)
-            : 0,
-        };
-      } catch {
-        return null;
-      }
-    });
-  const [pendingRegCooldownSec, setPendingRegCooldownSec] = useState<number>(0);
 
   // Persist cart per slug
   useEffect(() => {
@@ -400,40 +348,6 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
       // Ignore storage quota errors
     }
   }, [historyStorageKey, orderHistory]);
-
-  // Persist non-sensitive pending registration marker per slug
-  useEffect(() => {
-    if (!pendingRegStorageKey || typeof window === 'undefined') return;
-    try {
-      if (pendingRegistration) {
-        window.localStorage.setItem(pendingRegStorageKey, JSON.stringify(pendingRegistration));
-      } else {
-        window.localStorage.removeItem(pendingRegStorageKey);
-      }
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [pendingRegStorageKey, pendingRegistration]);
-
-  // Cooldown ticker untuk mencegah kirim ulang pendaftaran berulang (5 menit)
-  useEffect(() => {
-    const until = pendingRegistration?.cooldownUntil || 0;
-    if (until <= Date.now()) {
-      setPendingRegCooldownSec(0);
-      return;
-    }
-    const updateLeft = () => {
-      const left = Math.ceil((until - Date.now()) / 1000);
-      if (left <= 0) {
-        setPendingRegCooldownSec(0);
-      } else {
-        setPendingRegCooldownSec(left);
-      }
-    };
-    updateLeft();
-    const timer = window.setInterval(updateLeft, 1000);
-    return () => window.clearInterval(timer);
-  }, [pendingRegistration?.cooldownUntil]);
 
   // 15-second WhatsApp send button cooldown ticker
   useEffect(() => {
@@ -543,15 +457,11 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
         }
 
         if (nextSession?.authenticated) {
-          setPendingRegistration(null);
-          if (nextSession.mustChangePassword) {
-            setIsAccountOpen(true);
-          } else {
-            setCustomerName((prev) => (prev.trim() ? prev : nextSession.displayName));
-            setCustomerPhone((prev) =>
-              prev.trim() ? prev : nextSession.phoneDisplay || nextSession.phoneNormalized
-            );
-          }
+          setCustomerName((prev) => (prev.trim() ? prev : nextSession.displayName));
+          setCustomerPhone(nextSession.phoneDisplay || nextSession.phoneNormalized);
+        } else if (loaded.store.customerAccountsEnabled) {
+          setIsCartOpen(false);
+          setIsHistoryOpen(false);
         }
 
         if (!opts?.silent) {
@@ -611,13 +521,67 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
 
   const handleOpenAccountModal = useCallback(() => {
     setAccountFeedback(null);
-    setShowProfileChangePw(false);
     setIsAccountOpen(true);
     const sess = payload?.customerSession;
-    if (sess?.authenticated && !sess.mustChangePassword) {
+    if (sess?.authenticated) {
       void loadAccountOrders();
     }
   }, [loadAccountOrders, payload?.customerSession]);
+
+  const handleAccountLoginLookup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!slug || isAccountBusy) return;
+    setIsAccountBusy(true);
+    setAccountFeedback(null);
+    try {
+      const res = await fetch(
+        `/api/public/store/${encodeURIComponent(slug)}/auth/login-lookup`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({
+            phone: loginPhone,
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setAccountFeedback({
+          type: 'error',
+          text: data?.error || 'Gagal memeriksa nomor terdaftar.',
+        });
+        return;
+      }
+
+      const result = (data.result || null) as PublicStorefrontLoginLookupResult | null;
+      if (!result || !result.found) {
+        setLoginLookupResult(null);
+        setAccountFeedback({
+          type: 'info',
+          text:
+            result?.confirmationMessage ||
+            'Nomor ini belum memiliki Nomor ID aktif. Silakan cek data member terlebih dahulu dan hubungi Admin toko.',
+        });
+        return;
+      }
+
+      setLoginLookupResult(result);
+      setLoginMemberId('');
+      setShowMemberIdInput(false);
+      setAccountFeedback(null);
+    } catch {
+      setAccountFeedback({
+        type: 'error',
+        text: 'Koneksi bermasalah saat memeriksa nomor akun. Silakan coba lagi.',
+      });
+    } finally {
+      setIsAccountBusy(false);
+    }
+  };
 
   const handleAccountLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -634,39 +598,28 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
         },
         body: JSON.stringify({
           phone: loginPhone,
-          password: loginPassword,
+          memberId: loginMemberId.trim(),
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
         setAccountFeedback({
           type: 'error',
-          text: data?.error || 'Nomor WhatsApp atau kata sandi tidak sesuai.',
+          text: data?.error || 'Nomor HP atau Nomor ID tidak sesuai.',
         });
         return;
       }
 
       const nextSess = data.session as PublicStorefrontCustomerSession;
-      if (nextSess?.mustChangePassword) {
-        // Simpan sementara di state input agar pembeli tidak mengetik ulang sandi sementara
-        setCurrentPasswordInput(loginPassword);
-        setLoginPassword('');
-        setNewPasswordInput('');
-        setConfirmNewPasswordInput('');
-        setAccountFeedback({
-          type: 'info',
-          text: 'Login berhasil. Buat kata sandi pribadi baru Anda sebelum mengakses harga khusus.',
-        });
-        await loadStorefront({ silent: true });
-      } else {
-        setLoginPassword('');
-        setAccountFeedback({
-          type: 'success',
-          text: `Selamat datang kembali, ${nextSess.displayName}! Harga katalog disesuaikan ke level ${nextSess.effectivePriceLevel}.`,
-        });
-        await loadStorefront({ silent: true });
-        void loadAccountOrders();
-      }
+      setLoginMemberId('');
+      setLoginLookupResult(null);
+      setShowMemberIdInput(false);
+      setAccountFeedback({
+        type: 'success',
+        text: `Selamat datang kembali, ${nextSess.displayName}! Harga katalog disesuaikan ke level ${nextSess.effectivePriceLevel}.`,
+      });
+      await loadStorefront({ silent: true });
+      void loadAccountOrders();
     } catch {
       setAccountFeedback({
         type: 'error',
@@ -677,82 +630,15 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
     }
   };
 
-  const handleAccountRegister = async (e: React.FormEvent) => {
+  const handleMemberCheckSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!slug || isAccountBusy) return;
-    if (pendingRegistration && pendingRegistration.cooldownUntil > Date.now()) {
-      const leftSec = Math.ceil((pendingRegistration.cooldownUntil - Date.now()) / 1000);
-      setAccountFeedback({
-        type: 'info',
-        text: `Pengajuan akun (${pendingRegistration.maskedPhone}) sudah dikirim. Mohon tunggu ${formatCooldownMmSs(leftSec)} sebelum mengirim ulang atau klik Reset jika salah ketik nomor.`,
-      });
-      return;
-    }
     setIsAccountBusy(true);
     setAccountFeedback(null);
-    const submittedName = registerName.trim();
-    const submittedPhone = registerPhone.trim();
-    try {
-      const res = await fetch(`/api/public/store/${encodeURIComponent(slug)}/auth/register`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        body: JSON.stringify({
-          displayName: submittedName,
-          phone: submittedPhone,
-          website: registerWebsiteTrap,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) {
-        setAccountFeedback({
-          type: 'error',
-          text: data?.error || 'Gagal mengirim pendaftaran akun.',
-        });
-        return;
-      }
-      setPendingRegistration({
-        maskedPhone: maskStorefrontPhone(submittedPhone),
-        displayName: submittedName.slice(0, 50),
-        submittedAt: new Date().toISOString(),
-        cooldownUntil: Date.now() + PENDING_REG_COOLDOWN_MS,
-      });
-      setRegisterName('');
-      setRegisterPhone('');
-      setAccountFeedback({
-        type: 'success',
-        text:
-          data.message ||
-          'Permintaan pendaftaran akun telah diterima dan menunggu verifikasi admin toko. Sambil menunggu, Anda tetap dapat berbelanja dengan harga umum.',
-      });
-    } catch {
-      setAccountFeedback({
-        type: 'error',
-        text: 'Koneksi bermasalah saat mengirim pendaftaran akun.',
-      });
-    } finally {
-      setIsAccountBusy(false);
-    }
-  };
-
-  const handleAccountChangePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!slug || isAccountBusy) return;
-    if (newPasswordInput !== confirmNewPasswordInput) {
-      setAccountFeedback({
-        type: 'error',
-        text: 'Konfirmasi kata sandi baru tidak cocok.',
-      });
-      return;
-    }
-    setIsAccountBusy(true);
-    setAccountFeedback(null);
+    setMemberCheckResult(null);
     try {
       const res = await fetch(
-        `/api/public/store/${encodeURIComponent(slug)}/auth/change-password`,
+        `/api/public/store/${encodeURIComponent(slug)}/auth/member-check`,
         {
           method: 'POST',
           credentials: 'include',
@@ -761,8 +647,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
             'X-Requested-With': 'XMLHttpRequest',
           },
           body: JSON.stringify({
-            currentPassword: currentPasswordInput,
-            newPassword: newPasswordInput,
+            phone: memberCheckPhone,
           }),
         }
       );
@@ -770,26 +655,15 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
       if (!res.ok || !data?.ok) {
         setAccountFeedback({
           type: 'error',
-          text: data?.error || 'Gagal memperbarui kata sandi.',
+          text: data?.error || 'Gagal memeriksa data member.',
         });
         return;
       }
-      const nextSess = data.session as PublicStorefrontCustomerSession;
-      setCurrentPasswordInput('');
-      setNewPasswordInput('');
-      setConfirmNewPasswordInput('');
-      setShowProfileChangePw(false);
-      await loadStorefront({ silent: true });
-      void loadAccountOrders();
-      setAccountFeedback({
-        type: 'success',
-        text: `Kata sandi berhasil diperbarui! Harga aktif Anda sekarang: ${nextSess.effectivePriceLevel}.`,
-      });
-      showToast(`Akun aktif · Harga ${nextSess.effectivePriceLevel}`);
+      setMemberCheckResult((data.result || null) as PublicStorefrontMemberCheckResult | null);
     } catch {
       setAccountFeedback({
         type: 'error',
-        text: 'Koneksi bermasalah saat memperbarui kata sandi.',
+        text: 'Koneksi bermasalah saat mengecek data member. Silakan coba lagi.',
       });
     } finally {
       setIsAccountBusy(false);
@@ -810,13 +684,14 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
         },
       });
       setAccountOrders([]);
-      setCurrentPasswordInput('');
-      setNewPasswordInput('');
-      setConfirmNewPasswordInput('');
-      setShowProfileChangePw(false);
+      setLoginMemberId('');
+      setLoginLookupResult(null);
+      setMemberCheckResult(null);
+      setIsCartOpen(false);
+      setIsHistoryOpen(false);
       await loadStorefront({ silent: true });
       setIsAccountOpen(false);
-      showToast('Anda telah keluar dari akun pelanggan');
+      showToast('Anda telah keluar dari akun member');
     } catch {
       setAccountFeedback({
         type: 'error',
@@ -1001,6 +876,9 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   const handleConfirmAddModalProduct = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeProduct) return;
+    if (payload?.store.customerAccountsEnabled && !payload.customerSession?.authenticated) {
+      return;
+    }
     const cleanDescription = modalItemDescription.trim().slice(0, 160);
     if (cleanDescription.length < 2) {
       setModalFormError('Deskripsi cetak / judul orderan wajib diisi (minimal 2 karakter).');
@@ -1508,6 +1386,12 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   }
 
   const ActiveTemplate = resolveTemplateComponent(payload.store.templateCode);
+  const canOrder =
+    !payload.store.customerAccountsEnabled || Boolean(payload.customerSession?.authenticated);
+  const storeAdminWaHref = buildWhatsappDirectHref(
+    payload.store.whatsappNumber,
+    `Halo Admin ${payload.store.displayName}, saya ingin menanyakan akses Nomor ID member untuk pemesanan online.`
+  );
   const waConfirmHref = submittedOrder
     ? buildWhatsappDirectHref(payload.store.whatsappNumber, submittedOrder.whatsappText)
     : '';
@@ -1538,15 +1422,17 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
           onOpenProduct={handleOpenProduct}
           onQuickAddProduct={handleQuickAddProduct}
           onOpenCart={() => {
+            if (!canOrder) return;
             setCheckoutError(null);
             setIsCartOpen(true);
           }}
-          onOpenHistory={handleOpenHistoryDrawer}
+          onOpenHistory={() => {
+            if (!canOrder) return;
+            handleOpenHistoryDrawer();
+          }}
+          canOrder={canOrder}
           customerAccountsEnabled={Boolean(payload.store.customerAccountsEnabled)}
           customerSession={payload.customerSession ?? null}
-          hasPendingAccountRegistration={Boolean(
-            !payload.customerSession?.authenticated && pendingRegistration
-          )}
           onOpenAccount={handleOpenAccountModal}
         />
       </Suspense>
@@ -1614,181 +1500,239 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                 )}
               </div>
 
-              {/* Area dimensions if applicable */}
-              {activeProduct.isAreaBased && activeProduct.allowCustomSize && (
-                <div className="grid grid-cols-2 gap-3 rounded-xl bg-stone-50 border border-stone-200 p-3.5">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Panjang (cm)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10000}
-                      step="any"
-                      required
-                      value={modalLengthCm}
-                      onChange={(e) => setModalLengthCm(e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm tabular-nums"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Lebar (cm)
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={10000}
-                      step="any"
-                      required
-                      value={modalWidthCm}
-                      onChange={(e) => setModalWidthCm(e.target.value)}
-                      className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm tabular-nums"
-                    />
-                  </div>
-                  <p className="col-span-2 text-[11px] text-slate-500 tabular-nums">
-                    Luas:{' '}
-                    {(
-                      (Math.max(1, Number(modalLengthCm) || 100) / 100) *
-                      (Math.max(1, Number(modalWidthCm) || 100) / 100)
-                    ).toFixed(2)}{' '}
-                    m²
-                  </p>
-                </div>
-              )}
-
-              {/* Finishing selector */}
-              {applicableModalFinishings.length > 0 && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Opsi Finishing
-                  </label>
-                  <select
-                    value={modalFinishingId ?? ''}
-                    onChange={(e) =>
-                      setModalFinishingId(e.target.value ? Number(e.target.value) : null)
-                    }
-                    className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
-                  >
-                    <option value="">Tanpa Finishing (+Rp 0)</option>
-                    {applicableModalFinishings.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
-                        {f.price > 0 ? ` (+${formatRupiah(f.price)})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              {/* Qty stepper */}
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700">Jumlah</label>
-                  {activeProduct.minQty > 1 && (
-                    <p className="text-[11px] text-slate-500">
-                      Minimal order: {activeProduct.minQty}
-                    </p>
+              {!canOrder ? (
+                <div className="space-y-4">
+                  {applicableModalFinishings.length > 0 && (
+                    <div className="rounded-xl bg-stone-50 border border-stone-200 p-3.5 space-y-1.5">
+                      <p className="text-xs font-semibold text-slate-700">
+                        Opsi Finishing Tersedia
+                      </p>
+                      <ul className="space-y-1 text-xs text-slate-600">
+                        {applicableModalFinishings.map((f) => (
+                          <li key={f.id} className="flex items-center justify-between gap-2">
+                            <span>{f.name}</span>
+                            <span className="font-semibold tabular-nums text-slate-700">
+                              {f.price > 0 ? `+${formatRupiah(f.price)}` : 'Gratis'}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   )}
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setModalQty((q) => Math.max(activeProduct.minQty || 1, q - 1))
-                    }
-                    className="w-8 h-8 rounded-lg border border-stone-300 font-bold text-slate-700 hover:bg-stone-50"
-                  >
-                    −
-                  </button>
-                  <input
-                    type="number"
-                    min={activeProduct.minQty || 1}
-                    max={10000}
-                    value={modalQty}
-                    onChange={(e) =>
-                      setModalQty(
-                        Math.max(activeProduct.minQty || 1, Math.floor(Number(e.target.value) || 1))
-                      )
-                    }
-                    className="w-16 text-center rounded-lg border border-stone-300 py-1.5 text-sm font-bold tabular-nums"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setModalQty((q) => Math.min(10000, q + 1))}
-                    className="w-8 h-8 rounded-lg border border-stone-300 font-bold text-slate-700 hover:bg-stone-50"
-                  >
-                    +
-                  </button>
-                </div>
-              </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Deskripsi Cetak / Judul Orderan <span className="text-red-600">*</span>
-                </label>
-                <input
-                  type="text"
-                  required
-                  minLength={2}
-                  maxLength={160}
-                  value={modalItemDescription}
-                  onChange={(e) => {
-                    setModalItemDescription(e.target.value);
-                    if (modalFormError) setModalFormError(null);
-                  }}
-                  placeholder="Contoh: Spanduk Grand Opening Warung Bakso / Stiker Label 5x5cm"
-                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Wajib diisi agar tim produksi & kasir mengenali nama cetakan Anda.
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Catatan Tambahan Item (Opsional)
-                </label>
-                <input
-                  type="text"
-                  maxLength={200}
-                  value={modalItemNote}
-                  onChange={(e) => setModalItemNote(e.target.value)}
-                  placeholder="Contoh: Warna dominan biru, lipat pinggir + mata ayam"
-                  className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
-                />
-              </div>
-
-              {modalFormError && (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
-                  {modalFormError}
+                  <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5 space-y-2.5">
+                    <p className="text-xs text-slate-700 leading-relaxed">
+                      Katalog publik hanya menampilkan informasi &amp; harga umum. Pemesanan online
+                      dan harga khusus hanya tersedia untuk member terdaftar di{' '}
+                      <strong>{payload.store.displayName}</strong>.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveProduct(null);
+                          handleOpenAccountModal();
+                        }}
+                        className="px-4 py-2 rounded-lg text-xs font-bold text-white"
+                        style={{ backgroundColor: theme.accentHex }}
+                      >
+                        Masuk Member / Cek Data
+                      </button>
+                      {storeAdminWaHref && (
+                        <a
+                          href={storeAdminWaHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-100"
+                        >
+                          Hubungi Admin WA
+                        </a>
+                      )}
+                    </div>
+                  </div>
                 </div>
+              ) : (
+                <>
+                  {/* Area dimensions if applicable */}
+                  {activeProduct.isAreaBased && activeProduct.allowCustomSize && (
+                    <div className="grid grid-cols-2 gap-3 rounded-xl bg-stone-50 border border-stone-200 p-3.5">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Panjang (cm)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10000}
+                          step="any"
+                          required
+                          value={modalLengthCm}
+                          onChange={(e) => setModalLengthCm(e.target.value)}
+                          className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm tabular-nums"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">
+                          Lebar (cm)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10000}
+                          step="any"
+                          required
+                          value={modalWidthCm}
+                          onChange={(e) => setModalWidthCm(e.target.value)}
+                          className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm tabular-nums"
+                        />
+                      </div>
+                      <p className="col-span-2 text-[11px] text-slate-500 tabular-nums">
+                        Luas:{' '}
+                        {(
+                          (Math.max(1, Number(modalLengthCm) || 100) / 100) *
+                          (Math.max(1, Number(modalWidthCm) || 100) / 100)
+                        ).toFixed(2)}{' '}
+                        m²
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Finishing selector */}
+                  {applicableModalFinishings.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Opsi Finishing
+                      </label>
+                      <select
+                        value={modalFinishingId ?? ''}
+                        onChange={(e) =>
+                          setModalFinishingId(e.target.value ? Number(e.target.value) : null)
+                        }
+                        className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm"
+                      >
+                        <option value="">Tanpa Finishing (+Rp 0)</option>
+                        {applicableModalFinishings.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.name}
+                            {f.price > 0 ? ` (+${formatRupiah(f.price)})` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  {/* Qty stepper */}
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700">Jumlah</label>
+                      {activeProduct.minQty > 1 && (
+                        <p className="text-[11px] text-slate-500">
+                          Minimal order: {activeProduct.minQty}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setModalQty((q) => Math.max(activeProduct.minQty || 1, q - 1))
+                        }
+                        className="w-8 h-8 rounded-lg border border-stone-300 font-bold text-slate-700 hover:bg-stone-50"
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        min={activeProduct.minQty || 1}
+                        max={10000}
+                        value={modalQty}
+                        onChange={(e) =>
+                          setModalQty(
+                            Math.max(
+                              activeProduct.minQty || 1,
+                              Math.floor(Number(e.target.value) || 1)
+                            )
+                          )
+                        }
+                        className="w-16 text-center rounded-lg border border-stone-300 py-1.5 text-sm font-bold tabular-nums"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setModalQty((q) => Math.min(10000, q + 1))}
+                        className="w-8 h-8 rounded-lg border border-stone-300 font-bold text-slate-700 hover:bg-stone-50"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Deskripsi Cetak / Judul Orderan <span className="text-red-600">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={160}
+                      value={modalItemDescription}
+                      onChange={(e) => {
+                        setModalItemDescription(e.target.value);
+                        if (modalFormError) setModalFormError(null);
+                      }}
+                      placeholder="Contoh: Spanduk Grand Opening Warung Bakso / Stiker Label 5x5cm"
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Wajib diisi agar tim produksi & kasir mengenali nama cetakan Anda.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Catatan Tambahan Item (Opsional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={200}
+                      value={modalItemNote}
+                      onChange={(e) => setModalItemNote(e.target.value)}
+                      placeholder="Contoh: Warna dominan biru, lipat pinggir + mata ayam"
+                      className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                    />
+                  </div>
+
+                  {modalFormError && (
+                    <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
+                      {modalFormError}
+                    </div>
+                  )}
+
+                  <div className="pt-3 border-t border-stone-200 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-[11px] text-slate-500">Estimasi Subtotal</p>
+                      <p className="text-lg font-extrabold text-slate-900 tabular-nums">
+                        {formatRupiah(modalEstimatedSubtotal)}
+                      </p>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={!payload.store.isOpen}
+                      className="px-5 py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-40"
+                      style={{ backgroundColor: theme.accentHex }}
+                    >
+                      Tambah ke Keranjang
+                    </button>
+                  </div>
+                </>
               )}
-
-              <div className="pt-3 border-t border-stone-200 flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-[11px] text-slate-500">Estimasi Subtotal</p>
-                  <p className="text-lg font-extrabold text-slate-900 tabular-nums">
-                    {formatRupiah(modalEstimatedSubtotal)}
-                  </p>
-                </div>
-                <button
-                  type="submit"
-                  disabled={!payload.store.isOpen}
-                  className="px-5 py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-40"
-                  style={{ backgroundColor: theme.accentHex }}
-                >
-                  Tambah ke Keranjang
-                </button>
-              </div>
             </form>
           </div>
         </div>
       )}
 
       {/* Cart & Checkout Slide-Over Drawer */}
-      {isCartOpen && (
+      {isCartOpen && canOrder && (
         <div className="fixed inset-0 z-50 bg-black/50 flex justify-end">
           <div className="bg-white w-full max-w-md h-full flex flex-col shadow-2xl">
             <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between gap-2">
@@ -2197,13 +2141,25 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                         required
                         minLength={10}
                         maxLength={24}
+                        readOnly={Boolean(
+                          payload.store.customerAccountsEnabled &&
+                            payload.customerSession?.authenticated
+                        )}
                         value={customerPhone}
                         onChange={(e) => setCustomerPhone(e.target.value)}
                         placeholder="Contoh: 081234567890"
-                        className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
+                        className={`w-full rounded-lg border border-stone-300 px-3 py-2 text-sm ${
+                          payload.store.customerAccountsEnabled &&
+                          payload.customerSession?.authenticated
+                            ? 'bg-stone-50 text-slate-600'
+                            : ''
+                        }`}
                       />
                       <p className="text-[11px] text-slate-500 mt-1">
-                        Minimal 10 digit angka aktif untuk konfirmasi & pelacakan pesanan.
+                        {payload.store.customerAccountsEnabled &&
+                        payload.customerSession?.authenticated
+                          ? 'Mengikuti nomor WhatsApp akun member terdaftar.'
+                          : 'Minimal 10 digit angka aktif untuk konfirmasi & pelacakan pesanan.'}
                       </p>
                     </div>
 
@@ -2456,7 +2412,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
       )}
 
       {/* Buyer Local Order History Drawer */}
-      {isHistoryOpen && (
+      {isHistoryOpen && canOrder && (
         <div className="fixed inset-0 z-50 bg-black/50 flex justify-end">
           <div className="bg-white w-full max-w-md h-full flex flex-col shadow-2xl">
             <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between gap-2">
@@ -2698,30 +2654,26 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
         </div>
       )}
 
-      {/* Modal Akun Pelanggan Online Store (Opt-in) */}
+      {/* Modal Akun Member Online Store (Login 2-Langkah & Cek Data Member) */}
       {isAccountOpen && payload.store.customerAccountsEnabled && (
         <div className="fixed inset-0 z-50 bg-black/55 flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="bg-white w-full sm:max-w-lg rounded-t-2xl sm:rounded-2xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
             <div className="px-5 py-4 border-b border-stone-200 flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <h3 className="text-base font-bold text-slate-900 truncate">
-                  {payload.customerSession?.mustChangePassword
-                    ? 'Wajib Buat Kata Sandi Pribadi'
-                    : payload.customerSession?.authenticated
-                      ? 'Akun Pelanggan'
-                      : 'Masuk / Daftar Akun Pelanggan'}
+                  {payload.customerSession?.authenticated
+                    ? 'Akun Member'
+                    : 'Akses Member Online Store'}
                 </h3>
                 <p className="text-xs text-slate-500 truncate">{payload.store.displayName}</p>
               </div>
-              {!payload.customerSession?.mustChangePassword && (
-                <button
-                  type="button"
-                  onClick={() => setIsAccountOpen(false)}
-                  className="px-2.5 py-1 rounded-lg border border-stone-200 text-xs font-semibold text-slate-600 hover:bg-stone-50"
-                >
-                  Tutup
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setIsAccountOpen(false)}
+                className="px-2.5 py-1 rounded-lg border border-stone-200 text-xs font-semibold text-slate-600 hover:bg-stone-50"
+              >
+                Tutup
+              </button>
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
@@ -2739,80 +2691,8 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                 </div>
               )}
 
-              {/* Mode 1: Wajib Ganti Sandi Sementara */}
-              {payload.customerSession?.authenticated &&
-              payload.customerSession.mustChangePassword ? (
-                <form onSubmit={handleAccountChangePassword} className="space-y-3.5">
-                  <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 leading-relaxed">
-                    Halo <strong>{payload.customerSession.displayName}</strong>, Anda masuk dengan
-                    sandi sementara dari admin toko. Buat kata sandi pribadi baru (minimal 8
-                    karakter, kombinasi huruf dan angka) untuk mengaktifkan harga khusus &amp;
-                    riwayat pesanan akun Anda.
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Kata Sandi Sementara Saat Ini
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      value={currentPasswordInput}
-                      onChange={(e) => setCurrentPasswordInput(e.target.value)}
-                      placeholder="Masukkan sandi sementara dari admin"
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Kata Sandi Baru (Min. 8 karakter, huruf &amp; angka)
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      minLength={8}
-                      maxLength={72}
-                      value={newPasswordInput}
-                      onChange={(e) => setNewPasswordInput(e.target.value)}
-                      placeholder="Contoh: CetakMaju2026"
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Ulangi Kata Sandi Baru
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      minLength={8}
-                      maxLength={72}
-                      value={confirmNewPasswordInput}
-                      onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
-                      placeholder="Ketik ulang kata sandi baru"
-                      className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-2 pt-2">
-                    <button
-                      type="button"
-                      disabled={isAccountBusy}
-                      onClick={() => void handleAccountLogout()}
-                      className="px-3 py-2 rounded-lg border border-stone-200 text-xs font-semibold text-slate-600 hover:bg-stone-50"
-                    >
-                      Keluar
-                    </button>
-                    <button
-                      type="submit"
-                      disabled={isAccountBusy}
-                      className="px-4 py-2.5 rounded-xl text-xs font-bold text-white disabled:opacity-50"
-                      style={{ backgroundColor: theme.accentHex }}
-                    >
-                      {isAccountBusy ? 'Menyimpan...' : 'Simpan Kata Sandi & Lanjut Belanja'}
-                    </button>
-                  </div>
-                </form>
-              ) : payload.customerSession?.authenticated ? (
-                /* Mode 2: Profil & Riwayat Pesanan Akun Terverifikasi */
+              {payload.customerSession?.authenticated ? (
+                /* Mode 1: Profil & Riwayat Pesanan Member Terverifikasi */
                 <div className="space-y-4">
                   <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
@@ -2827,72 +2707,15 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                         Harga Aktif: {payload.customerSession.effectivePriceLevel}
                       </span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowProfileChangePw((v) => !v);
-                          setAccountFeedback(null);
-                        }}
-                        className="px-3 py-1.5 rounded-lg border border-stone-300 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-50"
-                      >
-                        {showProfileChangePw ? 'Batal Ganti Sandi' : 'Ganti Sandi'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isAccountBusy}
-                        onClick={() => void handleAccountLogout()}
-                        className="px-3 py-1.5 rounded-lg border border-rose-200 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50"
-                      >
-                        Keluar
-                      </button>
-                    </div>
-                  </div>
-
-                  {showProfileChangePw && (
-                    <form
-                      onSubmit={handleAccountChangePassword}
-                      className="rounded-xl border border-stone-200 bg-stone-50 p-3.5 space-y-2.5"
+                    <button
+                      type="button"
+                      disabled={isAccountBusy}
+                      onClick={() => void handleAccountLogout()}
+                      className="px-3 py-1.5 rounded-lg border border-rose-200 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50"
                     >
-                      <p className="text-xs font-bold text-slate-800">Ubah Kata Sandi Akun</p>
-                      <input
-                        type="password"
-                        required
-                        value={currentPasswordInput}
-                        onChange={(e) => setCurrentPasswordInput(e.target.value)}
-                        placeholder="Kata sandi saat ini"
-                        className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs"
-                      />
-                      <input
-                        type="password"
-                        required
-                        minLength={8}
-                        maxLength={72}
-                        value={newPasswordInput}
-                        onChange={(e) => setNewPasswordInput(e.target.value)}
-                        placeholder="Kata sandi baru (min. 8 karakter, huruf & angka)"
-                        className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs"
-                      />
-                      <input
-                        type="password"
-                        required
-                        minLength={8}
-                        maxLength={72}
-                        value={confirmNewPasswordInput}
-                        onChange={(e) => setConfirmNewPasswordInput(e.target.value)}
-                        placeholder="Ulangi kata sandi baru"
-                        className="w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs"
-                      />
-                      <button
-                        type="submit"
-                        disabled={isAccountBusy}
-                        className="w-full py-2 rounded-lg text-xs font-bold text-white disabled:opacity-50"
-                        style={{ backgroundColor: theme.accentHex }}
-                      >
-                        {isAccountBusy ? 'Menyimpan...' : 'Perbarui Kata Sandi'}
-                      </button>
-                    </form>
-                  )}
+                      Keluar
+                    </button>
+                  </div>
 
                   {/* Riwayat Pesanan Akun (Server-Side Least Privilege) */}
                   <div className="space-y-2.5">
@@ -2990,7 +2813,9 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                                   className="flex items-start justify-between gap-2 text-xs text-slate-700"
                                 >
                                   <span className="min-w-0">
-                                    <span className="font-semibold">{it.publicTitle || it.productName}</span>
+                                    <span className="font-semibold">
+                                      {it.publicTitle || it.productName}
+                                    </span>
                                     {' × '}
                                     {it.qty}
                                     {it.isAreaBased && it.lengthCm && it.widthCm
@@ -3024,57 +2849,8 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                   </div>
                 </div>
               ) : (
-                /* Mode 3: Guest — Tab Masuk & Daftar Akun */
+                /* Mode 2: Guest — Hanya 2 Opsi: Login & Cek Data Member */
                 <div className="space-y-4">
-                  {pendingRegistration && (
-                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 space-y-2">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
-                            <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
-                            <span>Pengajuan Akun Menunggu Verifikasi</span>
-                          </p>
-                          <p className="text-[11px] text-amber-900 mt-0.5">
-                            Nomor: <strong className="font-mono">{pendingRegistration.maskedPhone}</strong>
-                            {pendingRegistration.submittedAt
-                              ? ` · ${formatHistoryTimestamp(pendingRegistration.submittedAt)}`
-                              : ''}
-                          </p>
-                        </div>
-                      </div>
-                      <p className="text-[11px] text-amber-900/90 leading-relaxed">
-                        Admin toko akan mengirimkan sandi sementara ke WhatsApp Anda setelah disetujui.
-                        Sambil menunggu, Anda tetap bisa berbelanja dengan harga umum.
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                        {accountTab !== 'login' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAccountTab('login');
-                              setAccountFeedback(null);
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-amber-900 text-white text-[11px] font-bold hover:bg-amber-950"
-                          >
-                            Sudah Dapat Sandi? Masuk
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPendingRegistration(null);
-                            setPendingRegCooldownSec(0);
-                            setAccountFeedback(null);
-                            setAccountTab('register');
-                          }}
-                          className="px-2.5 py-1 rounded-lg border border-amber-300 bg-white text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
-                        >
-                          Salah Ketik Nomor? Reset
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
                   <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-stone-100 p-1">
                     <button
                       type="button"
@@ -3088,126 +2864,230 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      Masuk Akun
+                      Login Member
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        setAccountTab('register');
+                        setAccountTab('member-check');
                         setAccountFeedback(null);
                       }}
                       className={`py-2 rounded-lg text-xs font-bold transition-colors ${
-                        accountTab === 'register'
+                        accountTab === 'member-check'
                           ? 'bg-white text-slate-900 shadow-xs'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      Daftar Baru
+                      Cek Data Member
                     </button>
                   </div>
 
                   {accountTab === 'login' ? (
-                    <form onSubmit={handleAccountLogin} className="space-y-3">
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        Masuk dengan nomor WhatsApp terdaftar dan kata sandi untuk melihat harga
-                        sesuai level pelanggan serta riwayat pesanan Anda.
-                      </p>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Nomor WhatsApp
-                        </label>
-                        <input
-                          type="tel"
-                          required
-                          value={loginPhone}
-                          onChange={(e) => setLoginPhone(e.target.value)}
-                          placeholder="081234567890 atau 6281234567890"
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Kata Sandi
-                        </label>
-                        <input
-                          type="password"
-                          required
-                          value={loginPassword}
-                          onChange={(e) => setLoginPassword(e.target.value)}
-                          placeholder="Kata sandi akun / sandi sementara"
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm"
-                        />
-                      </div>
-                      <button
-                        type="submit"
-                        disabled={isAccountBusy}
-                        className="w-full py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-50"
-                        style={{ backgroundColor: theme.accentHex }}
-                      >
-                        {isAccountBusy ? 'Memverifikasi...' : 'Masuk'}
-                      </button>
-                    </form>
-                  ) : (
-                    <form onSubmit={handleAccountRegister} className="space-y-3">
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        Daftar akun pelanggan untuk diverifikasi admin toko. Sambil menunggu
-                        persetujuan, Anda tetap dapat langsung berbelanja dengan harga umum.
-                      </p>
-                      <input
-                        type="text"
-                        tabIndex={-1}
-                        autoComplete="off"
-                        value={registerWebsiteTrap}
-                        onChange={(e) => setRegisterWebsiteTrap(e.target.value)}
-                        className="hidden"
-                        aria-hidden="true"
-                      />
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Nama Lengkap / Nama Usaha
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          minLength={2}
-                          maxLength={80}
-                          disabled={pendingRegCooldownSec > 0}
-                          value={registerName}
-                          onChange={(e) => setRegisterName(e.target.value)}
-                          placeholder="Contoh: Budi Santoso / Toko Maju"
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm disabled:bg-stone-100 disabled:text-slate-400"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1">
-                          Nomor WhatsApp Aktif
-                        </label>
-                        <input
-                          type="tel"
-                          required
-                          disabled={pendingRegCooldownSec > 0}
-                          value={registerPhone}
-                          onChange={(e) => setRegisterPhone(e.target.value)}
-                          placeholder="081234567890"
-                          className="w-full rounded-lg border border-stone-300 px-3 py-2 text-sm disabled:bg-stone-100 disabled:text-slate-400"
-                        />
-                        <p className="text-[11px] text-slate-500 mt-1">
-                          Admin akan mengirimkan info login ke nomor WhatsApp ini setelah disetujui.
+                    <div className="space-y-3.5">
+                      <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5 text-xs text-slate-700 leading-relaxed space-y-1.5">
+                        <p>
+                          Pemesanan online khusus untuk akun member terdaftar di{' '}
+                          <strong>{payload.store.displayName}</strong>.
+                        </p>
+                        <p className="text-slate-600">
+                          Jika Anda sudah pernah order di toko kami, silakan cek status di menu{' '}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAccountTab('member-check');
+                              setAccountFeedback(null);
+                            }}
+                            className="font-bold underline text-slate-900"
+                          >
+                            Cek Data Member
+                          </button>{' '}
+                          dan hubungi Admin untuk mendapatkan <strong>Nomor ID</strong> &amp; akses
+                          masuk.
                         </p>
                       </div>
-                      <button
-                        type="submit"
-                        disabled={isAccountBusy || pendingRegCooldownSec > 0}
-                        className="w-full py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-50 tabular-nums"
-                        style={{ backgroundColor: theme.accentHex }}
-                      >
-                        {isAccountBusy
-                          ? 'Mengirim Pengajuan...'
-                          : pendingRegCooldownSec > 0
-                            ? `Pengajuan Terkirim · Tunggu ${formatCooldownMmSs(pendingRegCooldownSec)}`
-                            : 'Ajukan Pendaftaran Akun'}
-                      </button>
-                    </form>
+
+                      {!loginLookupResult ? (
+                        /* Langkah 1: Input Nomor HP / WhatsApp */
+                        <form onSubmit={handleAccountLoginLookup} className="space-y-3">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1">
+                              Nomor HP / WhatsApp Terdaftar
+                            </label>
+                            <input
+                              type="tel"
+                              required
+                              value={loginPhone}
+                              onChange={(e) => setLoginPhone(e.target.value)}
+                              placeholder="Contoh: 081234567890"
+                              className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm"
+                            />
+                          </div>
+                          <button
+                            type="submit"
+                            disabled={isAccountBusy}
+                            className="w-full py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-50"
+                            style={{ backgroundColor: theme.accentHex }}
+                          >
+                            {isAccountBusy ? 'Memeriksa Nomor...' : 'Lanjutkan'}
+                          </button>
+                        </form>
+                      ) : (
+                        /* Langkah 2: Konfirmasi Nama Tersamar & Input Nomor ID */
+                        <form onSubmit={handleAccountLogin} className="space-y-3.5">
+                          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-950 leading-relaxed space-y-1">
+                            <p>
+                              {loginLookupResult.confirmationMessage ||
+                                `Akun terdaftar di nomor ${loginLookupResult.maskedPhone} adalah ${loginLookupResult.maskedName}. Silahkan masukkan Nomor ID Anda. Jika nama di atas bukan nama Anda, silahkan kembali ke login dan memasukkan ulang nomor Anda.`}
+                            </p>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1">
+                              Nomor ID Member (12 Digit)
+                            </label>
+                            <div className="relative">
+                              <input
+                                type={showMemberIdInput ? 'text' : 'password'}
+                                inputMode="numeric"
+                                autoComplete="one-time-code"
+                                required
+                                maxLength={24}
+                                value={loginMemberId}
+                                onChange={(e) =>
+                                  setLoginMemberId(e.target.value.replace(/[^0-9]/g, ''))
+                                }
+                                placeholder="Masukkan 12 digit Nomor ID dari Admin"
+                                className="w-full rounded-lg border border-stone-300 px-3 py-2.5 pr-20 text-sm font-mono tracking-wider"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowMemberIdInput((v) => !v)}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-1 text-[11px] font-semibold text-slate-600 hover:text-slate-900"
+                              >
+                                {showMemberIdInput ? 'Sembunyi' : 'Lihat'}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={isAccountBusy}
+                              onClick={() => {
+                                setLoginLookupResult(null);
+                                setLoginMemberId('');
+                                setAccountFeedback(null);
+                              }}
+                              className="px-3.5 py-2.5 rounded-xl border border-stone-300 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-50"
+                            >
+                              Kembali
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={isAccountBusy || loginMemberId.trim().length < 6}
+                              className="flex-1 py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-50"
+                              style={{ backgroundColor: theme.accentHex }}
+                            >
+                              {isAccountBusy ? 'Memverifikasi...' : 'Masuk'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+                  ) : (
+                    /* Tab 2: Cek Data Member (Read-Only Tersamar) */
+                    <div className="space-y-3.5">
+                      <form onSubmit={handleMemberCheckSubmit} className="space-y-3">
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Masukkan nomor HP / WhatsApp yang pernah Anda gunakan saat order di{' '}
+                          <strong>{payload.store.displayName}</strong> untuk memeriksa data member
+                          Anda.
+                        </p>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1">
+                            Nomor HP / WhatsApp
+                          </label>
+                          <input
+                            type="tel"
+                            required
+                            value={memberCheckPhone}
+                            onChange={(e) => setMemberCheckPhone(e.target.value)}
+                            placeholder="Contoh: 081234567890"
+                            className="w-full rounded-lg border border-stone-300 px-3 py-2.5 text-sm"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={isAccountBusy}
+                          className="w-full py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-50"
+                          style={{ backgroundColor: theme.accentHex }}
+                        >
+                          {isAccountBusy ? 'Mencari Data...' : 'Cek Data Member'}
+                        </button>
+                      </form>
+
+                      {memberCheckResult && (
+                        memberCheckResult.found ? (
+                          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-2.5">
+                            <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-800">
+                              Data Member Ditemukan
+                            </p>
+                            <div className="space-y-1.5 text-xs">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-slate-600">Nama Terdaftar</span>
+                                <span className="font-bold text-slate-900">
+                                  {memberCheckResult.maskedName || '-'}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-slate-600">Nomor Terdaftar</span>
+                                <span className="font-mono font-bold text-slate-900">
+                                  {memberCheckResult.maskedPhone || '-'}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-slate-600">Bergabung sejak</span>
+                                <span className="font-semibold text-slate-900 tabular-nums">
+                                  {memberCheckResult.joinedDateLabel || '-'}
+                                </span>
+                              </div>
+                            </div>
+                            <p className="pt-2 border-t border-emerald-200 text-xs font-medium text-emerald-950 leading-relaxed">
+                              {memberCheckResult.notice ||
+                                'Silahkan hubungi admin untuk melakukan pemesanan Online.'}
+                            </p>
+                            {storeAdminWaHref && (
+                              <a
+                                href={storeAdminWaHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center justify-center w-full py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
+                              >
+                                Hubungi Admin via WhatsApp
+                              </a>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="rounded-xl border border-stone-200 bg-stone-50 p-4 space-y-2.5 text-xs text-slate-700">
+                            <p className="font-bold text-slate-900">Data Member Belum Ditemukan</p>
+                            <p className="leading-relaxed text-slate-600">
+                              {memberCheckResult.notice ||
+                                'Nomor ini belum terdaftar sebagai member toko. Silahkan hubungi admin untuk mendaftar terlebih dahulu.'}
+                            </p>
+                            {storeAdminWaHref && (
+                              <a
+                                href={storeAdminWaHref}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center justify-center w-full py-2 rounded-lg border border-stone-300 bg-white text-xs font-bold text-slate-800 hover:bg-stone-100"
+                              >
+                                Hubungi Admin via WhatsApp
+                              </a>
+                            )}
+                          </div>
+                        )
+                      )}
+                    </div>
                   )}
                 </div>
               )}

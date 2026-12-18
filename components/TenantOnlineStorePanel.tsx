@@ -2390,10 +2390,10 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                           onChange={(e) => setCustomerAccountsEnabled(e.target.checked)}
                           className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
                         />
-                        <strong>Aktifkan Akun &amp; Harga Level Pelanggan</strong>
+                        <strong>Mode Khusus Member (Nomor ID)</strong>
                       </label>
                       <p className="text-[11px] text-gray-500 pl-6">
-                        Pembeli dapat mendaftar/login (verifikasi di menu Online Store) untuk harga sesuai 5 level resmi POS.
+                        Etalase publik tampil sebagai katalog read-only; hanya member terdaftar dengan Nomor ID dari Admin yang dapat memesan sesuai level POS.
                       </p>
                     </div>
                   </div>

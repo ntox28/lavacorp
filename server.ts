@@ -180,13 +180,15 @@ import {
 import {
   approveTenantOnlineStoreCustomerAccount,
   changePublicStorefrontCustomerPassword,
+  checkPublicStorefrontMember,
   extractStorefrontCustomerCookie,
   getPublicStorefrontCustomerMe,
+  issueMemberIdFromPosCustomer,
   listPublicStorefrontCustomerOrders,
   listTenantOnlineStoreCustomerAccounts,
   loginPublicStorefrontCustomer,
   logoutPublicStorefrontCustomer,
-  registerPublicStorefrontCustomer,
+  lookupPublicStorefrontLoginPhone,
   resetTenantOnlineStoreCustomerPassword,
   resolveAuthenticatedStorefrontCustomerBySlug,
   searchTenantBranchCustomersForLinking,
@@ -2313,6 +2315,7 @@ export function createApiApp(): express.Express {
         authenticatedCustomer: authenticatedCustomer
           ? {
               accountId: authenticatedCustomer.accountId,
+              phoneNormalized: authenticatedCustomer.phoneNormalized,
               effectivePriceLevel: authenticatedCustomer.effectivePriceLevel,
               mustChangePassword: authenticatedCustomer.mustChangePassword,
             }
@@ -2449,18 +2452,28 @@ export function createApiApp(): express.Express {
     }
   });
 
-  app.post('/api/public/store/:slug/auth/register', async (req: Request, res: Response) => {
+  app.post('/api/public/store/:slug/auth/register', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(410).json({
+      ok: false,
+      code: 'REGISTRATION_DISABLED',
+      error:
+        'Pendaftaran mandiri di etalase publik telah dinonaktifkan. Silakan gunakan Cek Data Member dan hubungi Admin untuk mendapatkan Nomor ID.',
+    });
+  });
+
+  app.post('/api/public/store/:slug/auth/member-check', async (req: Request, res: Response) => {
     try {
       const slug = String(req.params?.slug || '').trim().toLowerCase();
       const clientIp = extractClientIp(req);
       if (
-        !consumePublicRateSlot(`pub-store-reg-ip:${clientIp}`, 10, 15 * 60_000) ||
-        !consumePublicRateSlot(`pub-store-reg-slug:${clientIp}:${slug}`, 5, 15 * 60_000)
+        !consumePublicRateSlot(`pub-store-mcheck-ip:${clientIp}`, 15, 10 * 60_000) ||
+        !consumePublicRateSlot(`pub-store-mcheck-slug:${clientIp}:${slug}`, 6, 10 * 60_000)
       ) {
         return res.status(429).json({
           ok: false,
           code: 'RATE_LIMITED',
-          error: 'Terlalu banyak percobaan pendaftaran. Silakan tunggu beberapa menit.',
+          error: 'Terlalu banyak pengecekan data member. Silakan tunggu beberapa menit.',
         });
       }
       if (!verifySameOriginForStorefrontMutation(req)) {
@@ -2472,26 +2485,70 @@ export function createApiApp(): express.Express {
       }
       const { client: adminClient } = getSupabaseAdmin();
       if (!adminClient) {
-        return res.status(503).json({ ok: false, error: 'Layanan pendaftaran sedang tidak tersedia.' });
+        return res.status(503).json({ ok: false, error: 'Layanan pengecekan member sedang tidak tersedia.' });
       }
-      // Honeypot anti-spam
-      if (typeof req.body?.website === 'string' && req.body.website.trim() !== '') {
-        return res.status(400).json({ ok: false, error: 'Permintaan tidak dapat diproses.' });
-      }
-      const regRes = await registerPublicStorefrontCustomer({
+      const checkRes = await checkPublicStorefrontMember({
         adminClient,
         slug,
-        displayName: req.body?.displayName ?? req.body?.name,
-        phone: req.body?.phone ?? req.body?.customerPhone,
+        phone: req.body?.phone,
       });
       res.setHeader('Cache-Control', 'no-store');
-      if (regRes.ok === false) {
-        return res.status(regRes.status).json({ ok: false, code: regRes.code, error: regRes.error });
+      if (checkRes.ok === false) {
+        return res.status(checkRes.status).json({
+          ok: false,
+          code: checkRes.code,
+          error: checkRes.error,
+        });
       }
-      return res.status(201).json(regRes);
+      return res.json(checkRes);
     } catch (err: unknown) {
-      console.error('[POST /api/public/store/:slug/auth/register] error:', err);
-      return res.status(503).json({ ok: false, error: 'Gagal mengirim pendaftaran akun saat ini.' });
+      console.error('[POST /api/public/store/:slug/auth/member-check] error:', err);
+      return res.status(503).json({ ok: false, error: 'Gagal memeriksa data member saat ini.' });
+    }
+  });
+
+  app.post('/api/public/store/:slug/auth/login-lookup', async (req: Request, res: Response) => {
+    try {
+      const slug = String(req.params?.slug || '').trim().toLowerCase();
+      const clientIp = extractClientIp(req);
+      if (
+        !consumePublicRateSlot(`pub-store-llookup-ip:${clientIp}`, 20, 10 * 60_000) ||
+        !consumePublicRateSlot(`pub-store-llookup-slug:${clientIp}:${slug}`, 8, 10 * 60_000)
+      ) {
+        return res.status(429).json({
+          ok: false,
+          code: 'RATE_LIMITED',
+          error: 'Terlalu banyak percobaan pencarian akun. Silakan tunggu beberapa menit.',
+        });
+      }
+      if (!verifySameOriginForStorefrontMutation(req)) {
+        return res.status(403).json({
+          ok: false,
+          code: 'CSRF_FORBIDDEN',
+          error: 'Permintaan tidak valid. Muat ulang halaman etalase lalu coba lagi.',
+        });
+      }
+      const { client: adminClient } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({ ok: false, error: 'Layanan login sedang tidak tersedia.' });
+      }
+      const lookupRes = await lookupPublicStorefrontLoginPhone({
+        adminClient,
+        slug,
+        phone: req.body?.phone,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      if (lookupRes.ok === false) {
+        return res.status(lookupRes.status).json({
+          ok: false,
+          code: lookupRes.code,
+          error: lookupRes.error,
+        });
+      }
+      return res.json(lookupRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/public/store/:slug/auth/login-lookup] error:', err);
+      return res.status(503).json({ ok: false, error: 'Gagal memeriksa nomor akun saat ini.' });
     }
   });
 
@@ -2501,7 +2558,7 @@ export function createApiApp(): express.Express {
       const clientIp = extractClientIp(req);
       if (
         !consumePublicRateSlot(`pub-store-login-ip:${clientIp}`, 20, 15 * 60_000) ||
-        !consumePublicRateSlot(`pub-store-login-slug:${clientIp}:${slug}`, 12, 15 * 60_000)
+        !consumePublicRateSlot(`pub-store-login-slug:${clientIp}:${slug}`, 10, 15 * 60_000)
       ) {
         return res.status(429).json({
           ok: false,
@@ -2526,7 +2583,7 @@ export function createApiApp(): express.Express {
         res,
         slug,
         phone: req.body?.phone,
-        password: req.body?.password,
+        password: req.body?.memberId ?? req.body?.password,
         clientIp,
       });
       res.setHeader('Cache-Control', 'no-store');
@@ -10066,6 +10123,48 @@ export function createApiApp(): express.Express {
     }
   });
 
+  app.post('/api/tenant/online-store/customers/issue-from-pos', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantMember(req, res, { allowSuspended: false });
+      if (!ctx) return;
+
+      const customerId = Number(req.body?.customerId);
+      if (!Number.isInteger(customerId) || customerId <= 0) {
+        return res.status(400).json({ error: 'ID pelanggan POS tidak valid.' });
+      }
+
+      const issueRes = await issueMemberIdFromPosCustomer({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          name: ctx.tenant.name,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        callerUserId: ctx.callerUser.id,
+        callerEmail: ctx.callerUser.email || '',
+        callerBranchId: ctx.callerProfile.branch_id || null,
+        isOwner: ctx.isOwner,
+        userLevel: String(ctx.callerProfile.level || ''),
+        customerId,
+        adminNote: typeof req.body?.adminNote === 'string' ? req.body.adminNote : undefined,
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      if (issueRes.ok === false) {
+        return res.status(issueRes.status).json({ error: issueRes.error });
+      }
+      return res.status(201).json(issueRes);
+    } catch (err: unknown) {
+      console.error('[POST /api/tenant/online-store/customers/issue-from-pos] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menerbitkan Nomor ID member.',
+      });
+    }
+  });
+
   app.post('/api/tenant/online-store/customers/:accountId/approve', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateTenantMember(req, res, { allowSuspended: false });
@@ -10175,6 +10274,7 @@ export function createApiApp(): express.Express {
         rawAction !== 'reject' &&
         rawAction !== 'suspend' &&
         rawAction !== 'reactivate' &&
+        rawAction !== 'unlock' &&
         rawAction !== 'update_link_level'
       ) {
         return res.status(400).json({ error: 'Aksi perubahan akun pelanggan tidak valid.' });

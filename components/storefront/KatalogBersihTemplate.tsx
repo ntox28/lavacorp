@@ -24,9 +24,9 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
   onQuickAddProduct,
   onOpenCart,
   onOpenHistory,
+  canOrder = true,
   customerAccountsEnabled = false,
   customerSession = null,
-  hasPendingAccountRegistration = false,
   onOpenAccount,
 }) => {
   const { store } = payload;
@@ -96,16 +96,17 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
             />
           </div>
 
-          {/* Zone 3: History & Cart Action */}
+          {/* Zone 3: WA, Account, and Member-Only Actions */}
           <div className="flex items-center gap-2 flex-shrink-0">
             {waHref && (
               <a
                 href={waHref}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="hidden sm:inline-flex items-center px-3 py-2 rounded-lg border border-stone-200 text-xs font-semibold text-slate-700 hover:bg-stone-50 whitespace-nowrap"
+                className="inline-flex items-center px-2.5 sm:px-3 py-2 rounded-lg border border-stone-200 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-50 whitespace-nowrap"
               >
-                WhatsApp
+                <span className="sm:hidden">WA</span>
+                <span className="hidden sm:inline">WhatsApp</span>
               </a>
             )}
             {customerAccountsEnabled && onOpenAccount && (
@@ -113,12 +114,9 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                 type="button"
                 onClick={onOpenAccount}
                 className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg border text-xs font-semibold whitespace-nowrap ${
-                  customerSession?.mustChangePassword ||
-                  (!customerSession?.authenticated && hasPendingAccountRegistration)
-                    ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                    : customerSession?.authenticated
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
-                      : 'border-stone-200 bg-white text-slate-700 hover:bg-stone-50'
+                  customerSession?.authenticated
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    : 'border-stone-200 bg-white text-slate-700 hover:bg-stone-50'
                 }`}
               >
                 <span className="max-w-[76px] truncate">
@@ -126,44 +124,41 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                     ? customerSession.displayName.split(' ')[0] || 'Akun'
                     : 'Akun'}
                 </span>
-                {customerSession?.mustChangePassword ? (
-                  <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
-                ) : !customerSession?.authenticated && hasPendingAccountRegistration ? (
-                  <span
-                    className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
-                    title="Pengajuan akun menunggu verifikasi"
-                  />
-                ) : customerSession?.authenticated &&
-                  customerSession.effectivePriceLevel !== 'End Customer' ? (
-                  <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
-                    {customerSession.effectivePriceLevel}
-                  </span>
-                ) : null}
+                {customerSession?.authenticated &&
+                  customerSession.effectivePriceLevel !== 'End Customer' && (
+                    <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
+                      {customerSession.effectivePriceLevel}
+                    </span>
+                  )}
               </button>
             )}
-            <button
-              type="button"
-              onClick={onOpenHistory}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg border border-stone-200 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-50 whitespace-nowrap"
-            >
-              <span>Riwayat</span>
-              {historyCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded bg-stone-100 text-[11px] font-bold text-slate-800 tabular-nums">
-                  {historyCount}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={onOpenCart}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold text-white whitespace-nowrap transition-opacity hover:opacity-95"
-              style={{ backgroundColor: theme.accentHex }}
-            >
-              <span>Keranjang</span>
-              <span className="px-1.5 py-0.5 rounded bg-white/20 text-xs font-bold tabular-nums">
-                {cartCount}
-              </span>
-            </button>
+            {canOrder && (
+              <>
+                <button
+                  type="button"
+                  onClick={onOpenHistory}
+                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg border border-stone-200 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-50 whitespace-nowrap"
+                >
+                  <span>Riwayat</span>
+                  {historyCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-stone-100 text-[11px] font-bold text-slate-800 tabular-nums">
+                      {historyCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenCart}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold text-white whitespace-nowrap transition-opacity hover:opacity-95"
+                  style={{ backgroundColor: theme.accentHex }}
+                >
+                  <span>Keranjang</span>
+                  <span className="px-1.5 py-0.5 rounded bg-white/20 text-xs font-bold tabular-nums">
+                    {cartCount}
+                  </span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       </header>
@@ -340,15 +335,17 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                         {formatUnitShort(product.unitType, product.isAreaBased)}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      disabled={!store.isOpen}
-                      onClick={() => onOpenProduct(product)}
-                      className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white whitespace-nowrap disabled:opacity-40 transition-opacity hover:opacity-95"
-                      style={{ backgroundColor: theme.accentHex }}
-                    >
-                      {needsSpec ? 'Pilih Ukuran' : 'Pesan'}
-                    </button>
+                    {canOrder && (
+                      <button
+                        type="button"
+                        disabled={!store.isOpen}
+                        onClick={() => onOpenProduct(product)}
+                        className="px-3 py-1.5 rounded-lg text-xs font-semibold text-white whitespace-nowrap disabled:opacity-40 transition-opacity hover:opacity-95"
+                        style={{ backgroundColor: theme.accentHex }}
+                      >
+                        {needsSpec ? 'Pilih Ukuran' : 'Pesan'}
+                      </button>
+                    )}
                   </div>
                 </article>
               );
@@ -377,7 +374,7 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
       </main>
 
       {/* Mobile Compact Sticky Cart Bar (<= 15% viewport height) */}
-      {cartCount > 0 && (
+      {canOrder && cartCount > 0 && (
         <div className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-stone-200 px-4 py-2.5 shadow-lg">
           <button
             type="button"

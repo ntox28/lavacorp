@@ -2846,6 +2846,7 @@ export async function submitPublicStorefrontOrder(params: {
   clientIp: string;
   authenticatedCustomer?: {
     accountId: string;
+    phoneNormalized: string;
     effectivePriceLevel: OnlineStoreCustomerPriceLevel;
     mustChangePassword: boolean;
   } | null;
@@ -2860,16 +2861,6 @@ export async function submitPublicStorefrontOrder(params: {
       status: 400,
       code: 'SPAM_DETECTED',
       error: 'Permintaan tidak dapat diproses.',
-    };
-  }
-
-  // Pelanggan yang masih wajib ganti sandi sementara harus menyelesaikan ganti sandi dulu
-  if (params.authenticatedCustomer?.mustChangePassword) {
-    return {
-      ok: false,
-      status: 403,
-      code: 'PASSWORD_CHANGE_REQUIRED',
-      error: 'Ganti kata sandi sementara terlebih dahulu di menu Akun sebelum memesan dengan akun Anda.',
     };
   }
 
@@ -2899,8 +2890,23 @@ export async function submitPublicStorefrontOrder(params: {
     };
   }
 
+  // Server-side guard: ketika mode khusus member aktif, pesanan guest wajib ditolak sebelum DB/Midtrans
+  if (store.customerAccountsEnabled && !params.authenticatedCustomer) {
+    return {
+      ok: false,
+      status: 401,
+      code: 'AUTH_REQUIRED',
+      error:
+        'Pemesanan online khusus member terdaftar. Silakan masuk dengan Nomor HP dan Nomor ID Anda di menu Akun.',
+    };
+  }
+
   const customerName = sanitizePlainText(params.body.customerName, 80);
-  const phoneCheck = normalizeStorefrontCustomerPhone(params.body.customerPhone);
+  const effectiveRawPhone =
+    store.customerAccountsEnabled && params.authenticatedCustomer?.phoneNormalized
+      ? params.authenticatedCustomer.phoneNormalized
+      : params.body.customerPhone;
+  const phoneCheck = normalizeStorefrontCustomerPhone(effectiveRawPhone);
   const deliveryMethod = params.body.deliveryMethod === 'delivery' ? 'delivery' : 'pickup';
   const deliveryAddress = sanitizePlainText(params.body.deliveryAddress, 260);
   const rawDesignLink = typeof params.body.designLink === 'string' ? params.body.designLink.trim() : '';
