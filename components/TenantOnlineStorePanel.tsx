@@ -21,8 +21,23 @@ import {
 } from '../shared/onlineStoreTypes';
 import type { EffectiveAddonAccess } from '../shared/tenantAiTypes';
 import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
+import {
+  buildWorkspaceCacheKey,
+  getWorkspaceSessionCache,
+  invalidateWorkspaceCacheByPrefix,
+  setWorkspaceSessionCache,
+} from '../src/utils/workspaceSessionCache';
+
+interface CachedOnlineStoreConfigPayload {
+  schemaNotReady: boolean;
+  access: EffectiveAddonAccess | null;
+  store: TenantOnlineStoreConfig | null;
+  templates: OnlineStoreTemplateMeta[];
+  catalogRows: TenantOnlineStoreProductAdminRow[];
+}
 
 interface TenantOnlineStorePanelProps {
+  tenantId?: string | null;
   branches: BranchItem[];
   storeName: string;
   storePhone?: string;
@@ -109,6 +124,7 @@ const formatExpiryDate = (iso: string | null | undefined): string => {
 };
 
 const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
+  tenantId,
   branches,
   storeName,
   storePhone = '',
@@ -121,16 +137,33 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   supportContact,
   onAddonStatusChanged,
 }) => {
-  const [isLoading, setIsLoading] = useState(true);
-  const [schemaNotReady, setSchemaNotReady] = useState(false);
-  const [access, setAccess] = useState<EffectiveAddonAccess | null>(null);
-  const [store, setStore] = useState<TenantOnlineStoreConfig | null>(null);
-  const [templates, setTemplates] = useState<OnlineStoreTemplateMeta[]>([
-    ...BUILTIN_ONLINE_STORE_TEMPLATES,
-  ]);
+  const configCacheKey = useMemo(
+    () => buildWorkspaceCacheKey(tenantId, 'global', 'onlineStore:config', 'default'),
+    [tenantId]
+  );
+  const initialCachedConfig = !isDemoMode
+    ? getWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey)
+    : null;
+  const initialStore = initialCachedConfig?.store ?? null;
+
+  const [isLoading, setIsLoading] = useState(() => !isDemoMode && !initialCachedConfig);
+  const [schemaNotReady, setSchemaNotReady] = useState(
+    () => initialCachedConfig?.schemaNotReady ?? false
+  );
+  const [access, setAccess] = useState<EffectiveAddonAccess | null>(
+    () => initialCachedConfig?.access ?? null
+  );
+  const [store, setStore] = useState<TenantOnlineStoreConfig | null>(() => initialStore);
+  const [templates, setTemplates] = useState<OnlineStoreTemplateMeta[]>(() =>
+    initialCachedConfig?.templates && initialCachedConfig.templates.length > 0
+      ? initialCachedConfig.templates
+      : [...BUILTIN_ONLINE_STORE_TEMPLATES]
+  );
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(
     null
   );
+  const hasHydratedConfigRef = useRef(Boolean(initialCachedConfig));
+  const hasHydratedFormRef = useRef(Boolean(initialStore));
 
   // Initialize state
   const defaultBranchId = useMemo(() => {
@@ -144,26 +177,48 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   const [isTogglingOwnerAddon, setIsTogglingOwnerAddon] = useState(false);
 
   // Form state for store settings
-  const [displayName, setDisplayName] = useState('');
-  const [tagline, setTagline] = useState('');
-  const [targetBranchId, setTargetBranchId] = useState('');
-  const [templateCode, setTemplateCode] = useState<OnlineStoreTemplateCode>('katalog-bersih');
-  const [themePreset, setThemePreset] = useState<OnlineStoreThemePresetId>('slate');
-  const [logoUrl, setLogoUrl] = useState('');
-  const [logoStoragePath, setLogoStoragePath] = useState<string | null>(null);
-  const [bannerUrl, setBannerUrl] = useState('');
-  const [bannerStoragePath, setBannerStoragePath] = useState<string | null>(null);
-  const [whatsappNumber, setWhatsappNumber] = useState('');
-  const [pickupAddress, setPickupAddress] = useState('');
-  const [openHours, setOpenHours] = useState('');
-  const [allowPickup, setAllowPickup] = useState(true);
-  const [allowDelivery, setAllowDelivery] = useState(true);
-  const [customerAccountsEnabled, setCustomerAccountsEnabled] = useState(false);
-  const [checkoutNote, setCheckoutNote] = useState('');
-  const [isPublished, setIsPublished] = useState(false);
-  const [isOpen, setIsOpen] = useState(true);
+  const [displayName, setDisplayName] = useState(
+    () => initialStore?.storeDisplayName || storeName || ''
+  );
+  const [tagline, setTagline] = useState(() => initialStore?.tagline || '');
+  const [targetBranchId, setTargetBranchId] = useState(
+    () => initialStore?.targetBranchId || defaultBranchId
+  );
+  const [templateCode, setTemplateCode] = useState<OnlineStoreTemplateCode>(
+    () => initialStore?.templateCode || 'katalog-bersih'
+  );
+  const [themePreset, setThemePreset] = useState<OnlineStoreThemePresetId>(
+    () => initialStore?.themePreset || 'slate'
+  );
+  const [logoUrl, setLogoUrl] = useState(() => initialStore?.logoUrl || '');
+  const [logoStoragePath, setLogoStoragePath] = useState<string | null>(
+    () => initialStore?.logoStoragePath || null
+  );
+  const [bannerUrl, setBannerUrl] = useState(() => initialStore?.bannerUrl || '');
+  const [bannerStoragePath, setBannerStoragePath] = useState<string | null>(
+    () => initialStore?.bannerStoragePath || null
+  );
+  const [whatsappNumber, setWhatsappNumber] = useState(
+    () => initialStore?.whatsappNumber || storePhone || ''
+  );
+  const [pickupAddress, setPickupAddress] = useState(
+    () => initialStore?.pickupAddress || storeAddress || ''
+  );
+  const [openHours, setOpenHours] = useState(
+    () => initialStore?.openHours || storeOpenHours || ''
+  );
+  const [allowPickup, setAllowPickup] = useState(() => initialStore?.allowPickup !== false);
+  const [allowDelivery, setAllowDelivery] = useState(() => initialStore?.allowDelivery !== false);
+  const [customerAccountsEnabled, setCustomerAccountsEnabled] = useState(
+    () => initialStore?.customerAccountsEnabled === true
+  );
+  const [checkoutNote, setCheckoutNote] = useState(() => initialStore?.checkoutNote || '');
+  const [isPublished, setIsPublished] = useState(() => Boolean(initialStore?.isPublished));
+  const [isOpen, setIsOpen] = useState(() => initialStore?.isOpen !== false);
   const [closedMessage, setClosedMessage] = useState(
-    'Toko sedang tutup sementara. Silakan hubungi WhatsApp kami.'
+    () =>
+      initialStore?.closedMessage ||
+      'Toko sedang tutup sementara. Silakan hubungi WhatsApp kami.'
   );
   const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [uploadingAsset, setUploadingAsset] = useState<'logo' | 'banner' | number | null>(null);
@@ -177,7 +232,9 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   // Curated Catalog state
-  const [catalogRows, setCatalogRows] = useState<TenantOnlineStoreProductAdminRow[]>([]);
+  const [catalogRows, setCatalogRows] = useState<TenantOnlineStoreProductAdminRow[]>(
+    () => initialCachedConfig?.catalogRows ?? []
+  );
   const [isLoadingCatalog, setIsLoadingCatalog] = useState(false);
   const [isSavingCatalog, setIsSavingCatalog] = useState(false);
   const [catalogSearch, setCatalogSearch] = useState('');
@@ -270,6 +327,24 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     [defaultBranchId, storeAddress, storeName, storeOpenHours, storePhone]
   );
 
+  const invalidateRelatedOnlineStoreCaches = useCallback(() => {
+    invalidateWorkspaceCacheByPrefix(
+      buildWorkspaceCacheKey(tenantId, 'global', 'onlineStore:config', '')
+    );
+    invalidateWorkspaceCacheByPrefix(
+      buildWorkspaceCacheKey(tenantId, 'global', 'addons:status', '')
+    );
+    if (tenantId) {
+      const prefix = `${tenantId.trim()}::`;
+      for (const branch of branches) {
+        invalidateWorkspaceCacheByPrefix(`${prefix}${branch.id}::onlineStore:summary::`);
+        invalidateWorkspaceCacheByPrefix(`${prefix}${branch.id}::onlineStore:customers::`);
+      }
+      invalidateWorkspaceCacheByPrefix(`${prefix}default-branch::onlineStore:summary::`);
+      invalidateWorkspaceCacheByPrefix(`${prefix}default-branch::onlineStore:customers::`);
+    }
+  }, [branches, tenantId]);
+
   const loadCatalog = useCallback(
     async (branchOverride?: string) => {
       if (isDemoMode) return;
@@ -283,7 +358,17 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data?.ok) {
-          setCatalogRows(Array.isArray(data.products) ? data.products : []);
+          const nextRows: TenantOnlineStoreProductAdminRow[] = Array.isArray(data.products)
+            ? data.products
+            : [];
+          setCatalogRows(nextRows);
+          const existing = getWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey);
+          if (existing) {
+            setWorkspaceSessionCache(configCacheKey, {
+              ...existing,
+              catalogRows: nextRows,
+            });
+          }
         }
       } catch {
         // Non-blocking
@@ -291,91 +376,124 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
         setIsLoadingCatalog(false);
       }
     },
-    [getAccessToken, isDemoMode]
+    [configCacheKey, getAccessToken, isDemoMode]
   );
 
-  const loadConfig = useCallback(async () => {
-    if (isDemoMode) {
-      setIsLoading(false);
-      setSchemaNotReady(false);
-      setAccess({
-        addonCode: 'online_store',
-        canAccess: false,
-        isEnabled: false,
-        revokedByDeveloper: false,
-        disabledByOwner: false,
-        tenantActive: true,
-        tenantStatus: 'active',
-        tenantExpiry: null,
-        startsAt: null,
-        expiresAt: null,
-        effectiveExpiry: null,
-        lockReason: 'ADDON_DISABLED',
-        lockMessage:
-          'Mode Demo hanya menampilkan pratinjau struktur Online Store tanpa membuat domain publik.',
-        deactivationReason: '',
-        agreementNote: '',
-      });
-      setStore(null);
-      setTemplates([...BUILTIN_ONLINE_STORE_TEMPLATES]);
-      return;
-    }
-
-    setIsLoading(true);
-    setIsLoadingCatalog(true);
-    try {
-      const token = await getAccessToken();
-      if (!token) {
-        setFeedback({ type: 'error', text: 'Sesi login tidak ditemukan. Muat ulang halaman.' });
-        return;
-      }
-      const [configRes, productsRes] = await Promise.all([
-        fetch('/api/tenant/online-store/config', {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-        }),
-        fetch('/api/tenant/online-store/products', {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-        }).catch(() => null),
-      ]);
-      const data = await configRes.json().catch(() => ({}));
-      if (!configRes.ok || !data?.ok) {
-        setFeedback({
-          type: 'error',
-          text: data?.error || 'Gagal memuat pengaturan Online Store.',
+  const loadConfig = useCallback(
+    async (opts?: { fresh?: boolean; silent?: boolean; forceHydrateForm?: boolean }) => {
+      if (isDemoMode) {
+        setIsLoading(false);
+        setSchemaNotReady(false);
+        setAccess({
+          addonCode: 'online_store',
+          canAccess: false,
+          isEnabled: false,
+          revokedByDeveloper: false,
+          disabledByOwner: false,
+          tenantActive: true,
+          tenantStatus: 'active',
+          tenantExpiry: null,
+          startsAt: null,
+          expiresAt: null,
+          effectiveExpiry: null,
+          lockReason: 'ADDON_DISABLED',
+          lockMessage:
+            'Mode Demo hanya menampilkan pratinjau struktur Online Store tanpa membuat domain publik.',
+          deactivationReason: '',
+          agreementNote: '',
         });
+        setStore(null);
+        setTemplates([...BUILTIN_ONLINE_STORE_TEMPLATES]);
         return;
       }
-      setSchemaNotReady(Boolean(data.schemaNotReady));
-      setAccess((data.addonAccess || data.access || null) as EffectiveAddonAccess | null);
-      setStore(data.store || null);
-      if (Array.isArray(data.templates) && data.templates.length > 0) {
-        setTemplates(data.templates);
+
+      const silent = Boolean(opts?.silent) || hasHydratedConfigRef.current;
+      const forceFresh = Boolean(opts?.fresh);
+      if (!silent) {
+        setIsLoading(true);
+        setIsLoadingCatalog(true);
       }
-      if (data.store) {
-        hydrateStoreForm(data.store);
-        if (productsRes && productsRes.ok) {
-          const prodData = await productsRes.json().catch(() => ({}));
-          if (prodData?.ok && Array.isArray(prodData.products)) {
-            setCatalogRows(prodData.products);
-          } else {
-            void loadCatalog(data.store.targetBranchId);
-          }
-        } else {
-          void loadCatalog(data.store.targetBranchId);
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          setFeedback({ type: 'error', text: 'Sesi login tidak ditemukan. Muat ulang halaman.' });
+          return;
         }
+        const configUrl = forceFresh
+          ? '/api/tenant/online-store/config?fresh=1'
+          : '/api/tenant/online-store/config';
+        const [configRes, productsRes] = await Promise.all([
+          fetch(configUrl, {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          }),
+          fetch('/api/tenant/online-store/products', {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          }).catch(() => null),
+        ]);
+        const data = await configRes.json().catch(() => ({}));
+        if (!configRes.ok || !data?.ok) {
+          setFeedback({
+            type: 'error',
+            text: data?.error || 'Gagal memuat pengaturan Online Store.',
+          });
+          return;
+        }
+        const nextSchemaNotReady = Boolean(data.schemaNotReady);
+        const nextAccess = (data.addonAccess || data.access || null) as EffectiveAddonAccess | null;
+        const nextStore = (data.store || null) as TenantOnlineStoreConfig | null;
+        const nextTemplates: OnlineStoreTemplateMeta[] =
+          Array.isArray(data.templates) && data.templates.length > 0
+            ? data.templates
+            : [...BUILTIN_ONLINE_STORE_TEMPLATES];
+
+        setSchemaNotReady(nextSchemaNotReady);
+        setAccess(nextAccess);
+        setStore(nextStore);
+        setTemplates(nextTemplates);
+
+        let resolvedCatalogRows: TenantOnlineStoreProductAdminRow[] =
+          getWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey)?.catalogRows ?? [];
+
+        if (nextStore) {
+          if (!hasHydratedFormRef.current || opts?.forceHydrateForm) {
+            hydrateStoreForm(nextStore);
+            hasHydratedFormRef.current = true;
+          }
+          if (productsRes && productsRes.ok) {
+            const prodData = await productsRes.json().catch(() => ({}));
+            if (prodData?.ok && Array.isArray(prodData.products)) {
+              resolvedCatalogRows = prodData.products;
+              setCatalogRows(prodData.products);
+            } else {
+              void loadCatalog(nextStore.targetBranchId);
+            }
+          } else {
+            void loadCatalog(nextStore.targetBranchId);
+          }
+        }
+
+        hasHydratedConfigRef.current = true;
+        setWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey, {
+          schemaNotReady: nextSchemaNotReady,
+          access: nextAccess,
+          store: nextStore,
+          templates: nextTemplates,
+          catalogRows: resolvedCatalogRows,
+        });
+      } catch (err: any) {
+        setFeedback({ type: 'error', text: err?.message || 'Koneksi ke server bermasalah.' });
+      } finally {
+        setIsLoading(false);
+        setIsLoadingCatalog(false);
       }
-    } catch (err: any) {
-      setFeedback({ type: 'error', text: err?.message || 'Koneksi ke server bermasalah.' });
-    } finally {
-      setIsLoading(false);
-      setIsLoadingCatalog(false);
-    }
-  }, [getAccessToken, hydrateStoreForm, isDemoMode, loadCatalog]);
+    },
+    [configCacheKey, getAccessToken, hydrateStoreForm, isDemoMode, loadCatalog]
+  );
 
   useEffect(() => {
-    void loadConfig();
+    void loadConfig({ fresh: false, silent: hasHydratedConfigRef.current });
   }, [loadConfig]);
 
   // Generate QR code whenever store slug is available
@@ -424,7 +542,8 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
           ? 'Add-on Online Store diaktifkan kembali oleh Owner.'
           : 'Add-on Online Store dinonaktifkan sementara oleh Owner (toko publik otomatis berhenti tayang).',
       });
-      await loadConfig();
+      invalidateRelatedOnlineStoreCaches();
+      await loadConfig({ fresh: true, silent: true, forceHydrateForm: true });
       onAddonStatusChanged?.();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('nalamedia:online-store-addon-changed'));
@@ -458,6 +577,15 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       }
       setStore(data.store);
       hydrateStoreForm(data.store);
+      hasHydratedFormRef.current = true;
+      invalidateRelatedOnlineStoreCaches();
+      setWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey, {
+        schemaNotReady,
+        access,
+        store: data.store,
+        templates,
+        catalogRows,
+      });
       setFeedback({
         type: 'success',
         text: `Link toko online berhasil dibuat: ${buildOnlineStorePublicUrl(data.store.slug)}. Pilih template & produk katalog lalu publikasikan.`,
@@ -514,6 +642,15 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       const prevBranchId = store.targetBranchId;
       setStore(data.store);
       hydrateStoreForm(data.store);
+      hasHydratedFormRef.current = true;
+      invalidateRelatedOnlineStoreCaches();
+      setWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey, {
+        schemaNotReady,
+        access,
+        store: data.store,
+        templates,
+        catalogRows,
+      });
       setFeedback({
         type: 'success',
         text: data.store.isPublished
@@ -996,6 +1133,14 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
         setFeedback({ type: 'error', text: saveRes.error });
         return;
       }
+      invalidateRelatedOnlineStoreCaches();
+      setWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey, {
+        schemaNotReady,
+        access,
+        store,
+        templates,
+        catalogRows,
+      });
       setFeedback({
         type: 'success',
         text: `Katalog publik diperbarui (${saveRes.publishedCount} produk tampil di toko online).`,
@@ -1290,7 +1435,8 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
       setBackupFileName('');
       if (backupFileInputRef.current) backupFileInputRef.current.value = '';
 
-      await loadConfig();
+      invalidateRelatedOnlineStoreCaches();
+      await loadConfig({ fresh: true, silent: true, forceHydrateForm: true });
     } catch (err: unknown) {
       setBackupFeedback({
         type: 'error',

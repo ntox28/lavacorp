@@ -564,9 +564,17 @@ interface CachedOnlineStoreEntitlement {
   access: EffectiveAddonAccess;
 }
 
-const ONLINE_STORE_ENTITLEMENT_CACHE_TTL_MS = 15_000;
+const ONLINE_STORE_ENTITLEMENT_CACHE_TTL_MS = 60_000;
 const ONLINE_STORE_ENTITLEMENT_STALE_FALLBACK_MS = 5 * 60_000;
 const onlineStoreEntitlementCache = new Map<string, CachedOnlineStoreEntitlement>();
+
+function isCachedAccessPastExpiry(access: EffectiveAddonAccess, nowMs: number): boolean {
+  if (!access.canAccess) return false;
+  const rawExpiry = access.effectiveExpiry || access.expiresAt;
+  if (!rawExpiry) return false;
+  const expiryMs = Date.parse(rawExpiry);
+  return Number.isFinite(expiryMs) && expiryMs <= nowMs;
+}
 
 function buildEntitlementCacheKey(tenant: TenantSubscriptionSnapshot): string {
   return [
@@ -601,7 +609,8 @@ export async function evaluateTenantOnlineStoreAccess(
     !options?.bypassCache &&
     cached &&
     cached.key === cacheKey &&
-    nowMs - cached.checkedAt < ONLINE_STORE_ENTITLEMENT_CACHE_TTL_MS
+    nowMs - cached.checkedAt < ONLINE_STORE_ENTITLEMENT_CACHE_TTL_MS &&
+    !isCachedAccessPastExpiry(cached.access, nowMs)
   ) {
     return {
       addonsSchemaNotReady: cached.addonsSchemaNotReady,
@@ -874,6 +883,7 @@ export async function getTenantOnlineStoreBundle(params: {
   tenant: TenantSubscriptionSnapshot & { name?: string | null };
   branchId?: string | null;
   includeTemplatesAndBranches?: boolean;
+  fresh?: boolean;
 }): Promise<{
   schemaNotReady: boolean;
   addonAccess: EffectiveAddonAccess;
@@ -894,11 +904,12 @@ export async function getTenantOnlineStoreBundle(params: {
   pendingCustomerAccountsCount: number;
 }> {
   const includeExtras = params.includeTemplatesAndBranches !== false;
+  const forceFresh = Boolean(params.fresh);
 
   const [entitlementRes, templatesRes, branchesRes, storeRes] = await Promise.all([
     evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant, {
-      bypassCache: includeExtras,
-      allowStaleFallbackOnError: !includeExtras,
+      bypassCache: forceFresh,
+      allowStaleFallbackOnError: !forceFresh && !includeExtras,
     }),
     includeExtras
       ? listOnlineStoreTemplates(params.adminClient, { includeInactive: false })

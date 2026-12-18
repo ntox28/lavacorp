@@ -8880,11 +8880,55 @@ export function createApiApp(): express.Express {
   // ============================================================================
   // TENANT ADD-ON STATUS & ARTIFICIAL INTELLIGENCE ASSISTANT SETTINGS
   // ============================================================================
+  const TENANT_ADDONS_STATUS_CACHE_TTL_MS = 60_000;
+  const TENANT_ADDONS_STATUS_CACHE_MAX_ENTRIES = 500;
+  const tenantAddonsStatusCache = new Map<
+    string,
+    {
+      windowKey: string;
+      checkedAt: number;
+      payload: {
+        ok: true;
+        addonsSchemaNotReady: boolean;
+        tenantStatus: string;
+        tenantExpiry: string | null;
+        tenantActive: boolean;
+        tenantRemainingDays: number | null;
+        addons: Record<string, { canAccess?: boolean; effectiveExpiry?: string | null; expiresAt?: string | null }>;
+      };
+    }
+  >();
+
+  const clearTenantAddonsStatusCache = (tenantId?: string) => {
+    if (!tenantId) {
+      tenantAddonsStatusCache.clear();
+      return;
+    }
+    tenantAddonsStatusCache.delete(tenantId);
+  };
+
+  const isCachedAddonsMapPastExpiry = (
+    addons: Record<string, { canAccess?: boolean; effectiveExpiry?: string | null; expiresAt?: string | null }>,
+    nowMs: number
+  ): boolean => {
+    for (const entry of Object.values(addons)) {
+      if (!entry?.canAccess) continue;
+      const rawExpiry = entry.effectiveExpiry || entry.expiresAt;
+      if (!rawExpiry) continue;
+      const expiryMs = Date.parse(rawExpiry);
+      if (Number.isFinite(expiryMs) && expiryMs <= nowMs) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   app.get('/api/tenant/addons/status', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
       if (!ctx) return;
 
+      const forceFresh = req.query?.fresh === '1' || req.query?.fresh === 'true';
       const tenantSnapshot = {
         id: ctx.tenant.id,
         plan: ctx.tenant.plan,
@@ -8892,22 +8936,56 @@ export function createApiApp(): express.Express {
         trial_ends_at: ctx.tenant.trial_ends_at ?? null,
         current_period_end: ctx.tenant.current_period_end ?? null,
       };
+      const windowKey = [
+        tenantSnapshot.id,
+        String(tenantSnapshot.plan || '').trim().toLowerCase(),
+        String(tenantSnapshot.status || '').trim().toLowerCase(),
+        String(tenantSnapshot.trial_ends_at ?? ''),
+        String(tenantSnapshot.current_period_end ?? ''),
+      ].join('|');
+      const nowMs = Date.now();
+
+      if (!forceFresh) {
+        const cached = tenantAddonsStatusCache.get(ctx.tenant.id);
+        if (
+          cached &&
+          cached.windowKey === windowKey &&
+          nowMs - cached.checkedAt < TENANT_ADDONS_STATUS_CACHE_TTL_MS &&
+          !isCachedAddonsMapPastExpiry(cached.payload.addons, nowMs)
+        ) {
+          res.setHeader('Cache-Control', 'no-store');
+          return res.json(cached.payload);
+        }
+      }
+
       const tenantWindow = resolveTenantSubscriptionWindow(tenantSnapshot);
       const addonsBundle = await loadTenantEffectiveAddonsBundle({
         adminClient: ctx.adminClient,
         tenant: tenantSnapshot,
       });
 
-      res.setHeader('Cache-Control', 'no-store');
-      return res.json({
-        ok: true,
+      const payload = {
+        ok: true as const,
         addonsSchemaNotReady: addonsBundle.addonsSchemaNotReady,
         tenantStatus: tenantWindow.statusNormalized,
         tenantExpiry: tenantWindow.tenantExpiry,
         tenantActive: tenantWindow.tenantActive,
         tenantRemainingDays: tenantWindow.remainingDays,
         addons: addonsBundle.accessMap,
+      };
+
+      if (tenantAddonsStatusCache.size >= TENANT_ADDONS_STATUS_CACHE_MAX_ENTRIES) {
+        const oldestKey = tenantAddonsStatusCache.keys().next().value;
+        if (oldestKey) tenantAddonsStatusCache.delete(oldestKey);
+      }
+      tenantAddonsStatusCache.set(ctx.tenant.id, {
+        windowKey,
+        checkedAt: nowMs,
+        payload,
       });
+
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(payload);
     } catch (err: unknown) {
       return res.status(500).json({
         error:
@@ -9118,6 +9196,7 @@ export function createApiApp(): express.Express {
         return res.status(500).json({ error: updateErr.message || 'Gagal memperbarui status add-on.' });
       }
 
+      clearTenantAddonsStatusCache(ctx.tenant.id);
       if (rawCode === 'online_store') {
         clearTenantOnlineStoreAccessCache(ctx.tenant.id);
       }
@@ -9135,6 +9214,7 @@ export function createApiApp(): express.Express {
       const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
       if (!ctx) return;
 
+      const forceFresh = req.query?.fresh === '1' || req.query?.fresh === 'true';
       const bundle = await getTenantOnlineStoreBundle({
         adminClient: ctx.adminClient,
         tenant: {
@@ -9145,6 +9225,7 @@ export function createApiApp(): express.Express {
           trial_ends_at: ctx.tenant.trial_ends_at ?? null,
           current_period_end: ctx.tenant.current_period_end ?? null,
         },
+        fresh: forceFresh,
       });
 
       res.setHeader('Cache-Control', 'no-store');
@@ -9353,6 +9434,7 @@ export function createApiApp(): express.Express {
         ? requestedBranch
         : ctx.callerProfile.branch_id || null;
 
+      const forceFresh = req.query?.fresh === '1' || req.query?.fresh === 'true';
       const bundle = await getTenantOnlineStoreBundle({
         adminClient: ctx.adminClient,
         tenant: {
@@ -9365,6 +9447,7 @@ export function createApiApp(): express.Express {
         },
         branchId: effectiveBranchId,
         includeTemplatesAndBranches: false,
+        fresh: forceFresh,
       });
 
       res.setHeader('Cache-Control', 'no-store');
@@ -11126,6 +11209,11 @@ export function createApiApp(): express.Express {
 
         if (upsertRes.ok === false) {
           return res.status(upsertRes.status).json({ error: upsertRes.error });
+        }
+
+        clearTenantAddonsStatusCache(tenantId);
+        if (rawAddonCode === 'online_store') {
+          clearTenantOnlineStoreAccessCache(tenantId);
         }
 
         const normalizedEntitlement = upsertRes.entitlement

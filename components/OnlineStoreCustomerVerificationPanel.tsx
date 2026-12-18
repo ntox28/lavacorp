@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   ONLINE_STORE_CUSTOMER_PRICE_LEVELS,
   type OnlineStoreCustomerAccountAdminItem,
@@ -8,8 +8,24 @@ import {
   type OnlineStoreOfflineCustomerCandidate,
   type OnlineStoreTempPasswordDelivery,
 } from '../shared/onlineStoreTypes';
+import {
+  buildWorkspaceCacheKey,
+  getWorkspaceSessionCache,
+  invalidateWorkspaceCacheByPrefix,
+  setWorkspaceSessionCache,
+} from '../src/utils/workspaceSessionCache';
+
+interface CachedCustomerVerificationPayload {
+  accounts: OnlineStoreCustomerAccountAdminItem[];
+  counts: OnlineStoreCustomerAccountCounts;
+  customerAccountsEnabled: boolean;
+  canManage: boolean;
+  schemaNotReady: boolean;
+}
 
 interface OnlineStoreCustomerVerificationPanelProps {
+  tenantId?: string | null;
+  activeBranchId?: string | null;
   isTenantOwner: boolean;
   isDemoMode: boolean;
   getAccessToken: () => Promise<string | null>;
@@ -67,6 +83,8 @@ const formatDateTimeId = (iso: string | null | undefined): string => {
 const OnlineStoreCustomerVerificationPanel: React.FC<
   OnlineStoreCustomerVerificationPanelProps
 > = ({
+  tenantId,
+  activeBranchId,
   isTenantOwner,
   isDemoMode,
   getAccessToken,
@@ -75,21 +93,43 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
   onPosCustomerCreated,
   onTempPasswordIssued,
 }) => {
-  const [accounts, setAccounts] = useState<OnlineStoreCustomerAccountAdminItem[]>([]);
-  const [counts, setCounts] = useState<OnlineStoreCustomerAccountCounts>(EMPTY_COUNTS);
+  const initialCacheKey = buildWorkspaceCacheKey(
+    tenantId,
+    activeBranchId,
+    'onlineStore:customers',
+    'pending::'
+  );
+  const initialCached = !isDemoMode
+    ? getWorkspaceSessionCache<CachedCustomerVerificationPayload>(initialCacheKey)
+    : null;
+
+  const [accounts, setAccounts] = useState<OnlineStoreCustomerAccountAdminItem[]>(
+    () => initialCached?.accounts ?? []
+  );
+  const [counts, setCounts] = useState<OnlineStoreCustomerAccountCounts>(
+    () => initialCached?.counts ?? EMPTY_COUNTS
+  );
   const [statusFilter, setStatusFilter] = useState<StatusFilterKey>('pending');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [isLoading, setIsLoading] = useState(true);
+  const [isLoading, setIsLoading] = useState(() => !isDemoMode && !initialCached);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [schemaNotReady, setSchemaNotReady] = useState(false);
-  const [customerAccountsEnabled, setCustomerAccountsEnabled] = useState(false);
-  const [canManage, setCanManage] = useState(false);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(() => isDemoMode || Boolean(initialCached));
+  const [schemaNotReady, setSchemaNotReady] = useState(
+    () => initialCached?.schemaNotReady ?? false
+  );
+  const [customerAccountsEnabled, setCustomerAccountsEnabled] = useState(
+    () => initialCached?.customerAccountsEnabled ?? false
+  );
+  const [canManage, setCanManage] = useState(() => initialCached?.canManage ?? false);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const hasLoadedOnceRef = useRef(Boolean(initialCached));
+  const lastBranchIdRef = useRef(activeBranchId);
 
   // Modal Approval / Edit Level & Tautan POS
   const [modalMode, setModalMode] = useState<'approve' | 'edit' | null>(null);
@@ -117,6 +157,26 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
   const [tempDelivery, setTempDelivery] = useState<OnlineStoreTempPasswordDelivery | null>(null);
   const [copiedDelivery, setCopiedDelivery] = useState<'message' | 'password' | null>(null);
 
+  const customersCacheKey = useMemo(
+    () =>
+      buildWorkspaceCacheKey(
+        tenantId,
+        activeBranchId,
+        'onlineStore:customers',
+        `${statusFilter}::${debouncedSearch.trim().toLowerCase()}`
+      ),
+    [tenantId, activeBranchId, statusFilter, debouncedSearch]
+  );
+
+  const customersCachePrefix = useMemo(
+    () => buildWorkspaceCacheKey(tenantId, activeBranchId, 'onlineStore:customers', ''),
+    [tenantId, activeBranchId]
+  );
+
+  const invalidateCustomersCache = useCallback(() => {
+    invalidateWorkspaceCacheByPrefix(customersCachePrefix);
+  }, [customersCachePrefix]);
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedSearch(searchInput.trim());
@@ -129,9 +189,12 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
       if (isDemoMode) {
         setIsLoading(false);
         setIsRefreshing(false);
+        setHasLoadedOnce(true);
         return;
       }
-      if (silent) setIsRefreshing(true);
+      const seq = ++requestSeqRef.current;
+      const shouldRunSilently = silent || hasLoadedOnceRef.current;
+      if (shouldRunSilently) setIsRefreshing(true);
       else setIsLoading(true);
 
       try {
@@ -147,6 +210,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
           cache: 'no-store',
         });
         const data = await res.json().catch(() => ({}));
+        if (seq !== requestSeqRef.current) return;
         if (!res.ok || !data?.ok) {
           setFeedback({
             type: 'error',
@@ -155,9 +219,9 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
           return;
         }
 
-        setSchemaNotReady(Boolean(data.schemaNotReady));
-        setCustomerAccountsEnabled(Boolean(data.customerAccountsEnabled));
-        setCanManage(Boolean(data.canManage));
+        const nextSchemaNotReady = Boolean(data.schemaNotReady);
+        const nextCustomerAccountsEnabled = Boolean(data.customerAccountsEnabled);
+        const nextCanManage = Boolean(data.canManage);
         const nextCounts: OnlineStoreCustomerAccountCounts = {
           total: Number(data.counts?.total || 0),
           pending: Number(data.counts?.pending || 0),
@@ -165,10 +229,27 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
           rejected: Number(data.counts?.rejected || 0),
           suspended: Number(data.counts?.suspended || 0),
         };
+        const nextAccounts: OnlineStoreCustomerAccountAdminItem[] = Array.isArray(data.accounts)
+          ? data.accounts
+          : [];
+
+        setSchemaNotReady(nextSchemaNotReady);
+        setCustomerAccountsEnabled(nextCustomerAccountsEnabled);
+        setCanManage(nextCanManage);
         setCounts(nextCounts);
-        setAccounts(Array.isArray(data.accounts) ? data.accounts : []);
+        setAccounts(nextAccounts);
+        setHasLoadedOnce(true);
+        hasLoadedOnceRef.current = true;
+        setWorkspaceSessionCache<CachedCustomerVerificationPayload>(customersCacheKey, {
+          accounts: nextAccounts,
+          counts: nextCounts,
+          customerAccountsEnabled: nextCustomerAccountsEnabled,
+          canManage: nextCanManage,
+          schemaNotReady: nextSchemaNotReady,
+        });
         onPendingCountChanged?.(nextCounts.pending);
       } catch (err: unknown) {
+        if (seq !== requestSeqRef.current) return;
         setFeedback({
           type: 'error',
           text:
@@ -177,21 +258,52 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
               : 'Gagal menghubungi server untuk verifikasi pelanggan.',
         });
       } finally {
-        setIsLoading(false);
-        setIsRefreshing(false);
+        if (seq === requestSeqRef.current) {
+          setIsLoading(false);
+          setIsRefreshing(false);
+        }
       }
     },
-    [debouncedSearch, getAccessToken, isDemoMode, onPendingCountChanged, statusFilter]
+    [
+      customersCacheKey,
+      debouncedSearch,
+      getAccessToken,
+      isDemoMode,
+      onPendingCountChanged,
+      statusFilter,
+    ]
   );
 
   useEffect(() => {
-    void loadAccounts(false);
-  }, [loadAccounts]);
+    const branchChanged = lastBranchIdRef.current !== activeBranchId;
+    lastBranchIdRef.current = activeBranchId;
+
+    const cached = !isDemoMode
+      ? getWorkspaceSessionCache<CachedCustomerVerificationPayload>(customersCacheKey)
+      : null;
+
+    if (cached) {
+      setAccounts(cached.accounts);
+      setCounts(cached.counts);
+      setCustomerAccountsEnabled(cached.customerAccountsEnabled);
+      setCanManage(cached.canManage);
+      setSchemaNotReady(cached.schemaNotReady);
+      setHasLoadedOnce(true);
+      hasLoadedOnceRef.current = true;
+      setIsLoading(false);
+    } else if (branchChanged) {
+      hasLoadedOnceRef.current = false;
+      setHasLoadedOnce(false);
+    }
+
+    void loadAccounts(Boolean(cached) || hasLoadedOnceRef.current);
+  }, [activeBranchId, customersCacheKey, isDemoMode, loadAccounts]);
 
   useEffect(() => {
     if (isDemoMode || typeof window === 'undefined') return;
     let timer: number | null = null;
     const handleCustomersChanged = () => {
+      invalidateCustomersCache();
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
@@ -203,7 +315,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
       if (timer !== null) window.clearTimeout(timer);
       window.removeEventListener('nalamedia:online-store-customers-changed', handleCustomersChanged);
     };
-  }, [isDemoMode, loadAccounts]);
+  }, [invalidateCustomersCache, isDemoMode, loadAccounts]);
 
   const searchBranchCustomers = useCallback(
     async (query: string) => {
@@ -342,6 +454,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         if (data.createdCustomer && onPosCustomerCreated) {
           onPosCustomerCreated(data.createdCustomer as OnlineStoreOfflineCustomerCandidate);
         }
+        invalidateCustomersCache();
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new Event('nalamedia:online-store-customers-changed'));
         }
@@ -378,6 +491,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
           type: 'success',
           text: `Pengaturan level & tautan POS untuk ${modalAccount.displayName} berhasil diperbarui.`,
         });
+        invalidateCustomersCache();
         await loadAccounts(true);
       }
     } catch (err: unknown) {
@@ -425,6 +539,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         type: 'success',
         text: `Sandi sementara baru untuk ${acc.displayName} telah dibuat. Semua sesi login lama dicabut.`,
       });
+      invalidateCustomersCache();
       await loadAccounts(true);
     } catch (err: unknown) {
       setFeedback({
@@ -480,6 +595,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
               ? `Akun ${acc.displayName} dinonaktifkan dan sesi login dicabut.`
               : `Akun ${acc.displayName} diaktifkan kembali.`,
       });
+      invalidateCustomersCache();
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new Event('nalamedia:online-store-customers-changed'));
       }
@@ -517,7 +633,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
 
   return (
     <div className="space-y-4">
-      {schemaNotReady && (
+      {hasLoadedOnce && schemaNotReady && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
           <strong>Migrasi Database Diperlukan:</strong> Jalankan file{' '}
           <code className="font-mono bg-white px-1.5 py-0.5 rounded border border-amber-200">
@@ -527,7 +643,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         </div>
       )}
 
-      {!schemaNotReady && !customerAccountsEnabled && (
+      {hasLoadedOnce && !schemaNotReady && !customerAccountsEnabled && (
         <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-3">
           <div>
             <strong className="text-slate-900">Fitur Akun Pelanggan Online Store masih nonaktif.</strong>{' '}
@@ -546,7 +662,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         </div>
       )}
 
-      {!schemaNotReady && !canManage && (
+      {hasLoadedOnce && !schemaNotReady && customerAccountsEnabled && !canManage && (
         <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
           Mode Lihat Saja: Akun Anda belum memiliki izin pengelolaan verifikasi pelanggan Online Store.
         </div>

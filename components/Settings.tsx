@@ -4732,6 +4732,7 @@ const Settings: React.FC<SettingsProps> = ({
 
                     {activeTab === 'addons' && currentUserLevel === 'Admin' && isTabAllowed('settings/addons', accessCtx) && (
                         <TenantAddonsHubPanel
+                            tenantId={tenantInfo?.id || currentUser?.tenantId || ''}
                             initialAddonCode={selectedAddonHubCode}
                             branches={branches}
                             storeName={localStoreInfo.name || storeInfo?.name || tenantInfo?.name || 'Toko'}

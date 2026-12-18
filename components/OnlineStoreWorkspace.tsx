@@ -24,8 +24,31 @@ import type {
 } from '../types';
 import OnlineStoreProcessModal from './OnlineStoreProcessModal';
 import OnlineStoreCustomerVerificationPanel from './OnlineStoreCustomerVerificationPanel';
+import {
+  buildWorkspaceCacheKey,
+  getWorkspaceSessionCache,
+  invalidateWorkspaceCacheByPrefix,
+  setWorkspaceSessionCache,
+} from '../src/utils/workspaceSessionCache';
+
+interface CachedOnlineStoreSummary {
+  store: TenantOnlineStoreConfig | null;
+  publishedProductCount: number;
+  pendingCustomerAccountsCount: number;
+  pendingOrdersCount?: number;
+  paidUnconfirmedCount?: number;
+  schemaNotReady?: boolean;
+}
+
+interface CachedOnlineStoreOrders {
+  orders: OnlineStoreOrderRecord[];
+  counts: OnlineStoreOrdersBucketCounts;
+  hasMore: boolean;
+  schemaNotReady?: boolean;
+}
 
 interface OnlineStoreWorkspaceProps {
+  tenantId?: string | null;
   activeBranchId?: string | null;
   activeBranchName?: string;
   storeName: string;
@@ -143,6 +166,7 @@ const getPaymentBadge = (order: OnlineStoreOrderRecord): { label: string; classN
 };
 
 const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
+  tenantId,
   activeBranchId,
   activeBranchName,
   storeName,
@@ -167,19 +191,54 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   onClearFocusPreset,
   onAttentionCountChanged,
 }) => {
-  const [store, setStore] = useState<TenantOnlineStoreConfig | null>(null);
-  const [publishedProductCount, setPublishedProductCount] = useState(0);
-  const [orders, setOrders] = useState<OnlineStoreOrderRecord[]>([]);
-  const [counts, setCounts] = useState<OnlineStoreOrdersBucketCounts>(EMPTY_COUNTS);
-  const [hasMore, setHasMore] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  const initialSummaryCacheKey = buildWorkspaceCacheKey(
+    tenantId,
+    activeBranchId,
+    'onlineStore:summary',
+    'default'
+  );
+  const initialOrdersCacheKey = buildWorkspaceCacheKey(
+    tenantId,
+    activeBranchId,
+    'onlineStore:orders',
+    'action_required::'
+  );
+  const initialCachedSummary = !isDemoMode
+    ? getWorkspaceSessionCache<CachedOnlineStoreSummary>(initialSummaryCacheKey)
+    : null;
+  const initialCachedOrders = !isDemoMode
+    ? getWorkspaceSessionCache<CachedOnlineStoreOrders>(initialOrdersCacheKey)
+    : null;
+
+  const [store, setStore] = useState<TenantOnlineStoreConfig | null>(
+    () => initialCachedSummary?.store ?? null
+  );
+  const [publishedProductCount, setPublishedProductCount] = useState(
+    () => initialCachedSummary?.publishedProductCount ?? 0
+  );
+  const [hasLoadedSummary, setHasLoadedSummary] = useState(
+    () => isDemoMode || Boolean(initialCachedSummary)
+  );
+  const [orders, setOrders] = useState<OnlineStoreOrderRecord[]>(
+    () => initialCachedOrders?.orders ?? []
+  );
+  const [counts, setCounts] = useState<OnlineStoreOrdersBucketCounts>(
+    () => initialCachedOrders?.counts ?? EMPTY_COUNTS
+  );
+  const [hasMore, setHasMore] = useState(() => initialCachedOrders?.hasMore ?? false);
+  const [isLoading, setIsLoading] = useState(() => !isDemoMode && !initialCachedOrders);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
-  const [schemaNotReady, setSchemaNotReady] = useState(false);
+  const [schemaNotReady, setSchemaNotReady] = useState(
+    () => Boolean(initialCachedSummary?.schemaNotReady || initialCachedOrders?.schemaNotReady)
+  );
   const [activePrimaryTab, setActivePrimaryTab] = useState<OrderPrimaryTab>('action_required');
   const [actionSubFilter, setActionSubFilter] = useState<ActionSubFilter>('action_required');
   const [workspaceSection, setWorkspaceSection] = useState<'orders' | 'customers'>('orders');
-  const [pendingCustomerCount, setPendingCustomerCount] = useState(0);
+  const [visitedCustomersSection, setVisitedCustomersSection] = useState(false);
+  const [pendingCustomerCount, setPendingCustomerCount] = useState(
+    () => initialCachedSummary?.pendingCustomerAccountsCount ?? 0
+  );
   const [tempDelivery, setTempDelivery] = useState<OnlineStoreTempPasswordDelivery | null>(null);
   const [copiedDelivery, setCopiedDelivery] = useState<'message' | 'password' | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -198,10 +257,31 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     notaId?: string;
   } | null>(null);
   const requestSeqRef = useRef(0);
-  const hasLoadedOnceRef = useRef(false);
+  const hasLoadedOnceRef = useRef(Boolean(initialCachedOrders));
+  const hasLoadedSummaryRef = useRef(Boolean(initialCachedSummary));
+  const lastBranchIdRef = useRef(activeBranchId);
   const lastLocalMutationAtRef = useRef(0);
-  const pendingCustomerCountRef = useRef(0);
-  const actionRequiredCountRef = useRef(0);
+  const pendingCustomerCountRef = useRef(initialCachedSummary?.pendingCustomerAccountsCount ?? 0);
+  const actionRequiredCountRef = useRef(
+    initialCachedOrders?.counts.actionRequired ?? initialCachedSummary?.pendingOrdersCount ?? 0
+  );
+  const countsRef = useRef<OnlineStoreOrdersBucketCounts>(
+    initialCachedOrders?.counts ?? EMPTY_COUNTS
+  );
+
+  const summaryCacheKey = useMemo(
+    () => buildWorkspaceCacheKey(tenantId, activeBranchId, 'onlineStore:summary', 'default'),
+    [tenantId, activeBranchId]
+  );
+
+  const ordersCachePrefix = useMemo(
+    () => buildWorkspaceCacheKey(tenantId, activeBranchId, 'onlineStore:orders', ''),
+    [tenantId, activeBranchId]
+  );
+
+  const invalidateOrdersCache = useCallback(() => {
+    invalidateWorkspaceCacheByPrefix(ordersCachePrefix);
+  }, [ordersCachePrefix]);
 
   const reportCombinedAttention = useCallback(
     (nextActionRequired: number, nextPendingCustomers: number) => {
@@ -217,8 +297,15 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
       const normalized = Math.max(0, Number(nextPending) || 0);
       setPendingCustomerCount(normalized);
       reportCombinedAttention(actionRequiredCountRef.current, normalized);
+      const existingSummary = getWorkspaceSessionCache<CachedOnlineStoreSummary>(summaryCacheKey);
+      if (existingSummary) {
+        setWorkspaceSessionCache(summaryCacheKey, {
+          ...existingSummary,
+          pendingCustomerAccountsCount: normalized,
+        });
+      }
     },
-    [reportCombinedAttention]
+    [reportCombinedAttention, summaryCacheKey]
   );
 
   const handleCopyDeliveryText = useCallback(async (text: string, kind: 'message' | 'password') => {
@@ -261,23 +348,37 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
     return activePrimaryTab;
   }, [activePrimaryTab, actionSubFilter]);
 
+  const ordersCacheKey = useMemo(
+    () =>
+      buildWorkspaceCacheKey(
+        tenantId,
+        activeBranchId,
+        'onlineStore:orders',
+        `${effectiveBucket}::${debouncedSearch.trim().toLowerCase()}`
+      ),
+    [tenantId, activeBranchId, effectiveBucket, debouncedSearch]
+  );
+
   const loadWorkspaceData = useCallback(
     async (opts?: {
       append?: boolean;
       offsetOverride?: number;
       includeSummary?: boolean;
       silent?: boolean;
+      fresh?: boolean;
     }) => {
       if (isDemoMode) {
         setIsLoading(false);
         setIsRefreshing(false);
         setIsLoadingMore(false);
+        setHasLoadedSummary(true);
         return;
       }
       const append = Boolean(opts?.append);
       const nextOffset = append ? opts?.offsetOverride ?? orders.length : 0;
       const includeSummary = opts?.includeSummary !== false;
       const silent = Boolean(opts?.silent) || hasLoadedOnceRef.current;
+      const forceFresh = Boolean(opts?.fresh);
       const seq = ++requestSeqRef.current;
 
       if (append) {
@@ -304,9 +405,10 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           orderParams.set('search', debouncedSearch);
         }
 
-        const summaryQuery = activeBranchId
-          ? `?branchId=${encodeURIComponent(activeBranchId)}`
-          : '';
+        const summaryParams = new URLSearchParams();
+        if (activeBranchId) summaryParams.set('branchId', activeBranchId);
+        if (forceFresh) summaryParams.set('fresh', '1');
+        const summaryQuery = summaryParams.toString() ? `?${summaryParams.toString()}` : '';
         const ordersPromise = fetch(`/api/tenant/online-store/orders?${orderParams.toString()}`, {
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
@@ -325,19 +427,28 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         const summaryData = summaryRes ? await summaryRes.json().catch(() => ({})) : null;
         const ordersData = await ordersRes.json().catch(() => ({}));
 
-        if (summaryData?.schemaNotReady || ordersData?.schemaNotReady) {
-          setSchemaNotReady(true);
-        } else {
-          setSchemaNotReady(false);
-        }
+        const nextSchemaNotReady = Boolean(summaryData?.schemaNotReady || ordersData?.schemaNotReady);
+        setSchemaNotReady(nextSchemaNotReady);
 
         let nextPendingCustomers = pendingCustomerCountRef.current;
         if (summaryRes && summaryRes.ok && summaryData?.ok) {
-          setStore(summaryData.store || null);
-          setPublishedProductCount(Number(summaryData.publishedProductCount || 0));
+          const nextStore = summaryData.store || null;
+          const nextPublishedCount = Number(summaryData.publishedProductCount || 0);
           nextPendingCustomers = Math.max(0, Number(summaryData.pendingCustomerAccountsCount || 0));
+          setStore(nextStore);
+          setPublishedProductCount(nextPublishedCount);
           setPendingCustomerCount(nextPendingCustomers);
+          setHasLoadedSummary(true);
+          hasLoadedSummaryRef.current = true;
           pendingCustomerCountRef.current = nextPendingCustomers;
+          setWorkspaceSessionCache<CachedOnlineStoreSummary>(summaryCacheKey, {
+            store: nextStore,
+            publishedProductCount: nextPublishedCount,
+            pendingCustomerAccountsCount: nextPendingCustomers,
+            pendingOrdersCount: Number(summaryData.pendingOrdersCount || 0),
+            paidUnconfirmedCount: Number(summaryData.paidUnconfirmedCount || 0),
+            schemaNotReady: Boolean(summaryData.schemaNotReady),
+          });
         }
 
         if (ordersRes.ok && ordersData?.ok) {
@@ -345,15 +456,11 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           const nextRows: OnlineStoreOrderRecord[] = Array.isArray(ordersData.orders)
             ? ordersData.orders
             : [];
-          setOrders((prev) => {
-            if (!append) return nextRows;
-            const seen = new Set(prev.map((o) => o.id));
-            return [...prev, ...nextRows.filter((o) => !seen.has(o.id))];
-          });
-          setHasMore(Boolean(ordersData.hasMore));
+          const nextHasMore = Boolean(ordersData.hasMore);
+          let nextCounts: OnlineStoreOrdersBucketCounts = countsRef.current;
           if (ordersData.counts && typeof ordersData.counts === 'object') {
             const nextActionRequired = Number(ordersData.counts.actionRequired || 0);
-            setCounts({
+            nextCounts = {
               total: Number(ordersData.counts.total || 0),
               actionRequired: nextActionRequired,
               paidUnconfirmed: Number(ordersData.counts.paidUnconfirmed || 0),
@@ -361,8 +468,24 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               midtransPending: Number(ordersData.counts.midtransPending || 0),
               converted: Number(ordersData.counts.converted || 0),
               cancelled: Number(ordersData.counts.cancelled || 0),
-            });
+            };
+            countsRef.current = nextCounts;
+            setCounts(nextCounts);
             reportCombinedAttention(nextActionRequired, nextPendingCustomers);
+          }
+          setOrders((prev) => {
+            if (!append) return nextRows;
+            const seen = new Set(prev.map((o) => o.id));
+            return [...prev, ...nextRows.filter((o) => !seen.has(o.id))];
+          });
+          setHasMore(nextHasMore);
+          if (!append) {
+            setWorkspaceSessionCache<CachedOnlineStoreOrders>(ordersCacheKey, {
+              orders: nextRows,
+              counts: nextCounts,
+              hasMore: nextHasMore,
+              schemaNotReady: Boolean(ordersData.schemaNotReady),
+            });
           }
         } else if (!ordersData?.schemaNotReady) {
           setFeedback({
@@ -391,19 +514,54 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
       getAccessToken,
       isDemoMode,
       orders.length,
+      ordersCacheKey,
       reportCombinedAttention,
+      summaryCacheKey,
     ]
   );
 
   useEffect(() => {
+    const branchChanged = lastBranchIdRef.current !== activeBranchId;
+    lastBranchIdRef.current = activeBranchId;
+
+    const cachedSummary = !isDemoMode
+      ? getWorkspaceSessionCache<CachedOnlineStoreSummary>(summaryCacheKey)
+      : null;
+    const cachedOrders = !isDemoMode
+      ? getWorkspaceSessionCache<CachedOnlineStoreOrders>(ordersCacheKey)
+      : null;
+
+    if (cachedSummary) {
+      setStore(cachedSummary.store ?? null);
+      setPublishedProductCount(cachedSummary.publishedProductCount ?? 0);
+      setPendingCustomerCount(cachedSummary.pendingCustomerAccountsCount ?? 0);
+      pendingCustomerCountRef.current = cachedSummary.pendingCustomerAccountsCount ?? 0;
+      setHasLoadedSummary(true);
+      hasLoadedSummaryRef.current = true;
+    } else if (branchChanged) {
+      setHasLoadedSummary(false);
+      hasLoadedSummaryRef.current = false;
+    }
+
+    if (cachedOrders) {
+      setOrders(cachedOrders.orders);
+      setCounts(cachedOrders.counts);
+      setHasMore(cachedOrders.hasMore);
+      setIsLoading(false);
+      hasLoadedOnceRef.current = true;
+      actionRequiredCountRef.current = cachedOrders.counts.actionRequired;
+    } else if (branchChanged) {
+      hasLoadedOnceRef.current = false;
+    }
+
     void loadWorkspaceData({
       append: false,
       offsetOverride: 0,
-      includeSummary: !hasLoadedOnceRef.current,
-      silent: hasLoadedOnceRef.current,
+      includeSummary: branchChanged || !hasLoadedSummaryRef.current || !cachedSummary,
+      silent: Boolean(cachedOrders) || hasLoadedOnceRef.current,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeBranchId, effectiveBucket, debouncedSearch, isDemoMode]);
+  }, [activeBranchId, effectiveBucket, debouncedSearch, isDemoMode, summaryCacheKey, ordersCacheKey]);
 
   useEffect(() => {
     if (isDemoMode || typeof window === 'undefined') return;
@@ -413,6 +571,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
       if (Date.now() - lastLocalMutationAtRef.current < 1500) {
         return;
       }
+      invalidateOrdersCache();
       if (debounceTimer !== null) {
         window.clearTimeout(debounceTimer);
       }
@@ -465,7 +624,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
       window.removeEventListener('nalamedia:online-store-customers-changed', handleCustomersChanged);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDemoMode, activeBranchId, effectiveBucket, debouncedSearch]);
+  }, [isDemoMode, activeBranchId, effectiveBucket, debouncedSearch, invalidateOrdersCache]);
 
   const handleAcknowledgePaidOrder = async (order: OnlineStoreOrderRecord) => {
     if (isDemoMode) return;
@@ -514,6 +673,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         paidUnconfirmed: Math.max(0, prev.paidUnconfirmed - 1),
         actionRequired: Math.max(0, prev.actionRequired - 1),
       }));
+      invalidateOrdersCache();
       reportCombinedAttention(nextActionRequired, pendingCustomerCountRef.current);
 
       setFeedback({
@@ -571,6 +731,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
               ? 'Pesanan ditandai sudah dikonfirmasi dengan pelanggan.'
               : 'Status pesanan berhasil diperbarui.',
       });
+      invalidateOrdersCache();
       await loadWorkspaceData({
         append: false,
         offsetOverride: 0,
@@ -785,6 +946,10 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                       ? 'Toko Tayang · Buka'
                       : 'Toko Tayang · Tutup Sementara'}
                 </span>
+              ) : !hasLoadedSummary ? (
+                <span className="text-xs font-semibold px-2.5 py-0.5 rounded-md border bg-gray-100 text-gray-500 border-gray-200">
+                  Memuat status...
+                </span>
               ) : (
                 <span className="text-xs font-semibold px-2.5 py-0.5 rounded-md border bg-amber-50 text-amber-800 border-amber-200">
                   Belum Diinisialisasi
@@ -827,14 +992,16 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
             <button
               type="button"
               disabled={isLoading || isRefreshing}
-              onClick={() =>
+              onClick={() => {
+                invalidateOrdersCache();
                 void loadWorkspaceData({
                   append: false,
                   offsetOverride: 0,
                   includeSummary: true,
                   silent: hasLoadedOnceRef.current,
-                })
-              }
+                  fresh: true,
+                });
+              }}
               className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
             >
               {isRefreshing ? 'Menyegarkan...' : isLoading ? 'Memuat...' : 'Segarkan'}
@@ -878,7 +1045,10 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => setWorkspaceSection('customers')}
+          onClick={() => {
+            setVisitedCustomersSection(true);
+            setWorkspaceSection('customers');
+          }}
           className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors inline-flex items-center gap-2 ${
             workspaceSection === 'customers'
               ? 'bg-gray-900 text-white border-gray-900 shadow-xs'
@@ -900,21 +1070,26 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         </button>
       </div>
 
-      {workspaceSection === 'customers' ? (
-        <OnlineStoreCustomerVerificationPanel
-          isTenantOwner={isTenantOwner}
-          isDemoMode={isDemoMode}
-          getAccessToken={getAccessToken}
-          onOpenOnlineStoreSettings={onOpenOnlineStoreSettings}
-          onPendingCountChanged={handlePendingCustomersChanged}
-          onPosCustomerCreated={onPosCustomerCreated}
-          onTempPasswordIssued={(delivery) => {
-            setTempDelivery(delivery);
-            setCopiedDelivery(null);
-          }}
-        />
-      ) : (
-        <>
+      {visitedCustomersSection && (
+        <div className={workspaceSection === 'customers' ? '' : 'hidden'}>
+          <OnlineStoreCustomerVerificationPanel
+            tenantId={tenantId}
+            activeBranchId={activeBranchId}
+            isTenantOwner={isTenantOwner}
+            isDemoMode={isDemoMode}
+            getAccessToken={getAccessToken}
+            onOpenOnlineStoreSettings={onOpenOnlineStoreSettings}
+            onPendingCountChanged={handlePendingCustomersChanged}
+            onPosCustomerCreated={onPosCustomerCreated}
+            onTempPasswordIssued={(delivery) => {
+              setTempDelivery(delivery);
+              setCopiedDelivery(null);
+            }}
+          />
+        </div>
+      )}
+
+      <div className={workspaceSection === 'orders' ? 'space-y-5' : 'hidden'}>
 
       {schemaNotReady && (
         <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
@@ -1164,7 +1339,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           <div className="py-12 text-center text-xs text-gray-500">
             Memuat daftar pesanan Online Store...
           </div>
-        ) : !store ? (
+        ) : hasLoadedSummary && !store ? (
           <div className="py-10 text-center space-y-3 border border-dashed border-gray-200 rounded-xl px-4">
             <p className="text-sm font-bold text-gray-800">
               Toko Online Belum Diinisialisasi
@@ -1517,8 +1692,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           </div>
         )}
       </div>
-        </>
-      )}
+      </div>
 
       {processingModalOrder && onSaveOrderToPos && onAddCustomer && (
         <OnlineStoreProcessModal
@@ -1537,6 +1711,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
           onClose={() => setProcessingModalOrder(null)}
           onSuccess={({ orderCode, savedNotaId, customerName }) => {
             setProcessingModalOrder(null);
+            invalidateOrdersCache();
             setFeedback({
               type: 'success',
               text: `Pesanan #${orderCode} (${customerName}) berhasil disimpan ke POS dengan nomor nota #${savedNotaId} (Belum Lunas · Dalam Antrian) dan dipindahkan ke tab Masuk POS.`,
@@ -1545,7 +1720,7 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
             }
-            void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false });
+            void loadWorkspaceData({ append: false, offsetOverride: 0, includeSummary: false, silent: true });
           }}
         />
       )}
