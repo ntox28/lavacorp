@@ -245,6 +245,7 @@ export interface PublicStorefrontProduct {
   unitType: string;
   isAreaBased: boolean;
   unitPrice: number;
+  regularPrice?: number;
   description: string;
   imageUrl: string;
   allowCustomSize: boolean;
@@ -544,6 +545,8 @@ export interface PublicStorefrontCustomerSession {
   effectivePriceLevel: OnlineStoreCustomerPriceLevel;
   mustChangePassword: boolean;
   tempPasswordExpiresAt: string | null;
+  joinedDateLabel?: string | null;
+  memberIdMasked?: string | null;
 }
 
 export interface PublicCustomerAccountOrderItem {
@@ -1058,4 +1061,22 @@ export interface OnlineStoreRestoreChunkResult {
   publishedCount: number;
   warnings: string[];
 }
+
+/**
+ * Format Nomor ID Member 12 digit menjadi blok 4-4-4 agar mudah dibaca
+ * (mis. "123420250012" -> "1234 2025 0012" atau "1234 • 2025 • 0012").
+ */
+export function formatOnlineStoreMemberId(raw: unknown, separator: string = ' '): string {
+  const digits = String(raw ?? '').replace(/[^0-9]+/g, '');
+  if (!digits) return '';
+  if (digits.length === 12) {
+    return `${digits.slice(0, 4)}${separator}${digits.slice(4, 8)}${separator}${digits.slice(8, 12)}`;
+  }
+  const chunks: string[] = [];
+  for (let i = 0; i < digits.length; i += 4) {
+    chunks.push(digits.slice(i, i + 4));
+  }
+  return chunks.join(separator);
+}
+
 

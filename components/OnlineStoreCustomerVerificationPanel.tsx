@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   ONLINE_STORE_CUSTOMER_PRICE_LEVELS,
+  formatOnlineStoreMemberId,
   type OnlineStoreCustomerAccountAdminItem,
   type OnlineStoreCustomerAccountCounts,
   type OnlineStoreCustomerAccountStatus,
@@ -1033,8 +1034,8 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                           Level: {acc.linkedCustomer?.level || acc.approvedLevel}
                         </span>
                         {isLocked && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-rose-100 text-rose-800 border-rose-300">
-                            Terkunci ({acc.failedLoginCount}× salah)
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-rose-100 text-rose-800 border-rose-300 tabular-nums">
+                            Terkunci (30 menit) · {acc.failedLoginCount}× salah
                           </span>
                         )}
                       </div>
@@ -1520,8 +1521,13 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                 <p className="text-[11px] font-semibold text-amber-800">
                   Nomor ID Member (12 Digit · Hanya Tampil 1 Kali):
                 </p>
-                <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all">
-                  {tempDelivery.memberId || tempDelivery.tempPassword}
+                <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all tabular-nums">
+                  {formatOnlineStoreMemberId(
+                    tempDelivery.memberId || tempDelivery.tempPassword,
+                    ' '
+                  ) ||
+                    tempDelivery.memberId ||
+                    tempDelivery.tempPassword}
                 </p>
                 <p className="text-[11px] text-amber-800 mt-0.5">
                   {tempDelivery.expiresAt
@@ -1533,7 +1539,12 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                 type="button"
                 onClick={() =>
                   void handleCopyText(
-                    tempDelivery.memberId || tempDelivery.tempPassword,
+                    formatOnlineStoreMemberId(
+                      tempDelivery.memberId || tempDelivery.tempPassword,
+                      ' '
+                    ) ||
+                      tempDelivery.memberId ||
+                      tempDelivery.tempPassword,
                     'password'
                   )
                 }

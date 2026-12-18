@@ -115,21 +115,20 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                 onClick={onOpenAccount}
                 className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg border text-xs font-semibold whitespace-nowrap ${
                   customerSession?.authenticated
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                    ? 'border-emerald-200 bg-emerald-50/80 text-emerald-900 hover:bg-emerald-100/80'
                     : 'border-stone-200 bg-white text-slate-700 hover:bg-stone-50'
                 }`}
               >
-                <span className="max-w-[76px] truncate">
+                <span className="max-w-[84px] truncate">
                   {customerSession?.authenticated
-                    ? customerSession.displayName.split(' ')[0] || 'Akun'
+                    ? customerSession.displayName.split(' ')[0] || 'Member'
                     : 'Akun'}
                 </span>
-                {customerSession?.authenticated &&
-                  customerSession.effectivePriceLevel !== 'End Customer' && (
-                    <span className="hidden sm:inline px-1.5 py-0.5 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
-                      {customerSession.effectivePriceLevel}
-                    </span>
-                  )}
+                {customerSession?.authenticated && (
+                  <span className="hidden sm:inline text-[11px] font-medium text-emerald-700">
+                    · Member · {customerSession.effectivePriceLevel}
+                  </span>
+                )}
               </button>
             )}
             {canOrder && (
@@ -226,6 +225,56 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
           )}
         </section>
 
+        {/* Member Identity Bar or Guest Read-Only Value Notice */}
+        {customerAccountsEnabled && customerSession?.authenticated && (
+          <section className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-emerald-950 min-w-0">
+              <span className="font-semibold">
+                Member · {customerSession.effectivePriceLevel}
+              </span>
+              <span className="text-emerald-700/60">·</span>
+              <span className="text-emerald-900/80 truncate">
+                {store.branchName || store.displayName}
+              </span>
+              {customerSession.memberIdMasked && (
+                <>
+                  <span className="hidden sm:inline text-emerald-700/60">·</span>
+                  <span className="hidden sm:inline font-mono text-[11px] text-emerald-800 tabular-nums">
+                    ID {customerSession.memberIdMasked}
+                  </span>
+                </>
+              )}
+            </div>
+            {onOpenAccount && (
+              <button
+                type="button"
+                onClick={onOpenAccount}
+                className="font-semibold text-emerald-800 hover:text-emerald-950 whitespace-nowrap"
+              >
+                Kartu Member →
+              </button>
+            )}
+          </section>
+        )}
+
+        {customerAccountsEnabled && !customerSession?.authenticated && (
+          <section className="rounded-xl border border-stone-200 bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <p className="text-slate-600 leading-relaxed">
+              Harga yang tampil adalah harga umum. Masuk sebagai Member untuk akses harga khusus &amp; pemesanan online.
+            </p>
+            {onOpenAccount && (
+              <button
+                type="button"
+                onClick={onOpenAccount}
+                className="font-semibold whitespace-nowrap hover:underline"
+                style={{ color: theme.accentHex }}
+              >
+                Masuk Member →
+              </button>
+            )}
+          </section>
+        )}
+
         {/* Mobile Search + Category Filter Bar */}
         <section className="space-y-3">
           <div className="md:hidden">
@@ -274,6 +323,11 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
           <section className="grid grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-5">
             {filteredProducts.map((product) => {
               const needsSpec = product.isAreaBased && product.allowCustomSize;
+              const hasMemberDiscount = Boolean(
+                customerSession?.authenticated &&
+                  typeof product.regularPrice === 'number' &&
+                  product.regularPrice > product.unitPrice
+              );
               return (
                 <article
                   key={product.productId}
@@ -328,6 +382,16 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
 
                   <div className="px-3.5 sm:px-4 pb-3.5 sm:pb-4 pt-1 flex items-end justify-between gap-2">
                     <div className="min-w-0">
+                      {hasMemberDiscount && typeof product.regularPrice === 'number' && (
+                        <div className="flex flex-wrap items-center gap-x-1.5 leading-tight mb-0.5">
+                          <span className="text-[10px] sm:text-[11px] text-slate-400 line-through tabular-nums">
+                            {formatRupiah(product.regularPrice)}
+                          </span>
+                          <span className="text-[10px] font-semibold text-emerald-700">
+                            Harga Member Anda
+                          </span>
+                        </div>
+                      )}
                       <p className="text-sm sm:text-base font-bold text-slate-900 tabular-nums leading-tight">
                         {formatRupiah(product.unitPrice)}
                       </p>

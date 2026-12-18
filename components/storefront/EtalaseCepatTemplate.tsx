@@ -92,21 +92,20 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                   onClick={onOpenAccount}
                   className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs font-semibold whitespace-nowrap ${
                     customerSession?.authenticated
-                      ? 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                      ? 'border-emerald-200 bg-emerald-50/80 text-emerald-900 hover:bg-emerald-100/80'
                       : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
-                  <span className="max-w-[68px] truncate">
+                  <span className="max-w-[72px] truncate">
                     {customerSession?.authenticated
-                      ? customerSession.displayName.split(' ')[0] || 'Akun'
+                      ? customerSession.displayName.split(' ')[0] || 'Member'
                       : 'Akun'}
                   </span>
-                  {customerSession?.authenticated &&
-                    customerSession.effectivePriceLevel !== 'End Customer' && (
-                      <span className="hidden sm:inline px-1 py-0.2 rounded bg-white/80 text-[10px] font-bold text-emerald-800">
-                        {customerSession.effectivePriceLevel}
-                      </span>
-                    )}
+                  {customerSession?.authenticated && (
+                    <span className="hidden sm:inline text-[11px] font-medium text-emerald-700">
+                      · {customerSession.effectivePriceLevel}
+                    </span>
+                  )}
                 </button>
               )}
               {canOrder && (
@@ -172,7 +171,54 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
       {/* Fast Express Product Rows */}
       <main className="max-w-3xl mx-auto px-4 pt-3">
         {store.tagline && (
-          <p className="text-xs text-slate-500 pb-3 border-b border-slate-100">{store.tagline}</p>
+          <p className="text-xs text-slate-500 pb-2.5 border-b border-slate-100">{store.tagline}</p>
+        )}
+
+        {customerAccountsEnabled && customerSession?.authenticated && (
+          <div className="my-2.5 rounded-lg border border-emerald-200/80 bg-emerald-50/50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-x-1.5 text-emerald-950 min-w-0">
+              <span className="font-bold">Member · {customerSession.effectivePriceLevel}</span>
+              <span className="text-emerald-700/60">·</span>
+              <span className="text-emerald-900/80 truncate">
+                {store.branchName || store.displayName}
+              </span>
+              {customerSession.memberIdMasked && (
+                <>
+                  <span className="hidden sm:inline text-emerald-700/60">·</span>
+                  <span className="hidden sm:inline font-mono text-emerald-800 tabular-nums">
+                    ID {customerSession.memberIdMasked}
+                  </span>
+                </>
+              )}
+            </div>
+            {onOpenAccount && (
+              <button
+                type="button"
+                onClick={onOpenAccount}
+                className="font-semibold text-emerald-800 hover:text-emerald-950 whitespace-nowrap"
+              >
+                Kartu Member →
+              </button>
+            )}
+          </div>
+        )}
+
+        {customerAccountsEnabled && !customerSession?.authenticated && (
+          <div className="my-2.5 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <p className="text-slate-600 leading-relaxed">
+              Harga yang tampil adalah harga umum. Masuk sebagai Member untuk akses harga khusus &amp; pemesanan online.
+            </p>
+            {onOpenAccount && (
+              <button
+                type="button"
+                onClick={onOpenAccount}
+                className="font-bold whitespace-nowrap hover:underline"
+                style={{ color: theme.accentHex }}
+              >
+                Masuk Member →
+              </button>
+            )}
+          </div>
         )}
 
         {filteredProducts.length === 0 ? (
@@ -183,6 +229,11 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
           <div className="divide-y divide-slate-100">
             {filteredProducts.map((product) => {
               const needsSpec = product.isAreaBased && product.allowCustomSize;
+              const hasMemberDiscount = Boolean(
+                customerSession?.authenticated &&
+                  typeof product.regularPrice === 'number' &&
+                  product.regularPrice > product.unitPrice
+              );
               return (
                 <div
                   key={product.productId}
@@ -220,12 +271,24 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                         {product.minQty > 1 ? ` · Min. ${product.minQty}` : ''}
                         {product.description ? ` · ${product.description}` : ''}
                       </p>
-                      <p className="text-xs sm:text-sm font-bold text-slate-900 tabular-nums mt-0.5">
-                        {formatRupiah(product.unitPrice)}{' '}
+                      <div className="flex flex-wrap items-baseline gap-x-1.5 mt-0.5">
+                        <span className="text-xs sm:text-sm font-bold text-slate-900 tabular-nums">
+                          {formatRupiah(product.unitPrice)}
+                        </span>
                         <span className="font-normal text-[11px] text-slate-500">
                           {formatUnitShort(product.unitType, product.isAreaBased)}
                         </span>
-                      </p>
+                        {hasMemberDiscount && typeof product.regularPrice === 'number' && (
+                          <>
+                            <span className="text-[10px] text-slate-400 line-through tabular-nums">
+                              {formatRupiah(product.regularPrice)}
+                            </span>
+                            <span className="text-[10px] font-semibold text-emerald-700">
+                              Harga Member Anda
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </button>
 

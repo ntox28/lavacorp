@@ -4,6 +4,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   ONLINE_STORE_CUSTOMER_PRICE_LEVELS,
   buildOnlineStorePublicUrl,
+  formatOnlineStoreMemberId,
   isValidOnlineStoreSlug,
   normalizeOnlineStoreCustomerPriceLevel,
   normalizeStorefrontCustomerPhone,
@@ -271,18 +272,23 @@ function buildMemberIdDelivery(params: {
 }): OnlineStoreTempPasswordDelivery {
   const storeUrl = buildOnlineStorePublicUrl(params.storeSlug);
   const storeName = params.storeDisplayName || 'Toko Online';
+  const formattedMemberId = formatOnlineStoreMemberId(params.memberId, ' ') || params.memberId;
   const heading = params.isReset
-    ? `Halo Kak ${params.displayName}, Nomor ID akses Online Store *${storeName}* Anda telah diperbarui.`
-    : `Halo Kak ${params.displayName}, akses pemesanan member Online Store *${storeName}* Anda telah aktif (Level: *${params.approvedLevel}*).`;
+    ? `Halo Kak ${params.displayName}, Nomor ID akses member Online Store *${storeName}* Anda telah diperbarui.`
+    : `Halo Kak ${params.displayName}, akses member Online Store *${storeName}* Anda sudah aktif (Level: *${params.approvedLevel}*).`;
 
   const lines = [
     heading,
     '',
     `Link Etalase: ${storeUrl}`,
     `Nomor HP Terdaftar: ${params.phoneNormalized}`,
-    `Nomor ID Member: ${params.memberId}`,
+    `Nomor ID Member: ${formattedMemberId}`,
     '',
-    'Silakan klik menu Akun di etalase, masukkan Nomor HP lalu masukkan Nomor ID Anda untuk mulai memesan sesuai harga member. Mohon jaga kerahasiaan Nomor ID ini.',
+    'Cara Masuk (2 Langkah):',
+    '1. Buka etalase & klik menu Akun, lalu masukkan Nomor HP terdaftar Anda.',
+    '2. Setelah nama cocok, masukkan Nomor ID Member di atas untuk membuka harga khusus member & mulai memesan.',
+    '',
+    'Mohon jaga kerahasiaan Nomor ID ini. Terima kasih.',
   ];
 
   return {
@@ -554,6 +560,46 @@ export async function findOfflineCustomersByPhone62(params: {
   return matches;
 }
 
+function buildMaskedMemberIdDisplay(params: {
+  joinDate?: string | null;
+  phoneNormalized: string;
+}): string {
+  const year4 = extractRegistrationYear4(params.joinDate);
+  const digits = String(params.phoneNormalized || '').replace(/[^0-9]+/g, '');
+  const last4 = digits.slice(-4).padStart(4, '0');
+  return `•••• • ${year4} • ${last4}`;
+}
+
+async function resolveAuthoritativeMemberMeta(params: {
+  adminClient: SupabaseClient;
+  tenantId: string;
+  branchId: string;
+  approvedLevel: unknown;
+  linkedCustomerId: number | null;
+}): Promise<{
+  effectivePriceLevel: OnlineStoreCustomerPriceLevel;
+  posJoinDate: string | null;
+}> {
+  const fallbackLevel = normalizeOnlineStoreCustomerPriceLevel(params.approvedLevel);
+  if (!params.linkedCustomerId || !Number.isInteger(params.linkedCustomerId)) {
+    return { effectivePriceLevel: fallbackLevel, posJoinDate: null };
+  }
+  const { data } = await params.adminClient
+    .from('customers')
+    .select('level, joinDate')
+    .eq('id', params.linkedCustomerId)
+    .eq('tenant_id', params.tenantId)
+    .eq('branch_id', params.branchId)
+    .maybeSingle();
+
+  if (!data) return { effectivePriceLevel: fallbackLevel, posJoinDate: null };
+  const row = data as Record<string, unknown>;
+  return {
+    effectivePriceLevel: normalizeOnlineStoreCustomerPriceLevel(row.level),
+    posJoinDate: typeof row.joinDate === 'string' && row.joinDate.trim() ? row.joinDate.trim() : null,
+  };
+}
+
 async function resolveAuthoritativeEffectiveLevel(params: {
   adminClient: SupabaseClient;
   tenantId: string;
@@ -561,20 +607,8 @@ async function resolveAuthoritativeEffectiveLevel(params: {
   approvedLevel: unknown;
   linkedCustomerId: number | null;
 }): Promise<OnlineStoreCustomerPriceLevel> {
-  const fallbackLevel = normalizeOnlineStoreCustomerPriceLevel(params.approvedLevel);
-  if (!params.linkedCustomerId || !Number.isInteger(params.linkedCustomerId)) {
-    return fallbackLevel;
-  }
-  const { data } = await params.adminClient
-    .from('customers')
-    .select('level')
-    .eq('id', params.linkedCustomerId)
-    .eq('tenant_id', params.tenantId)
-    .eq('branch_id', params.branchId)
-    .maybeSingle();
-
-  if (!data) return fallbackLevel;
-  return normalizeOnlineStoreCustomerPriceLevel((data as Record<string, unknown>).level);
+  const meta = await resolveAuthoritativeMemberMeta(params);
+  return meta.effectivePriceLevel;
 }
 
 // ============================================================================
@@ -596,6 +630,8 @@ export interface ResolvedStorefrontCustomerAuth {
   linkedCustomerId: number | null;
   mustChangePassword: boolean;
   tempPasswordExpiresAt: string | null;
+  joinedDateLabel: string | null;
+  memberIdMasked: string | null;
   sessionVersion: number;
 }
 
@@ -633,7 +669,7 @@ export async function resolveAuthenticatedStorefrontCustomer(params: {
   const { data: accRow, error: accErr } = await params.adminClient
     .from('online_store_customer_accounts')
     .select(
-      'id, tenant_id, branch_id, store_id, phone_normalized, phone_display, display_name, status, approved_level, linked_customer_id, must_change_password, temp_password_expires_at, session_version'
+      'id, tenant_id, branch_id, store_id, phone_normalized, phone_display, display_name, status, approved_level, linked_customer_id, must_change_password, temp_password_expires_at, session_version, created_at'
     )
     .eq('id', String(s.account_id))
     .eq('tenant_id', params.tenantId)
@@ -657,14 +693,20 @@ export async function resolveAuthenticatedStorefrontCustomer(params: {
 
   const approvedLevel = normalizeOnlineStoreCustomerPriceLevel(a.approved_level);
   // Mode Nomor ID tetap: harga langsung mengikuti level POS otoritatif tanpa wajib ganti sandi
-  const effectivePriceLevel: OnlineStoreCustomerPriceLevel =
-    await resolveAuthoritativeEffectiveLevel({
-      adminClient: params.adminClient,
-      tenantId: params.tenantId,
-      branchId: params.branchId,
-      approvedLevel,
-      linkedCustomerId,
-    });
+  const memberMeta = await resolveAuthoritativeMemberMeta({
+    adminClient: params.adminClient,
+    tenantId: params.tenantId,
+    branchId: params.branchId,
+    approvedLevel,
+    linkedCustomerId,
+  });
+  const effectivePriceLevel = memberMeta.effectivePriceLevel;
+  const rawJoinSource = memberMeta.posJoinDate || (typeof a.created_at === 'string' ? a.created_at : null);
+  const joinedDateLabel = formatDateDdMmYyyy(rawJoinSource);
+  const memberIdMasked = buildMaskedMemberIdDisplay({
+    joinDate: rawJoinSource,
+    phoneNormalized: String(a.phone_normalized || ''),
+  });
 
   // Update last_seen_at ringan secara non-blocking
   void params.adminClient
@@ -687,6 +729,8 @@ export async function resolveAuthenticatedStorefrontCustomer(params: {
     linkedCustomerId,
     mustChangePassword: false,
     tempPasswordExpiresAt: null,
+    joinedDateLabel: joinedDateLabel === '-' ? null : joinedDateLabel,
+    memberIdMasked,
     sessionVersion: accountSessionVersion,
   };
 }
@@ -705,6 +749,8 @@ export function toPublicCustomerSessionDto(
     effectivePriceLevel: auth.effectivePriceLevel,
     mustChangePassword: auth.mustChangePassword,
     tempPasswordExpiresAt: auth.tempPasswordExpiresAt,
+    joinedDateLabel: auth.joinedDateLabel,
+    memberIdMasked: auth.memberIdMasked,
   };
 }
 
@@ -1010,7 +1056,7 @@ export async function loginPublicStorefrontCustomer(params: {
   const { data: accRow, error: accErr } = await params.adminClient
     .from('online_store_customer_accounts')
     .select(
-      'id, tenant_id, branch_id, store_id, phone_normalized, phone_display, display_name, status, approved_level, linked_customer_id, password_hash, session_version, failed_login_count, locked_until'
+      'id, tenant_id, branch_id, store_id, phone_normalized, phone_display, display_name, status, approved_level, linked_customer_id, password_hash, session_version, failed_login_count, locked_until, created_at'
     )
     .eq('tenant_id', store.tenantId)
     .eq('branch_id', store.targetBranchId)
@@ -1113,14 +1159,20 @@ export async function loginPublicStorefrontCustomer(params: {
       ? Number(a.linked_customer_id)
       : null;
 
-  const effectivePriceLevel: OnlineStoreCustomerPriceLevel =
-    await resolveAuthoritativeEffectiveLevel({
-      adminClient: params.adminClient,
-      tenantId: store.tenantId,
-      branchId: store.targetBranchId,
-      approvedLevel: a.approved_level,
-      linkedCustomerId,
-    });
+  const memberMeta = await resolveAuthoritativeMemberMeta({
+    adminClient: params.adminClient,
+    tenantId: store.tenantId,
+    branchId: store.targetBranchId,
+    approvedLevel: a.approved_level,
+    linkedCustomerId,
+  });
+  const effectivePriceLevel = memberMeta.effectivePriceLevel;
+  const rawJoinSource = memberMeta.posJoinDate || (typeof a.created_at === 'string' ? a.created_at : null);
+  const joinedDateLabel = formatDateDdMmYyyy(rawJoinSource);
+  const memberIdMasked = buildMaskedMemberIdDisplay({
+    joinDate: rawJoinSource,
+    phoneNormalized: String(a.phone_normalized || ''),
+  });
 
   return {
     ok: true,
@@ -1134,6 +1186,8 @@ export async function loginPublicStorefrontCustomer(params: {
       effectivePriceLevel,
       mustChangePassword: false,
       tempPasswordExpiresAt: null,
+      joinedDateLabel: joinedDateLabel === '-' ? null : joinedDateLabel,
+      memberIdMasked,
     },
   };
 }

@@ -9,6 +9,7 @@ import {
 import {
   ONLINE_STORE_THEME_PRESET_MAP,
   computeStorefrontItemEstimate,
+  formatOnlineStoreMemberId,
   formatOnlineStoreOrderForWhatsapp,
   normalizeOnlineStoreThemePreset,
   normalizeStorefrontCustomerPhone,
@@ -314,6 +315,9 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   const [showMemberIdInput, setShowMemberIdInput] = useState(false);
   const [loginLookupResult, setLoginLookupResult] =
     useState<PublicStorefrontLoginLookupResult | null>(null);
+  const [isLoginLocked, setIsLoginLocked] = useState(false);
+  const [sessionEnteredMemberId, setSessionEnteredMemberId] = useState<string | null>(null);
+  const [revealProfileMemberId, setRevealProfileMemberId] = useState(true);
   const [memberCheckPhone, setMemberCheckPhone] = useState('');
   const [memberCheckResult, setMemberCheckResult] =
     useState<PublicStorefrontMemberCheckResult | null>(null);
@@ -533,6 +537,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
     if (!slug || isAccountBusy) return;
     setIsAccountBusy(true);
     setAccountFeedback(null);
+    setIsLoginLocked(false);
     try {
       const res = await fetch(
         `/api/public/store/${encodeURIComponent(slug)}/auth/login-lookup`,
@@ -550,6 +555,9 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
+        if (data?.code === 'ACCOUNT_LOCKED' || res.status === 429) {
+          setIsLoginLocked(true);
+        }
         setAccountFeedback({
           type: 'error',
           text: data?.error || 'Gagal memeriksa nomor terdaftar.',
@@ -570,6 +578,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
       }
 
       setLoginLookupResult(result);
+      setIsLoginLocked(Boolean(result.isLocked));
       setLoginMemberId('');
       setShowMemberIdInput(false);
       setAccountFeedback(null);
@@ -586,6 +595,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   const handleAccountLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!slug || isAccountBusy) return;
+    const cleanMemberId = loginMemberId.replace(/[^0-9]/g, '');
     setIsAccountBusy(true);
     setAccountFeedback(null);
     try {
@@ -598,25 +608,38 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
         },
         body: JSON.stringify({
           phone: loginPhone,
-          memberId: loginMemberId.trim(),
+          memberId: cleanMemberId,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
-        setAccountFeedback({
-          type: 'error',
-          text: data?.error || 'Nomor HP atau Nomor ID tidak sesuai.',
-        });
+        if (data?.code === 'ACCOUNT_LOCKED' || res.status === 429) {
+          setIsLoginLocked(true);
+          setAccountFeedback({
+            type: 'error',
+            text:
+              data?.error ||
+              'Demi keamanan akun Anda, akses masuk dikunci sementara selama 30 menit karena beberapa kali percobaan Nomor ID salah.',
+          });
+        } else {
+          setAccountFeedback({
+            type: 'error',
+            text: data?.error || 'Nomor HP atau Nomor ID tidak sesuai. Periksa kembali angka 12 digit Anda.',
+          });
+        }
         return;
       }
 
       const nextSess = data.session as PublicStorefrontCustomerSession;
+      setSessionEnteredMemberId(cleanMemberId.length === 12 ? cleanMemberId : null);
+      setRevealProfileMemberId(true);
+      setIsLoginLocked(false);
       setLoginMemberId('');
       setLoginLookupResult(null);
       setShowMemberIdInput(false);
       setAccountFeedback({
         type: 'success',
-        text: `Selamat datang kembali, ${nextSess.displayName}! Harga katalog disesuaikan ke level ${nextSess.effectivePriceLevel}.`,
+        text: `Selamat datang kembali, ${nextSess.displayName}. Harga katalog kini menyesuaikan level member ${nextSess.effectivePriceLevel}.`,
       });
       await loadStorefront({ silent: true });
       void loadAccountOrders();
@@ -684,6 +707,9 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
         },
       });
       setAccountOrders([]);
+      setSessionEnteredMemberId(null);
+      setRevealProfileMemberId(false);
+      setIsLoginLocked(false);
       setLoginMemberId('');
       setLoginLookupResult(null);
       setMemberCheckResult(null);
@@ -1392,6 +1418,10 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
     payload.store.whatsappNumber,
     `Halo Admin ${payload.store.displayName}, saya ingin menanyakan akses Nomor ID member untuk pemesanan online.`
   );
+  const storeAdminUnlockWaHref = buildWhatsappDirectHref(
+    payload.store.whatsappNumber,
+    `Halo Admin ${payload.store.displayName}, akun member Online Store saya sedang terkunci sementara. Mohon bantuan untuk Buka Kunci atau Reset Nomor ID.`
+  );
   const waConfirmHref = submittedOrder
     ? buildWhatsappDirectHref(payload.store.whatsappNumber, submittedOrder.whatsappText)
     : '';
@@ -1487,6 +1517,18 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
               )}
 
               <div>
+                {payload.customerSession?.authenticated &&
+                  typeof activeProduct.regularPrice === 'number' &&
+                  activeProduct.regularPrice > activeProduct.unitPrice && (
+                    <div className="flex flex-wrap items-center gap-x-2 mb-0.5">
+                      <span className="text-xs text-slate-400 line-through tabular-nums">
+                        {formatRupiah(activeProduct.regularPrice)}
+                      </span>
+                      <span className="text-[11px] font-semibold text-emerald-700">
+                        Harga Member Anda · {payload.customerSession.effectivePriceLevel}
+                      </span>
+                    </div>
+                  )}
                 <p className="text-lg font-extrabold text-slate-900 tabular-nums">
                   {formatRupiah(activeProduct.unitPrice)}{' '}
                   <span className="text-xs font-medium text-slate-500">
@@ -1522,9 +1564,8 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
 
                   <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5 space-y-2.5">
                     <p className="text-xs text-slate-700 leading-relaxed">
-                      Katalog publik hanya menampilkan informasi &amp; harga umum. Pemesanan online
-                      dan harga khusus hanya tersedia untuk member terdaftar di{' '}
-                      <strong>{payload.store.displayName}</strong>.
+                      Harga yang tampil adalah harga umum. Masuk sebagai Member untuk akses harga
+                      khusus &amp; pemesanan online di <strong>{payload.store.displayName}</strong>.
                     </p>
                     <div className="flex flex-wrap items-center gap-2">
                       <button
@@ -2692,29 +2733,88 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
               )}
 
               {payload.customerSession?.authenticated ? (
-                /* Mode 1: Profil & Riwayat Pesanan Member Terverifikasi */
+                /* Mode 1: Kartu Member Resmi & Riwayat Pesanan Terverifikasi */
                 <div className="space-y-4">
-                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <p className="text-sm font-extrabold text-slate-900 truncate">
-                        {payload.customerSession.displayName}
-                      </p>
-                      <p className="text-xs text-slate-600 font-mono">
-                        {payload.customerSession.phoneDisplay ||
-                          payload.customerSession.phoneNormalized}
-                      </p>
-                      <span className="inline-flex mt-1.5 px-2 py-0.5 rounded-md bg-emerald-600 text-white text-[11px] font-bold">
-                        Harga Aktif: {payload.customerSession.effectivePriceLevel}
+                  <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-slate-900 via-slate-900 to-slate-800 text-white p-4 sm:p-5 space-y-4 shadow-sm">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+                          Kartu Member Resmi
+                        </p>
+                        <p className="text-xs font-semibold text-slate-200 truncate mt-0.5">
+                          {payload.store.displayName}
+                          {payload.store.branchName &&
+                          payload.store.branchName.toLowerCase() !==
+                            payload.store.displayName.toLowerCase()
+                            ? ` · ${payload.store.branchName}`
+                            : ''}
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-bold text-emerald-300 whitespace-nowrap">
+                        Status: Aktif
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      disabled={isAccountBusy}
-                      onClick={() => void handleAccountLogout()}
-                      className="px-3 py-1.5 rounded-lg border border-rose-200 bg-white text-xs font-semibold text-rose-700 hover:bg-rose-50"
-                    >
-                      Keluar
-                    </button>
+
+                    <div className="space-y-1">
+                      <p className="text-base sm:text-lg font-extrabold tracking-tight text-white truncate">
+                        {payload.customerSession.displayName}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-300">
+                        <span className="font-semibold text-emerald-300">
+                          Member · {payload.customerSession.effectivePriceLevel}
+                        </span>
+                        <span className="text-slate-500">·</span>
+                        <span className="font-mono text-slate-200 tabular-nums">
+                          {payload.customerSession.phoneDisplay ||
+                            payload.customerSession.phoneNormalized}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-white/8 border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[10px] uppercase tracking-wider text-slate-400">
+                          Nomor ID Member
+                        </p>
+                        <p className="text-sm font-mono font-bold tracking-widest text-white tabular-nums mt-0.5">
+                          {sessionEnteredMemberId && revealProfileMemberId
+                            ? formatOnlineStoreMemberId(sessionEnteredMemberId, ' • ')
+                            : payload.customerSession.memberIdMasked || '•••• • •••• • ••••'}
+                        </p>
+                      </div>
+                      {sessionEnteredMemberId && (
+                        <button
+                          type="button"
+                          onClick={() => setRevealProfileMemberId((v) => !v)}
+                          className="text-[11px] font-semibold text-slate-300 hover:text-white whitespace-nowrap"
+                        >
+                          {revealProfileMemberId ? 'Samarkan' : 'Tampilkan'}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <span className="text-slate-300 tabular-nums">
+                        Bergabung sejak{' '}
+                        <strong className="text-white">
+                          {payload.customerSession.joinedDateLabel || '-'}
+                        </strong>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isAccountBusy}
+                        onClick={() => void handleAccountLogout()}
+                        className="px-3 py-1 rounded-lg border border-white/20 bg-white/10 text-[11px] font-semibold text-white hover:bg-white/20 disabled:opacity-50"
+                      >
+                        Keluar Akun
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3.5 py-2.5 text-xs text-emerald-950 leading-relaxed">
+                    Hak akses member aktif: seluruh harga katalog &amp; pemesanan online sudah
+                    otomatis menyesuaikan level{' '}
+                    <strong>{payload.customerSession.effectivePriceLevel}</strong> Anda.
                   </div>
 
                   {/* Riwayat Pesanan Akun (Server-Side Least Privilege) */}
@@ -2884,25 +2984,26 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
 
                   {accountTab === 'login' ? (
                     <div className="space-y-3.5">
-                      <div className="rounded-xl border border-stone-200 bg-stone-50 p-3.5 text-xs text-slate-700 leading-relaxed space-y-1.5">
-                        <p>
-                          Pemesanan online khusus untuk akun member terdaftar di{' '}
-                          <strong>{payload.store.displayName}</strong>.
+                      <div className="rounded-xl border border-stone-200 bg-stone-50/90 p-3.5 text-xs text-slate-700 leading-relaxed space-y-1.5">
+                        <p className="font-semibold text-slate-900">
+                          Selamat datang di Layanan Member {payload.store.displayName}
                         </p>
                         <p className="text-slate-600">
-                          Jika Anda sudah pernah order di toko kami, silakan cek status di menu{' '}
+                          Masuk dengan Nomor HP &amp; Nomor ID untuk menikmati harga khusus member
+                          serta pemesanan online. Sudah pernah bertransaksi di toko kami? Periksa
+                          status Anda di{' '}
                           <button
                             type="button"
                             onClick={() => {
                               setAccountTab('member-check');
                               setAccountFeedback(null);
+                              setIsLoginLocked(false);
                             }}
                             className="font-bold underline text-slate-900"
                           >
                             Cek Data Member
                           </button>{' '}
-                          dan hubungi Admin untuk mendapatkan <strong>Nomor ID</strong> &amp; akses
-                          masuk.
+                          lalu hubungi Admin untuk aktivasi <strong>Nomor ID</strong>.
                         </p>
                       </div>
 
@@ -2911,7 +3012,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                         <form onSubmit={handleAccountLoginLookup} className="space-y-3">
                           <div>
                             <label className="block text-xs font-semibold text-slate-700 mb-1">
-                              Nomor HP / WhatsApp Terdaftar
+                              Langkah 1 · Nomor HP / WhatsApp Terdaftar
                             </label>
                             <input
                               type="tel"
@@ -2934,17 +3035,64 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                       ) : (
                         /* Langkah 2: Konfirmasi Nama Tersamar & Input Nomor ID */
                         <form onSubmit={handleAccountLogin} className="space-y-3.5">
-                          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-950 leading-relaxed space-y-1">
+                          <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 text-xs text-emerald-950 leading-relaxed space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">
+                                Langkah 2 · Konfirmasi Akun
+                              </span>
+                              <button
+                                type="button"
+                                disabled={isAccountBusy}
+                                onClick={() => {
+                                  setLoginLookupResult(null);
+                                  setLoginMemberId('');
+                                  setAccountFeedback(null);
+                                  setIsLoginLocked(false);
+                                }}
+                                className="text-[11px] font-bold text-emerald-800 underline hover:text-emerald-950"
+                              >
+                                Ganti Nomor
+                              </button>
+                            </div>
                             <p>
                               {loginLookupResult.confirmationMessage ||
-                                `Akun terdaftar di nomor ${loginLookupResult.maskedPhone} adalah ${loginLookupResult.maskedName}. Silahkan masukkan Nomor ID Anda. Jika nama di atas bukan nama Anda, silahkan kembali ke login dan memasukkan ulang nomor Anda.`}
+                                `Akun terdaftar di nomor ${loginLookupResult.maskedPhone} atas nama ${loginLookupResult.maskedName}. Masukkan 12 digit Nomor ID Anda di bawah, atau klik Ganti Nomor jika nama tidak sesuai.`}
                             </p>
                           </div>
 
+                          {isLoginLocked && (
+                            <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 leading-relaxed space-y-2">
+                              <p className="font-bold text-amber-900">
+                                Akun Terkunci Sementara (30 Menit)
+                              </p>
+                              <p className="text-amber-900/90">
+                                Demi melindungi akses member Anda, login ditangguhkan sementara
+                                setelah beberapa kali percobaan Nomor ID salah. Anda dapat mencoba
+                                lagi setelah 30 menit atau hubungi Admin untuk{' '}
+                                <strong>Buka Kunci / Reset Nomor ID</strong>.
+                              </p>
+                              {storeAdminUnlockWaHref && (
+                                <a
+                                  href={storeAdminUnlockWaHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center justify-center w-full py-2 rounded-lg bg-amber-700 text-white text-xs font-bold hover:bg-amber-800"
+                                >
+                                  Hubungi Admin WA (Buka Kunci / Reset ID)
+                                </a>
+                              )}
+                            </div>
+                          )}
+
                           <div>
-                            <label className="block text-xs font-semibold text-slate-700 mb-1">
-                              Nomor ID Member (12 Digit)
-                            </label>
+                            <div className="flex items-center justify-between mb-1">
+                              <label className="text-xs font-semibold text-slate-700">
+                                Nomor ID Member (12 Digit)
+                              </label>
+                              <span className="text-[11px] text-slate-500 tabular-nums">
+                                {loginMemberId.length}/12 digit
+                              </span>
+                            </div>
                             <div className="relative">
                               <input
                                 type={showMemberIdInput ? 'text' : 'password'}
@@ -2952,12 +3100,16 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                                 autoComplete="one-time-code"
                                 required
                                 maxLength={24}
-                                value={loginMemberId}
-                                onChange={(e) =>
-                                  setLoginMemberId(e.target.value.replace(/[^0-9]/g, ''))
+                                value={
+                                  showMemberIdInput
+                                    ? formatOnlineStoreMemberId(loginMemberId, ' ')
+                                    : loginMemberId
                                 }
-                                placeholder="Masukkan 12 digit Nomor ID dari Admin"
-                                className="w-full rounded-lg border border-stone-300 px-3 py-2.5 pr-20 text-sm font-mono tracking-wider"
+                                onChange={(e) =>
+                                  setLoginMemberId(e.target.value.replace(/[^0-9]/g, '').slice(0, 12))
+                                }
+                                placeholder="1234 2025 0012"
+                                className="w-full rounded-lg border border-stone-300 px-3 py-2.5 pr-20 text-sm font-mono tracking-wider tabular-nums"
                               />
                               <button
                                 type="button"
@@ -2967,6 +3119,10 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                                 {showMemberIdInput ? 'Sembunyi' : 'Lihat'}
                               </button>
                             </div>
+                            <p className="text-[11px] text-slate-500 mt-1">
+                              Bisa langsung ditempel (paste) dari pesan WhatsApp Admin, termasuk jika
+                              ada spasi.
+                            </p>
                           </div>
 
                           <div className="flex items-center gap-2">
@@ -2977,10 +3133,11 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                                 setLoginLookupResult(null);
                                 setLoginMemberId('');
                                 setAccountFeedback(null);
+                                setIsLoginLocked(false);
                               }}
-                              className="px-3.5 py-2.5 rounded-xl border border-stone-300 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-50"
+                              className="px-3.5 py-2.5 rounded-xl border border-stone-300 bg-white text-xs font-semibold text-slate-700 hover:bg-stone-50 whitespace-nowrap"
                             >
-                              Kembali
+                              Ganti Nomor
                             </button>
                             <button
                               type="submit"
@@ -2988,20 +3145,20 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                               className="flex-1 py-2.5 rounded-xl text-sm font-bold text-white disabled:opacity-50"
                               style={{ backgroundColor: theme.accentHex }}
                             >
-                              {isAccountBusy ? 'Memverifikasi...' : 'Masuk'}
+                              {isAccountBusy ? 'Memverifikasi...' : 'Masuk Member'}
                             </button>
                           </div>
                         </form>
                       )}
                     </div>
                   ) : (
-                    /* Tab 2: Cek Data Member (Read-Only Tersamar) */
+                    /* Tab 2: Cek Data Member (Kartu Verifikasi Read-Only Tersamar) */
                     <div className="space-y-3.5">
                       <form onSubmit={handleMemberCheckSubmit} className="space-y-3">
                         <p className="text-xs text-slate-600 leading-relaxed">
-                          Masukkan nomor HP / WhatsApp yang pernah Anda gunakan saat order di{' '}
-                          <strong>{payload.store.displayName}</strong> untuk memeriksa data member
-                          Anda.
+                          Masukkan Nomor HP / WhatsApp yang biasa Anda gunakan saat transaksi di{' '}
+                          <strong>{payload.store.displayName}</strong> untuk mengecek status
+                          keanggotaan Anda.
                         </p>
                         <div>
                           <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -3028,51 +3185,87 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
 
                       {memberCheckResult && (
                         memberCheckResult.found ? (
-                          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-2.5">
-                            <p className="text-xs font-extrabold uppercase tracking-wider text-emerald-800">
-                              Data Member Ditemukan
-                            </p>
-                            <div className="space-y-1.5 text-xs">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-slate-600">Nama Terdaftar</span>
-                                <span className="font-bold text-slate-900">
-                                  {memberCheckResult.maskedName || '-'}
-                                </span>
+                          <div className="rounded-2xl border border-emerald-200 bg-white overflow-hidden shadow-xs">
+                            <div className="bg-emerald-50/80 border-b border-emerald-200/80 px-4 py-3 flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="text-[10px] font-bold uppercase tracking-widest text-emerald-700">
+                                  Kartu Verifikasi Member
+                                </p>
+                                <p className="text-xs font-bold text-slate-900 truncate">
+                                  {payload.store.displayName}
+                                </p>
                               </div>
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-slate-600">Nomor Terdaftar</span>
-                                <span className="font-mono font-bold text-slate-900">
-                                  {memberCheckResult.maskedPhone || '-'}
-                                </span>
+                              <span className="text-[11px] font-bold text-emerald-800 whitespace-nowrap">
+                                Terdaftar
+                              </span>
+                            </div>
+
+                            <div className="p-4 space-y-3">
+                              <div className="divide-y divide-stone-100 text-xs">
+                                <div className="py-2 flex items-center justify-between gap-3">
+                                  <span className="text-slate-500">Nama Terdaftar</span>
+                                  <span className="font-bold text-slate-900 text-right">
+                                    {memberCheckResult.maskedName || '-'}
+                                  </span>
+                                </div>
+                                <div className="py-2 flex items-center justify-between gap-3">
+                                  <span className="text-slate-500">Nomor Terdaftar</span>
+                                  <span className="font-mono font-bold text-slate-900 tabular-nums text-right">
+                                    {memberCheckResult.maskedPhone || '-'}
+                                  </span>
+                                </div>
+                                <div className="py-2 flex items-center justify-between gap-3">
+                                  <span className="text-slate-500">Bergabung sejak</span>
+                                  <span className="font-semibold text-slate-900 tabular-nums text-right">
+                                    {memberCheckResult.joinedDateLabel || '-'}
+                                  </span>
+                                </div>
                               </div>
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-slate-600">Bergabung sejak</span>
-                                <span className="font-semibold text-slate-900 tabular-nums">
-                                  {memberCheckResult.joinedDateLabel || '-'}
-                                </span>
+
+                              <p className="rounded-lg bg-stone-50 border border-stone-200/80 px-3 py-2 text-xs text-slate-700 leading-relaxed">
+                                {memberCheckResult.notice ||
+                                  'Data Anda tercatat di sistem toko. Hubungi Admin kami untuk memperoleh Nomor ID dan mulai memesan online.'}
+                              </p>
+
+                              <div className="flex flex-col gap-2">
+                                {memberCheckResult.hasOnlineAccess && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setLoginPhone(memberCheckPhone);
+                                      setAccountTab('login');
+                                      setLoginLookupResult(null);
+                                      setAccountFeedback(null);
+                                    }}
+                                    className="w-full py-2.5 rounded-lg text-white text-xs font-bold"
+                                    style={{ backgroundColor: theme.accentHex }}
+                                  >
+                                    Sudah Punya Nomor ID? Lanjut Login →
+                                  </button>
+                                )}
+                                {storeAdminWaHref && (
+                                  <a
+                                    href={storeAdminWaHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={`inline-flex items-center justify-center w-full py-2 rounded-lg text-xs font-bold ${
+                                      memberCheckResult.hasOnlineAccess
+                                        ? 'border border-stone-300 bg-white text-slate-700 hover:bg-stone-50'
+                                        : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                    }`}
+                                  >
+                                    Hubungi Admin via WhatsApp
+                                  </a>
+                                )}
                               </div>
                             </div>
-                            <p className="pt-2 border-t border-emerald-200 text-xs font-medium text-emerald-950 leading-relaxed">
-                              {memberCheckResult.notice ||
-                                'Silahkan hubungi admin untuk melakukan pemesanan Online.'}
-                            </p>
-                            {storeAdminWaHref && (
-                              <a
-                                href={storeAdminWaHref}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center justify-center w-full py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
-                              >
-                                Hubungi Admin via WhatsApp
-                              </a>
-                            )}
                           </div>
                         ) : (
                           <div className="rounded-xl border border-stone-200 bg-stone-50 p-4 space-y-2.5 text-xs text-slate-700">
                             <p className="font-bold text-slate-900">Data Member Belum Ditemukan</p>
                             <p className="leading-relaxed text-slate-600">
                               {memberCheckResult.notice ||
-                                'Nomor ini belum terdaftar sebagai member toko. Silahkan hubungi admin untuk mendaftar terlebih dahulu.'}
+                                'Nomor ini belum terdaftar dalam data member toko kami. Hubungi Admin untuk pendaftaran member & aktivasi pemesanan online.'}
                             </p>
                             {storeAdminWaHref && (
                               <a

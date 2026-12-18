@@ -2590,6 +2590,8 @@ export async function getPublicStorefrontBySlug(
     const catMeta = categoryMetaMap.get(categoryName.toLowerCase());
     const unitType = catMeta?.unitType || 'Per Buah';
     categorySet.add(categoryName);
+    const unitPrice = extractProductPriceForLevel(prod.price, appliedPriceLevel);
+    const regularPrice = extractProductPriceForLevel(prod.price, 'End Customer');
     products.push({
       productId: pId,
       title: String(cur.public_title || '').trim() || String(prod.name || '').trim(),
@@ -2598,7 +2600,8 @@ export async function getPublicStorefrontBySlug(
       categoryId: catMeta?.id ?? null,
       unitType,
       isAreaBased: isCategoryAreaBased(unitType),
-      unitPrice: extractProductPriceForLevel(prod.price, appliedPriceLevel),
+      unitPrice,
+      regularPrice,
       description: String(cur.public_description || '').trim(),
       imageUrl: sanitizeSafeHttpUrl(cur.image_url),
       allowCustomSize: cur.allow_custom_size !== false,
