@@ -23,7 +23,7 @@ import ActivityLogPanel from './ActivityLogPanel';
 import DeviceNotificationPanel from './DeviceNotificationPanel';
 import LinkedDevicesPanel from './LinkedDevicesPanel';
 import OwnerMidtransSettingsPanel from './OwnerMidtransSettingsPanel';
-import TenantAddonsHubPanel from './TenantAddonsHubPanel';
+import TenantAddonsHubPanel, { type TenantAddonsSnapshotState } from './TenantAddonsHubPanel';
 import type { AddonCode } from '../shared/tenantAiTypes';
 import { getCurrentDeviceSessionHeader } from '../src/utils/linkedDevicesClient';
 import { ALL_MENU_ITEMS } from '../constants';
@@ -3171,6 +3171,8 @@ interface SettingsProps {
     notificationSettings: NotificationSettings;
     tenantAiSettings?: TenantAiSettings;
     onTenantAiSettingsUpdated?: (next: TenantAiSettings) => void;
+    tenantAddonsSnapshot?: TenantAddonsSnapshotState | null;
+    onTenantAddonsSnapshotUpdated?: (next: TenantAddonsSnapshotState) => void;
     storeInfo: StoreInfo | null;
     resolvedLogoUrl?: string;
     themeSettings: ThemeSettings;
@@ -3580,6 +3582,8 @@ const Settings: React.FC<SettingsProps> = ({
     notificationSettings,
     tenantAiSettings,
     onTenantAiSettingsUpdated,
+    tenantAddonsSnapshot,
+    onTenantAddonsSnapshotUpdated,
     storeInfo,
     resolvedLogoUrl,
     themeSettings,
@@ -4733,6 +4737,8 @@ const Settings: React.FC<SettingsProps> = ({
                     {activeTab === 'addons' && currentUserLevel === 'Admin' && isTabAllowed('settings/addons', accessCtx) && (
                         <TenantAddonsHubPanel
                             tenantId={tenantInfo?.id || currentUser?.tenantId || ''}
+                            addonsSnapshot={tenantAddonsSnapshot}
+                            onAddonsSnapshotUpdated={onTenantAddonsSnapshotUpdated}
                             initialAddonCode={selectedAddonHubCode}
                             branches={branches}
                             storeName={localStoreInfo.name || storeInfo?.name || tenantInfo?.name || 'Toko'}

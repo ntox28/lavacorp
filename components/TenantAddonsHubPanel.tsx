@@ -16,8 +16,40 @@ import {
   setWorkspaceSessionCache,
 } from '../src/utils/workspaceSessionCache';
 
+export interface TenantAddonsSnapshotState {
+  tenantId: string;
+  addons: Partial<Record<AddonCode, EffectiveAddonAccess>>;
+  version: string | null;
+  etag: string | null;
+  fetchedAt: number;
+  isDirty: boolean;
+}
+
+export const ADDONS_SNAPSHOT_FRESHNESS_MS = 60_000;
+
+export const isAddonsSnapshotFresh = (
+  snapshot: TenantAddonsSnapshotState | null | undefined,
+  tenantId: string | null | undefined,
+  nowMs = Date.now()
+): boolean => {
+  if (!snapshot || !tenantId || snapshot.tenantId !== tenantId) return false;
+  if (snapshot.isDirty) return false;
+  if (Object.keys(snapshot.addons || {}).length === 0) return false;
+  if (nowMs - snapshot.fetchedAt >= ADDONS_SNAPSHOT_FRESHNESS_MS) return false;
+  for (const entry of Object.values(snapshot.addons)) {
+    if (!entry?.canAccess) continue;
+    const rawExpiry = entry.effectiveExpiry || entry.expiresAt;
+    if (!rawExpiry) continue;
+    const expiryMs = Date.parse(rawExpiry);
+    if (Number.isFinite(expiryMs) && expiryMs <= nowMs) return false;
+  }
+  return true;
+};
+
 interface TenantAddonsHubPanelProps {
   tenantId?: string | null;
+  addonsSnapshot?: TenantAddonsSnapshotState | null;
+  onAddonsSnapshotUpdated?: (next: TenantAddonsSnapshotState) => void;
   initialAddonCode?: AddonCode;
   branches: BranchItem[];
   storeName: string;
@@ -78,6 +110,8 @@ const buildDemoAddonAccess = (
 
 const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
   tenantId,
+  addonsSnapshot = null,
+  onAddonsSnapshotUpdated,
   initialAddonCode = 'ai_assistant',
   branches,
   storeName,
@@ -95,16 +129,40 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
     () => buildWorkspaceCacheKey(tenantId, 'global', 'addons:status', 'default'),
     [tenantId]
   );
-  const initialCachedAddons = !isDemoMode
-    ? getWorkspaceSessionCache<Partial<Record<AddonCode, EffectiveAddonAccess>>>(addonsCacheKey)
-    : null;
+
+  const readCachedSnapshot = useCallback((): TenantAddonsSnapshotState | null => {
+    if (isDemoMode || !tenantId) return null;
+    if (addonsSnapshot && addonsSnapshot.tenantId === tenantId) {
+      return addonsSnapshot;
+    }
+    const cached = getWorkspaceSessionCache<
+      TenantAddonsSnapshotState | Partial<Record<AddonCode, EffectiveAddonAccess>>
+    >(addonsCacheKey);
+    if (!cached) return null;
+    if ('addons' in cached && typeof (cached as TenantAddonsSnapshotState).fetchedAt === 'number') {
+      return cached as TenantAddonsSnapshotState;
+    }
+    return {
+      tenantId,
+      addons: cached as Partial<Record<AddonCode, EffectiveAddonAccess>>,
+      version: null,
+      etag: null,
+      fetchedAt: 0,
+      isDirty: true,
+    };
+  }, [addonsCacheKey, addonsSnapshot, isDemoMode, tenantId]);
+
+  const initialSnapshot = readCachedSnapshot();
 
   const [selectedAddon, setSelectedAddon] = useState<AddonCode>(initialAddonCode);
   const [visitedAddons, setVisitedAddons] = useState<AddonCode[]>(() => [initialAddonCode]);
   const [addonsMap, setAddonsMap] = useState<Partial<Record<AddonCode, EffectiveAddonAccess>>>(
-    () => initialCachedAddons ?? {}
+    () => initialSnapshot?.addons ?? {}
   );
-  const [isLoadingStatus, setIsLoadingStatus] = useState(false);
+  const [isInitialLoading, setIsInitialLoading] = useState(
+    () => !isDemoMode && Object.keys(initialSnapshot?.addons ?? {}).length === 0
+  );
+  const [isManualRefreshing, setIsManualRefreshing] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [onlineOrderToggleBusy, setOnlineOrderToggleBusy] = useState(false);
   const [onlineOrderFeedback, setOnlineOrderFeedback] = useState<{
@@ -112,7 +170,30 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
     text: string;
   } | null>(null);
   const [copiedSample, setCopiedSample] = useState(false);
+  const snapshotRef = useRef<TenantAddonsSnapshotState | null>(initialSnapshot);
   const loadedKeyRef = useRef<string | null>(null);
+  const toggleSeqRef = useRef(0);
+
+  const commitSnapshot = useCallback(
+    (next: TenantAddonsSnapshotState) => {
+      snapshotRef.current = next;
+      setAddonsMap(next.addons);
+      setIsInitialLoading(false);
+      setWorkspaceSessionCache(addonsCacheKey, next);
+      onAddonsSnapshotUpdated?.(next);
+    },
+    [addonsCacheKey, onAddonsSnapshotUpdated]
+  );
+
+  // Sinkronkan bila snapshot dari App.tsx berubah (mis. dari Supabase Realtime tenant_addons)
+  useEffect(() => {
+    if (isDemoMode || !tenantId || !addonsSnapshot || addonsSnapshot.tenantId !== tenantId) return;
+    snapshotRef.current = addonsSnapshot;
+    setAddonsMap(addonsSnapshot.addons);
+    if (Object.keys(addonsSnapshot.addons).length > 0) {
+      setIsInitialLoading(false);
+    }
+  }, [addonsSnapshot, isDemoMode, tenantId]);
 
   const handleSelectAddon = useCallback((code: AddonCode) => {
     setSelectedAddon(code);
@@ -124,9 +205,10 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
   }, [handleSelectAddon, initialAddonCode]);
 
   const loadAddonStatuses = useCallback(
-    async (opts?: { fresh?: boolean }) => {
+    async (opts?: { fresh?: boolean; manual?: boolean }) => {
       if (isDemoMode) {
         setStatusError(null);
+        setIsInitialLoading(false);
         setAddonsMap({
           ai_assistant: buildDemoAddonAccess('ai_assistant', true),
           online_order: buildDemoAddonAccess('online_order', true),
@@ -137,7 +219,19 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
       }
 
       const forceFresh = Boolean(opts?.fresh);
-      setIsLoadingStatus(true);
+      const isManual = Boolean(opts?.manual);
+      const currentSnapshot = snapshotRef.current;
+
+      if (!forceFresh && !isManual && isAddonsSnapshotFresh(currentSnapshot, tenantId)) {
+        setIsInitialLoading(false);
+        return;
+      }
+
+      if (isManual) {
+        setIsManualRefreshing(true);
+      } else if (!currentSnapshot || Object.keys(currentSnapshot.addons).length === 0) {
+        setIsInitialLoading(true);
+      }
       setStatusError(null);
       try {
         const token = await getAccessToken();
@@ -148,51 +242,129 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
         const endpoint = forceFresh
           ? '/api/tenant/addons/status?fresh=1'
           : '/api/tenant/addons/status';
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+        };
+        if (!forceFresh && currentSnapshot?.etag) {
+          headers['If-None-Match'] = currentSnapshot.etag;
+        }
+
         const res = await fetch(endpoint, {
-          headers: { Authorization: `Bearer ${token}` },
+          headers,
           cache: 'no-store',
         });
+
+        if (res.status === 304 && currentSnapshot && tenantId) {
+          const refreshed: TenantAddonsSnapshotState = {
+            ...currentSnapshot,
+            etag: res.headers.get('ETag') || currentSnapshot.etag,
+            fetchedAt: Date.now(),
+            isDirty: false,
+          };
+          commitSnapshot(refreshed);
+          return;
+        }
+
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data?.ok || !data.addons) {
           setStatusError(data?.error || 'Gagal memuat status add-on dari server.');
           return;
         }
         const nextAddons = data.addons as Partial<Record<AddonCode, EffectiveAddonAccess>>;
-        setAddonsMap(nextAddons);
-        setWorkspaceSessionCache(addonsCacheKey, nextAddons);
+        const nextSnapshot: TenantAddonsSnapshotState = {
+          tenantId: tenantId || 'no-tenant',
+          addons: nextAddons,
+          version: typeof data.version === 'string' ? data.version : null,
+          etag: res.headers.get('ETag') || (typeof data.etag === 'string' ? data.etag : null),
+          fetchedAt: Date.now(),
+          isDirty: false,
+        };
+        commitSnapshot(nextSnapshot);
       } catch (err: unknown) {
         setStatusError(
           err instanceof Error ? err.message : 'Koneksi bermasalah saat memeriksa status add-on.'
         );
       } finally {
-        setIsLoadingStatus(false);
+        setIsInitialLoading(false);
+        setIsManualRefreshing(false);
       }
     },
-    [addonsCacheKey, getAccessToken, isDemoMode]
+    [commitSnapshot, getAccessToken, isDemoMode, tenantId]
   );
 
   useEffect(() => {
     const loadIdentity = `${isDemoMode ? 'demo' : 'live'}::${addonsCacheKey}`;
     if (loadedKeyRef.current === loadIdentity) return;
     loadedKeyRef.current = loadIdentity;
-    if (!isDemoMode) {
-      const cached = getWorkspaceSessionCache<Partial<Record<AddonCode, EffectiveAddonAccess>>>(
-        addonsCacheKey
-      );
-      if (cached) {
-        setAddonsMap(cached);
+    const hydrated = readCachedSnapshot();
+    if (hydrated) {
+      snapshotRef.current = hydrated;
+      setAddonsMap(hydrated.addons);
+      setIsInitialLoading(false);
+      if (isAddonsSnapshotFresh(hydrated, tenantId)) {
+        return;
       }
     }
-    void loadAddonStatuses({ fresh: false });
-  }, [addonsCacheKey, isDemoMode, loadAddonStatuses]);
+    void loadAddonStatuses({ fresh: false, manual: false });
+  }, [addonsCacheKey, isDemoMode, loadAddonStatuses, readCachedSnapshot, tenantId]);
 
   const handleToggleOnlineOrderOwner = async (nextEnabled: boolean) => {
-    if (!isTenantOwner || isDemoMode) return;
+    if (!isTenantOwner || isDemoMode || onlineOrderToggleBusy) return;
+    const currentEntry = addonsMap.online_order;
+    if (!currentEntry || (!currentEntry.canAccess && currentEntry.lockReason !== 'DISABLED_BY_OWNER')) {
+      return;
+    }
+
+    const seq = ++toggleSeqRef.current;
+    const previousSnapshot: TenantAddonsSnapshotState = snapshotRef.current
+      ? {
+          ...snapshotRef.current,
+          addons: { ...snapshotRef.current.addons },
+        }
+      : {
+          tenantId: tenantId || 'no-tenant',
+          addons: { ...addonsMap },
+          version: null,
+          etag: null,
+          fetchedAt: Date.now(),
+          isDirty: false,
+        };
+
+    // Optimistic UI update seketika (<16ms)
+    const optimisticEntry: EffectiveAddonAccess = {
+      ...currentEntry,
+      disabledByOwner: !nextEnabled,
+      canAccess: nextEnabled,
+      lockReason: nextEnabled ? null : 'DISABLED_BY_OWNER',
+      lockMessage: nextEnabled
+        ? ''
+        : 'Add-on Online Order dinonaktifkan sementara oleh Owner.',
+    };
+    const optimisticSnapshot: TenantAddonsSnapshotState = {
+      ...previousSnapshot,
+      addons: {
+        ...previousSnapshot.addons,
+        online_order: optimisticEntry,
+      },
+      fetchedAt: Date.now(),
+      isDirty: false,
+    };
+    commitSnapshot(optimisticSnapshot);
+
     setOnlineOrderToggleBusy(true);
     setOnlineOrderFeedback(null);
     try {
       const token = await getAccessToken();
-      if (!token) return;
+      if (!token) {
+        if (seq === toggleSeqRef.current) {
+          commitSnapshot(previousSnapshot);
+        }
+        setOnlineOrderFeedback({
+          type: 'error',
+          text: 'Sesi login tidak ditemukan. Perubahan saklar dibatalkan.',
+        });
+        return;
+      }
       const res = await fetch('/api/tenant/addons/online_order/owner-toggle', {
         method: 'POST',
         headers: {
@@ -202,12 +374,46 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
         body: JSON.stringify({ enabled: nextEnabled }),
       });
       const data = await res.json().catch(() => ({}));
+      if (seq !== toggleSeqRef.current) return;
+
       if (!res.ok || !data?.ok) {
+        // Rollback ke status otoritatif terbaru dari server (jika tersedia) atau snapshot sebelumnya
+        if (data?.addons && typeof data.addons === 'object') {
+          commitSnapshot({
+            tenantId: tenantId || 'no-tenant',
+            addons: data.addons as Partial<Record<AddonCode, EffectiveAddonAccess>>,
+            version: typeof data.version === 'string' ? data.version : previousSnapshot.version,
+            etag: res.headers.get('ETag') || (typeof data.etag === 'string' ? data.etag : previousSnapshot.etag),
+            fetchedAt: Date.now(),
+            isDirty: false,
+          });
+        } else {
+          commitSnapshot(previousSnapshot);
+        }
         setOnlineOrderFeedback({
           type: 'error',
-          text: data?.error || 'Gagal memperbarui status Add-on Online Order.',
+          text:
+            data?.error ||
+            'Gagal memperbarui status Add-on Online Order. Status dikembalikan ke kondisi semula.',
         });
         return;
+      }
+
+      // Commit langsung dari respons otoritatif server (tanpa double-fetch)
+      if (data.addons && typeof data.addons === 'object') {
+        commitSnapshot({
+          tenantId: tenantId || 'no-tenant',
+          addons: data.addons as Partial<Record<AddonCode, EffectiveAddonAccess>>,
+          version: typeof data.version === 'string' ? data.version : null,
+          etag: res.headers.get('ETag') || (typeof data.etag === 'string' ? data.etag : null),
+          fetchedAt: Date.now(),
+          isDirty: false,
+        });
+      } else {
+        invalidateWorkspaceCacheByPrefix(
+          buildWorkspaceCacheKey(tenantId, 'global', 'addons:status', '')
+        );
+        await loadAddonStatuses({ fresh: true, manual: false });
       }
       setOnlineOrderFeedback({
         type: 'success',
@@ -215,17 +421,21 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
           ? 'Add-on Online Order (Parser POS) diaktifkan untuk kasir.'
           : 'Add-on Online Order (Parser POS) dinonaktifkan sementara.',
       });
-      invalidateWorkspaceCacheByPrefix(
-        buildWorkspaceCacheKey(tenantId, 'global', 'addons:status', '')
-      );
-      await loadAddonStatuses({ fresh: true });
     } catch (err: unknown) {
+      if (seq === toggleSeqRef.current) {
+        commitSnapshot(previousSnapshot);
+      }
       setOnlineOrderFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Gagal menghubungi server.',
+        text:
+          err instanceof Error
+            ? `${err.message} Status dikembalikan ke kondisi semula.`
+            : 'Gagal menghubungi server. Status dikembalikan ke kondisi semula.',
       });
     } finally {
-      setOnlineOrderToggleBusy(false);
+      if (seq === toggleSeqRef.current) {
+        setOnlineOrderToggleBusy(false);
+      }
     }
   };
 
@@ -241,7 +451,7 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
 
   const renderStatusBadge = (code: AddonCode) => {
     const entry = addonsMap[code];
-    if (isLoadingStatus && !entry) {
+    if (isInitialLoading && !entry) {
       return (
         <span className="text-[11px] font-medium text-gray-400">Memeriksa...</span>
       );
@@ -335,11 +545,11 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
             {!isDemoMode && (
               <button
                 type="button"
-                disabled={isLoadingStatus}
-                onClick={() => void loadAddonStatuses({ fresh: true })}
+                disabled={isManualRefreshing}
+                onClick={() => void loadAddonStatuses({ fresh: true, manual: true })}
                 className="px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-[11px] font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
               >
-                {isLoadingStatus ? 'Menyegarkan...' : 'Segarkan Status'}
+                {isManualRefreshing ? 'Menyegarkan...' : 'Segarkan Status'}
               </button>
             )}
           </div>
@@ -542,6 +752,9 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
         <div className={selectedAddon === 'online_store' ? '' : 'hidden'}>
           <TenantOnlineStorePanel
             tenantId={tenantId}
+            addonAccessSnapshot={addonsMap.online_store || null}
+            addonsSnapshot={snapshotRef.current}
+            onAddonsSnapshotUpdated={commitSnapshot}
             branches={branches}
             storeName={storeName}
             storePhone={storePhone}
@@ -552,7 +765,7 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
             isDemoMode={isDemoMode}
             getAccessToken={getAccessToken}
             supportContact={supportContact}
-            onAddonStatusChanged={() => void loadAddonStatuses({ fresh: true })}
+            onAddonStatusChanged={() => void loadAddonStatuses({ fresh: true, manual: false })}
           />
         </div>
       )}

@@ -602,40 +602,54 @@ export async function loadTenantEffectiveAddonsBundle(params: {
   platformConfig?: BranchChatAiPlatformConfig;
   legacyAiEntitlement?: TenantAiEntitlement;
   legacyOnlineOrderControl?: TenantOnlineOrderControl;
+  bypassPlatformConfigCache?: boolean;
 }): Promise<{
   addonsSchemaNotReady: boolean;
   records: Record<AddonCode, TenantAddonRecord>;
   accessMap: TenantAddonsAccessMap;
+  platformConfig: BranchChatAiPlatformConfig;
 }> {
-  const [platformConfig, addonsRes, legacyAi, legacyOnlineOrder] = await Promise.all([
-    params.platformConfig ? Promise.resolve(params.platformConfig) : loadPlatformAiConfig(params.adminClient),
+  const [platformConfig, addonsRes] = await Promise.all([
+    params.platformConfig
+      ? Promise.resolve(params.platformConfig)
+      : loadPlatformAiConfig(params.adminClient, {
+          bypassCache: Boolean(params.bypassPlatformConfigCache),
+        }),
     loadTenantAddonsRows(params.adminClient, params.tenant.id),
-    params.legacyAiEntitlement
-      ? Promise.resolve(params.legacyAiEntitlement)
-      : loadTenantAiEntitlement(params.adminClient, params.tenant.id),
-    params.legacyOnlineOrderControl
-      ? Promise.resolve(params.legacyOnlineOrderControl)
-      : loadTenantOnlineOrderControl(params.adminClient, params.tenant.id),
   ]);
 
-  const records: Record<AddonCode, TenantAddonRecord> = {
-    ai_assistant: addonsRes.schemaNotReady
-      ? buildLegacyFallbackAddonRecord({
-          tenant: params.tenant,
-          addonCode: 'ai_assistant',
-          legacyAiEntitlement: legacyAi,
-        })
-      : addonsRes.records.ai_assistant,
-    online_order: addonsRes.schemaNotReady
-      ? buildLegacyFallbackAddonRecord({
-          tenant: params.tenant,
-          addonCode: 'online_order',
-          legacyOnlineOrderControl: legacyOnlineOrder,
-        })
-      : addonsRes.records.online_order,
-    midtrans_gateway: addonsRes.records.midtrans_gateway,
-    online_store: addonsRes.records.online_store,
-  };
+  let records: Record<AddonCode, TenantAddonRecord>;
+  if (addonsRes.schemaNotReady) {
+    const [legacyAi, legacyOnlineOrder] = await Promise.all([
+      params.legacyAiEntitlement
+        ? Promise.resolve(params.legacyAiEntitlement)
+        : loadTenantAiEntitlement(params.adminClient, params.tenant.id),
+      params.legacyOnlineOrderControl
+        ? Promise.resolve(params.legacyOnlineOrderControl)
+        : loadTenantOnlineOrderControl(params.adminClient, params.tenant.id),
+    ]);
+    records = {
+      ai_assistant: buildLegacyFallbackAddonRecord({
+        tenant: params.tenant,
+        addonCode: 'ai_assistant',
+        legacyAiEntitlement: legacyAi,
+      }),
+      online_order: buildLegacyFallbackAddonRecord({
+        tenant: params.tenant,
+        addonCode: 'online_order',
+        legacyOnlineOrderControl: legacyOnlineOrder,
+      }),
+      midtrans_gateway: addonsRes.records.midtrans_gateway,
+      online_store: addonsRes.records.online_store,
+    };
+  } else {
+    records = {
+      ai_assistant: addonsRes.records.ai_assistant,
+      online_order: addonsRes.records.online_order,
+      midtrans_gateway: addonsRes.records.midtrans_gateway,
+      online_store: addonsRes.records.online_store,
+    };
+  }
 
   const accessMap = evaluateAllTenantAddons({
     tenant: params.tenant,
@@ -648,6 +662,7 @@ export async function loadTenantEffectiveAddonsBundle(params: {
     addonsSchemaNotReady: addonsRes.schemaNotReady,
     records,
     accessMap,
+    platformConfig,
   };
 }
 
@@ -1149,16 +1164,35 @@ export function isMissingAiSchemaError(error: unknown): boolean {
   );
 }
 
+const PLATFORM_AI_CONFIG_CACHE_TTL_MS = 60_000;
+let cachedPlatformAiConfig: { value: BranchChatAiPlatformConfig; checkedAt: number } | null = null;
+
+export function clearPlatformAiConfigCache(): void {
+  cachedPlatformAiConfig = null;
+}
+
 export async function loadPlatformAiConfig(
-  adminClient: SupabaseClient
+  adminClient: SupabaseClient,
+  options?: { bypassCache?: boolean }
 ): Promise<BranchChatAiPlatformConfig> {
+  const nowMs = Date.now();
+  if (
+    !options?.bypassCache &&
+    cachedPlatformAiConfig &&
+    nowMs - cachedPlatformAiConfig.checkedAt < PLATFORM_AI_CONFIG_CACHE_TTL_MS
+  ) {
+    return cachedPlatformAiConfig.value;
+  }
+
   const { data } = await adminClient
     .from('platform_settings')
     .select('value')
     .eq('key', PLATFORM_AI_CONFIG_KEY)
     .maybeSingle();
 
-  return normalizePlatformAiConfig(data?.value);
+  const normalized = normalizePlatformAiConfig(data?.value);
+  cachedPlatformAiConfig = { value: normalized, checkedAt: nowMs };
+  return normalized;
 }
 
 export function normalizeTenantOnlineOrderControl(
@@ -5135,6 +5169,7 @@ export async function updateSuperAdminPlatformAiConfig(params: {
     };
   }
 
+  cachedPlatformAiConfig = { value: nextConfig, checkedAt: Date.now() };
   return { ok: true, platformConfig: nextConfig };
 }
 

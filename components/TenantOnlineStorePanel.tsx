@@ -19,7 +19,8 @@ import {
   type TenantOnlineStoreConfig,
   type TenantOnlineStoreProductAdminRow,
 } from '../shared/onlineStoreTypes';
-import type { EffectiveAddonAccess } from '../shared/tenantAiTypes';
+import type { AddonCode, EffectiveAddonAccess } from '../shared/tenantAiTypes';
+import type { TenantAddonsSnapshotState } from './TenantAddonsHubPanel';
 import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
 import {
   buildWorkspaceCacheKey,
@@ -38,6 +39,9 @@ interface CachedOnlineStoreConfigPayload {
 
 interface TenantOnlineStorePanelProps {
   tenantId?: string | null;
+  addonAccessSnapshot?: EffectiveAddonAccess | null;
+  addonsSnapshot?: TenantAddonsSnapshotState | null;
+  onAddonsSnapshotUpdated?: (next: TenantAddonsSnapshotState) => void;
   branches: BranchItem[];
   storeName: string;
   storePhone?: string;
@@ -125,6 +129,9 @@ const formatExpiryDate = (iso: string | null | undefined): string => {
 
 const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   tenantId,
+  addonAccessSnapshot = null,
+  addonsSnapshot = null,
+  onAddonsSnapshotUpdated,
   branches,
   storeName,
   storePhone = '',
@@ -151,7 +158,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     () => initialCachedConfig?.schemaNotReady ?? false
   );
   const [access, setAccess] = useState<EffectiveAddonAccess | null>(
-    () => initialCachedConfig?.access ?? null
+    () => addonAccessSnapshot ?? initialCachedConfig?.access ?? null
   );
   const [store, setStore] = useState<TenantOnlineStoreConfig | null>(() => initialStore);
   const [templates, setTemplates] = useState<OnlineStoreTemplateMeta[]>(() =>
@@ -164,6 +171,7 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   );
   const hasHydratedConfigRef = useRef(Boolean(initialCachedConfig));
   const hasHydratedFormRef = useRef(Boolean(initialStore));
+  const ownerToggleSeqRef = useRef(0);
 
   // Initialize state
   const defaultBranchId = useMemo(() => {
@@ -516,13 +524,78 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     };
   }, [store?.slug]);
 
+  useEffect(() => {
+    if (isDemoMode || !addonAccessSnapshot || isTogglingOwnerAddon) return;
+    setAccess(addonAccessSnapshot);
+  }, [addonAccessSnapshot, isDemoMode, isTogglingOwnerAddon]);
+
   const handleToggleOwnerAddon = async (nextEnabled: boolean) => {
-    if (!isTenantOwner || isDemoMode) return;
+    if (!isTenantOwner || isDemoMode || isTogglingOwnerAddon) return;
+    const currentAccess = access;
+    if (!currentAccess || (!currentAccess.canAccess && currentAccess.lockReason !== 'DISABLED_BY_OWNER')) {
+      return;
+    }
+
+    const seq = ++ownerToggleSeqRef.current;
+    const previousAccess = currentAccess;
+    const previousConfigCache =
+      getWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey);
+    const previousAddonsSnapshot: TenantAddonsSnapshotState | null = addonsSnapshot
+      ? {
+          ...addonsSnapshot,
+          addons: { ...addonsSnapshot.addons },
+        }
+      : null;
+
+    // Optimistic UI update seketika (<16ms) termasuk saklar menu Sidebar/MobileNav
+    const optimisticAccess: EffectiveAddonAccess = {
+      ...currentAccess,
+      disabledByOwner: !nextEnabled,
+      canAccess: nextEnabled,
+      lockReason: nextEnabled ? null : 'DISABLED_BY_OWNER',
+      lockMessage: nextEnabled
+        ? ''
+        : 'Online Store sedang dinonaktifkan sementara oleh Owner.',
+    };
+    setAccess(optimisticAccess);
+    if (previousConfigCache) {
+      setWorkspaceSessionCache(configCacheKey, {
+        ...previousConfigCache,
+        access: optimisticAccess,
+      });
+    }
+    if (previousAddonsSnapshot && onAddonsSnapshotUpdated) {
+      onAddonsSnapshotUpdated({
+        ...previousAddonsSnapshot,
+        addons: {
+          ...previousAddonsSnapshot.addons,
+          online_store: optimisticAccess,
+        },
+        fetchedAt: Date.now(),
+        isDirty: false,
+      });
+    }
+
     setIsTogglingOwnerAddon(true);
     setFeedback(null);
     try {
       const token = await getAccessToken();
-      if (!token) return;
+      if (!token) {
+        if (seq === ownerToggleSeqRef.current) {
+          setAccess(previousAccess);
+          if (previousConfigCache) {
+            setWorkspaceSessionCache(configCacheKey, previousConfigCache);
+          }
+          if (previousAddonsSnapshot && onAddonsSnapshotUpdated) {
+            onAddonsSnapshotUpdated(previousAddonsSnapshot);
+          }
+        }
+        setFeedback({
+          type: 'error',
+          text: 'Sesi login tidak ditemukan. Perubahan saklar dibatalkan.',
+        });
+        return;
+      }
       const res = await fetch('/api/tenant/addons/online_store/owner-toggle', {
         method: 'POST',
         headers: {
@@ -532,26 +605,95 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
         body: JSON.stringify({ enabled: nextEnabled }),
       });
       const data = await res.json().catch(() => ({}));
+      if (seq !== ownerToggleSeqRef.current) return;
+
       if (!res.ok || !data?.ok) {
-        setFeedback({ type: 'error', text: data?.error || 'Gagal memperbarui saklar add-on.' });
+        // Rollback ke status otoritatif dari server (jika dikembalikan) atau ke snapshot sebelumnya
+        const serverAccess = (data?.access || null) as EffectiveAddonAccess | null;
+        const rollbackAccess = serverAccess || previousAccess;
+        setAccess(rollbackAccess);
+        if (previousConfigCache) {
+          setWorkspaceSessionCache(configCacheKey, {
+            ...previousConfigCache,
+            access: rollbackAccess,
+          });
+        }
+        if (data?.addons && typeof data.addons === 'object' && onAddonsSnapshotUpdated && tenantId) {
+          onAddonsSnapshotUpdated({
+            tenantId,
+            addons: data.addons as Partial<Record<AddonCode, EffectiveAddonAccess>>,
+            version: typeof data.version === 'string' ? data.version : previousAddonsSnapshot?.version ?? null,
+            etag: res.headers.get('ETag') || (typeof data.etag === 'string' ? data.etag : previousAddonsSnapshot?.etag ?? null),
+            fetchedAt: Date.now(),
+            isDirty: false,
+          });
+        } else if (previousAddonsSnapshot && onAddonsSnapshotUpdated) {
+          onAddonsSnapshotUpdated(previousAddonsSnapshot);
+        }
+        setFeedback({
+          type: 'error',
+          text:
+            data?.error ||
+            'Gagal memperbarui saklar add-on. Status dikembalikan ke kondisi semula.',
+        });
         return;
       }
+
+      // Commit langsung dari respons otoritatif server (tanpa double-fetch /addons/status maupun /config)
+      const authoritativeAccess = (data.access || optimisticAccess) as EffectiveAddonAccess;
+      setAccess(authoritativeAccess);
+      invalidateRelatedOnlineStoreCaches();
+      setWorkspaceSessionCache<CachedOnlineStoreConfigPayload>(configCacheKey, {
+        schemaNotReady,
+        access: authoritativeAccess,
+        store,
+        templates,
+        catalogRows,
+      });
+
+      if (data.addons && typeof data.addons === 'object' && onAddonsSnapshotUpdated && tenantId) {
+        onAddonsSnapshotUpdated({
+          tenantId,
+          addons: data.addons as Partial<Record<AddonCode, EffectiveAddonAccess>>,
+          version: typeof data.version === 'string' ? data.version : null,
+          etag: res.headers.get('ETag') || (typeof data.etag === 'string' ? data.etag : null),
+          fetchedAt: Date.now(),
+          isDirty: false,
+        });
+      } else {
+        onAddonStatusChanged?.();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('nalamedia:online-store-addon-changed'));
+        }
+      }
+
       setFeedback({
         type: 'success',
         text: nextEnabled
           ? 'Add-on Online Store diaktifkan kembali oleh Owner.'
           : 'Add-on Online Store dinonaktifkan sementara oleh Owner (toko publik otomatis berhenti tayang).',
       });
-      invalidateRelatedOnlineStoreCaches();
-      await loadConfig({ fresh: true, silent: true, forceHydrateForm: true });
-      onAddonStatusChanged?.();
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('nalamedia:online-store-addon-changed'));
-      }
     } catch (err: any) {
-      setFeedback({ type: 'error', text: err?.message || 'Gagal menghubungi server.' });
+      if (seq === ownerToggleSeqRef.current) {
+        setAccess(previousAccess);
+        if (previousConfigCache) {
+          setWorkspaceSessionCache(configCacheKey, previousConfigCache);
+        }
+        if (previousAddonsSnapshot && onAddonsSnapshotUpdated) {
+          onAddonsSnapshotUpdated(previousAddonsSnapshot);
+        }
+      }
+      setFeedback({
+        type: 'error',
+        text:
+          err?.message
+            ? `${err.message} Status dikembalikan ke kondisi semula.`
+            : 'Gagal menghubungi server. Status dikembalikan ke kondisi semula.',
+      });
     } finally {
-      setIsTogglingOwnerAddon(false);
+      if (seq === ownerToggleSeqRef.current) {
+        setIsTogglingOwnerAddon(false);
+      }
     }
   };
 

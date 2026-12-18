@@ -13,6 +13,10 @@ import Production from './components/Production';
 import Reports from './components/Reports';
 import CashFlow from './components/CashFlow';
 import Settings from './components/Settings';
+import {
+  isAddonsSnapshotFresh,
+  type TenantAddonsSnapshotState,
+} from './components/TenantAddonsHubPanel';
 import Header from './components/Header';
 import MobileNav from './components/MobileNav';
 import QRScannerModal from './components/QRScannerModal';
@@ -64,6 +68,8 @@ import {
   DEFAULT_TENANT_AI_SETTINGS,
   TENANT_AI_SETTINGS_APP_KEY,
   normalizeTenantAiSettings,
+  type AddonCode,
+  type EffectiveAddonAccess,
   type TenantAiSettings,
 } from './shared/tenantAiTypes';
 import {
@@ -151,6 +157,7 @@ import {
   clearWorkspaceSessionCache,
   getWorkspaceSessionCache,
   invalidateWorkspaceBranchCache,
+  invalidateWorkspaceCacheByPrefix,
   setWorkspaceSessionCache,
 } from './src/utils/workspaceSessionCache';
 import {
@@ -668,8 +675,13 @@ const App: React.FC = () => {
   const [qrScannerContext, setQrScannerContext] = useState<'global' | 'receivables'>('global');
   const [isOwnerFlag, setIsOwnerFlag] = useState<boolean>(false);
   const [isSwitchingBranch, setIsSwitchingBranch] = useState<boolean>(false);
+  const isSwitchingBranchRef = React.useRef<boolean>(false);
   const activeBranchIdRef = React.useRef<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
+  const [tenantAddonsSnapshot, setTenantAddonsSnapshot] =
+    useState<TenantAddonsSnapshotState | null>(null);
+  const tenantAddonsSnapshotRef = React.useRef<TenantAddonsSnapshotState | null>(null);
+  const addonsSnapshotInFlightRef = React.useRef<Promise<void> | null>(null);
   const [isOnlineStoreAddonActive, setIsOnlineStoreAddonActive] = useState<boolean>(false);
   const [onlineStoreAttentionCount, setOnlineStoreAttentionCount] = useState<number>(0);
   const [onlineStoreFocusPreset, setOnlineStoreFocusPreset] = useState<{
@@ -4641,26 +4653,84 @@ const App: React.FC = () => {
 
             case 'tenants':
                 if (!isDemoMode && eventType === 'UPDATE' && newRecord.id && newRecord.id === profile.tenantId) {
-                    setTenantInfo(prev => ({
-                        ...(prev || { id: newRecord.id, name: newRecord.name || '', plan: 'trial', status: 'trial' }),
-                        id: newRecord.id,
-                        name: newRecord.name ?? prev?.name ?? '',
-                        publicSlug: newRecord.public_slug !== undefined ? newRecord.public_slug : prev?.publicSlug,
-                        plan: newRecord.plan ?? prev?.plan ?? 'trial',
-                        status: newRecord.status ?? prev?.status ?? 'trial',
-                        trialEndsAt: newRecord.trial_ends_at !== undefined ? newRecord.trial_ends_at : prev?.trialEndsAt,
-                        currentPeriodEnd: newRecord.current_period_end !== undefined ? newRecord.current_period_end : prev?.currentPeriodEnd,
-                        pastDueSince: newRecord.past_due_since !== undefined ? newRecord.past_due_since : prev?.pastDueSince,
-                        gracePeriodEndsAt: newRecord.grace_period_ends_at !== undefined ? newRecord.grace_period_ends_at : prev?.gracePeriodEndsAt,
-                        maxUsers: newRecord.max_users !== undefined ? newRecord.max_users : prev?.maxUsers,
-                        maxBranches: newRecord.max_branches !== undefined ? newRecord.max_branches : prev?.maxBranches,
-                        autoRenew: newRecord.auto_renew !== undefined ? newRecord.auto_renew : prev?.autoRenew,
-                        cancelledAt: newRecord.cancelled_at !== undefined ? newRecord.cancelled_at : prev?.cancelledAt,
-                        cancelAtPeriodEnd: newRecord.cancel_at_period_end !== undefined ? newRecord.cancel_at_period_end : prev?.cancelAtPeriodEnd,
-                        createdAt: newRecord.created_at !== undefined ? newRecord.created_at : prev?.createdAt,
-                    }));
+                    let subscriptionWindowChanged = false;
+                    setTenantInfo(prev => {
+                        if (prev) {
+                            const nextPlan = newRecord.plan ?? prev.plan ?? 'trial';
+                            const nextStatus = newRecord.status ?? prev.status ?? 'trial';
+                            const nextTrialEndsAt =
+                                newRecord.trial_ends_at !== undefined ? newRecord.trial_ends_at : prev.trialEndsAt;
+                            const nextPeriodEnd =
+                                newRecord.current_period_end !== undefined
+                                    ? newRecord.current_period_end
+                                    : prev.currentPeriodEnd;
+                            subscriptionWindowChanged =
+                                nextPlan !== prev.plan ||
+                                nextStatus !== prev.status ||
+                                (nextTrialEndsAt ?? null) !== (prev.trialEndsAt ?? null) ||
+                                (nextPeriodEnd ?? null) !== (prev.currentPeriodEnd ?? null);
+                        }
+                        return {
+                            ...(prev || { id: newRecord.id, name: newRecord.name || '', plan: 'trial', status: 'trial' }),
+                            id: newRecord.id,
+                            name: newRecord.name ?? prev?.name ?? '',
+                            publicSlug: newRecord.public_slug !== undefined ? newRecord.public_slug : prev?.publicSlug,
+                            plan: newRecord.plan ?? prev?.plan ?? 'trial',
+                            status: newRecord.status ?? prev?.status ?? 'trial',
+                            trialEndsAt: newRecord.trial_ends_at !== undefined ? newRecord.trial_ends_at : prev?.trialEndsAt,
+                            currentPeriodEnd: newRecord.current_period_end !== undefined ? newRecord.current_period_end : prev?.currentPeriodEnd,
+                            pastDueSince: newRecord.past_due_since !== undefined ? newRecord.past_due_since : prev?.pastDueSince,
+                            gracePeriodEndsAt: newRecord.grace_period_ends_at !== undefined ? newRecord.grace_period_ends_at : prev?.gracePeriodEndsAt,
+                            maxUsers: newRecord.max_users !== undefined ? newRecord.max_users : prev?.maxUsers,
+                            maxBranches: newRecord.max_branches !== undefined ? newRecord.max_branches : prev?.maxBranches,
+                            autoRenew: newRecord.auto_renew !== undefined ? newRecord.auto_renew : prev?.autoRenew,
+                            cancelledAt: newRecord.cancelled_at !== undefined ? newRecord.cancelled_at : prev?.cancelledAt,
+                            cancelAtPeriodEnd: newRecord.cancel_at_period_end !== undefined ? newRecord.cancel_at_period_end : prev?.cancelAtPeriodEnd,
+                            createdAt: newRecord.created_at !== undefined ? newRecord.created_at : prev?.createdAt,
+                        };
+                    });
+                    if (typeof window !== 'undefined') {
+                        window.setTimeout(() => {
+                            if (!subscriptionWindowChanged) return;
+                            if (
+                                tenantAddonsSnapshotRef.current &&
+                                tenantAddonsSnapshotRef.current.tenantId === profile.tenantId
+                            ) {
+                                tenantAddonsSnapshotRef.current = {
+                                    ...tenantAddonsSnapshotRef.current,
+                                    isDirty: true,
+                                };
+                            }
+                            invalidateWorkspaceCacheByPrefix(`${profile.tenantId}::global::addons:status::`);
+                            window.dispatchEvent(new Event('nalamedia:tenant-addons-changed'));
+                        }, 0);
+                    }
                 }
                 break;
+            case 'tenant_addons': {
+                const targetTenantId = newRecord?.tenant_id || oldRecord?.tenant_id;
+                if (
+                    !isDemoMode &&
+                    typeof window !== 'undefined' &&
+                    (!targetTenantId || targetTenantId === profile.tenantId)
+                ) {
+                    if (
+                        tenantAddonsSnapshotRef.current &&
+                        tenantAddonsSnapshotRef.current.tenantId === profile.tenantId
+                    ) {
+                        tenantAddonsSnapshotRef.current = {
+                            ...tenantAddonsSnapshotRef.current,
+                            isDirty: true,
+                        };
+                    }
+                    if (profile.tenantId) {
+                        invalidateWorkspaceCacheByPrefix(`${profile.tenantId}::global::addons:status::`);
+                        invalidateWorkspaceCacheByPrefix(`${profile.tenantId}::global::onlineStore:config::`);
+                    }
+                    window.dispatchEvent(new Event('nalamedia:tenant-addons-changed'));
+                }
+                break;
+            }
             case 'online_store_orders':
                 if (!isDemoMode && typeof window !== 'undefined') {
                     window.dispatchEvent(new Event('nalamedia:online-store-orders-changed'));
@@ -12128,24 +12198,225 @@ const App: React.FC = () => {
   const handleUpdateDebt = (d: DebtItem) => genericUpdateHandler('debts', d);
   const handleDeleteDebt = (id: number) => genericDeleteHandler('debts', id);
   
-  const refreshOnlineStoreAddonVisibility = useCallback(
+  useEffect(() => {
+    isSwitchingBranchRef.current = isSwitchingBranch;
+  }, [isSwitchingBranch]);
+
+  const commitTenantAddonsSnapshot = useCallback(
+    (next: TenantAddonsSnapshotState | null) => {
+      tenantAddonsSnapshotRef.current = next;
+      setTenantAddonsSnapshot(next);
+      if (!next) {
+        setIsOnlineStoreAddonActive(false);
+        setOnlineStoreAttentionCount(0);
+        return;
+      }
+      const cacheKey = buildWorkspaceCacheKey(next.tenantId, 'global', 'addons:status', 'default');
+      setWorkspaceSessionCache(
+        cacheKey,
+        {
+          addons: next.addons,
+          version: next.version,
+          etag: next.etag,
+          fetchedAt: next.fetchedAt,
+        },
+        { ttlMs: 3 * 60 * 1000 }
+      );
+      const onlineStoreAccess = next.addons.online_store;
+      if (onlineStoreAccess !== undefined) {
+        const canAccess = Boolean(onlineStoreAccess?.canAccess);
+        setIsOnlineStoreAddonActive(canAccess);
+        if (!canAccess) {
+          setOnlineStoreAttentionCount(0);
+          // Hanya arahkan keluar jika user sedang membuka halaman Online Store (jangan tendang dari Pengaturan/Add-on)
+          if (activeMenuRef.current === 'onlineStore') {
+            setActiveMenu('dashboard');
+          }
+        }
+      }
+    },
+    []
+  );
+
+  // Lapis 1: Snapshot entitlement Add-on tingkat tenant (1x saat login/masuk tenant + ETag/304 + invalidasi event)
+  const hasAuthenticatedSession = Boolean(session);
+  const tenantSubscriptionKey = [
+    tenantInfo?.id || '',
+    tenantInfo?.plan || '',
+    tenantInfo?.status || '',
+    tenantInfo?.trialEndsAt || '',
+    tenantInfo?.currentPeriodEnd || '',
+  ].join('|');
+  const lastTenantSubscriptionKeyRef = React.useRef<string>('');
+
+  const refreshTenantAddonsSnapshot = useCallback(
+    async (options?: { forceFresh?: boolean }) => {
+      const forceFresh = Boolean(options?.forceFresh);
+      const currentTenantId = tenantInfo?.id || null;
+      if (isDemoMode || !hasAuthenticatedSession || !currentTenantId) {
+        if (tenantAddonsSnapshotRef.current !== null) {
+          commitTenantAddonsSnapshot(null);
+        }
+        return;
+      }
+
+      // Hidrasi instan dari cache sesi jika snapshot ref belum terisi untuk tenant ini
+      let currentSnapshot = tenantAddonsSnapshotRef.current;
+      if (!currentSnapshot || currentSnapshot.tenantId !== currentTenantId) {
+        const cacheKey = buildWorkspaceCacheKey(currentTenantId, 'global', 'addons:status', 'default');
+        const cached = getWorkspaceSessionCache<{
+          addons?: Partial<Record<AddonCode, EffectiveAddonAccess>>;
+          version?: string | null;
+          etag?: string | null;
+          fetchedAt?: number;
+        }>(cacheKey);
+        if (cached?.addons && Object.keys(cached.addons).length > 0) {
+          currentSnapshot = {
+            tenantId: currentTenantId,
+            addons: cached.addons,
+            version: cached.version ?? null,
+            etag: cached.etag ?? null,
+            fetchedAt: Number(cached.fetchedAt || 0),
+            isDirty: false,
+          };
+          commitTenantAddonsSnapshot(currentSnapshot);
+        } else {
+          currentSnapshot = null;
+        }
+      }
+
+      // Freshness gate 60 detik: skip auto-fetch jika masih fresh & tidak dirty
+      if (!forceFresh && isAddonsSnapshotFresh(currentSnapshot, currentTenantId)) {
+        return;
+      }
+
+      if (addonsSnapshotInFlightRef.current && !forceFresh) {
+        return addonsSnapshotInFlightRef.current;
+      }
+
+      const task = (async () => {
+        try {
+          const token = await getAccessToken();
+          if (!token) {
+            return;
+          }
+          const headers: Record<string, string> = {
+            Authorization: `Bearer ${token}`,
+          };
+          if (
+            !forceFresh &&
+            currentSnapshot &&
+            currentSnapshot.tenantId === currentTenantId &&
+            currentSnapshot.etag
+          ) {
+            headers['If-None-Match'] = currentSnapshot.etag;
+          }
+          const endpoint = forceFresh
+            ? '/api/tenant/addons/status?fresh=1'
+            : '/api/tenant/addons/status';
+          const res = await fetch(endpoint, {
+            headers,
+            cache: 'no-store',
+          });
+
+          if (res.status === 304 && currentSnapshot && currentSnapshot.tenantId === currentTenantId) {
+            commitTenantAddonsSnapshot({
+              ...currentSnapshot,
+              etag: res.headers.get('ETag') || currentSnapshot.etag,
+              fetchedAt: Date.now(),
+              isDirty: false,
+            });
+            return;
+          }
+
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data?.ok || !data?.addons) {
+            // Non-blocking: pertahankan snapshot terakhir bila jaringan sementara bermasalah
+            return;
+          }
+
+          commitTenantAddonsSnapshot({
+            tenantId: currentTenantId,
+            addons: data.addons as Partial<Record<AddonCode, EffectiveAddonAccess>>,
+            version: typeof data.version === 'string' ? data.version : null,
+            etag: res.headers.get('ETag') || (typeof data.etag === 'string' ? data.etag : null),
+            fetchedAt: Date.now(),
+            isDirty: false,
+          });
+        } catch {
+          // Non-blocking: pertahankan snapshot terakhir bila jaringan sementara gangguan
+        } finally {
+          if (addonsSnapshotInFlightRef.current === task) {
+            addonsSnapshotInFlightRef.current = null;
+          }
+        }
+      })();
+
+      addonsSnapshotInFlightRef.current = task;
+      return task;
+    },
+    [commitTenantAddonsSnapshot, getAccessToken, hasAuthenticatedSession, isDemoMode, tenantInfo?.id]
+  );
+
+  // Trigger Lapis 1 hanya saat sesi/tenant/jendela langganan berubah (TIDAK bergantung activeBranchId)
+  useEffect(() => {
+    const prevKey = lastTenantSubscriptionKeyRef.current;
+    const tenantIdNow = tenantInfo?.id || '';
+    if (prevKey && prevKey !== tenantSubscriptionKey && tenantIdNow) {
+      const prevTenantId = prevKey.split('|')[0];
+      if (prevTenantId === tenantIdNow && tenantAddonsSnapshotRef.current?.tenantId === tenantIdNow) {
+        tenantAddonsSnapshotRef.current = {
+          ...tenantAddonsSnapshotRef.current,
+          isDirty: true,
+        };
+      }
+    }
+    lastTenantSubscriptionKeyRef.current = tenantSubscriptionKey;
+    void refreshTenantAddonsSnapshot({ forceFresh: false });
+  }, [hasAuthenticatedSession, isDemoMode, refreshTenantAddonsSnapshot, tenantInfo?.id, tenantSubscriptionKey]);
+
+  // Badge perhatian Online Store: HANYA jalan jika add-on online_store aktif & tidak sedang pindah cabang
+  const refreshOnlineStoreAttentionBadge = useCallback(
     async (options?: { backgroundOnly?: boolean; fresh?: boolean }) => {
       const backgroundOnly = Boolean(options?.backgroundOnly);
       const forceFresh = Boolean(options?.fresh);
-      if (isDemoMode || !session || !tenantInfo?.id) {
-        if (!backgroundOnly) {
-          setIsOnlineStoreAddonActive(false);
+      const currentTenantId = tenantInfo?.id || null;
+      if (
+        isDemoMode ||
+        !hasAuthenticatedSession ||
+        !currentTenantId ||
+        !isOnlineStoreAddonActive ||
+        isSwitchingBranchRef.current
+      ) {
+        if (!isOnlineStoreAddonActive && !backgroundOnly) {
           setOnlineStoreAttentionCount(0);
         }
         return;
       }
+
+      // Hidrasi instan angka badge dari cache sesi cabang agar tidak berkedip ke 0
+      const summaryCacheKey = buildWorkspaceCacheKey(
+        currentTenantId,
+        activeBranchId,
+        'onlineStore:summary',
+        'default'
+      );
+      if (!forceFresh) {
+        const cachedSummary = getWorkspaceSessionCache<{
+          pendingOrdersCount?: number;
+          pendingCustomerAccountsCount?: number;
+        }>(summaryCacheKey);
+        if (cachedSummary) {
+          const cachedTotal =
+            Math.max(0, Number(cachedSummary.pendingOrdersCount || 0)) +
+            Math.max(0, Number(cachedSummary.pendingCustomerAccountsCount || 0));
+          setOnlineStoreAttentionCount(cachedTotal);
+        }
+      }
+
       try {
         const token = await getAccessToken();
-        if (!token) {
-          if (!backgroundOnly) {
-            setIsOnlineStoreAddonActive(false);
-            setOnlineStoreAttentionCount(0);
-          }
+        if (!token || isSwitchingBranchRef.current) {
           return;
         }
         const summaryParams = new URLSearchParams();
@@ -12158,7 +12429,6 @@ const App: React.FC = () => {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data?.ok) {
-          // Non-blocking: pertahankan state terakhir bila server/jaringan sementara bermasalah
           return;
         }
         const canAccess = Boolean(data?.addonAccess?.canAccess);
@@ -12169,12 +12439,6 @@ const App: React.FC = () => {
         );
         const totalAttention = pendingOrdersCount + pendingCustomerAccountsCount;
 
-        const summaryCacheKey = buildWorkspaceCacheKey(
-          tenantInfo.id,
-          activeBranchId,
-          'onlineStore:summary',
-          'default'
-        );
         setWorkspaceSessionCache(summaryCacheKey, {
           store: data.store || null,
           publishedProductCount: Number(data.publishedProductCount || 0),
@@ -12184,62 +12448,95 @@ const App: React.FC = () => {
           schemaNotReady: Boolean(data.schemaNotReady),
         });
 
-        if (backgroundOnly) {
-          if (canAccess) {
-            setIsOnlineStoreAddonActive(true);
-            setOnlineStoreAttentionCount(totalAttention);
+        if (canAccess) {
+          setOnlineStoreAttentionCount(totalAttention);
+        } else if (data?.addonAccess && !backgroundOnly) {
+          // Sinkronkan snapshot jika akses ternyata baru saja berubah di server
+          if (tenantAddonsSnapshotRef.current?.tenantId === currentTenantId) {
+            tenantAddonsSnapshotRef.current = {
+              ...tenantAddonsSnapshotRef.current,
+              isDirty: true,
+            };
           }
-          return;
-        }
-
-        setIsOnlineStoreAddonActive(canAccess);
-        setOnlineStoreAttentionCount(canAccess ? totalAttention : 0);
-        if (!canAccess && data?.addonAccess && activeMenuRef.current === 'onlineStore') {
-          setActiveMenu('dashboard');
+          void refreshTenantAddonsSnapshot({ forceFresh: false });
         }
       } catch {
-        // Non-blocking: pertahankan state terakhir bila jaringan sementara gangguan
+        // Non-blocking: pertahankan angka badge terakhir bila jaringan sementara gangguan
       }
     },
-    [activeBranchId, getAccessToken, isDemoMode, session, tenantInfo?.id]
+    [
+      activeBranchId,
+      getAccessToken,
+      hasAuthenticatedSession,
+      isDemoMode,
+      isOnlineStoreAddonActive,
+      refreshTenantAddonsSnapshot,
+      tenantInfo?.id,
+    ]
   );
 
+  // Muat badge Online Store hanya bila add-on aktif & perpindahan cabang sudah selesai
   useEffect(() => {
-    void refreshOnlineStoreAddonVisibility({ backgroundOnly: false });
-  }, [refreshOnlineStoreAddonVisibility]);
+    if (!isOnlineStoreAddonActive || isSwitchingBranch) {
+      if (!isOnlineStoreAddonActive) {
+        setOnlineStoreAttentionCount(0);
+      }
+      return;
+    }
+    void refreshOnlineStoreAttentionBadge({ backgroundOnly: false });
+  }, [isOnlineStoreAddonActive, isSwitchingBranch, refreshOnlineStoreAttentionBadge]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    let debounceTimer: number | null = null;
-    const handleAddonEvent = () => {
-      void refreshOnlineStoreAddonVisibility({ backgroundOnly: false, fresh: true });
+    let attentionDebounceTimer: number | null = null;
+    let addonsDebounceTimer: number | null = null;
+
+    const handleTenantAddonsChanged = () => {
+      if (addonsDebounceTimer !== null) {
+        window.clearTimeout(addonsDebounceTimer);
+      }
+      addonsDebounceTimer = window.setTimeout(() => {
+        addonsDebounceTimer = null;
+        void refreshTenantAddonsSnapshot({ forceFresh: false });
+      }, 250);
     };
+
+    const handleLegacyOnlineStoreAddonEvent = () => {
+      void refreshTenantAddonsSnapshot({ forceFresh: true });
+    };
+
     const handleBackgroundAttentionEvent = () => {
       // Saat halaman Online Store sedang aktif, OnlineStoreWorkspace sudah memperbarui
       // badge gabungan via onAttentionCountChanged sehingga tidak perlu double-fetch /summary di App.
-      if (activeMenuRef.current === 'onlineStore') {
+      if (activeMenuRef.current === 'onlineStore' || !isOnlineStoreAddonActive) {
         return;
       }
-      if (debounceTimer !== null) {
-        window.clearTimeout(debounceTimer);
+      if (attentionDebounceTimer !== null) {
+        window.clearTimeout(attentionDebounceTimer);
       }
-      debounceTimer = window.setTimeout(() => {
-        debounceTimer = null;
-        void refreshOnlineStoreAddonVisibility({ backgroundOnly: true });
+      attentionDebounceTimer = window.setTimeout(() => {
+        attentionDebounceTimer = null;
+        void refreshOnlineStoreAttentionBadge({ backgroundOnly: true });
       }, 350);
     };
-    window.addEventListener('nalamedia:online-store-addon-changed', handleAddonEvent);
+
+    window.addEventListener('nalamedia:tenant-addons-changed', handleTenantAddonsChanged);
+    window.addEventListener('nalamedia:online-store-addon-changed', handleLegacyOnlineStoreAddonEvent);
     window.addEventListener('nalamedia:online-store-orders-changed', handleBackgroundAttentionEvent);
     window.addEventListener('nalamedia:online-store-customers-changed', handleBackgroundAttentionEvent);
     return () => {
-      if (debounceTimer !== null) {
-        window.clearTimeout(debounceTimer);
+      if (attentionDebounceTimer !== null) {
+        window.clearTimeout(attentionDebounceTimer);
       }
-      window.removeEventListener('nalamedia:online-store-addon-changed', handleAddonEvent);
+      if (addonsDebounceTimer !== null) {
+        window.clearTimeout(addonsDebounceTimer);
+      }
+      window.removeEventListener('nalamedia:tenant-addons-changed', handleTenantAddonsChanged);
+      window.removeEventListener('nalamedia:online-store-addon-changed', handleLegacyOnlineStoreAddonEvent);
       window.removeEventListener('nalamedia:online-store-orders-changed', handleBackgroundAttentionEvent);
       window.removeEventListener('nalamedia:online-store-customers-changed', handleBackgroundAttentionEvent);
     };
-  }, [refreshOnlineStoreAddonVisibility]);
+  }, [isOnlineStoreAddonActive, refreshOnlineStoreAttentionBadge, refreshTenantAddonsSnapshot]);
 
   const handleToggleSidebar = () => setSidebarOpen(prev => !prev);
   const handleMenuClick = (menu: MenuKey) => {
@@ -12307,6 +12604,7 @@ const App: React.FC = () => {
     } finally {
       clearDeviceAuthSession();
       clearWorkspaceSessionCache();
+      commitTenantAddonsSnapshot(null);
       setWorkspaceLoadError(null);
       setHasLoadedInitialData(false);
       setIsInitializingWorkspace(false);
@@ -12576,7 +12874,7 @@ const App: React.FC = () => {
       case 'masterData': return <MasterData products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} categories={categories} finishings={finishings} customers={customers} suppliers={suppliers} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} onSearchMasterData={handleSearchMasterData} onAddProduct={handleAddProduct} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onSaveProductCostGroup={handleSaveProductCostGroup} onDeleteProductCostGroup={handleDeleteProductCostGroup} onBulkUpdateProductCosts={handleBulkUpdateProductCosts} onBulkUpdateProductCategory={handleBulkUpdateProductCategory} onAddCategory={handleAddCategory} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onAddFinishing={handleAddFinishing} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onAddCustomer={handleAddCustomer} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onBulkImportCustomers={handleBulkImportCustomers} onAddSupplier={handleAddSupplier} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onAddEmployee={handleAddEmployee} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} />;
       case 'managementData': return <Management allOrders={allOrders} products={products} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishings={finishings} customers={customers} categories={categories} inventory={inventory} inventoryMetadata={inventoryMetadata} suppliers={suppliers} expenses={expenses} expenseMetadata={expenseMetadata} payrollExpenseLinks={payrollExpenseLinks} paymentMethods={paymentMethods} storeCashSnapshot={liveStoreCashSnapshot} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} accountBalancesMeta={accountBalancesMeta} ownerMonthlyClosings={ownerMonthlyClosings} employees={employees} salaries={salaries} attendance={attendance} payrollRecords={payrollRecords} menuPermissions={userPermissions} userLevel={profile?.level} isTenantOwner={isTenantOwner} onUpdateOrder={handleUpdateOrder} onDeleteOrder={handleDeleteOrder} onUpdateProduct={handleUpdateProduct} onDeleteProduct={handleDeleteProduct} onUpdateCategory={handleUpdateCategory} onDeleteCategory={handleDeleteCategory} onUpdateFinishing={handleUpdateFinishing} onDeleteFinishing={handleDeleteFinishing} onUpdateCustomer={handleUpdateCustomer} onDeleteCustomer={handleDeleteCustomer} onUpdateSupplier={handleUpdateSupplier} onDeleteSupplier={handleDeleteSupplier} onUpdateExpense={handleUpdateExpense} onDeleteExpense={handleDeleteExpense} onUpdateEmployee={handleUpdateEmployee} onDeleteEmployee={handleDeleteEmployee} onDeleteEmployeesBatch={handleDeleteEmployeesBatch} onAddSalary={handleAddSalary} onUpdateSalary={handleUpdateSalary} onDeleteSalary={handleDeleteSalary} onAddInventoryItem={handleAddInventoryItem} onUpdateInventoryItem={handleUpdateInventoryItem} onDeleteInventoryItem={handleDeleteInventoryItem} isDemoMode={isDemoMode} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onSearchOrdersHistory={handleSearchReceivablesHistory} onSearchExpensesHistory={handleSearchExpensesHistory} onSearchMasterData={handleSearchMasterData} />;
       case 'reports': return <Reports allOrders={allOrders} unprocessedOrders={unprocessedOrders} expenses={expenses} expenseMetadata={expenseMetadata} purchases={purchases} inventoryMetadata={inventoryMetadata} inventoryCheckStatus={inventoryCheckStatus} productCostMetadata={productCostMetadata} productCostGroups={productCostGroups} finishingCostMetadata={finishingCostMetadata} supplierBills={supplierBills} bankInstallments={bankInstallments} privateExpenses={privateExpenses} cashDrawerState={cashDrawerState} cashDrawerLogs={cashDrawerLogs} cashTransfers={cashTransfers} accountBalancesMeta={accountBalancesMeta} serverCashBalances={serverCashBalances} ownerFinanceConfig={ownerFinanceConfig} ownerTransactions={ownerTransactions} ownerMonthlyClosings={ownerMonthlyClosings} receivables={receivables} products={products} customers={customers} suppliers={suppliers} paymentMethods={paymentMethods} inventory={inventory} categories={categories} finishings={finishings} menuPermissions={userPermissions} legacyMonthlyIncomes={legacyMonthlyIncomes} legacyMonthlyExpenses={legacyMonthlyExpenses} legacyReceivables={legacyReceivables} assets={assets} debts={debts} notificationSettings={notificationSettings} storeInfo={displayStoreInfo} isDemoMode={isDemoMode} plan={tenantInfo?.plan} menuOverrides={tenantInfo?.menuOverrides} isFullHistoryLoaded={isFullHistoryLoaded} loadedCutoffYmd={coreLoadedCutoffYmd} loadedHistoryRanges={loadedHistoryRanges} onLoadHistoryPeriod={handleLoadHistoryPeriod} onLoadFullHistory={handleLoadFullHistoryOnDemand} onAddLegacyMonthlyIncome={handleAddLegacyMonthlyIncome} onUpdateLegacyMonthlyIncome={handleUpdateLegacyMonthlyIncome} onDeleteLegacyMonthlyIncome={handleDeleteLegacyMonthlyIncome} onAddLegacyMonthlyExpense={handleAddLegacyMonthlyExpense} onUpdateLegacyMonthlyExpense={handleUpdateLegacyMonthlyExpense} onDeleteLegacyMonthlyExpense={handleDeleteLegacyMonthlyExpense} onAddLegacyReceivable={handleAddLegacyReceivable} onUpdateLegacyReceivable={handleUpdateLegacyReceivable} onDeleteLegacyReceivable={handleDeleteLegacyReceivable} />;
-      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} tenantAiSettings={tenantAiSettings} onTenantAiSettingsUpdated={(next) => { setTenantAiSettings(next); setCachedTenantAiSettings(next); }} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onForceLocalLogout={() => { void handleLogout(); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} onFetchActivityLogs={fetchActivityLogs} onRecordActivityLog={recordActivityLog} />;
+      case 'settings': return <Settings users={users} branches={branches} activeBranch={activeBranch} isTenantOwner={isTenantOwner} menuPermissions={menuPermissions} currentUser={profile} currentUserLevel={profile!.level} notificationSettings={notificationSettings} tenantAiSettings={tenantAiSettings} onTenantAiSettingsUpdated={(next) => { setTenantAiSettings(next); setCachedTenantAiSettings(next); }} tenantAddonsSnapshot={tenantAddonsSnapshot} onTenantAddonsSnapshotUpdated={commitTenantAddonsSnapshot} storeInfo={storeInfo} displayStoreInfo={displayStoreInfo} resolvedLogoUrl={resolvedLogoUrl} themeSettings={themeSettings} tenantInfo={tenantInfo} platformBranding={platformBranding} paymentMethods={paymentMethods} initialTab={settingsInitialTab} isDemoMode={isDemoMode} getAccessToken={getAccessToken} onBranchesChanged={fetchBranches} onRefreshTenant={refreshTenantInfo} onImportCompleted={() => handleManualSyncWorkspace('Memuat ulang data hasil impor...')} onOpenSuspendedExport={() => { setShowSuspendedExport(true); setActiveMenu('dashboard'); }} onForceLocalLogout={() => { void handleLogout(); }} onCreateTeamMember={handleCreateTeamMember} onResetTeamPassword={handleResetTeamPassword} onDeleteTeamMember={handleDeleteTeamMember} onUpdateUser={handleUpdateUser} onUpdateMenuPermissions={handleUpdateMenuPermissions} onUpdateNotificationSettings={handleUpdateNotificationSettings} onUpdateStoreInfo={handleUpdateStoreInfo} onUpdateBranchContact={handleUpdateBranchContact} onUploadStoreLogo={handleUploadStoreLogo} onUpdateThemeSettings={handleUpdateThemeSettings} onUpdatePaymentMethods={handleUpdatePaymentMethods} onFetchActivityLogs={fetchActivityLogs} onRecordActivityLog={recordActivityLog} />;
       default: return dashboardElement;
     }
   };

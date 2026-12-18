@@ -73,6 +73,7 @@ import {
 } from './shared/platformDomainConfig.js';
 import {
   canRoleAccessChatRoom,
+  clearPlatformAiConfigCache,
   evaluateEffectiveAiAccess,
   evaluateEffectiveOnlineOrderAccess,
   getSuperAdminAiControlsOverview,
@@ -165,6 +166,7 @@ import {
   listTenantOnlineStoreOrders,
   listTenantOnlineStoreProducts,
   previewTenantOnlineStoreRestore,
+  primeTenantOnlineStoreAccessCache,
   processOnlineStoreMidtransWebhook,
   saveTenantOnlineStoreConfig,
   saveTenantOnlineStoreProductsBatch,
@@ -8882,22 +8884,37 @@ export function createApiApp(): express.Express {
   // ============================================================================
   const TENANT_ADDONS_STATUS_CACHE_TTL_MS = 60_000;
   const TENANT_ADDONS_STATUS_CACHE_MAX_ENTRIES = 500;
-  const tenantAddonsStatusCache = new Map<
-    string,
-    {
-      windowKey: string;
-      checkedAt: number;
-      payload: {
-        ok: true;
-        addonsSchemaNotReady: boolean;
-        tenantStatus: string;
-        tenantExpiry: string | null;
-        tenantActive: boolean;
-        tenantRemainingDays: number | null;
-        addons: Record<string, { canAccess?: boolean; effectiveExpiry?: string | null; expiresAt?: string | null }>;
-      };
-    }
-  >();
+  type TenantAddonsStatusCacheEntry = {
+    windowKey: string;
+    checkedAt: number;
+    version: string;
+    etag: string;
+    payload: {
+      ok: true;
+      version: string;
+      etag: string;
+      checkedAt: string;
+      addonsSchemaNotReady: boolean;
+      tenantStatus: string;
+      tenantExpiry: string | null;
+      tenantActive: boolean;
+      tenantRemainingDays: number | null;
+      addons: Record<
+        string,
+        {
+          canAccess?: boolean;
+          isEnabled?: boolean;
+          revokedByDeveloper?: boolean;
+          disabledByOwner?: boolean;
+          startsAt?: string | null;
+          expiresAt?: string | null;
+          effectiveExpiry?: string | null;
+          lockReason?: string | null;
+        }
+      >;
+    };
+  };
+  const tenantAddonsStatusCache = new Map<string, TenantAddonsStatusCacheEntry>();
 
   const clearTenantAddonsStatusCache = (tenantId?: string) => {
     if (!tenantId) {
@@ -8906,6 +8923,21 @@ export function createApiApp(): express.Express {
     }
     tenantAddonsStatusCache.delete(tenantId);
   };
+
+  const buildTenantAddonsWindowKey = (tenantSnapshot: {
+    id: string;
+    plan?: string | null;
+    status?: string | null;
+    trial_ends_at?: string | null;
+    current_period_end?: string | null;
+  }) =>
+    [
+      tenantSnapshot.id,
+      String(tenantSnapshot.plan || '').trim().toLowerCase(),
+      String(tenantSnapshot.status || '').trim().toLowerCase(),
+      String(tenantSnapshot.trial_ends_at ?? ''),
+      String(tenantSnapshot.current_period_end ?? ''),
+    ].join('|');
 
   const isCachedAddonsMapPastExpiry = (
     addons: Record<string, { canAccess?: boolean; effectiveExpiry?: string | null; expiresAt?: string | null }>,
@@ -8923,6 +8955,135 @@ export function createApiApp(): express.Express {
     return false;
   };
 
+  const computeTenantAddonsVersionAndEtag = (params: {
+    windowKey: string;
+    addonsSchemaNotReady: boolean;
+    globalKillSwitch: boolean;
+    globalKillSwitchReason: string;
+    records: Record<string, { updatedAt?: string | null; isEnabled?: boolean; revokedByDeveloper?: boolean; disabledByOwner?: boolean; startsAt?: string | null; expiresAt?: string | null }>;
+    accessMap: Record<string, { canAccess?: boolean; lockReason?: string | null; effectiveExpiry?: string | null }>;
+  }): { version: string; etag: string } => {
+    const orderedCodes = ['ai_assistant', 'online_order', 'midtrans_gateway', 'online_store'];
+    const parts = [
+      params.windowKey,
+      params.addonsSchemaNotReady ? 'schema0' : 'schema1',
+      params.globalKillSwitch ? 'ks1' : 'ks0',
+      params.globalKillSwitchReason || '',
+    ];
+    for (const code of orderedCodes) {
+      const rec = params.records[code];
+      const acc = params.accessMap[code];
+      parts.push(
+        [
+          code,
+          acc?.canAccess ? '1' : '0',
+          rec?.isEnabled ? '1' : '0',
+          rec?.revokedByDeveloper ? '1' : '0',
+          rec?.disabledByOwner ? '1' : '0',
+          rec?.startsAt || '',
+          rec?.expiresAt || '',
+          acc?.effectiveExpiry || '',
+          acc?.lockReason || '',
+          rec?.updatedAt || '',
+        ].join(':')
+      );
+    }
+    const digest = crypto.createHash('sha1').update(parts.join('||')).digest('hex').slice(0, 16);
+    return {
+      version: digest,
+      etag: `W/"addons-${digest}"`,
+    };
+  };
+
+  const doesIfNoneMatchHit = (ifNoneMatchHeader: string | undefined, targetEtag: string): boolean => {
+    if (!ifNoneMatchHeader) return false;
+    const normalizeTag = (raw: string) => raw.trim().replace(/^W\//i, '');
+    const normalizedTarget = normalizeTag(targetEtag);
+    return ifNoneMatchHeader
+      .split(',')
+      .map((part) => part.trim())
+      .some((part) => part === '*' || normalizeTag(part) === normalizedTarget);
+  };
+
+  const loadAndCacheTenantAddonsSnapshot = async (params: {
+    adminClient: SupabaseClient;
+    tenantSnapshot: {
+      id: string;
+      plan?: string | null;
+      status?: string | null;
+      trial_ends_at?: string | null;
+      current_period_end?: string | null;
+    };
+    forceFresh?: boolean;
+  }): Promise<TenantAddonsStatusCacheEntry> => {
+    const windowKey = buildTenantAddonsWindowKey(params.tenantSnapshot);
+    const nowMs = Date.now();
+
+    if (!params.forceFresh) {
+      const cached = tenantAddonsStatusCache.get(params.tenantSnapshot.id);
+      if (
+        cached &&
+        cached.windowKey === windowKey &&
+        nowMs - cached.checkedAt < TENANT_ADDONS_STATUS_CACHE_TTL_MS &&
+        !isCachedAddonsMapPastExpiry(cached.payload.addons, nowMs)
+      ) {
+        return cached;
+      }
+    }
+
+    const tenantWindow = resolveTenantSubscriptionWindow(params.tenantSnapshot);
+    const addonsBundle = await loadTenantEffectiveAddonsBundle({
+      adminClient: params.adminClient,
+      tenant: params.tenantSnapshot,
+      bypassPlatformConfigCache: Boolean(params.forceFresh),
+    });
+
+    const { version, etag } = computeTenantAddonsVersionAndEtag({
+      windowKey,
+      addonsSchemaNotReady: addonsBundle.addonsSchemaNotReady,
+      globalKillSwitch: addonsBundle.platformConfig.globalKillSwitch,
+      globalKillSwitchReason: addonsBundle.platformConfig.globalKillSwitchReason,
+      records: addonsBundle.records,
+      accessMap: addonsBundle.accessMap,
+    });
+
+    const checkedAtIso = new Date(nowMs).toISOString();
+    const entry: TenantAddonsStatusCacheEntry = {
+      windowKey,
+      checkedAt: nowMs,
+      version,
+      etag,
+      payload: {
+        ok: true,
+        version,
+        etag,
+        checkedAt: checkedAtIso,
+        addonsSchemaNotReady: addonsBundle.addonsSchemaNotReady,
+        tenantStatus: tenantWindow.statusNormalized,
+        tenantExpiry: tenantWindow.tenantExpiry,
+        tenantActive: tenantWindow.tenantActive,
+        tenantRemainingDays: tenantWindow.remainingDays,
+        addons: addonsBundle.accessMap,
+      },
+    };
+
+    if (tenantAddonsStatusCache.size >= TENANT_ADDONS_STATUS_CACHE_MAX_ENTRIES) {
+      const oldestKey = tenantAddonsStatusCache.keys().next().value;
+      if (oldestKey) tenantAddonsStatusCache.delete(oldestKey);
+    }
+    tenantAddonsStatusCache.set(params.tenantSnapshot.id, entry);
+
+    if (addonsBundle.accessMap.online_store) {
+      primeTenantOnlineStoreAccessCache(
+        params.tenantSnapshot,
+        addonsBundle.accessMap.online_store,
+        addonsBundle.addonsSchemaNotReady
+      );
+    }
+
+    return entry;
+  };
+
   app.get('/api/tenant/addons/status', async (req: Request, res: Response) => {
     try {
       const ctx = await authenticateTenantMember(req, res, { allowSuspended: true });
@@ -8936,56 +9097,25 @@ export function createApiApp(): express.Express {
         trial_ends_at: ctx.tenant.trial_ends_at ?? null,
         current_period_end: ctx.tenant.current_period_end ?? null,
       };
-      const windowKey = [
-        tenantSnapshot.id,
-        String(tenantSnapshot.plan || '').trim().toLowerCase(),
-        String(tenantSnapshot.status || '').trim().toLowerCase(),
-        String(tenantSnapshot.trial_ends_at ?? ''),
-        String(tenantSnapshot.current_period_end ?? ''),
-      ].join('|');
-      const nowMs = Date.now();
 
-      if (!forceFresh) {
-        const cached = tenantAddonsStatusCache.get(ctx.tenant.id);
-        if (
-          cached &&
-          cached.windowKey === windowKey &&
-          nowMs - cached.checkedAt < TENANT_ADDONS_STATUS_CACHE_TTL_MS &&
-          !isCachedAddonsMapPastExpiry(cached.payload.addons, nowMs)
-        ) {
-          res.setHeader('Cache-Control', 'no-store');
-          return res.json(cached.payload);
-        }
-      }
-
-      const tenantWindow = resolveTenantSubscriptionWindow(tenantSnapshot);
-      const addonsBundle = await loadTenantEffectiveAddonsBundle({
+      const entry = await loadAndCacheTenantAddonsSnapshot({
         adminClient: ctx.adminClient,
-        tenant: tenantSnapshot,
+        tenantSnapshot,
+        forceFresh,
       });
 
-      const payload = {
-        ok: true as const,
-        addonsSchemaNotReady: addonsBundle.addonsSchemaNotReady,
-        tenantStatus: tenantWindow.statusNormalized,
-        tenantExpiry: tenantWindow.tenantExpiry,
-        tenantActive: tenantWindow.tenantActive,
-        tenantRemainingDays: tenantWindow.remainingDays,
-        addons: addonsBundle.accessMap,
-      };
+      res.setHeader('ETag', entry.etag);
+      res.setHeader('Cache-Control', 'private, no-cache');
 
-      if (tenantAddonsStatusCache.size >= TENANT_ADDONS_STATUS_CACHE_MAX_ENTRIES) {
-        const oldestKey = tenantAddonsStatusCache.keys().next().value;
-        if (oldestKey) tenantAddonsStatusCache.delete(oldestKey);
+      const ifNoneMatch =
+        typeof req.headers['if-none-match'] === 'string'
+          ? req.headers['if-none-match']
+          : undefined;
+      if (!forceFresh && doesIfNoneMatchHit(ifNoneMatch, entry.etag)) {
+        return res.status(304).end();
       }
-      tenantAddonsStatusCache.set(ctx.tenant.id, {
-        windowKey,
-        checkedAt: nowMs,
-        payload,
-      });
 
-      res.setHeader('Cache-Control', 'no-store');
-      return res.json(payload);
+      return res.json(entry.payload);
     } catch (err: unknown) {
       return res.status(500).json({
         error:
@@ -9182,6 +9312,53 @@ export function createApiApp(): express.Express {
           : typeof req.body?.isOwnerEnabled === 'boolean'
             ? req.body.isOwnerEnabled
             : false;
+
+      const tenantSnapshot = {
+        id: ctx.tenant.id,
+        plan: ctx.tenant.plan,
+        status: ctx.tenant.status,
+        trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+        current_period_end: ctx.tenant.current_period_end ?? null,
+      };
+
+      // Validasi kondisi otoritatif sebelum toggle: tidak boleh mengaktifkan add-on yang belum aktif / dicabut Developer
+      const { data: existingRow, error: readErr } = await ctx.adminClient
+        .from('tenant_addons')
+        .select('id, is_enabled, revoked_by_developer, disabled_by_owner')
+        .eq('tenant_id', ctx.tenant.id)
+        .eq('addon_code', rawCode)
+        .maybeSingle();
+
+      if (readErr) {
+        return res.status(500).json({ error: readErr.message || 'Gagal memeriksa status add-on.' });
+      }
+
+      if (!existingRow || !existingRow.is_enabled || existingRow.revoked_by_developer) {
+        clearTenantAddonsStatusCache(ctx.tenant.id);
+        if (rawCode === 'online_store') {
+          clearTenantOnlineStoreAccessCache(ctx.tenant.id);
+        }
+        const latestSnapshot = await loadAndCacheTenantAddonsSnapshot({
+          adminClient: ctx.adminClient,
+          tenantSnapshot,
+          forceFresh: true,
+        }).catch(() => null);
+        return res.status(403).json({
+          error: existingRow?.revoked_by_developer
+            ? 'Add-on ini sedang dicabut oleh Developer sehingga saklar Owner tidak dapat diubah.'
+            : 'Add-on ini belum diaktifkan oleh Developer pada akun toko Anda.',
+          ...(latestSnapshot
+            ? {
+                addons: latestSnapshot.payload.addons,
+                access: latestSnapshot.payload.addons[rawCode] || null,
+                version: latestSnapshot.version,
+                etag: latestSnapshot.etag,
+                checkedAt: latestSnapshot.payload.checkedAt,
+              }
+            : {}),
+        });
+      }
+
       const { error: updateErr } = await ctx.adminClient
         .from('tenant_addons')
         .update({
@@ -9201,7 +9378,24 @@ export function createApiApp(): express.Express {
         clearTenantOnlineStoreAccessCache(ctx.tenant.id);
       }
 
-      return res.json({ ok: true, addonCode: rawCode, disabledByOwner: !enabled });
+      const freshSnapshot = await loadAndCacheTenantAddonsSnapshot({
+        adminClient: ctx.adminClient,
+        tenantSnapshot,
+        forceFresh: true,
+      });
+
+      res.setHeader('ETag', freshSnapshot.etag);
+      res.setHeader('Cache-Control', 'private, no-cache');
+      return res.json({
+        ok: true,
+        addonCode: rawCode,
+        disabledByOwner: !enabled,
+        access: freshSnapshot.payload.addons[rawCode] || null,
+        addons: freshSnapshot.payload.addons,
+        version: freshSnapshot.version,
+        etag: freshSnapshot.etag,
+        checkedAt: freshSnapshot.payload.checkedAt,
+      });
     } catch (err: unknown) {
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal memperbarui status add-on.',
@@ -11132,6 +11326,9 @@ export function createApiApp(): express.Express {
       if (updateRes.ok === false) {
         return res.status(updateRes.status).json({ error: updateRes.error });
       }
+
+      clearPlatformAiConfigCache();
+      clearTenantAddonsStatusCache();
 
       const normalizedPlatformConfig = {
         ...updateRes.platformConfig,

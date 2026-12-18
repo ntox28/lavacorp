@@ -593,6 +593,19 @@ export function clearTenantOnlineStoreAccessCache(tenantId?: string): void {
   onlineStoreEntitlementCache.delete(tenantId);
 }
 
+export function primeTenantOnlineStoreAccessCache(
+  tenant: TenantSubscriptionSnapshot,
+  access: EffectiveAddonAccess,
+  addonsSchemaNotReady = false
+): void {
+  onlineStoreEntitlementCache.set(tenant.id, {
+    key: buildEntitlementCacheKey(tenant),
+    checkedAt: Date.now(),
+    addonsSchemaNotReady,
+    access,
+  });
+}
+
 export async function evaluateTenantOnlineStoreAccess(
   adminClient: SupabaseClient,
   tenant: TenantSubscriptionSnapshot,
