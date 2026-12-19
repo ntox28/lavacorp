@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "NALAMEDIA",
+  "name": "NALA STUDIO",
   "short_name": "NALA",
-  "description": "Digital Printing Management",
+  "description": "Smart Print Management System",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
