@@ -6,6 +6,7 @@ import {
   type SelectedTenant,
 } from '../src/utils/tenantSelection';
 import LoginBackgroundShell from './LoginBackgroundShell';
+import { NALA_ORANGE_ACCENT_COLOR } from '../shared/loginBackgroundConfig';
 import {
   DEFAULT_PLATFORM_APP_NAME,
   DEFAULT_PLATFORM_SLOGAN,
@@ -124,10 +125,9 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
 
   return (
     <LoginBackgroundShell loginBackground={platformBranding?.loginBackground} layout="split">
-      {({ accentColor }) => {
-        const primaryBtnClass = accentColor
-          ? 'bg-pink-600 hover:bg-pink-700 focus:ring-pink-500 text-white'
-          : 'bg-[#F08519] hover:bg-[#d97412] focus:ring-[#F08519] text-white';
+      {() => {
+        const secondaryOrangeBtnClass =
+          'bg-[#F08519] hover:bg-[#d97412] active:bg-[#c2630c] focus:ring-[#F08519] text-white disabled:opacity-60 disabled:cursor-not-allowed';
 
         const formLogoUrl = loginDarkLogoUrl || topbarLogoUrl || brandLogoFallbackUrl;
 
@@ -223,7 +223,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
                 <h1 className="text-5xl sm:text-6xl lg:text-[4.75rem] xl:text-[5.5rem] font-extrabold tracking-tight leading-[0.98] text-white drop-shadow-[0_4px_24px_rgba(0,0,0,0.45)]">
                   Welcome
                   <br />
-                  Back
+                  <span style={{ color: NALA_ORANGE_ACCENT_COLOR }}>Back</span>
                 </h1>
                 <p className="max-w-xl text-sm sm:text-base lg:text-[17px] leading-relaxed text-white/90 font-medium drop-shadow-[0_2px_12px_rgba(0,0,0,0.55)]">
                   {introProductTitle} adalah aplikasi untuk mengintegrasikan alur order, proses
@@ -304,7 +304,7 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
                         type="text"
                         required
                         autoFocus
-                        placeholder="Contoh: Nala Media atau nala_media"
+                        placeholder="Contoh: TOKO ANDA"
                         value={tenantQuery}
                         onChange={(e) => {
                           setTenantQuery(e.target.value);
@@ -320,24 +320,14 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
                       </div>
                     )}
 
-                    <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div className="pt-1 flex justify-center">
                       <button
                         type="submit"
                         disabled={isSubmitting}
-                        className={`w-full min-h-[44px] flex justify-center items-center py-2.5 px-4 rounded-lg shadow-lg text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-slate-950 disabled:opacity-60 transition-colors whitespace-nowrap ${primaryBtnClass}`}
+                        className={`w-full min-h-[44px] flex justify-center items-center py-2.5 px-6 rounded-lg shadow-lg text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-slate-950 transition-colors whitespace-nowrap ${secondaryOrangeBtnClass}`}
                       >
                         {isSubmitting ? 'Memeriksa...' : 'Lanjutkan'}
                       </button>
-                      <a
-                        href={registerTarget.href}
-                        onClick={handleRegisterNavigation}
-                        aria-disabled={isSubmitting}
-                        className={`w-full min-h-[44px] flex justify-center items-center py-2.5 px-4 rounded-lg border border-white/35 bg-white/10 hover:bg-white/20 text-white text-sm font-semibold backdrop-blur-sm focus:outline-none focus:ring-2 focus:ring-white/60 transition-colors whitespace-nowrap ${
-                          isSubmitting ? 'pointer-events-none opacity-60' : ''
-                        }`}
-                      >
-                        Daftar Akun
-                      </a>
                     </div>
                   </form>
 

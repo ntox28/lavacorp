@@ -15,6 +15,7 @@ import {
 } from '../src/utils/authStorageAdapter';
 import { registerCurrentDeviceSession } from '../src/utils/linkedDevicesClient';
 import LoginBackgroundShell from './LoginBackgroundShell';
+import { NALA_ORANGE_ACCENT_COLOR } from '../shared/loginBackgroundConfig';
 import {
   DEFAULT_PLATFORM_APP_NAME,
   resolvePlatformAssetUrl,
@@ -181,10 +182,9 @@ const Login: React.FC<LoginProps> = ({
 
   return (
     <LoginBackgroundShell loginBackground={platformBranding?.loginBackground} layout="split">
-      {({ accentColor }) => {
-        const primaryBtnClass = accentColor
-          ? 'bg-pink-600 hover:bg-pink-700 focus:ring-pink-500 text-white'
-          : 'bg-[#F08519] hover:bg-[#d97412] focus:ring-[#F08519] text-white';
+      {() => {
+        const secondaryOrangeBtnClass =
+          'bg-[#F08519] hover:bg-[#d97412] active:bg-[#c2630c] focus:ring-[#F08519] text-white disabled:opacity-60 disabled:cursor-not-allowed';
 
         return (
           <main className="flex-1 w-full max-w-[1360px] mx-auto px-5 sm:px-8 lg:px-12 py-8 sm:py-12 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
@@ -314,7 +314,7 @@ const Login: React.FC<LoginProps> = ({
                         type="checkbox"
                         checked={rememberDevice}
                         onChange={(e) => setRememberDevice(e.target.checked)}
-                        style={{ accentColor: accentColor || '#f08519' }}
+                        style={{ accentColor: NALA_ORANGE_ACCENT_COLOR }}
                         className="mt-0.5 h-4 w-4 rounded border-white/40 bg-white text-[#F08519] focus:ring-[#F08519]"
                       />
                       <span className="text-xs leading-relaxed text-white/85 drop-shadow-[0_1px_4px_rgba(0,0,0,0.55)]">
@@ -334,7 +334,7 @@ const Login: React.FC<LoginProps> = ({
                     <button
                       type="submit"
                       disabled={isSubmitting}
-                      className={`w-full min-h-[44px] flex justify-center items-center gap-2 py-2.5 px-6 rounded-lg shadow-lg text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-slate-950 disabled:opacity-60 transition-colors ${primaryBtnClass}`}
+                      className={`w-full min-h-[44px] flex justify-center items-center gap-2 py-2.5 px-6 rounded-lg shadow-lg text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-slate-950 transition-colors ${secondaryOrangeBtnClass}`}
                     >
                       {isSubmitting && (
                         <span

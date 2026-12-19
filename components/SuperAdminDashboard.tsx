@@ -6606,7 +6606,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                         <div className="text-lg font-extrabold leading-[0.95] tracking-tight text-white">
                           Welcome
                           <br />
-                          Back
+                          <span style={{ color: NALA_ORANGE_ACCENT_COLOR }}>Back</span>
                         </div>
                         <p className="text-[7px] leading-relaxed text-white/80 line-clamp-3">
                           Aplikasi terintegrasi untuk alur order, produksi, dan laporan usaha percetakan.
@@ -6653,22 +6653,17 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                             </div>
                           )}
                         </div>
-                        <div className="h-5 rounded bg-white/95 border border-white/20" />
-                        <div className="grid grid-cols-2 gap-1">
-                          <div
-                            style={{
-                              backgroundColor: activeAccentHex
-                                ? `rgb(${previewAccentPalette['600']})`
-                                : NALA_ORANGE_ACCENT_COLOR,
-                              color: activeAccentHex && previewAccentIsLight ? '#0f172a' : '#ffffff',
-                            }}
-                            className="h-5 rounded text-[8px] font-semibold flex items-center justify-center"
-                          >
-                            Lanjutkan
-                          </div>
-                          <div className="h-5 rounded border border-white/35 bg-white/10 text-white text-[8px] font-semibold flex items-center justify-center">
-                            Daftar Akun
-                          </div>
+                        <div className="h-5 rounded bg-white/95 border border-white/20 px-1.5 flex items-center text-[7px] text-slate-400">
+                          Contoh: TOKO ANDA
+                        </div>
+                        <div
+                          style={{
+                            backgroundColor: NALA_ORANGE_ACCENT_COLOR,
+                            color: '#ffffff',
+                          }}
+                          className="h-5 w-full rounded text-[8px] font-semibold flex items-center justify-center"
+                        >
+                          Lanjutkan
                         </div>
                         {brandingVisibility.showSupportContact && brandingForm.supportContact?.trim() && (
                           <div className="pt-1 text-[7px] text-white/70 truncate">
