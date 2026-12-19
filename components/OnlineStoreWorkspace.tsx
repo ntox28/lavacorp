@@ -1,9 +1,12 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
+  DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG,
   buildOnlineStorePublicUrl,
   formatOnlineStoreMemberId,
   formatOnlineStoreOrderForWhatsapp,
+  formatOnlineStoreTierWithPosLevel,
   normalizeStorefrontCustomerPhone,
+  type OnlineStoreMemberCardConfig,
   type OnlineStoreOfflineCustomerCandidate,
   type OnlineStoreOrderFilterBucket,
   type OnlineStoreOrderRecord,
@@ -12,6 +15,7 @@ import {
   type OnlineStoreTempPasswordDelivery,
   type TenantOnlineStoreConfig,
 } from '../shared/onlineStoreTypes';
+import { MemberCardView } from './shared/MemberCardView';
 import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
 import type {
   CategoryData,
@@ -242,6 +246,66 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
   );
   const [tempDelivery, setTempDelivery] = useState<OnlineStoreTempPasswordDelivery | null>(null);
   const [copiedDelivery, setCopiedDelivery] = useState<'message' | 'password' | null>(null);
+  const [memberCardConfig, setMemberCardConfig] = useState<OnlineStoreMemberCardConfig>(() => ({
+    ...DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG,
+  }));
+  const [memberCardMeta, setMemberCardMeta] = useState<{
+    storeDisplayName: string;
+    branchName: string;
+    logoUrl: string;
+    whatsappNumber: string;
+    pickupAddress: string;
+    openHours: string;
+  } | null>(null);
+  const [memberCardLoadedStoreId, setMemberCardLoadedStoreId] = useState<string | null>(null);
+
+  // Lazy load desain Kartu Member HANYA saat modal penyerahan Nomor ID dibuka (zero idle request)
+  useEffect(() => {
+    if (!tempDelivery || isDemoMode || !store?.id || memberCardLoadedStoreId === store.id) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await getAccessToken();
+        if (token) {
+          const res = await fetch('/api/tenant/online-store/member-card-config', {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!cancelled && res.ok && data?.ok && data.config) {
+            setMemberCardConfig(data.config as OnlineStoreMemberCardConfig);
+            setMemberCardMeta({
+              storeDisplayName: String(data.storeDisplayName || '').trim(),
+              branchName: String(data.branchName || '').trim(),
+              logoUrl: String(data.logoUrl || '').trim(),
+              whatsappNumber: String(data.whatsappNumber || '').trim(),
+              pickupAddress: String(data.pickupAddress || '').trim(),
+              openHours: String(data.openHours || '').trim(),
+            });
+            setMemberCardLoadedStoreId(store.id);
+            return;
+          }
+        }
+        // Read-only fallback untuk staf non-Admin yang memiliki akses operasional Online Store
+        if (store.slug) {
+          const pubRes = await fetch(
+            `/api/public/store/${encodeURIComponent(store.slug)}/member-card-config`,
+            { method: 'GET' }
+          );
+          const pubData = await pubRes.json().catch(() => ({}));
+          if (!cancelled && pubRes.ok && pubData?.ok && pubData.config) {
+            setMemberCardConfig(pubData.config as OnlineStoreMemberCardConfig);
+            setMemberCardLoadedStoreId(store.id);
+          }
+        }
+      } catch {
+        // Fallback silently to default preset
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [getAccessToken, isDemoMode, memberCardLoadedStoreId, store?.id, store?.slug, tempDelivery]);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [busyOrderId, setBusyOrderId] = useState<string | null>(null);
@@ -1425,8 +1489,11 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
                           </span>
                         )}
                         {order.appliedPriceLevel && order.appliedPriceLevel !== 'End Customer' && (
-                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-indigo-50 text-indigo-800 border-indigo-200">
-                            Level: {order.appliedPriceLevel}
+                          <span
+                            title={`Level POS: ${order.appliedPriceLevel}`}
+                            className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-indigo-50 text-indigo-800 border-indigo-200"
+                          >
+                            {formatOnlineStoreTierWithPosLevel(order.appliedPriceLevel)}
                           </span>
                         )}
                       </div>
@@ -1726,104 +1793,140 @@ const OnlineStoreWorkspace: React.FC<OnlineStoreWorkspaceProps> = ({
         />
       )}
 
-      {/* Modal Info Nomor ID Member (Di-host di level Workspace agar kebal terhadap reload tab/daftar) */}
-      {tempDelivery && (
-        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-lg p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-base font-extrabold text-emerald-900">
-                  Nomor ID Member Siap Dikirim
-                </h3>
-                <p className="text-xs text-gray-600 mt-0.5">
-                  {tempDelivery.displayName} · Level POS: <strong>{tempDelivery.approvedLevel}</strong>
+      {/* Modal Info Nomor ID Member + Kartu Member Digital 2-Sisi (Ekspor PNG/PDF Khusus Admin) */}
+      {tempDelivery && (() => {
+        const rawMemberId = tempDelivery.memberId || tempDelivery.tempPassword;
+        const formattedCardId = formatOnlineStoreMemberId(rawMemberId, ' • ') || rawMemberId;
+        const issuedDateLabel = new Date().toLocaleDateString('id-ID', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        });
+        const cardStoreName =
+          memberCardMeta?.storeDisplayName || store?.storeDisplayName || storeName || '';
+        const cardBranchName =
+          memberCardMeta?.branchName || String(activeBranchName || '').trim();
+        const cardLogoUrl = memberCardMeta?.logoUrl || store?.logoUrl || '';
+        const cardWa = memberCardMeta?.whatsappNumber || store?.whatsappNumber || '';
+        const cardAddress = memberCardMeta?.pickupAddress || store?.pickupAddress || '';
+        const cardHours = memberCardMeta?.openHours || store?.openHours || '';
+
+        return (
+          <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-3 sm:p-4">
+            <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-2xl max-h-[92vh] overflow-y-auto p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-extrabold text-emerald-900">
+                    Kartu &amp; Nomor ID Member Siap Dikirim
+                  </h3>
+                  <p className="text-xs text-gray-600 mt-0.5">
+                    {tempDelivery.displayName} ·{' '}
+                    <strong title={`Level POS: ${tempDelivery.approvedLevel}`}>
+                      {formatOnlineStoreTierWithPosLevel(tempDelivery.approvedLevel)}
+                    </strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTempDelivery(null)}
+                  className="text-xs font-bold text-gray-500 hover:text-gray-800"
+                >
+                  Tutup
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                <MemberCardView
+                  tenantOrStoreName={cardStoreName}
+                  branchName={cardBranchName}
+                  logoUrl={cardLogoUrl}
+                  memberName={tempDelivery.displayName}
+                  memberPhone={tempDelivery.phoneNormalized}
+                  posLevel={tempDelivery.approvedLevel}
+                  memberIdDisplay={formattedCardId}
+                  joinedDateLabel={issuedDateLabel}
+                  statusLabel="Aktif"
+                  cardConfig={memberCardConfig}
+                  storeSlug={store?.slug || ''}
+                  whatsappNumber={cardWa}
+                  pickupAddress={cardAddress}
+                  openHours={cardHours}
+                  showPosLevelHint={true}
+                  enableExport={true}
+                  exportFilePrefix={`${cardStoreName || 'member'}-${tempDelivery.displayName}`}
+                />
+                <p className="text-[11px] text-slate-500">
+                  Ekspor PNG / PDF tersedia selama modal ini terbuka (Nomor ID 12 digit hanya tampil 1 kali di memori browser dan tidak disimpan dalam teks biasa di server).
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setTempDelivery(null)}
-                className="text-xs font-bold text-gray-500 hover:text-gray-800"
-              >
-                Tutup
-              </button>
-            </div>
 
-            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="text-[11px] font-semibold text-amber-800">
-                  Nomor ID Member (12 Digit · Hanya Tampil 1 Kali):
-                </p>
-                <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all tabular-nums">
-                  {formatOnlineStoreMemberId(
-                    tempDelivery.memberId || tempDelivery.tempPassword,
-                    ' '
-                  ) ||
-                    tempDelivery.memberId ||
-                    tempDelivery.tempPassword}
-                </p>
-                <p className="text-[11px] text-amber-800 mt-0.5">
-                  {tempDelivery.expiresAt
-                    ? `Berlaku s/d ${formatDateTimeId(tempDelivery.expiresAt)}`
-                    : 'Berlaku permanen hingga direset oleh Admin.'}
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-semibold text-amber-800">
+                    Nomor ID Member (12 Digit · Hanya Tampil 1 Kali):
+                  </p>
+                  <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all tabular-nums">
+                    {formatOnlineStoreMemberId(rawMemberId, ' ') || rawMemberId}
+                  </p>
+                  <p className="text-[11px] text-amber-800 mt-0.5">
+                    {tempDelivery.expiresAt
+                      ? `Berlaku s/d ${formatDateTimeId(tempDelivery.expiresAt)}`
+                      : 'Berlaku permanen hingga direset oleh Admin.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopyDeliveryText(
+                      formatOnlineStoreMemberId(rawMemberId, ' ') || rawMemberId,
+                      'password'
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold text-amber-900 hover:bg-amber-100"
+                >
+                  {copiedDelivery === 'password' ? 'Nomor ID Tersalin!' : 'Salin Nomor ID'}
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="text-xs font-bold text-gray-800">Template Pesan WhatsApp:</p>
+                <pre className="whitespace-pre-wrap rounded-xl border border-gray-200 bg-gray-50 p-3 text-xs text-gray-800 font-sans leading-relaxed max-h-48 overflow-y-auto">
+                  {tempDelivery.whatsappMessageText}
+                </pre>
+                <p className="text-[11px] text-gray-500">
+                  Demi keamanan, tombol Buka WA tidak menaruh Nomor ID di URL. Klik{' '}
+                  <strong>Salin Info</strong> lalu tempelkan langsung di chat pelanggan.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopyDeliveryText(
-                    formatOnlineStoreMemberId(
-                      tempDelivery.memberId || tempDelivery.tempPassword,
-                      ' '
-                    ) ||
-                      tempDelivery.memberId ||
-                      tempDelivery.tempPassword,
-                    'password'
-                  )
-                }
-                className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold text-amber-900 hover:bg-amber-100"
-              >
-                {copiedDelivery === 'password' ? 'Nomor ID Tersalin!' : 'Salin Nomor ID'}
-              </button>
-            </div>
 
-            <div className="space-y-1.5">
-              <p className="text-xs font-bold text-gray-800">Template Pesan WhatsApp:</p>
-              <pre className="whitespace-pre-wrap rounded-xl border border-gray-200 bg-gray-50 p-3 text-xs text-gray-800 font-sans leading-relaxed max-h-56 overflow-y-auto">
-                {tempDelivery.whatsappMessageText}
-              </pre>
-              <p className="text-[11px] text-gray-500">
-                Demi keamanan, tombol Buka WA tidak menaruh Nomor ID di URL. Klik{' '}
-                <strong>Salin Info</strong> lalu tempelkan langsung di chat pelanggan.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-gray-100">
-              <button
-                type="button"
-                onClick={() => void handleCopyDeliveryText(tempDelivery.whatsappMessageText, 'message')}
-                className="px-3.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700"
-              >
-                {copiedDelivery === 'message' ? 'Info WA Tersalin!' : 'Salin Info'}
-              </button>
-              <a
-                href={tempDelivery.whatsappDirectUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
-              >
-                Buka WA ({tempDelivery.phoneNormalized})
-              </a>
-              <button
-                type="button"
-                onClick={() => setTempDelivery(null)}
-                className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50"
-              >
-                Selesai
-              </button>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDeliveryText(tempDelivery.whatsappMessageText, 'message')}
+                  className="px-3.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700"
+                >
+                  {copiedDelivery === 'message' ? 'Info WA Tersalin!' : 'Salin Info'}
+                </button>
+                <a
+                  href={tempDelivery.whatsappDirectUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
+                >
+                  Buka WA ({tempDelivery.phoneNormalized})
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setTempDelivery(null)}
+                  className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                >
+                  Selesai
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

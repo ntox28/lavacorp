@@ -158,7 +158,9 @@ import {
   executeTenantOnlineStoreRestoreChunk,
   exportTenantOnlineStoreBackup,
   getPublicStorefrontBySlug,
+  getPublicStorefrontMemberCardConfig,
   getTenantOnlineStoreBundle,
+  getTenantOnlineStoreMemberCardConfig,
   initializeTenantOnlineStore,
   listOnlineStoreTemplates,
   listSuperAdminOnlineStoresOverview,
@@ -169,6 +171,7 @@ import {
   primeTenantOnlineStoreAccessCache,
   processOnlineStoreMidtransWebhook,
   saveTenantOnlineStoreConfig,
+  saveTenantOnlineStoreMemberCardConfig,
   saveTenantOnlineStoreProductsBatch,
   submitPublicStorefrontOrder,
   syncPublicOnlineStoreOrderPayment,
@@ -2423,6 +2426,57 @@ export function createApiApp(): express.Express {
         ok: false,
         error: 'Status pembayaran belum dapat diperiksa saat ini. Silakan coba lagi sebentar lagi.',
       });
+    }
+  });
+
+  // ============================================================================
+  // PUBLIC ONLINE STORE DIGITAL MEMBER CARD CONFIG (Lazy, Read-Only, Rate-Limited)
+  // ============================================================================
+  app.get('/api/public/store/:slug/member-card-config', async (req: Request, res: Response) => {
+    try {
+      const slug = String(req.params?.slug || '').trim().toLowerCase();
+      const clientIp = extractClientIp(req);
+      if (!consumePublicRateSlot(`pub-store-card-cfg:${clientIp}`, 40, 60_000)) {
+        return res.status(429).json({ ok: false, error: 'Terlalu banyak permintaan.' });
+      }
+      const { client: adminClient } = getSupabaseAdmin();
+      if (!adminClient) {
+        return res.status(503).json({ ok: false, error: 'Layanan sedang tidak tersedia.' });
+      }
+
+      let previewTenantId: string | null = null;
+      if (String(req.query?.preview || '') === '1') {
+        const authHeader = req.headers.authorization || '';
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        if (token) {
+          const { data: uData } = await adminClient.auth.getUser(token);
+          if (uData?.user?.id) {
+            const { data: prof } = await adminClient
+              .from('profiles')
+              .select('tenant_id')
+              .eq('uuid', uData.user.id)
+              .maybeSingle();
+            if (prof?.tenant_id) {
+              previewTenantId = String(prof.tenant_id);
+            }
+          }
+        }
+      }
+
+      const cardRes = await getPublicStorefrontMemberCardConfig({
+        adminClient,
+        slug,
+        allowUnpublishedPreviewForTenantId: previewTenantId,
+      });
+
+      if (cardRes.ok === false) {
+        return res.status(cardRes.status).json({ ok: false, error: cardRes.error });
+      }
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      return res.json(cardRes);
+    } catch (err: unknown) {
+      console.error('[GET /api/public/store/:slug/member-card-config] error:', err);
+      return res.status(503).json({ ok: false, error: 'Gagal memuat konfigurasi kartu member.' });
     }
   });
 
@@ -9565,8 +9619,16 @@ export function createApiApp(): express.Express {
       if (!ctx) return;
 
       const rawKind = String(req.body?.assetKind ?? req.body?.assetType ?? '').trim().toLowerCase();
-      if (rawKind !== 'logo' && rawKind !== 'banner' && rawKind !== 'product') {
-        return res.status(400).json({ error: 'Jenis aset tidak valid (gunakan logo, banner, atau product).' });
+      if (
+        rawKind !== 'logo' &&
+        rawKind !== 'banner' &&
+        rawKind !== 'product' &&
+        rawKind !== 'card_front' &&
+        rawKind !== 'card_back'
+      ) {
+        return res.status(400).json({
+          error: 'Jenis aset tidak valid (gunakan logo, banner, product, card_front, atau card_back).',
+        });
       }
       const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
       if (!dataUrl) {
@@ -9599,6 +9661,67 @@ export function createApiApp(): express.Express {
       console.error('[POST /api/tenant/online-store/assets/upload] error:', err);
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Gagal mengunggah gambar toko online.',
+      });
+    }
+  });
+
+  app.get('/api/tenant/online-store/member-card-config', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: true });
+      if (!ctx) return;
+
+      const cardRes = await getTenantOnlineStoreMemberCardConfig({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      if (cardRes.ok === false) {
+        return res.status(cardRes.status).json({ error: cardRes.error });
+      }
+      return res.json(cardRes);
+    } catch (err: unknown) {
+      console.error('[GET /api/tenant/online-store/member-card-config] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal memuat konfigurasi kartu member.',
+      });
+    }
+  });
+
+  app.put('/api/tenant/online-store/member-card-config', async (req: Request, res: Response) => {
+    try {
+      const ctx = await authenticateTenantAdmin(req, res, { allowSuspended: false });
+      if (!ctx) return;
+
+      const patch = req.body && typeof req.body === 'object' ? req.body : {};
+      const saveRes = await saveTenantOnlineStoreMemberCardConfig({
+        adminClient: ctx.adminClient,
+        tenant: {
+          id: ctx.tenant.id,
+          plan: ctx.tenant.plan,
+          status: ctx.tenant.status,
+          trial_ends_at: ctx.tenant.trial_ends_at ?? null,
+          current_period_end: ctx.tenant.current_period_end ?? null,
+        },
+        patch,
+        actorEmail: ctx.callerUser.email || '',
+      });
+
+      res.setHeader('Cache-Control', 'no-store');
+      if (saveRes.ok === false) {
+        return res.status(saveRes.status).json({ error: saveRes.error });
+      }
+      return res.json(saveRes);
+    } catch (err: unknown) {
+      console.error('[PUT /api/tenant/online-store/member-card-config] error:', err);
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Gagal menyimpan konfigurasi kartu member.',
       });
     }
   });

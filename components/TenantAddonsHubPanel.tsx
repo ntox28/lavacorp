@@ -58,6 +58,7 @@ interface TenantAddonsHubPanelProps {
   storeOpenHours?: string;
   tenantFallbackLogoUrl?: string;
   isTenantOwner: boolean;
+  currentUserLevel?: string;
   isDemoMode: boolean;
   getAccessToken: () => Promise<string | null>;
   supportContact?: string;
@@ -120,6 +121,7 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
   storeOpenHours,
   tenantFallbackLogoUrl,
   isTenantOwner,
+  currentUserLevel,
   isDemoMode,
   getAccessToken,
   supportContact,
@@ -762,6 +764,7 @@ const TenantAddonsHubPanel: React.FC<TenantAddonsHubPanelProps> = ({
             storeOpenHours={storeOpenHours}
             tenantFallbackLogoUrl={tenantFallbackLogoUrl}
             isTenantOwner={isTenantOwner}
+            currentUserLevel={currentUserLevel}
             isDemoMode={isDemoMode}
             getAccessToken={getAccessToken}
             supportContact={supportContact}

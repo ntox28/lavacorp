@@ -6,6 +6,7 @@ import {
   type StorefrontTemplateProps,
 } from './storefrontTypes';
 import { getPlatformOrderDomain } from '../../shared/platformDomainConfig';
+import { getOnlineStoreExclusiveTier } from '../../shared/onlineStoreTypes';
 
 const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
   payload,
@@ -123,7 +124,7 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
                 </span>
                 {customerSession?.authenticated && (
                   <span className="hidden sm:inline text-[11px] font-medium text-emerald-700">
-                    · Member · {customerSession.effectivePriceLevel}
+                    · Member · {getOnlineStoreExclusiveTier(customerSession.effectivePriceLevel).label}
                   </span>
                 )}
               </button>
@@ -231,7 +232,7 @@ const StudioCetakTemplate: React.FC<StorefrontTemplateProps> = ({
           <section className="rounded-lg border border-emerald-200/80 bg-emerald-50/50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-emerald-950 min-w-0">
               <span className="font-bold">
-                Member · {customerSession.effectivePriceLevel}
+                Member · {getOnlineStoreExclusiveTier(customerSession.effectivePriceLevel).label}
               </span>
               <span className="text-emerald-700/60">·</span>
               <span className="text-emerald-900/80 truncate">

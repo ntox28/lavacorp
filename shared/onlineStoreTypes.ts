@@ -10,6 +10,7 @@ import type {
 import {
   getPlatformOrderDomain,
   getPlatformOrderOrigin,
+  getPlatformTrackingBaseUrl,
 } from './platformDomainConfig.js';
 
 export const ONLINE_STORE_BASE_DOMAIN = getPlatformOrderDomain();
@@ -19,6 +20,7 @@ export const ONLINE_STORE_STORAGE_ROOT_PREFIX = 'online-stores';
 export const ONLINE_STORE_MAX_BANNER_BYTES = 500 * 1024; // 500 KB
 export const ONLINE_STORE_MAX_PRODUCT_IMAGE_BYTES = 250 * 1024; // 250 KB
 export const ONLINE_STORE_MAX_LOGO_BYTES = 250 * 1024; // 250 KB
+export const ONLINE_STORE_MAX_MEMBER_CARD_BG_BYTES = 350 * 1024; // 350 KB
 
 export type OnlineStoreThemePresetId =
   | 'slate'
@@ -382,7 +384,12 @@ export interface OnlineStoreOrdersBucketCounts {
   cancelled: number;
 }
 
-export type OnlineStoreAssetCategory = 'logo' | 'banner' | 'product';
+export type OnlineStoreAssetCategory =
+  | 'logo'
+  | 'banner'
+  | 'product'
+  | 'card_front'
+  | 'card_back';
 
 export interface OnlineStoreStorageAssetItem {
   storagePath: string;
@@ -1078,5 +1085,380 @@ export function formatOnlineStoreMemberId(raw: unknown, separator: string = ' ')
   }
   return chunks.join(separator);
 }
+
+// ============================================================================
+// KARTU MEMBER DIGITAL 2-SISI & MAPPING TIER EKSKLUSIF (PRESENTATION ONLY)
+// ============================================================================
+
+export type OnlineStoreExclusiveTierLabel =
+  | 'Silver'
+  | 'Gold'
+  | 'Platinum'
+  | 'Diamond'
+  | 'Signature';
+
+export interface OnlineStoreExclusiveTierMeta {
+  posLevel: OnlineStoreCustomerPriceLevel;
+  label: OnlineStoreExclusiveTierLabel;
+  accentHex: string;
+  accentSoftHex: string;
+  accentTextHex: string;
+  gradientFrom: string;
+  gradientVia: string;
+  gradientTo: string;
+  backHeaderBg: string;
+  backAccentHex: string;
+}
+
+/**
+ * Mapping tampilan eksklusif kartu member (Presentation Layer Only).
+ * Nilai level POS (`customers.level`) dan logika harga backend tetap tidak berubah.
+ */
+export const ONLINE_STORE_EXCLUSIVE_TIER_MAP: Record<
+  OnlineStoreCustomerPriceLevel,
+  OnlineStoreExclusiveTierMeta
+> = {
+  'End Customer': {
+    posLevel: 'End Customer',
+    label: 'Silver',
+    accentHex: '#d6dde6',
+    accentSoftHex: 'rgba(214, 221, 230, 0.16)',
+    accentTextHex: '#e2e8f0',
+    gradientFrom: '#1e293b',
+    gradientVia: '#334155',
+    gradientTo: '#0f172a',
+    backHeaderBg: '#334155',
+    backAccentHex: '#d6dde6',
+  },
+  Retail: {
+    posLevel: 'Retail',
+    label: 'Gold',
+    accentHex: '#f5c451',
+    accentSoftHex: 'rgba(245, 196, 81, 0.18)',
+    accentTextHex: '#fde68a',
+    gradientFrom: '#292014',
+    gradientVia: '#453015',
+    gradientTo: '#1c150c',
+    backHeaderBg: '#78350f',
+    backAccentHex: '#f5c451',
+  },
+  Grosir: {
+    posLevel: 'Grosir',
+    label: 'Platinum',
+    accentHex: '#e2e8f0',
+    accentSoftHex: 'rgba(226, 232, 240, 0.2)',
+    accentTextHex: '#f8fafc',
+    gradientFrom: '#18181b',
+    gradientVia: '#27272a',
+    gradientTo: '#09090b',
+    backHeaderBg: '#27272a',
+    backAccentHex: '#e2e8f0',
+  },
+  Reseller: {
+    posLevel: 'Reseller',
+    label: 'Diamond',
+    accentHex: '#67e8f9',
+    accentSoftHex: 'rgba(103, 232, 249, 0.18)',
+    accentTextHex: '#a5f3fc',
+    gradientFrom: '#0c2340',
+    gradientVia: '#12355b',
+    gradientTo: '#081629',
+    backHeaderBg: '#0c4a6e',
+    backAccentHex: '#67e8f9',
+  },
+  Corporate: {
+    posLevel: 'Corporate',
+    label: 'Signature',
+    accentHex: '#5eead4',
+    accentSoftHex: 'rgba(94, 234, 212, 0.18)',
+    accentTextHex: '#99f6e4',
+    gradientFrom: '#0a1f1c',
+    gradientVia: '#11332c',
+    gradientTo: '#071412',
+    backHeaderBg: '#064e3b',
+    backAccentHex: '#5eead4',
+  },
+};
+
+export function getOnlineStoreExclusiveTier(
+  posLevel: unknown
+): OnlineStoreExclusiveTierMeta {
+  const normalized = normalizeOnlineStoreCustomerPriceLevel(posLevel);
+  return ONLINE_STORE_EXCLUSIVE_TIER_MAP[normalized];
+}
+
+export function formatOnlineStoreTierWithPosLevel(posLevel: unknown): string {
+  const tier = getOnlineStoreExclusiveTier(posLevel);
+  return `${tier.label} · POS: ${tier.posLevel}`;
+}
+
+export type OnlineStoreMemberCardPresetId =
+  | 'tier-adaptive'
+  | 'obsidian'
+  | 'emerald-vault'
+  | 'royal-cobalt'
+  | 'warm-bronze'
+  | 'ivory-slate';
+
+export type OnlineStoreMemberCardQrTarget = 'store' | 'tracking' | 'wa' | 'off';
+
+export interface OnlineStoreMemberCardPresetMeta {
+  id: OnlineStoreMemberCardPresetId;
+  label: string;
+  description: string;
+  gradientFrom: string;
+  gradientVia: string;
+  gradientTo: string;
+}
+
+export const ONLINE_STORE_MEMBER_CARD_PRESETS: readonly OnlineStoreMemberCardPresetMeta[] = [
+  {
+    id: 'tier-adaptive',
+    label: 'Adaptif Tier',
+    description: 'Warna kartu menyesuaikan tier Silver–Signature secara otomatis.',
+    gradientFrom: '#0f172a',
+    gradientVia: '#1e293b',
+    gradientTo: '#020617',
+  },
+  {
+    id: 'obsidian',
+    label: 'Obsidian Matte',
+    description: 'Hitam arang elegan dengan aksen tipografi kontras tinggi.',
+    gradientFrom: '#111827',
+    gradientVia: '#1f2937',
+    gradientTo: '#030712',
+  },
+  {
+    id: 'emerald-vault',
+    label: 'Emerald Vault',
+    description: 'Hijau zamrud gelap berkelas untuk identitas toko modern.',
+    gradientFrom: '#064e3b',
+    gradientVia: '#065f46',
+    gradientTo: '#022c22',
+  },
+  {
+    id: 'royal-cobalt',
+    label: 'Royal Cobalt',
+    description: 'Biru navy eksklusif untuk percetakan korporat & B2B.',
+    gradientFrom: '#172554',
+    gradientVia: '#1e3a8a',
+    gradientTo: '#0f172a',
+  },
+  {
+    id: 'warm-bronze',
+    label: 'Warm Bronze',
+    description: 'Nuansa perunggu gelap hangat yang premium.',
+    gradientFrom: '#291d14',
+    gradientVia: '#452c1a',
+    gradientTo: '#1a120c',
+  },
+  {
+    id: 'ivory-slate',
+    label: 'Deep Graphite',
+    description: 'Abu-abu grafit tenang yang netral untuk berbagai logo.',
+    gradientFrom: '#1e293b',
+    gradientVia: '#334155',
+    gradientTo: '#0f172a',
+  },
+] as const;
+
+export const ONLINE_STORE_MEMBER_CARD_PRESET_MAP: Record<
+  OnlineStoreMemberCardPresetId,
+  OnlineStoreMemberCardPresetMeta
+> = ONLINE_STORE_MEMBER_CARD_PRESETS.reduce(
+  (acc, item) => {
+    acc[item.id] = item;
+    return acc;
+  },
+  {} as Record<OnlineStoreMemberCardPresetId, OnlineStoreMemberCardPresetMeta>
+);
+
+export type OnlineStoreMemberCardTierColors = Partial<
+  Record<OnlineStoreCustomerPriceLevel, string>
+>;
+
+export interface OnlineStoreMemberCardConfig {
+  presetId: OnlineStoreMemberCardPresetId;
+  frontBgUrl: string;
+  frontBgStoragePath: string | null;
+  backBgUrl: string;
+  backBgStoragePath: string | null;
+  overlayOpacity: number; // 35..85 (%)
+  qrEnabled: boolean;
+  qrTarget: OnlineStoreMemberCardQrTarget;
+  securityNote: string;
+  tierColors?: OnlineStoreMemberCardTierColors;
+  updatedByEmail?: string | null;
+  updatedAt?: string | null;
+}
+
+export const DEFAULT_ONLINE_STORE_MEMBER_CARD_SECURITY_NOTE =
+  'Nomor ID Member bersifat pribadi. Jangan bagikan kepada pihak lain. Hubungi Admin toko jika butuh Reset ID.';
+
+export const DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG: OnlineStoreMemberCardConfig = {
+  presetId: 'tier-adaptive',
+  frontBgUrl: '',
+  frontBgStoragePath: null,
+  backBgUrl: '',
+  backBgStoragePath: null,
+  overlayOpacity: 55,
+  qrEnabled: true,
+  qrTarget: 'store',
+  securityNote: DEFAULT_ONLINE_STORE_MEMBER_CARD_SECURITY_NOTE,
+  tierColors: {},
+  updatedByEmail: null,
+  updatedAt: null,
+};
+
+export function sanitizeSafeHexColor(raw: unknown): string | null {
+  const cleaned = String(raw ?? '').trim();
+  return /^#[0-9a-fA-F]{6}$/.test(cleaned) ? cleaned.toLowerCase() : null;
+}
+
+export function normalizeMemberCardTierColors(raw: unknown): OnlineStoreMemberCardTierColors {
+  const result: OnlineStoreMemberCardTierColors = {};
+  if (!raw || typeof raw !== 'object') return result;
+  const src = raw as Record<string, unknown>;
+  for (const level of ONLINE_STORE_CUSTOMER_PRICE_LEVELS) {
+    const safeHex = sanitizeSafeHexColor(src[level]);
+    if (safeHex) {
+      result[level] = safeHex;
+    }
+  }
+  return result;
+}
+
+export function resolveMemberCardTierAccentHex(
+  posLevel: unknown,
+  config?: OnlineStoreMemberCardConfig | null
+): string {
+  const tier = getOnlineStoreExclusiveTier(posLevel);
+  const custom = sanitizeSafeHexColor(config?.tierColors?.[tier.posLevel]);
+  return custom || tier.accentHex;
+}
+
+export function normalizeOnlineStoreMemberCardPreset(
+  raw: unknown
+): OnlineStoreMemberCardPresetId {
+  const cleaned = String(raw ?? '').trim().toLowerCase() as OnlineStoreMemberCardPresetId;
+  return cleaned in ONLINE_STORE_MEMBER_CARD_PRESET_MAP ? cleaned : 'tier-adaptive';
+}
+
+export function normalizeOnlineStoreMemberCardQrTarget(
+  raw: unknown
+): OnlineStoreMemberCardQrTarget {
+  const cleaned = String(raw ?? '').trim().toLowerCase();
+  if (cleaned === 'store' || cleaned === 'tracking' || cleaned === 'wa' || cleaned === 'off') {
+    return cleaned;
+  }
+  return 'store';
+}
+
+export function clampMemberCardOverlayOpacity(raw: unknown): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 55;
+  return Math.max(35, Math.min(85, Math.round(n)));
+}
+
+export function normalizeOnlineStoreMemberCardConfig(
+  raw: unknown
+): OnlineStoreMemberCardConfig {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const qrTarget = normalizeOnlineStoreMemberCardQrTarget(src.qrTarget);
+  const qrEnabled =
+    typeof src.qrEnabled === 'boolean' ? src.qrEnabled && qrTarget !== 'off' : qrTarget !== 'off';
+  const rawNote = typeof src.securityNote === 'string' ? src.securityNote.trim().slice(0, 160) : '';
+  return {
+    presetId: normalizeOnlineStoreMemberCardPreset(src.presetId),
+    frontBgUrl: sanitizeSafeHttpUrl(src.frontBgUrl),
+    frontBgStoragePath:
+      typeof src.frontBgStoragePath === 'string' && src.frontBgStoragePath.trim()
+        ? src.frontBgStoragePath.trim()
+        : null,
+    backBgUrl: sanitizeSafeHttpUrl(src.backBgUrl),
+    backBgStoragePath:
+      typeof src.backBgStoragePath === 'string' && src.backBgStoragePath.trim()
+        ? src.backBgStoragePath.trim()
+        : null,
+    overlayOpacity: clampMemberCardOverlayOpacity(src.overlayOpacity),
+    qrEnabled,
+    qrTarget: qrEnabled ? qrTarget : 'off',
+    securityNote: rawNote || DEFAULT_ONLINE_STORE_MEMBER_CARD_SECURITY_NOTE,
+    tierColors: normalizeMemberCardTierColors(src.tierColors),
+    updatedByEmail:
+      typeof src.updatedByEmail === 'string' && src.updatedByEmail.trim()
+        ? src.updatedByEmail.trim()
+        : null,
+    updatedAt: typeof src.updatedAt === 'string' ? src.updatedAt : null,
+  };
+}
+
+/**
+ * Isolasi identitas nama toko & cabang pada kartu member:
+ * - Tidak memakai hardcode "Cabang Pusat" / "Toko Percetakan" / slug mentah / branding SaaS.
+ * - Jika nama cabang kosong atau identik dengan nama tenant (case-insensitive), tampilkan nama tenant saja.
+ */
+export function resolveMemberCardIdentityParts(params: {
+  tenantOrStoreName?: string | null;
+  branchName?: string | null;
+}): { primaryName: string; branchLabel: string | null } {
+  const primary = String(params.tenantOrStoreName || '').trim();
+  const branch = String(params.branchName || '').trim();
+  if (!branch) {
+    return { primaryName: primary, branchLabel: null };
+  }
+  if (primary && branch.toLowerCase() === primary.toLowerCase()) {
+    return { primaryName: primary, branchLabel: null };
+  }
+  return { primaryName: primary || branch, branchLabel: primary ? branch : null };
+}
+
+/**
+ * Bangun URL non-sensitif untuk QR Code belakang kartu.
+ * DILARANG menaruh Nomor ID 12 digit, nomor HP member, atau token apa pun di payload QR.
+ */
+export function resolveMemberCardQrPayload(params: {
+  qrEnabled: boolean;
+  qrTarget: OnlineStoreMemberCardQrTarget;
+  storeSlug?: string | null;
+  whatsappNumber?: string | null;
+}): { url: string; caption: string } | null {
+  if (!params.qrEnabled || params.qrTarget === 'off') return null;
+
+  if (params.qrTarget === 'store') {
+    const cleanSlug = String(params.storeSlug || '').trim().toLowerCase();
+    if (!cleanSlug || !isValidOnlineStoreSlug(cleanSlug)) return null;
+    return {
+      url: buildOnlineStorePublicUrl(cleanSlug),
+      caption: 'Scan untuk buka katalog toko',
+    };
+  }
+
+  if (params.qrTarget === 'tracking') {
+    const base = getPlatformTrackingBaseUrl().replace(/\/+$/, '');
+    if (!base) return null;
+    return {
+      url: `${base}/cek-order`,
+      caption: 'Scan untuk cek status pesanan',
+    };
+  }
+
+  if (params.qrTarget === 'wa') {
+    const digits = String(params.whatsappNumber || '').replace(/[^0-9]+/g, '');
+    if (digits.length < 8) return null;
+    const intl = digits.startsWith('0')
+      ? `62${digits.slice(1)}`
+      : digits.startsWith('62')
+        ? digits
+        : `62${digits}`;
+    return {
+      url: `https://wa.me/${intl}`,
+      caption: 'Scan untuk hubungi Admin via WA',
+    };
+  }
+
+  return null;
+}
+
 
 

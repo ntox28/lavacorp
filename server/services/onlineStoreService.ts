@@ -2,11 +2,13 @@ import crypto from 'crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   BUILTIN_ONLINE_STORE_TEMPLATES,
+  DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG,
   ONLINE_STORE_BACKUP_FORMAT,
   ONLINE_STORE_BACKUP_MAX_PRODUCTS,
   ONLINE_STORE_BACKUP_SCHEMA_VERSION,
   ONLINE_STORE_MAX_BANNER_BYTES,
   ONLINE_STORE_MAX_LOGO_BYTES,
+  ONLINE_STORE_MAX_MEMBER_CARD_BG_BYTES,
   ONLINE_STORE_MAX_PRODUCT_IMAGE_BYTES,
   ONLINE_STORE_RANDOM_ALPHABET,
   ONLINE_STORE_STORAGE_BUCKET,
@@ -17,6 +19,7 @@ import {
   isSafeOnlineStoreStoragePath,
   isValidOnlineStoreSlug,
   normalizeOnlineStoreCustomerPriceLevel,
+  normalizeOnlineStoreMemberCardConfig,
   normalizeOnlineStorePrefix,
   normalizeOnlineStoreThemePreset,
   normalizeStorefrontCustomerPhone,
@@ -27,6 +30,7 @@ import {
   type OnlineStoreBackupPayload,
   type OnlineStoreBackupProductSnapshot,
   type OnlineStoreCustomerPriceLevel,
+  type OnlineStoreMemberCardConfig,
   type OnlineStoreOrderFilterBucket,
   type OnlineStoreOrderItemSnapshot,
   type OnlineStoreOrderRecord,
@@ -1467,7 +1471,7 @@ export async function saveTenantOnlineStoreConfig(params: {
 export async function uploadTenantOnlineStoreAsset(params: {
   adminClient: SupabaseClient;
   tenant: TenantSubscriptionSnapshot;
-  assetKind: 'logo' | 'banner' | 'product';
+  assetKind: 'logo' | 'banner' | 'product' | 'card_front' | 'card_back';
   dataUrl: string;
   productId?: number | null;
 }): Promise<
@@ -1507,11 +1511,13 @@ export async function uploadTenantOnlineStoreAsset(params: {
   const mime = match[1];
   const buffer = Buffer.from(match[2], 'base64');
   const maxBytes =
-    params.assetKind === 'banner'
-      ? ONLINE_STORE_MAX_BANNER_BYTES
-      : params.assetKind === 'logo'
-        ? ONLINE_STORE_MAX_LOGO_BYTES
-        : ONLINE_STORE_MAX_PRODUCT_IMAGE_BYTES;
+    params.assetKind === 'card_front' || params.assetKind === 'card_back'
+      ? ONLINE_STORE_MAX_MEMBER_CARD_BG_BYTES
+      : params.assetKind === 'banner'
+        ? ONLINE_STORE_MAX_BANNER_BYTES
+        : params.assetKind === 'logo'
+          ? ONLINE_STORE_MAX_LOGO_BYTES
+          : ONLINE_STORE_MAX_PRODUCT_IMAGE_BYTES;
 
   if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
     return {
@@ -1580,7 +1586,7 @@ async function collectOnlineStoreAssetReferences(params: {
     usageMap.set(clean, list);
   };
 
-  const [storeRes, prodRes] = await Promise.all([
+  const [storeRes, prodRes, cardCfg] = await Promise.all([
     params.adminClient
       .from('tenant_online_stores')
       .select('logo_storage_path, banner_storage_path')
@@ -1592,12 +1598,21 @@ async function collectOnlineStoreAssetReferences(params: {
       .select('product_id, public_title, image_storage_path')
       .eq('store_id', params.storeId)
       .eq('tenant_id', params.tenantId),
+    loadRawMemberCardConfigFromStorage(params.adminClient, params.tenantId, params.storeId).catch(
+      () => DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG
+    ),
   ]);
 
   if (storeRes.data) {
     const s = storeRes.data as Record<string, unknown>;
     addRef(s.logo_storage_path, 'Logo Toko Online');
     addRef(s.banner_storage_path, 'Banner Toko Online');
+  }
+  if (cardCfg.frontBgStoragePath) {
+    addRef(cardCfg.frontBgStoragePath, 'Background Depan Kartu Member');
+  }
+  if (cardCfg.backBgStoragePath) {
+    addRef(cardCfg.backBgStoragePath, 'Background Belakang Kartu Member');
   }
   for (const row of (prodRes.data || []) as Array<Record<string, unknown>>) {
     const title = String(row.public_title || '').trim() || `Produk #${row.product_id}`;
@@ -1669,6 +1684,8 @@ export async function listTenantOnlineStoreAssets(params: {
   await Promise.all([
     listFolderFiles(`${basePrefix}/logo`, 'logo'),
     listFolderFiles(`${basePrefix}/banner`, 'banner'),
+    listFolderFiles(`${basePrefix}/card_front`, 'card_front'),
+    listFolderFiles(`${basePrefix}/card_back`, 'card_back'),
     (async () => {
       const { data: prodFolders } = await params.adminClient.storage
         .from(ONLINE_STORE_STORAGE_BUCKET)
@@ -2666,7 +2683,7 @@ export async function getPublicStorefrontBySlug(
     payload: {
       store: {
         slug: store.slug,
-        displayName: store.storeDisplayName || String(tenantRow.name || 'Toko Percetakan'),
+        displayName: store.storeDisplayName || String(tenantRow.name || '').trim(),
         tagline: store.tagline,
         templateCode: store.templateCode,
         themePreset: store.themePreset,
@@ -2683,7 +2700,7 @@ export async function getPublicStorefrontBySlug(
         customerAccountsEnabled: store.customerAccountsEnabled,
         appliedPriceLevel,
         checkoutNote: store.checkoutNote,
-        branchName: String(branchRow.name || 'Cabang Pusat'),
+        branchName: String(branchRow.name || '').trim(),
         midtransAvailable,
         ...(midtransAvailable && midtransAvailability
           ? {
@@ -5881,4 +5898,390 @@ export async function executeTenantOnlineStoreRestoreChunk(params: {
     warnings,
   };
 }
+
+// ============================================================================
+// DIGITAL MEMBER CARD CONFIG (Storage Option A — Zero SQL Migration)
+// Stored at: {tenantId}/online-store/{storeId}/member-card/config.json
+// ============================================================================
+
+function getMemberCardConfigStoragePath(tenantId: string, storeId: string): string {
+  return `${tenantId}/online-store/${storeId}/member-card/config.json`;
+}
+
+function containsTwelveDigitSequence(value: string): boolean {
+  const digitsOnly = String(value || '').replace(/\D+/g, '');
+  return digitsOnly.length >= 12;
+}
+
+async function loadRawMemberCardConfigFromStorage(
+  adminClient: SupabaseClient,
+  tenantId: string,
+  storeId: string
+): Promise<OnlineStoreMemberCardConfig> {
+  const configPath = getMemberCardConfigStoragePath(tenantId, storeId);
+  if (!isSafeOnlineStoreStoragePath(configPath, tenantId, storeId)) {
+    return { ...DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG };
+  }
+
+  try {
+    const { data, error } = await adminClient.storage
+      .from(ONLINE_STORE_STORAGE_BUCKET)
+      .download(configPath);
+    if (error || !data) {
+      return { ...DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG };
+    }
+    const text = await data.text();
+    if (!text.trim()) {
+      return { ...DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG };
+    }
+    const parsed = JSON.parse(text) as Partial<OnlineStoreMemberCardConfig>;
+    const normalized = normalizeOnlineStoreMemberCardConfig(parsed);
+    const safeFrontPath =
+      normalized.frontBgStoragePath &&
+      isSafeOnlineStoreStoragePath(normalized.frontBgStoragePath, tenantId, storeId)
+        ? normalized.frontBgStoragePath
+        : null;
+    const safeBackPath =
+      normalized.backBgStoragePath &&
+      isSafeOnlineStoreStoragePath(normalized.backBgStoragePath, tenantId, storeId)
+        ? normalized.backBgStoragePath
+        : null;
+    return {
+      ...normalized,
+      frontBgStoragePath: safeFrontPath,
+      backBgStoragePath: safeBackPath,
+      frontBgUrl: '',
+      backBgUrl: '',
+    };
+  } catch {
+    return { ...DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG };
+  }
+}
+
+async function resolveMemberCardConfigUrls(
+  adminClient: SupabaseClient,
+  tenantId: string,
+  storeId: string,
+  rawConfig: OnlineStoreMemberCardConfig
+): Promise<OnlineStoreMemberCardConfig> {
+  const safeFrontPath =
+    rawConfig.frontBgStoragePath &&
+    isSafeOnlineStoreStoragePath(rawConfig.frontBgStoragePath, tenantId, storeId)
+      ? rawConfig.frontBgStoragePath
+      : null;
+  const safeBackPath =
+    rawConfig.backBgStoragePath &&
+    isSafeOnlineStoreStoragePath(rawConfig.backBgStoragePath, tenantId, storeId)
+      ? rawConfig.backBgStoragePath
+      : null;
+
+  const [frontBgUrl, backBgUrl] = await Promise.all([
+    safeFrontPath ? resolveStoreLogoBucketUrl(adminClient, safeFrontPath, '') : Promise.resolve(''),
+    safeBackPath ? resolveStoreLogoBucketUrl(adminClient, safeBackPath, '') : Promise.resolve(''),
+  ]);
+
+  return {
+    ...rawConfig,
+    frontBgStoragePath: safeFrontPath,
+    backBgStoragePath: safeBackPath,
+    frontBgUrl,
+    backBgUrl,
+  };
+}
+
+export async function getTenantOnlineStoreMemberCardConfig(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+}): Promise<
+  | {
+      ok: true;
+      storeId: string;
+      slug: string;
+      storeDisplayName: string;
+      branchName: string;
+      logoUrl: string;
+      whatsappNumber: string;
+      pickupAddress: string;
+      openHours: string;
+      config: OnlineStoreMemberCardConfig;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const entitlement = await evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant);
+  if (!entitlement.access.canAccess) {
+    return {
+      ok: false,
+      status: 403,
+      error: entitlement.access.lockMessage || 'Add-on Online Store tidak aktif.',
+    };
+  }
+
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select(
+      'id, slug, store_display_name, target_branch_id, logo_url, logo_storage_path, whatsapp_number, pickup_address, open_hours'
+    )
+    .eq('tenant_id', params.tenant.id)
+    .maybeSingle();
+
+  if (storeErr || !storeRow) {
+    return { ok: false, status: 404, error: 'Inisialisasi toko online terlebih dahulu.' };
+  }
+
+  const r = storeRow as Record<string, unknown>;
+  const storeId = String(r.id);
+  const targetBranchId = String(r.target_branch_id || '');
+
+  const [tenantRes, branchRes, rawCfg] = await Promise.all([
+    params.adminClient
+      .from('tenants')
+      .select('name, logo_url')
+      .eq('id', params.tenant.id)
+      .maybeSingle(),
+    targetBranchId
+      ? params.adminClient
+          .from('branches')
+          .select('name, phone, address')
+          .eq('id', targetBranchId)
+          .eq('tenant_id', params.tenant.id)
+          .maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    loadRawMemberCardConfigFromStorage(params.adminClient, params.tenant.id, storeId),
+  ]);
+
+  const tenantRow = (tenantRes.data || {}) as Record<string, unknown>;
+  const branchRow = (branchRes.data || {}) as Record<string, unknown>;
+
+  const [resolvedConfig, resolvedLogoUrl, fallbackMainLogoUrl] = await Promise.all([
+    resolveMemberCardConfigUrls(params.adminClient, params.tenant.id, storeId, rawCfg),
+    resolveStoreLogoBucketUrl(
+      params.adminClient,
+      String(r.logo_storage_path || ''),
+      String(r.logo_url || '')
+    ),
+    resolveTenantFallbackMainLogoUrl(params.adminClient, params.tenant.id, tenantRow.logo_url).catch(
+      () => ''
+    ),
+  ]);
+
+  return {
+    ok: true,
+    storeId,
+    slug: String(r.slug || '').toLowerCase(),
+    storeDisplayName: String(r.store_display_name || tenantRow.name || '').trim(),
+    branchName: String(branchRow.name || '').trim(),
+    logoUrl: resolvedLogoUrl || fallbackMainLogoUrl,
+    whatsappNumber:
+      String(r.whatsapp_number || '').trim() || normalizeWhatsappNumber(String(branchRow.phone || '')),
+    pickupAddress: String(r.pickup_address || '').trim() || String(branchRow.address || '').trim(),
+    openHours: String(r.open_hours || '').trim(),
+    config: resolvedConfig,
+  };
+}
+
+export async function saveTenantOnlineStoreMemberCardConfig(params: {
+  adminClient: SupabaseClient;
+  tenant: TenantSubscriptionSnapshot;
+  patch: Partial<OnlineStoreMemberCardConfig>;
+  actorEmail?: string;
+}): Promise<
+  | { ok: true; storeId: string; config: OnlineStoreMemberCardConfig }
+  | { ok: false; status: number; error: string }
+> {
+  const entitlement = await evaluateTenantOnlineStoreAccess(params.adminClient, params.tenant);
+  if (!entitlement.access.canAccess) {
+    return {
+      ok: false,
+      status: 403,
+      error: entitlement.access.lockMessage || 'Add-on Online Store tidak aktif.',
+    };
+  }
+
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select('id')
+    .eq('tenant_id', params.tenant.id)
+    .maybeSingle();
+
+  if (storeErr || !storeRow) {
+    return { ok: false, status: 404, error: 'Inisialisasi toko online terlebih dahulu.' };
+  }
+
+  const storeId = String((storeRow as Record<string, unknown>).id);
+  const existing = await loadRawMemberCardConfigFromStorage(
+    params.adminClient,
+    params.tenant.id,
+    storeId
+  );
+
+  const nextFrontPath =
+    params.patch.frontBgStoragePath !== undefined
+      ? String(params.patch.frontBgStoragePath || '').trim() || null
+      : existing.frontBgStoragePath;
+  const nextBackPath =
+    params.patch.backBgStoragePath !== undefined
+      ? String(params.patch.backBgStoragePath || '').trim() || null
+      : existing.backBgStoragePath;
+
+  if (nextFrontPath && !isSafeOnlineStoreStoragePath(nextFrontPath, params.tenant.id, storeId)) {
+    return { ok: false, status: 400, error: 'Path background depan kartu member tidak valid.' };
+  }
+  if (nextBackPath && !isSafeOnlineStoreStoragePath(nextBackPath, params.tenant.id, storeId)) {
+    return { ok: false, status: 400, error: 'Path background belakang kartu member tidak valid.' };
+  }
+
+  const rawSecurityNote =
+    params.patch.securityNote !== undefined
+      ? sanitizePlainText(params.patch.securityNote, 160)
+      : existing.securityNote;
+
+  if (containsTwelveDigitSequence(rawSecurityNote)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Catatan keamanan kartu tidak boleh memuat nomor ID atau rangkaian 12 digit angka.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const merged = normalizeOnlineStoreMemberCardConfig({
+    ...existing,
+    ...params.patch,
+    frontBgStoragePath: nextFrontPath,
+    backBgStoragePath: nextBackPath,
+    frontBgUrl: '',
+    backBgUrl: '',
+    securityNote: rawSecurityNote || existing.securityNote,
+    updatedAt: nowIso,
+    updatedByEmail: sanitizePlainText(params.actorEmail || '', 120) || null,
+  });
+
+  const configPath = getMemberCardConfigStoragePath(params.tenant.id, storeId);
+  if (!isSafeOnlineStoreStoragePath(configPath, params.tenant.id, storeId)) {
+    return { ok: false, status: 400, error: 'Path konfigurasi kartu member tidak valid.' };
+  }
+
+  const payloadBytes = Buffer.from(
+    JSON.stringify(
+      {
+        version: 1,
+        presetId: merged.presetId,
+        frontBgStoragePath: merged.frontBgStoragePath,
+        backBgStoragePath: merged.backBgStoragePath,
+        overlayOpacity: merged.overlayOpacity,
+        qrEnabled: merged.qrEnabled,
+        qrTarget: merged.qrTarget,
+        securityNote: merged.securityNote,
+        tierColors: merged.tierColors || {},
+        updatedAt: merged.updatedAt,
+        updatedByEmail: merged.updatedByEmail,
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+
+  const { error: uploadErr } = await params.adminClient.storage
+    .from(ONLINE_STORE_STORAGE_BUCKET)
+    .upload(configPath, payloadBytes, {
+      contentType: 'application/json',
+      upsert: true,
+      cacheControl: '60',
+    });
+
+  if (uploadErr) {
+    return {
+      ok: false,
+      status: 500,
+      error: `Gagal menyimpan konfigurasi kartu member: ${uploadErr.message}`,
+    };
+  }
+
+  const resolvedConfig = await resolveMemberCardConfigUrls(
+    params.adminClient,
+    params.tenant.id,
+    storeId,
+    merged
+  );
+
+  return {
+    ok: true,
+    storeId,
+    config: resolvedConfig,
+  };
+}
+
+export async function getPublicStorefrontMemberCardConfig(params: {
+  adminClient: SupabaseClient;
+  slug: string;
+  allowUnpublishedPreviewForTenantId?: string | null;
+}): Promise<
+  | { ok: true; config: OnlineStoreMemberCardConfig }
+  | { ok: false; status: number; error: string }
+> {
+  const cleanSlug = String(params.slug || '').trim().toLowerCase();
+  if (!isValidOnlineStoreSlug(cleanSlug)) {
+    return { ok: false, status: 404, error: 'Toko online tidak ditemukan.' };
+  }
+
+  const { data: storeRow, error: storeErr } = await params.adminClient
+    .from('tenant_online_stores')
+    .select('id, tenant_id, is_published, customer_accounts_enabled')
+    .ilike('slug', cleanSlug)
+    .maybeSingle();
+
+  if (storeErr || !storeRow) {
+    return { ok: false, status: 404, error: 'Toko online tidak ditemukan.' };
+  }
+
+  const r = storeRow as Record<string, unknown>;
+  const storeId = String(r.id);
+  const tenantId = String(r.tenant_id);
+  const isOwnerPreview =
+    Boolean(params.allowUnpublishedPreviewForTenantId) &&
+    params.allowUnpublishedPreviewForTenantId === tenantId;
+
+  if (!Boolean(r.is_published) && !isOwnerPreview) {
+    return { ok: false, status: 404, error: 'Toko online tidak tersedia.' };
+  }
+
+  const { data: tenantRow } = await params.adminClient
+    .from('tenants')
+    .select('id, plan, status, trial_ends_at, current_period_end')
+    .eq('id', tenantId)
+    .maybeSingle();
+
+  if (!tenantRow) {
+    return { ok: false, status: 404, error: 'Toko online tidak ditemukan.' };
+  }
+
+  const entitlement = await evaluateTenantOnlineStoreAccess(params.adminClient, {
+    id: String(tenantRow.id),
+    plan: tenantRow.plan,
+    status: tenantRow.status,
+    trial_ends_at: (tenantRow as Record<string, unknown>).trial_ends_at as string | null | undefined,
+    current_period_end: (tenantRow as Record<string, unknown>).current_period_end as
+      | string
+      | null
+      | undefined,
+  });
+
+  if (!entitlement.access.canAccess) {
+    return { ok: false, status: 404, error: 'Toko online tidak tersedia saat ini.' };
+  }
+
+  if (r.customer_accounts_enabled !== true && !isOwnerPreview) {
+    return { ok: false, status: 403, error: 'Mode member belum diaktifkan pada toko ini.' };
+  }
+
+  const rawCfg = await loadRawMemberCardConfigFromStorage(params.adminClient, tenantId, storeId);
+  const resolved = await resolveMemberCardConfigUrls(params.adminClient, tenantId, storeId, rawCfg);
+
+  return {
+    ok: true,
+    config: resolved,
+  };
+}
+
 

@@ -1,14 +1,18 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
+  DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG,
   ONLINE_STORE_CUSTOMER_PRICE_LEVELS,
   formatOnlineStoreMemberId,
+  formatOnlineStoreTierWithPosLevel,
   type OnlineStoreCustomerAccountAdminItem,
   type OnlineStoreCustomerAccountCounts,
   type OnlineStoreCustomerAccountStatus,
   type OnlineStoreCustomerPriceLevel,
+  type OnlineStoreMemberCardConfig,
   type OnlineStoreOfflineCustomerCandidate,
   type OnlineStoreTempPasswordDelivery,
 } from '../shared/onlineStoreTypes';
+import { MemberCardView } from './shared/MemberCardView';
 import {
   buildWorkspaceCacheKey,
   getWorkspaceSessionCache,
@@ -166,6 +170,51 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
   // Fallback Modal Pengiriman Nomor ID Member (bila tidak di-host di OnlineStoreWorkspace)
   const [tempDelivery, setTempDelivery] = useState<OnlineStoreTempPasswordDelivery | null>(null);
   const [copiedDelivery, setCopiedDelivery] = useState<'message' | 'password' | null>(null);
+  const [fallbackCardConfig, setFallbackCardConfig] = useState<OnlineStoreMemberCardConfig>(() => ({
+    ...DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG,
+  }));
+  const [fallbackCardMeta, setFallbackCardMeta] = useState<{
+    slug: string;
+    storeDisplayName: string;
+    branchName: string;
+    logoUrl: string;
+    whatsappNumber: string;
+    pickupAddress: string;
+    openHours: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!tempDelivery || isDemoMode || fallbackCardMeta) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await getAccessToken();
+        if (!token) return;
+        const res = await fetch('/api/tenant/online-store/member-card-config', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && res.ok && data?.ok && data.config) {
+          setFallbackCardConfig(data.config as OnlineStoreMemberCardConfig);
+          setFallbackCardMeta({
+            slug: String(data.slug || ''),
+            storeDisplayName: String(data.storeDisplayName || '').trim(),
+            branchName: String(data.branchName || '').trim(),
+            logoUrl: String(data.logoUrl || '').trim(),
+            whatsappNumber: String(data.whatsappNumber || '').trim(),
+            pickupAddress: String(data.pickupAddress || '').trim(),
+            openHours: String(data.openHours || '').trim(),
+          });
+        }
+      } catch {
+        // Fallback silently to default config
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [fallbackCardMeta, getAccessToken, isDemoMode, tempDelivery]);
 
   const customersCacheKey = useMemo(
     () =>
@@ -802,8 +851,7 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                 Generator Nomor ID Member (dari Pelanggan POS)
               </h3>
               <p className="text-[11px] text-gray-500">
-                Cari pelanggan POS cabang lalu terbitkan Nomor ID 12 digit permanen (level harga
-                otomatis terkunci mengikuti POS).
+                Cari pelanggan POS cabang lalu terbitkan Nomor ID 12 digit &amp; unduh kartu PNG/PDF (tampil 1 kali di modal; Nomor ID lama diganti jika diterbitkan ulang).
               </p>
             </div>
           </div>
@@ -856,8 +904,11 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                             <span className="font-mono text-[11px] text-gray-600">
                               {cand.contact || 'Tanpa nomor'}
                             </span>
-                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-800">
-                              {cand.level}
+                            <span
+                              title={`Level POS: ${cand.level}`}
+                              className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-800"
+                            >
+                              {formatOnlineStoreTierWithPosLevel(cand.level)}
                             </span>
                             {alreadyMember && (
                               <span
@@ -884,6 +935,11 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                           type="button"
                           disabled={isIssuing || !cand.contact}
                           onClick={() => void handleIssueMemberIdFromPos(cand)}
+                          title={
+                            alreadyMember
+                              ? 'Nomor ID lama diganti; langsung buka kartu 2 sisi & unduh PNG/PDF'
+                              : 'Terbitkan Nomor ID 12 digit lalu unduh kartu PNG/PDF'
+                          }
                           className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 disabled:opacity-40 ${
                             alreadyMember
                               ? 'border border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
@@ -893,8 +949,8 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                           {isIssuing
                             ? 'Memproses...'
                             : alreadyMember
-                              ? 'Terbitkan Ulang Nomor ID'
-                              : 'Buat Nomor ID'}
+                              ? 'Terbitkan Ulang & Cetak'
+                              : 'Buat ID & Cetak Kartu'}
                         </button>
                       </div>
                     );
@@ -1030,8 +1086,11 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                         >
                           {stMeta.label}
                         </span>
-                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-indigo-50 text-indigo-800 border-indigo-200">
-                          Level: {acc.linkedCustomer?.level || acc.approvedLevel}
+                        <span
+                          title={`Level POS: ${acc.linkedCustomer?.level || acc.approvedLevel}`}
+                          className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-indigo-50 text-indigo-800 border-indigo-200"
+                        >
+                          {formatOnlineStoreTierWithPosLevel(acc.linkedCustomer?.level || acc.approvedLevel)}
                         </span>
                         {isLocked && (
                           <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md border bg-rose-100 text-rose-800 border-rose-300 tabular-nums">
@@ -1067,9 +1126,10 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                             type="button"
                             disabled={isBusy}
                             onClick={() => openApproveOrEditModal(acc, 'approve')}
+                            title="Setujui akun, terbitkan Nomor ID 12 digit, lalu unduh kartu PNG/PDF"
                             className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-50"
                           >
-                            Setujui &amp; Buat Nomor ID
+                            Setujui &amp; Cetak Kartu
                           </button>
                         )}
                         {acc.status === 'pending' && (
@@ -1099,9 +1159,10 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleResetPassword(acc)}
+                              title="Mengganti Nomor ID lama dengan yang baru lalu membuka modal unduh kartu PNG/PDF"
                               className="px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-800 text-xs font-semibold hover:bg-indigo-100 disabled:opacity-50"
                             >
-                              {isBusy ? 'Memproses...' : 'Reset Nomor ID'}
+                              {isBusy ? 'Memproses...' : 'Reset & Cetak Kartu'}
                             </button>
                             <button
                               type="button"
@@ -1494,104 +1555,128 @@ const OnlineStoreCustomerVerificationPanel: React.FC<
         </div>
       )}
 
-      {/* Modal Info Nomor ID Member (Sekali Tampil + Salin Info + Buka WA Tanpa Nomor ID di URL) */}
-      {tempDelivery && (
-        <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-lg p-5 space-y-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="text-base font-extrabold text-emerald-900">
-                  Nomor ID Member Siap Dikirim
-                </h3>
-                <p className="text-xs text-gray-600 mt-0.5">
-                  {tempDelivery.displayName} · Level POS: <strong>{tempDelivery.approvedLevel}</strong>
+      {/* Modal Info Nomor ID Member + Kartu Member Digital (Sekali Tampil + Ekspor PNG/PDF) */}
+      {tempDelivery && (() => {
+        const rawMemberId = tempDelivery.memberId || tempDelivery.tempPassword;
+        const formattedCardId = formatOnlineStoreMemberId(rawMemberId, ' • ') || rawMemberId;
+        const issuedDateLabel = new Date().toLocaleDateString('id-ID', {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+        });
+        return (
+          <div className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-3 sm:p-4">
+            <div className="bg-white rounded-2xl border border-gray-200 shadow-xl w-full max-w-2xl max-h-[92vh] overflow-y-auto p-5 space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-extrabold text-emerald-900">
+                    Kartu &amp; Nomor ID Member Siap Dikirim
+                  </h3>
+                  <p className="text-xs text-gray-600 mt-0.5">
+                    {tempDelivery.displayName} ·{' '}
+                    <strong title={`Level POS: ${tempDelivery.approvedLevel}`}>
+                      {formatOnlineStoreTierWithPosLevel(tempDelivery.approvedLevel)}
+                    </strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTempDelivery(null)}
+                  className="text-xs font-bold text-gray-500 hover:text-gray-800"
+                >
+                  Tutup
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+                <MemberCardView
+                  tenantOrStoreName={fallbackCardMeta?.storeDisplayName || ''}
+                  branchName={fallbackCardMeta?.branchName || ''}
+                  logoUrl={fallbackCardMeta?.logoUrl || ''}
+                  memberName={tempDelivery.displayName}
+                  memberPhone={tempDelivery.phoneNormalized}
+                  posLevel={tempDelivery.approvedLevel}
+                  memberIdDisplay={formattedCardId}
+                  joinedDateLabel={issuedDateLabel}
+                  statusLabel="Aktif"
+                  cardConfig={fallbackCardConfig}
+                  storeSlug={fallbackCardMeta?.slug || ''}
+                  whatsappNumber={fallbackCardMeta?.whatsappNumber || ''}
+                  pickupAddress={fallbackCardMeta?.pickupAddress || ''}
+                  openHours={fallbackCardMeta?.openHours || ''}
+                  showPosLevelHint={true}
+                  enableExport={true}
+                  exportFilePrefix={`${fallbackCardMeta?.storeDisplayName || 'member'}-${tempDelivery.displayName}`}
+                />
+              </div>
+
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-semibold text-amber-800">
+                    Nomor ID Member (12 Digit · Hanya Tampil 1 Kali):
+                  </p>
+                  <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all tabular-nums">
+                    {formatOnlineStoreMemberId(rawMemberId, ' ') || rawMemberId}
+                  </p>
+                  <p className="text-[11px] text-amber-800 mt-0.5">
+                    {tempDelivery.expiresAt
+                      ? `Berlaku s/d ${formatDateTimeId(tempDelivery.expiresAt)}`
+                      : 'Berlaku permanen hingga direset oleh Admin.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleCopyText(
+                      formatOnlineStoreMemberId(rawMemberId, ' ') || rawMemberId,
+                      'password'
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold text-amber-900 hover:bg-amber-100"
+                >
+                  {copiedDelivery === 'password' ? 'Nomor ID Tersalin!' : 'Salin Nomor ID'}
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="text-xs font-bold text-gray-800">Template Pesan WhatsApp:</p>
+                <pre className="whitespace-pre-wrap rounded-xl border border-gray-200 bg-gray-50 p-3 text-xs text-gray-800 font-sans leading-relaxed max-h-48 overflow-y-auto">
+                  {tempDelivery.whatsappMessageText}
+                </pre>
+                <p className="text-[11px] text-gray-500">
+                  Demi keamanan, tombol Buka WA tidak menaruh Nomor ID di URL. Klik{' '}
+                  <strong>Salin Info</strong> lalu tempelkan langsung di chat pelanggan.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setTempDelivery(null)}
-                className="text-xs font-bold text-gray-500 hover:text-gray-800"
-              >
-                Tutup
-              </button>
-            </div>
 
-            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="text-[11px] font-semibold text-amber-800">
-                  Nomor ID Member (12 Digit · Hanya Tampil 1 Kali):
-                </p>
-                <p className="font-mono text-xl font-extrabold tracking-wider text-gray-900 mt-0.5 select-all tabular-nums">
-                  {formatOnlineStoreMemberId(
-                    tempDelivery.memberId || tempDelivery.tempPassword,
-                    ' '
-                  ) ||
-                    tempDelivery.memberId ||
-                    tempDelivery.tempPassword}
-                </p>
-                <p className="text-[11px] text-amber-800 mt-0.5">
-                  {tempDelivery.expiresAt
-                    ? `Berlaku s/d ${formatDateTimeId(tempDelivery.expiresAt)}`
-                    : 'Berlaku permanen hingga direset oleh Admin.'}
-                </p>
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(tempDelivery.whatsappMessageText, 'message')}
+                  className="px-3.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700"
+                >
+                  {copiedDelivery === 'message' ? 'Info WA Tersalin!' : 'Salin Info'}
+                </button>
+                <a
+                  href={tempDelivery.whatsappDirectUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
+                >
+                  Buka WA ({tempDelivery.phoneNormalized})
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setTempDelivery(null)}
+                  className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50"
+                >
+                  Selesai
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopyText(
-                    formatOnlineStoreMemberId(
-                      tempDelivery.memberId || tempDelivery.tempPassword,
-                      ' '
-                    ) ||
-                      tempDelivery.memberId ||
-                      tempDelivery.tempPassword,
-                    'password'
-                  )
-                }
-                className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-bold text-amber-900 hover:bg-amber-100"
-              >
-                {copiedDelivery === 'password' ? 'Nomor ID Tersalin!' : 'Salin Nomor ID'}
-              </button>
-            </div>
-
-            <div className="space-y-1.5">
-              <p className="text-xs font-bold text-gray-800">Template Pesan WhatsApp:</p>
-              <pre className="whitespace-pre-wrap rounded-xl border border-gray-200 bg-gray-50 p-3 text-xs text-gray-800 font-sans leading-relaxed max-h-56 overflow-y-auto">
-                {tempDelivery.whatsappMessageText}
-              </pre>
-              <p className="text-[11px] text-gray-500">
-                Demi keamanan, tombol Buka WA tidak menaruh Nomor ID di URL. Klik{' '}
-                <strong>Salin Info</strong> lalu tempelkan langsung di chat pelanggan.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-gray-100">
-              <button
-                type="button"
-                onClick={() => void handleCopyText(tempDelivery.whatsappMessageText, 'message')}
-                className="px-3.5 py-2 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700"
-              >
-                {copiedDelivery === 'message' ? 'Info WA Tersalin!' : 'Salin Info'}
-              </button>
-              <a
-                href={tempDelivery.whatsappDirectUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700"
-              >
-                Buka WA ({tempDelivery.phoneNormalized})
-              </a>
-              <button
-                type="button"
-                onClick={() => setTempDelivery(null)}
-                className="px-3.5 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50"
-              >
-                Selesai
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

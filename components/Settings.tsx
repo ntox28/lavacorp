@@ -4747,6 +4747,7 @@ const Settings: React.FC<SettingsProps> = ({
                             storeOpenHours={localStoreInfo.openHours || storeInfo?.openHours || ''}
                             tenantFallbackLogoUrl={resolvedLogoUrl || localLogoPreview || ''}
                             isTenantOwner={effectiveIsOwner}
+                            currentUserLevel={currentUserLevel}
                             isDemoMode={isDemoMode}
                             getAccessToken={getAccessToken}
                             supportContact={

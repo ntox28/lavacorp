@@ -6,6 +6,7 @@ import {
   type StorefrontTemplateProps,
 } from './storefrontTypes';
 import { getPlatformOrderDomain } from '../../shared/platformDomainConfig';
+import { getOnlineStoreExclusiveTier } from '../../shared/onlineStoreTypes';
 
 const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
   payload,
@@ -103,7 +104,7 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
                   </span>
                   {customerSession?.authenticated && (
                     <span className="hidden sm:inline text-[11px] font-medium text-emerald-700">
-                      · {customerSession.effectivePriceLevel}
+                      · {getOnlineStoreExclusiveTier(customerSession.effectivePriceLevel).label}
                     </span>
                   )}
                 </button>
@@ -177,7 +178,9 @@ const EtalaseCepatTemplate: React.FC<StorefrontTemplateProps> = ({
         {customerAccountsEnabled && customerSession?.authenticated && (
           <div className="my-2.5 rounded-lg border border-emerald-200/80 bg-emerald-50/50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <div className="flex flex-wrap items-center gap-x-1.5 text-emerald-950 min-w-0">
-              <span className="font-bold">Member · {customerSession.effectivePriceLevel}</span>
+              <span className="font-bold">
+                Member · {getOnlineStoreExclusiveTier(customerSession.effectivePriceLevel).label}
+              </span>
               <span className="text-emerald-700/60">·</span>
               <span className="text-emerald-900/80 truncate">
                 {store.branchName || store.displayName}

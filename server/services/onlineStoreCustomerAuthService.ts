@@ -517,7 +517,7 @@ async function resolvePublicStoreForAuth(
       tenantId,
       targetBranchId: String(r.target_branch_id),
       slug: String(r.slug).toLowerCase(),
-      displayName: String(r.store_display_name || tenantRow.name || 'Toko Online'),
+      displayName: String(r.store_display_name || tenantRow.name || '').trim(),
       isPublished: Boolean(r.is_published),
       customerAccountsEnabled: true,
     },

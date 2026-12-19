@@ -3,13 +3,25 @@ import QRCode from 'qrcode';
 import type { BranchItem } from '../types';
 import {
   BUILTIN_ONLINE_STORE_TEMPLATES,
+  DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG,
+  DEFAULT_ONLINE_STORE_MEMBER_CARD_SECURITY_NOTE,
   ONLINE_STORE_BACKUP_CHUNK_SIZE,
   ONLINE_STORE_BACKUP_FORMAT,
+  ONLINE_STORE_CUSTOMER_PRICE_LEVELS,
+  ONLINE_STORE_MAX_MEMBER_CARD_BG_BYTES,
+  ONLINE_STORE_MEMBER_CARD_PRESETS,
   ONLINE_STORE_THEME_PRESETS,
   buildOnlineStorePublicUrl,
+  formatOnlineStoreMemberId,
+  getOnlineStoreExclusiveTier,
   isCategoryAreaBased,
+  resolveMemberCardTierAccentHex,
   type OnlineStoreAssetCategory,
   type OnlineStoreBackupPayload,
+  type OnlineStoreCustomerPriceLevel,
+  type OnlineStoreMemberCardConfig,
+  type OnlineStoreMemberCardPresetId,
+  type OnlineStoreMemberCardQrTarget,
   type OnlineStoreRestoreAssetStatus,
   type OnlineStoreRestorePreviewResult,
   type OnlineStoreStorageAssetItem,
@@ -19,6 +31,7 @@ import {
   type TenantOnlineStoreConfig,
   type TenantOnlineStoreProductAdminRow,
 } from '../shared/onlineStoreTypes';
+import { MemberCardView } from './shared/MemberCardView';
 import type { AddonCode, EffectiveAddonAccess } from '../shared/tenantAiTypes';
 import type { TenantAddonsSnapshotState } from './TenantAddonsHubPanel';
 import { getPlatformOrderDomain } from '../shared/platformDomainConfig';
@@ -49,6 +62,7 @@ interface TenantOnlineStorePanelProps {
   storeOpenHours?: string;
   tenantFallbackLogoUrl?: string;
   isTenantOwner: boolean;
+  currentUserLevel?: string;
   isDemoMode: boolean;
   getAccessToken: () => Promise<string | null>;
   supportContact?: string;
@@ -139,11 +153,13 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   storeOpenHours = '',
   tenantFallbackLogoUrl = '',
   isTenantOwner,
+  currentUserLevel,
   isDemoMode,
   getAccessToken,
   supportContact,
   onAddonStatusChanged,
 }) => {
+  const canManageMemberCard = isTenantOwner || currentUserLevel === 'Admin';
   const configCacheKey = useMemo(
     () => buildWorkspaceCacheKey(tenantId, 'global', 'onlineStore:config', 'default'),
     [tenantId]
@@ -248,7 +264,28 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogFilter, setCatalogFilter] = useState<'all' | 'published' | 'hidden'>('all');
   const [expandedProductId, setExpandedProductId] = useState<number | null>(null);
-  const [activeSubSection, setActiveSubSection] = useState<'setup' | 'catalog' | 'backup'>('setup');
+  const [activeSubSection, setActiveSubSection] = useState<
+    'setup' | 'catalog' | 'member-card' | 'backup'
+  >('setup');
+
+  // Digital Member Card state (lazy-loaded ONLY when sub-tab 'member-card' is opened)
+  const [memberCardConfig, setMemberCardConfig] = useState<OnlineStoreMemberCardConfig>(
+    () => ({ ...DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG })
+  );
+  const [memberCardLoadedStoreId, setMemberCardLoadedStoreId] = useState<string | null>(null);
+  const [isLoadingMemberCard, setIsLoadingMemberCard] = useState(false);
+  const [isSavingMemberCard, setIsSavingMemberCard] = useState(false);
+  const [uploadingCardBg, setUploadingCardBg] = useState<'card_front' | 'card_back' | null>(null);
+  const [memberCardFeedback, setMemberCardFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [memberCardPreviewSide, setMemberCardPreviewSide] = useState<'front' | 'back'>('front');
+  const [memberCardPreviewPosLevel, setMemberCardPreviewPosLevel] =
+    useState<OnlineStoreCustomerPriceLevel>('Reseller');
+  const [memberCardVerifiedBranchName, setMemberCardVerifiedBranchName] = useState<string>('');
+  const [memberCardVerifiedStoreName, setMemberCardVerifiedStoreName] = useState<string>('');
+
   const [productPhotoNotice, setProductPhotoNotice] = useState<{
     productId: number;
     type: 'success' | 'error';
@@ -851,6 +888,184 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
     },
     [getAccessToken]
   );
+
+  const loadMemberCardConfig = useCallback(async () => {
+    if (isDemoMode || !store?.id) return;
+    setIsLoadingMemberCard(true);
+    setMemberCardFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const res = await fetch('/api/tenant/online-store/member-card-config', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.ok && data.config) {
+        setMemberCardConfig(data.config as OnlineStoreMemberCardConfig);
+        setMemberCardVerifiedStoreName(String(data.storeDisplayName || '').trim());
+        setMemberCardVerifiedBranchName(String(data.branchName || '').trim());
+        setMemberCardLoadedStoreId(store.id);
+      } else if (res.status === 403) {
+        setMemberCardFeedback({
+          type: 'error',
+          text: data?.error || 'Hanya Owner atau Admin yang dapat mengelola desain kartu member.',
+        });
+      }
+    } catch {
+      setMemberCardFeedback({
+        type: 'error',
+        text: 'Gagal memuat konfigurasi kartu member. Coba muat ulang.',
+      });
+    } finally {
+      setIsLoadingMemberCard(false);
+    }
+  }, [getAccessToken, isDemoMode, store?.id]);
+
+  useEffect(() => {
+    if (
+      activeSubSection === 'member-card' &&
+      store?.id &&
+      !isDemoMode &&
+      memberCardLoadedStoreId !== store.id &&
+      !isLoadingMemberCard
+    ) {
+      void loadMemberCardConfig();
+    }
+  }, [activeSubSection, isDemoMode, isLoadingMemberCard, loadMemberCardConfig, memberCardLoadedStoreId, store?.id]);
+
+  const handleUploadMemberCardBg = async (
+    file: File | null,
+    assetKind: 'card_front' | 'card_back'
+  ) => {
+    if (!file || !canManageMemberCard || !store || isDemoMode) return;
+    setUploadingCardBg(assetKind);
+    setMemberCardFeedback(null);
+    try {
+      const compressed = await compressImageToDataUrl(
+        file,
+        1080,
+        680,
+        ONLINE_STORE_MAX_MEMBER_CARD_BG_BYTES,
+        false
+      );
+      const token = await getAccessToken();
+      if (!token) {
+        setMemberCardFeedback({
+          type: 'error',
+          text: 'Sesi login tidak ditemukan. Muat ulang halaman lalu coba kembali.',
+        });
+        return;
+      }
+
+      const res = await fetch('/api/tenant/online-store/assets/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          assetKind,
+          dataUrl: compressed.dataUrl,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setMemberCardFeedback({
+          type: 'error',
+          text: data?.error || `Gagal mengunggah gambar background kartu (HTTP ${res.status}).`,
+        });
+        return;
+      }
+
+      const sizeKb = Math.max(1, Math.round(compressed.sizeBytes / 1024));
+      if (assetKind === 'card_front') {
+        setMemberCardConfig((prev) => ({
+          ...prev,
+          frontBgUrl: String(data.publicUrl || ''),
+          frontBgStoragePath: String(data.storagePath || '') || null,
+        }));
+        setMemberCardPreviewSide('front');
+        setMemberCardFeedback({
+          type: 'success',
+          text: `Background sisi depan (${sizeKb} KB) berhasil diunggah. Klik "Simpan Desain Kartu" untuk menerapkan.`,
+        });
+      } else {
+        setMemberCardConfig((prev) => ({
+          ...prev,
+          backBgUrl: String(data.publicUrl || ''),
+          backBgStoragePath: String(data.storagePath || '') || null,
+        }));
+        setMemberCardPreviewSide('back');
+        setMemberCardFeedback({
+          type: 'success',
+          text: `Background sisi belakang (${sizeKb} KB) berhasil diunggah. Klik "Simpan Desain Kartu" untuk menerapkan.`,
+        });
+      }
+    } catch (err: unknown) {
+      setMemberCardFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Gagal memproses gambar background kartu.',
+      });
+    } finally {
+      setUploadingCardBg(null);
+    }
+  };
+
+  const handleSaveMemberCardConfig = async () => {
+    if (!canManageMemberCard || !store || isDemoMode || isSavingMemberCard) return;
+    setIsSavingMemberCard(true);
+    setMemberCardFeedback(null);
+    try {
+      const token = await getAccessToken();
+      if (!token) {
+        setMemberCardFeedback({
+          type: 'error',
+          text: 'Sesi login tidak ditemukan. Muat ulang halaman lalu coba kembali.',
+        });
+        return;
+      }
+      const res = await fetch('/api/tenant/online-store/member-card-config', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          presetId: memberCardConfig.presetId,
+          frontBgStoragePath: memberCardConfig.frontBgStoragePath,
+          backBgStoragePath: memberCardConfig.backBgStoragePath,
+          overlayOpacity: memberCardConfig.overlayOpacity,
+          qrEnabled: memberCardConfig.qrEnabled && memberCardConfig.qrTarget !== 'off',
+          qrTarget: memberCardConfig.qrEnabled ? memberCardConfig.qrTarget : 'off',
+          securityNote: memberCardConfig.securityNote,
+          tierColors: memberCardConfig.tierColors || {},
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setMemberCardFeedback({
+          type: 'error',
+          text: data?.error || `Gagal menyimpan desain kartu member (HTTP ${res.status}).`,
+        });
+        return;
+      }
+      if (data.config) {
+        setMemberCardConfig(data.config as OnlineStoreMemberCardConfig);
+      }
+      setMemberCardFeedback({
+        type: 'success',
+        text: 'Desain Kartu Member Digital berhasil disimpan untuk seluruh member toko ini.',
+      });
+    } catch {
+      setMemberCardFeedback({
+        type: 'error',
+        text: 'Koneksi gagal saat menyimpan konfigurasi kartu member.',
+      });
+    } finally {
+      setIsSavingMemberCard(false);
+    }
+  };
 
   const handleAssetUpload = async (
     file: File | null,
@@ -1950,6 +2165,17 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setActiveSubSection('member-card')}
+              className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
+                activeSubSection === 'member-card'
+                  ? 'border-indigo-600 text-indigo-700'
+                  : 'border-transparent text-gray-500 hover:text-gray-800'
+              }`}
+            >
+              3. Kartu Member Digital
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveSubSection('backup')}
               className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
                 activeSubSection === 'backup'
@@ -1957,11 +2183,11 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
                   : 'border-transparent text-gray-500 hover:text-gray-800'
               }`}
             >
-              3. Backup &amp; Restore (JSON)
+              4. Backup &amp; Restore (JSON)
             </button>
           </div>
 
-          {!isTenantOwner && (
+          {!isTenantOwner && activeSubSection !== 'member-card' && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
               Mode Baca Saja: Pengaturan Online Store & publikasi katalog dikelola oleh{' '}
               <strong>Owner Toko</strong>.
@@ -3130,6 +3356,522 @@ const TenantOnlineStorePanel: React.FC<TenantOnlineStorePanelProps> = ({
               </div>
             </div>
           )}
+
+          {/* SUB-SECTION 3: Digital Member Card Design & Live Preview (Owner & Admin Only) */}
+          {activeSubSection === 'member-card' && (() => {
+            const matchedBranch = branches.find((b) => b.id === (targetBranchId || store.targetBranchId));
+            const previewStoreName =
+              memberCardVerifiedStoreName ||
+              displayName.trim() ||
+              store.storeDisplayName ||
+              storeName ||
+              '';
+            const previewBranchName =
+              memberCardVerifiedBranchName || String(matchedBranch?.name || '').trim();
+            const previewLogo = logoUrl || tenantFallbackLogoUrl || '';
+
+            return (
+              <div className="space-y-5">
+                {!canManageMemberCard && (
+                  <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+                    Mode Baca Saja: Desain Kartu Member Digital hanya dapat diubah oleh{' '}
+                    <strong>Owner</strong> atau <strong>Admin</strong>.
+                  </div>
+                )}
+
+                {memberCardFeedback && (
+                  <div
+                    className={`rounded-xl border px-4 py-3 text-xs font-medium ${
+                      memberCardFeedback.type === 'success'
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                        : 'border-rose-200 bg-rose-50 text-rose-800'
+                    }`}
+                  >
+                    {memberCardFeedback.text}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  {/* Left Column: Controls */}
+                  <div className="lg:col-span-7 bg-white border border-gray-200 rounded-xl p-5 space-y-5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h4 className="text-sm font-bold text-gray-900">
+                          Pengaturan Kartu Member Digital 2-Sisi
+                        </h4>
+                        <p className="text-xs text-gray-500 mt-0.5">
+                          Sesuaikan latar kartu depan &amp; belakang, tingkat kontras teks, serta QR layanan toko. Nomor ID 12 digit tidak pernah disimpan di file desain maupun QR Code.
+                        </p>
+                      </div>
+                      {isLoadingMemberCard && (
+                        <span className="text-[11px] font-semibold text-indigo-600 shrink-0">
+                          Memuat...
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Built-in Presets */}
+                    <div className="space-y-2">
+                      <label className="block text-xs font-semibold text-gray-800">
+                        Preset Warna Dasar Kartu
+                      </label>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {ONLINE_STORE_MEMBER_CARD_PRESETS.map((preset) => {
+                          const selected = memberCardConfig.presetId === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              disabled={!canManageMemberCard}
+                              onClick={() =>
+                                setMemberCardConfig((prev) => ({
+                                  ...prev,
+                                  presetId: preset.id as OnlineStoreMemberCardPresetId,
+                                }))
+                              }
+                              className={`text-left p-2.5 rounded-xl border transition-all disabled:opacity-60 ${
+                                selected
+                                  ? 'border-indigo-600 bg-indigo-50/50 ring-1 ring-indigo-600/30'
+                                  : 'border-gray-200 hover:border-gray-300 bg-white'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className="h-5 w-8 rounded-md shrink-0 border border-black/10"
+                                  style={{
+                                    backgroundImage: `linear-gradient(135deg, ${preset.gradientFrom}, ${preset.gradientVia}, ${preset.gradientTo})`,
+                                  }}
+                                />
+                                <span className="text-xs font-bold text-gray-900 truncate">
+                                  {preset.label}
+                                </span>
+                              </div>
+                              <p className="text-[10px] text-gray-500 mt-1 line-clamp-2">
+                                {preset.description}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Custom Background Upload Slots (Front & Back) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-gray-100">
+                      <div className="rounded-xl border border-gray-200 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-gray-800">
+                            Background Sisi Depan
+                          </span>
+                          {memberCardConfig.frontBgUrl ? (
+                            <button
+                              type="button"
+                              disabled={!canManageMemberCard}
+                              onClick={() =>
+                                setMemberCardConfig((prev) => ({
+                                  ...prev,
+                                  frontBgUrl: '',
+                                  frontBgStoragePath: null,
+                                }))
+                              }
+                              className="text-[11px] font-semibold text-rose-600 hover:text-rose-700 disabled:opacity-50"
+                            >
+                              Reset Preset
+                            </button>
+                          ) : null}
+                        </div>
+                        <p className="text-[11px] text-gray-500">
+                          WebP/JPG/PNG (maks. 350 KB, dikompresi otomatis). Rasio ideal 16:10 / kartu CR80.
+                        </p>
+                        {memberCardConfig.frontBgUrl ? (
+                          <img
+                            src={memberCardConfig.frontBgUrl}
+                            alt="Preview Background Depan"
+                            className="w-full h-16 object-cover rounded-lg border border-gray-200"
+                          />
+                        ) : null}
+                        <label
+                          className={`inline-flex items-center justify-center w-full px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                            canManageMemberCard && !uploadingCardBg
+                              ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer'
+                              : 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                          }`}
+                        >
+                          {uploadingCardBg === 'card_front'
+                            ? 'Mengunggah...'
+                            : memberCardConfig.frontBgUrl
+                              ? 'Ganti Gambar Depan'
+                              : 'Unggah Background Depan'}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            disabled={!canManageMemberCard || Boolean(uploadingCardBg)}
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0] || null;
+                              e.target.value = '';
+                              void handleUploadMemberCardBg(file, 'card_front');
+                            }}
+                          />
+                        </label>
+                      </div>
+
+                      <div className="rounded-xl border border-gray-200 p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-gray-800">
+                            Background Sisi Belakang
+                          </span>
+                          {memberCardConfig.backBgUrl ? (
+                            <button
+                              type="button"
+                              disabled={!canManageMemberCard}
+                              onClick={() =>
+                                setMemberCardConfig((prev) => ({
+                                  ...prev,
+                                  backBgUrl: '',
+                                  backBgStoragePath: null,
+                                }))
+                              }
+                              className="text-[11px] font-semibold text-rose-600 hover:text-rose-700 disabled:opacity-50"
+                            >
+                              Reset Preset
+                            </button>
+                          ) : null}
+                        </div>
+                        <p className="text-[11px] text-gray-500">
+                          Opsional (WebP/JPG/PNG, maks. 350 KB). Jika kosong, otomatis mengikuti preset warna kartu.
+                        </p>
+                        {memberCardConfig.backBgUrl ? (
+                          <img
+                            src={memberCardConfig.backBgUrl}
+                            alt="Preview Background Belakang"
+                            className="w-full h-16 object-cover rounded-lg border border-gray-200"
+                          />
+                        ) : null}
+                        <label
+                          className={`inline-flex items-center justify-center w-full px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors ${
+                            canManageMemberCard && !uploadingCardBg
+                              ? 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer'
+                              : 'border-gray-200 bg-gray-100 text-gray-400 cursor-not-allowed'
+                          }`}
+                        >
+                          {uploadingCardBg === 'card_back'
+                            ? 'Mengunggah...'
+                            : memberCardConfig.backBgUrl
+                              ? 'Ganti Gambar Belakang'
+                              : 'Unggah Background Belakang'}
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            disabled={!canManageMemberCard || Boolean(uploadingCardBg)}
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0] || null;
+                              e.target.value = '';
+                              void handleUploadMemberCardBg(file, 'card_back');
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+
+                    {/* Contrast Overlay Slider */}
+                    <div className="space-y-1.5 pt-1 border-t border-gray-100">
+                      <div className="flex items-center justify-between text-xs">
+                        <label className="font-semibold text-gray-800">
+                          Overlay Kontras Teks (saat memakai background gambar)
+                        </label>
+                        <span className="font-mono font-bold text-indigo-700 tabular-nums">
+                          {memberCardConfig.overlayOpacity}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={35}
+                        max={85}
+                        step={5}
+                        disabled={!canManageMemberCard}
+                        value={memberCardConfig.overlayOpacity}
+                        onChange={(e) =>
+                          setMemberCardConfig((prev) => ({
+                            ...prev,
+                            overlayOpacity: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-indigo-600"
+                      />
+                      <p className="text-[11px] text-gray-500">
+                        Menjaga Nomor ID 12 digit &amp; identitas toko tetap mudah dibaca di atas gambar terang maupun ramai.
+                      </p>
+                    </div>
+
+                    {/* Optional Per-Tier Metallic Accent Color Customization */}
+                    <div className="space-y-2.5 pt-1 border-t border-gray-100">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-semibold text-gray-800">
+                            Warna Aksen &amp; Label per Tier (Opsional)
+                          </span>
+                          <p className="text-[11px] text-gray-500">
+                            Sesuaikan warna metalik label tier &amp; garis aksen kartu untuk masing-masing tingkat member.
+                          </p>
+                        </div>
+                        {Object.keys(memberCardConfig.tierColors || {}).length > 0 && (
+                          <button
+                            type="button"
+                            disabled={!canManageMemberCard}
+                            onClick={() =>
+                              setMemberCardConfig((prev) => ({
+                                ...prev,
+                                tierColors: {},
+                              }))
+                            }
+                            className="text-[11px] font-semibold text-rose-600 hover:text-rose-700 whitespace-nowrap disabled:opacity-50"
+                          >
+                            Reset Semua
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                        {ONLINE_STORE_CUSTOMER_PRICE_LEVELS.map((posLv) => {
+                          const tierMeta = getOnlineStoreExclusiveTier(posLv);
+                          const activeHex = resolveMemberCardTierAccentHex(posLv, memberCardConfig);
+                          const isCustom = Boolean(memberCardConfig.tierColors?.[posLv]);
+                          return (
+                            <div
+                              key={posLv}
+                              onClick={() => setMemberCardPreviewPosLevel(posLv)}
+                              className={`rounded-lg border p-2 transition-colors cursor-pointer ${
+                                memberCardPreviewPosLevel === posLv
+                                  ? 'border-indigo-500 bg-indigo-50/40'
+                                  : 'border-gray-200 bg-white hover:border-gray-300'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="text-[11px] font-bold text-gray-800 truncate">
+                                  {tierMeta.label}
+                                </span>
+                                <input
+                                  type="color"
+                                  aria-label={`Warna aksen tier ${tierMeta.label}`}
+                                  disabled={!canManageMemberCard}
+                                  value={activeHex}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => {
+                                    const nextHex = e.target.value;
+                                    setMemberCardPreviewPosLevel(posLv);
+                                    setMemberCardConfig((prev) => ({
+                                      ...prev,
+                                      tierColors: {
+                                        ...(prev.tierColors || {}),
+                                        [posLv]: nextHex,
+                                      },
+                                    }));
+                                  }}
+                                  className="h-5 w-6 rounded border border-gray-300 bg-transparent cursor-pointer disabled:opacity-50"
+                                />
+                              </div>
+                              <div className="mt-1 flex items-center justify-between gap-1">
+                                <span className="font-mono text-[9.5px] text-gray-500 uppercase">
+                                  {activeHex}
+                                </span>
+                                {isCustom && canManageMemberCard ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setMemberCardConfig((prev) => {
+                                        const next = { ...(prev.tierColors || {}) };
+                                        delete next[posLv];
+                                        return { ...prev, tierColors: next };
+                                      });
+                                    }}
+                                    className="text-[9.5px] font-semibold text-gray-500 hover:text-rose-600"
+                                    title="Kembalikan warna default tier ini"
+                                  >
+                                    Reset
+                                  </button>
+                                ) : null}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Non-Sensitive QR Code Setting */}
+                    <div className="space-y-2.5 pt-1 border-t border-gray-100">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <span className="text-xs font-semibold text-gray-800">
+                            QR Code di Sisi Belakang Kartu
+                          </span>
+                          <p className="text-[11px] text-gray-500">
+                            Hanya berisi tautan layanan non-sensitif (tidak memuat Nomor ID / HP member).
+                          </p>
+                        </div>
+                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-gray-700">
+                          <input
+                            type="checkbox"
+                            disabled={!canManageMemberCard}
+                            checked={memberCardConfig.qrEnabled && memberCardConfig.qrTarget !== 'off'}
+                            onChange={(e) => {
+                              const enabled = e.target.checked;
+                              setMemberCardConfig((prev) => ({
+                                ...prev,
+                                qrEnabled: enabled,
+                                qrTarget: enabled
+                                  ? prev.qrTarget === 'off'
+                                    ? 'store'
+                                    : prev.qrTarget
+                                  : 'off',
+                              }));
+                            }}
+                            className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                          />
+                          Aktifkan QR
+                        </label>
+                      </div>
+
+                      {memberCardConfig.qrEnabled && memberCardConfig.qrTarget !== 'off' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          {(
+                            [
+                              { id: 'store', label: 'Katalog Toko' },
+                              { id: 'tracking', label: 'Cek Order (/cek-order)' },
+                              { id: 'wa', label: 'WhatsApp Admin' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              disabled={!canManageMemberCard}
+                              onClick={() => {
+                                setMemberCardConfig((prev) => ({
+                                  ...prev,
+                                  qrEnabled: true,
+                                  qrTarget: opt.id as OnlineStoreMemberCardQrTarget,
+                                }));
+                                setMemberCardPreviewSide('back');
+                              }}
+                              className={`px-3 py-2 rounded-lg border text-xs font-semibold transition-colors disabled:opacity-60 ${
+                                memberCardConfig.qrTarget === opt.id
+                                  ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
+                                  : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Short Security Note */}
+                    <div className="space-y-1.5 pt-1 border-t border-gray-100">
+                      <div className="flex items-center justify-between text-xs">
+                        <label className="font-semibold text-gray-800">
+                          Catatan Keamanan Sisi Belakang
+                        </label>
+                        <span className="text-[11px] text-gray-400 tabular-nums">
+                          {memberCardConfig.securityNote.length}/160
+                        </span>
+                      </div>
+                      <textarea
+                        rows={2}
+                        maxLength={160}
+                        disabled={!canManageMemberCard}
+                        value={memberCardConfig.securityNote}
+                        onChange={(e) =>
+                          setMemberCardConfig((prev) => ({
+                            ...prev,
+                            securityNote: e.target.value,
+                          }))
+                        }
+                        placeholder={DEFAULT_ONLINE_STORE_MEMBER_CARD_SECURITY_NOTE}
+                        className="w-full rounded-lg border border-gray-300 px-3 py-2 text-xs text-gray-800 focus:border-indigo-500 focus:ring-indigo-500 disabled:bg-gray-50"
+                      />
+                    </div>
+
+                    {canManageMemberCard && (
+                      <div className="flex items-center justify-end gap-2 pt-3 border-t border-gray-100">
+                        <button
+                          type="button"
+                          disabled={isSavingMemberCard}
+                          onClick={() => void handleSaveMemberCardConfig()}
+                          className="px-5 py-2.5 rounded-lg bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+                        >
+                          {isSavingMemberCard ? 'Menyimpan...' : 'Simpan Desain Kartu Member'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right Column: Live Preview & Tier Switcher */}
+                  <div className="lg:col-span-5 bg-white border border-gray-200 rounded-xl p-5 space-y-4 lg:sticky lg:top-4">
+                    <div>
+                      <h5 className="text-xs font-bold text-gray-900 uppercase tracking-wider">
+                        Live Preview Kartu Member
+                      </h5>
+                      <p className="text-[11px] text-gray-500 mt-0.5">
+                        Pratinjau desain saja. Unduh kartu PNG/PDF dilakukan saat Buat ID atau Reset &amp; Cetak Kartu di menu <strong>Online Store → Verifikasi Pelanggan</strong>.
+                      </p>
+                    </div>
+
+                    <MemberCardView
+                      tenantOrStoreName={previewStoreName}
+                      branchName={previewBranchName}
+                      logoUrl={previewLogo}
+                      memberName="Budi Santoso"
+                      posLevel={memberCardPreviewPosLevel}
+                      memberIdDisplay={formatOnlineStoreMemberId('123420250012', ' • ')}
+                      joinedDateLabel="12/05/2025"
+                      statusLabel="Aktif"
+                      cardConfig={memberCardConfig}
+                      storeSlug={store.slug}
+                      whatsappNumber={whatsappNumber || store.whatsappNumber || storePhone}
+                      pickupAddress={pickupAddress || store.pickupAddress || storeAddress}
+                      openHours={openHours || store.openHours || storeOpenHours}
+                      side={memberCardPreviewSide}
+                      onSideChange={setMemberCardPreviewSide}
+                      showPosLevelHint={true}
+                      enableExport={false}
+                    />
+
+                    {/* Exclusive Tier Switcher (Presentation Layer Mapping) */}
+                    <div className="space-y-2 pt-2 border-t border-gray-100">
+                      <div className="text-[11px] font-semibold text-gray-700">
+                        Uji Tampilan Tier Eksklusif (Pemetaan Level POS)
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                        {ONLINE_STORE_CUSTOMER_PRICE_LEVELS.map((posLv) => {
+                          const meta = getOnlineStoreExclusiveTier(posLv);
+                          const active = memberCardPreviewPosLevel === posLv;
+                          return (
+                            <button
+                              key={posLv}
+                              type="button"
+                              onClick={() => setMemberCardPreviewPosLevel(posLv)}
+                              className={`px-2.5 py-1.5 rounded-lg border text-left transition-colors ${
+                                active
+                                  ? 'border-indigo-600 bg-indigo-50 text-indigo-800'
+                                  : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-50'
+                              }`}
+                            >
+                              <div className="text-xs font-bold leading-tight">{meta.label}</div>
+                              <div className="text-[10px] text-gray-500 truncate">POS: {posLv}</div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-[10px] text-gray-500">
+                        Logika harga &amp; data level pelanggan di POS tetap menggunakan End Customer–Corporate; label Silver–Signature hanya untuk tampilan kartu &amp; etalase member.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
         </>
       )}
 

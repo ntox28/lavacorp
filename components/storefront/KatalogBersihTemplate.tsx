@@ -6,6 +6,7 @@ import {
   type StorefrontTemplateProps,
 } from './storefrontTypes';
 import { getPlatformOrderDomain } from '../../shared/platformDomainConfig';
+import { getOnlineStoreExclusiveTier } from '../../shared/onlineStoreTypes';
 
 const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
   payload,
@@ -126,7 +127,7 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                 </span>
                 {customerSession?.authenticated && (
                   <span className="hidden sm:inline text-[11px] font-medium text-emerald-700">
-                    · Member · {customerSession.effectivePriceLevel}
+                    · Member · {getOnlineStoreExclusiveTier(customerSession.effectivePriceLevel).label}
                   </span>
                 )}
               </button>
@@ -172,7 +173,7 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: theme.accentHex }}
                 >
-                  Katalog Resmi · {store.branchName || 'Workshop'}
+                  Katalog Resmi{store.branchName ? ` · ${store.branchName}` : ''}
                 </p>
                 <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 leading-tight">
                   {store.displayName}
@@ -206,7 +207,7 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
                   className="text-xs font-semibold uppercase tracking-wider"
                   style={{ color: theme.accentHex }}
                 >
-                  Katalog Resmi · {store.branchName || 'Workshop'}
+                  Katalog Resmi{store.branchName ? ` · ${store.branchName}` : ''}
                 </p>
                 <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
                   {store.displayName}
@@ -230,7 +231,7 @@ const KatalogBersihTemplate: React.FC<StorefrontTemplateProps> = ({
           <section className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-emerald-950 min-w-0">
               <span className="font-semibold">
-                Member · {customerSession.effectivePriceLevel}
+                Member · {getOnlineStoreExclusiveTier(customerSession.effectivePriceLevel).label}
               </span>
               <span className="text-emerald-700/60">·</span>
               <span className="text-emerald-900/80 truncate">

@@ -7,12 +7,15 @@ import {
   resolvePlatformAssetUrl,
 } from '../../shared/platformBrandingConfig';
 import {
+  DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG,
   ONLINE_STORE_THEME_PRESET_MAP,
   computeStorefrontItemEstimate,
   formatOnlineStoreMemberId,
   formatOnlineStoreOrderForWhatsapp,
+  getOnlineStoreExclusiveTier,
   normalizeOnlineStoreThemePreset,
   normalizeStorefrontCustomerPhone,
+  type OnlineStoreMemberCardConfig,
   type OnlineStoreOrderItemSnapshot,
   type OnlineStoreOrderStatus,
   type OnlineStorePaymentMode,
@@ -26,6 +29,7 @@ import {
   type PublicStorefrontPayload,
   type PublicStorefrontProduct,
 } from '../../shared/onlineStoreTypes';
+import { MemberCardView } from '../shared/MemberCardView';
 import {
   TENANT_MIDTRANS_PAYMENT_METHOD_OPTIONS,
   calculateCustomerMidtransSurcharge,
@@ -329,6 +333,49 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
   const [accountOrders, setAccountOrders] = useState<PublicCustomerAccountOrderItem[]>([]);
   const [isLoadingAccountOrders, setIsLoadingAccountOrders] = useState(false);
   const [accountOrdersError, setAccountOrdersError] = useState<string | null>(null);
+
+  // Lazy Digital Member Card Config (fetched ONLY when authenticated member opens Account Drawer)
+  const [memberCardConfig, setMemberCardConfig] = useState<OnlineStoreMemberCardConfig>(() => ({
+    ...DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG,
+  }));
+  const [memberCardLoadedSlug, setMemberCardLoadedSlug] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (
+      !isAccountOpen ||
+      !payload?.store.customerAccountsEnabled ||
+      !payload?.customerSession?.authenticated ||
+      !slug ||
+      memberCardLoadedSlug === slug
+    ) {
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(
+          `/api/public/store/${encodeURIComponent(slug)}/member-card-config`,
+          { method: 'GET', credentials: 'same-origin' }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && res.ok && data?.ok && data.config) {
+          setMemberCardConfig(data.config as OnlineStoreMemberCardConfig);
+          setMemberCardLoadedSlug(slug);
+        }
+      } catch {
+        // Fallback silently to DEFAULT_ONLINE_STORE_MEMBER_CARD_CONFIG
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isAccountOpen,
+    memberCardLoadedSlug,
+    payload?.customerSession?.authenticated,
+    payload?.store.customerAccountsEnabled,
+    slug,
+  ]);
 
   // Persist cart per slug
   useEffect(() => {
@@ -639,7 +686,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
       setShowMemberIdInput(false);
       setAccountFeedback({
         type: 'success',
-        text: `Selamat datang kembali, ${nextSess.displayName}. Harga katalog kini menyesuaikan level member ${nextSess.effectivePriceLevel}.`,
+        text: `Selamat datang kembali, ${nextSess.displayName}. Harga katalog kini menyesuaikan tier ${getOnlineStoreExclusiveTier(nextSess.effectivePriceLevel).label}.`,
       });
       await loadStorefront({ silent: true });
       void loadAccountOrders();
@@ -1525,7 +1572,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                         {formatRupiah(activeProduct.regularPrice)}
                       </span>
                       <span className="text-[11px] font-semibold text-emerald-700">
-                        Harga Member Anda · {payload.customerSession.effectivePriceLevel}
+                        Harga Member Anda · {getOnlineStoreExclusiveTier(payload.customerSession.effectivePriceLevel).label}
                       </span>
                     </div>
                   )}
@@ -1785,7 +1832,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                   {payload.store.displayName}
                   {payload.customerSession?.authenticated &&
                   !payload.customerSession.mustChangePassword
-                    ? ` · Harga ${payload.customerSession.effectivePriceLevel}`
+                    ? ` · Harga Member ${getOnlineStoreExclusiveTier(payload.customerSession.effectivePriceLevel).label}`
                     : ''}
                 </p>
               </div>
@@ -2733,88 +2780,64 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
               )}
 
               {payload.customerSession?.authenticated ? (
-                /* Mode 1: Kartu Member Resmi & Riwayat Pesanan Terverifikasi */
+                /* Mode 1: Kartu Member Digital 2-Sisi (View-Only) & Riwayat Pesanan Terverifikasi */
                 <div className="space-y-4">
-                  <div className="rounded-2xl border border-slate-200 bg-gradient-to-br from-slate-900 via-slate-900 to-slate-800 text-white p-4 sm:p-5 space-y-4 shadow-sm">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="text-[10px] font-semibold uppercase tracking-widest text-slate-400">
-                          Kartu Member Resmi
-                        </p>
-                        <p className="text-xs font-semibold text-slate-200 truncate mt-0.5">
-                          {payload.store.displayName}
-                          {payload.store.branchName &&
-                          payload.store.branchName.toLowerCase() !==
-                            payload.store.displayName.toLowerCase()
-                            ? ` · ${payload.store.branchName}`
-                            : ''}
-                        </p>
-                      </div>
-                      <span className="text-[11px] font-bold text-emerald-300 whitespace-nowrap">
-                        Status: Aktif
+                  <MemberCardView
+                    tenantOrStoreName={payload.store.displayName}
+                    branchName={payload.store.branchName}
+                    logoUrl={payload.store.logoUrl || payload.store.fallbackLogoUrl || ''}
+                    memberName={payload.customerSession.displayName}
+                    memberPhone={
+                      payload.customerSession.phoneDisplay ||
+                      payload.customerSession.phoneNormalized
+                    }
+                    posLevel={payload.customerSession.effectivePriceLevel}
+                    memberIdDisplay={
+                      sessionEnteredMemberId && revealProfileMemberId
+                        ? formatOnlineStoreMemberId(sessionEnteredMemberId, ' • ')
+                        : payload.customerSession.memberIdMasked || '•••• • •••• • ••••'
+                    }
+                    joinedDateLabel={payload.customerSession.joinedDateLabel || '-'}
+                    statusLabel="Aktif"
+                    cardConfig={memberCardConfig}
+                    storeSlug={payload.store.slug}
+                    whatsappNumber={payload.store.whatsappNumber}
+                    pickupAddress={payload.store.pickupAddress}
+                    openHours={payload.store.openHours}
+                    canToggleRevealId={Boolean(sessionEnteredMemberId)}
+                    isIdRevealed={Boolean(sessionEnteredMemberId && revealProfileMemberId)}
+                    onToggleRevealId={() => setRevealProfileMemberId((v) => !v)}
+                    enableExport={false}
+                  />
+
+                  <div className="rounded-xl border border-stone-200 bg-stone-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0 text-slate-600">
+                      <span className="font-semibold text-slate-800">
+                        Tier {getOnlineStoreExclusiveTier(payload.customerSession.effectivePriceLevel).label}
+                      </span>
+                      <span className="mx-1.5 text-slate-400">·</span>
+                      <span className="font-mono text-slate-700 tabular-nums">
+                        {payload.customerSession.phoneDisplay ||
+                          payload.customerSession.phoneNormalized}
                       </span>
                     </div>
-
-                    <div className="space-y-1">
-                      <p className="text-base sm:text-lg font-extrabold tracking-tight text-white truncate">
-                        {payload.customerSession.displayName}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-300">
-                        <span className="font-semibold text-emerald-300">
-                          Member · {payload.customerSession.effectivePriceLevel}
-                        </span>
-                        <span className="text-slate-500">·</span>
-                        <span className="font-mono text-slate-200 tabular-nums">
-                          {payload.customerSession.phoneDisplay ||
-                            payload.customerSession.phoneNormalized}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="rounded-xl bg-white/8 border border-white/10 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-[10px] uppercase tracking-wider text-slate-400">
-                          Nomor ID Member
-                        </p>
-                        <p className="text-sm font-mono font-bold tracking-widest text-white tabular-nums mt-0.5">
-                          {sessionEnteredMemberId && revealProfileMemberId
-                            ? formatOnlineStoreMemberId(sessionEnteredMemberId, ' • ')
-                            : payload.customerSession.memberIdMasked || '•••• • •••• • ••••'}
-                        </p>
-                      </div>
-                      {sessionEnteredMemberId && (
-                        <button
-                          type="button"
-                          onClick={() => setRevealProfileMemberId((v) => !v)}
-                          className="text-[11px] font-semibold text-slate-300 hover:text-white whitespace-nowrap"
-                        >
-                          {revealProfileMemberId ? 'Samarkan' : 'Tampilkan'}
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <span className="text-slate-300 tabular-nums">
-                        Bergabung sejak{' '}
-                        <strong className="text-white">
-                          {payload.customerSession.joinedDateLabel || '-'}
-                        </strong>
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isAccountBusy}
-                        onClick={() => void handleAccountLogout()}
-                        className="px-3 py-1 rounded-lg border border-white/20 bg-white/10 text-[11px] font-semibold text-white hover:bg-white/20 disabled:opacity-50"
-                      >
-                        Keluar Akun
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      disabled={isAccountBusy}
+                      onClick={() => void handleAccountLogout()}
+                      className="px-3 py-1 rounded-lg border border-stone-300 bg-white text-[11px] font-semibold text-slate-700 hover:bg-stone-100 disabled:opacity-50"
+                    >
+                      Keluar Akun
+                    </button>
                   </div>
 
                   <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3.5 py-2.5 text-xs text-emerald-950 leading-relaxed">
                     Hak akses member aktif: seluruh harga katalog &amp; pemesanan online sudah
-                    otomatis menyesuaikan level{' '}
-                    <strong>{payload.customerSession.effectivePriceLevel}</strong> Anda.
+                    otomatis menyesuaikan tier{' '}
+                    <strong>
+                      {getOnlineStoreExclusiveTier(payload.customerSession.effectivePriceLevel).label}
+                    </strong>{' '}
+                    Anda.
                   </div>
 
                   {/* Riwayat Pesanan Akun (Server-Side Least Privilege) */}
@@ -2865,7 +2888,7 @@ const PublicOnlineStoreApp: React.FC<PublicOnlineStoreAppProps> = ({ platformBra
                                   </span>
                                 )}
                                 <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-stone-100 text-slate-700">
-                                  {ord.appliedPriceLevel}
+                                  {getOnlineStoreExclusiveTier(ord.appliedPriceLevel).label}
                                 </span>
                               </div>
                               <span className="text-[11px] text-slate-500">
