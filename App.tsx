@@ -135,6 +135,7 @@ import {
   isValidLoginHexColor,
 } from './shared/loginBackgroundConfig';
 import {
+  DEFAULT_LOGIN_TOPBAR_CONFIG,
   DEFAULT_PLATFORM_APP_NAME,
   DEFAULT_PLATFORM_SHORT_NAME,
   DEFAULT_PLATFORM_SLOGAN,
@@ -143,6 +144,7 @@ import {
   resolvePlatformPageTitle,
   resolvePlatformShortName,
   resolvePlatformTagline,
+  sanitizeLoginTopbarConfig,
   sanitizePlatformBrandingAssets,
 } from './shared/platformBrandingConfig';
 import {
@@ -375,6 +377,7 @@ const DEFAULT_PLATFORM_BRANDING: PlatformBranding = {
     platformName: DEFAULT_PLATFORM_APP_NAME,
     platformSlogan: DEFAULT_PLATFORM_SLOGAN,
     platformLogoUrl: "",
+    loginTopbar: { ...DEFAULT_LOGIN_TOPBAR_CONFIG },
     pageTitle: "",
     appName: DEFAULT_PLATFORM_APP_NAME,
     shortName: DEFAULT_PLATFORM_SHORT_NAME,
@@ -733,7 +736,10 @@ const App: React.FC = () => {
     currentPathname.startsWith('/dev/');
   const isBlockedDevPathOnAppDomain = isAppDomain && isDevPath;
   const isDevRoute = isAdminDomain || (!isAppDomain && !isOrderDomain && isDevPath);
-  const isRegisterRoute = !isAdminDomain && !isOrderDomain && currentPathname === '/register';
+  const isRegisterRoute =
+    !isAdminDomain &&
+    !isOrderDomain &&
+    (currentPathname === '/register' || currentPathname === '/registrasi');
   const isDemoRoute = !isAdminDomain && !isOrderDomain && currentPathname === '/demo';
   const isCekOrderRoute =
     !isOrderDomain && (currentPathname === '/cek-order' || currentPathname.startsWith('/cek-order/'));
@@ -838,7 +844,13 @@ const App: React.FC = () => {
       }
       return;
     }
-    if (isDemoMode && (currentPathname === '/demo' || currentPathname === '/login' || currentPathname === '/register')) {
+    if (
+      isDemoMode &&
+      (currentPathname === '/demo' ||
+        currentPathname === '/login' ||
+        currentPathname === '/register' ||
+        currentPathname === '/registrasi')
+    ) {
       window.history.replaceState({}, '', '/');
       setCurrentPathname('/');
       return;
@@ -937,11 +949,13 @@ const App: React.FC = () => {
         const rawVal = data.value as Partial<PlatformBranding>;
         const sanitizedAssets = sanitizePlatformBrandingAssets(rawVal?.assets);
         const sanitizedDomains = sanitizePlatformDomainConfig(rawVal?.domains);
+        const sanitizedLoginTopbar = sanitizeLoginTopbarConfig(rawVal?.loginTopbar);
         const merged: PlatformBranding = {
           ...DEFAULT_PLATFORM_BRANDING,
           ...rawVal,
           assets: sanitizedAssets,
           domains: sanitizedDomains,
+          loginTopbar: sanitizedLoginTopbar,
           platformLogoUrl: sanitizedAssets.logoFull?.url || rawVal?.platformLogoUrl || '',
           visibility: {
             ...DEFAULT_PLATFORM_BRANDING.visibility!,
@@ -3644,10 +3658,14 @@ const App: React.FC = () => {
     }
   }, []);
 
-  const handleNavigateToRegister = useCallback(() => {
+  const handleNavigateToRegister = useCallback((targetPath?: string) => {
     if (typeof window !== 'undefined') {
-      window.history.pushState({}, '', '/register');
-      setCurrentPathname('/register');
+      const nextPath =
+        targetPath && targetPath.startsWith('/') && !targetPath.startsWith('//')
+          ? targetPath
+          : '/registrasi';
+      window.history.pushState({}, '', nextPath);
+      setCurrentPathname(nextPath);
     }
   }, []);
 
@@ -4162,6 +4180,7 @@ const App: React.FC = () => {
             (activePath === '/dev' || activePath === '/dev/admin' || activePath.startsWith('/dev/'));
           if (
             activePath !== '/register' &&
+            activePath !== '/registrasi' &&
             activePath !== '/demo' &&
             activePath !== '/cek-order' &&
             !activePath.startsWith('/cek-order/') &&
@@ -12691,11 +12710,13 @@ const App: React.FC = () => {
   const handlePlatformBrandingUpdated = useCallback((nextBranding: PlatformBranding) => {
     const sanitizedAssets = sanitizePlatformBrandingAssets(nextBranding?.assets);
     const sanitizedDomains = sanitizePlatformDomainConfig(nextBranding?.domains);
+    const sanitizedLoginTopbar = sanitizeLoginTopbarConfig(nextBranding?.loginTopbar);
     const merged: PlatformBranding = {
       ...DEFAULT_PLATFORM_BRANDING,
       ...nextBranding,
       assets: sanitizedAssets,
       domains: sanitizedDomains,
+      loginTopbar: sanitizedLoginTopbar,
       platformLogoUrl: sanitizedAssets.logoFull?.url || nextBranding?.platformLogoUrl || '',
       visibility: {
         ...DEFAULT_PLATFORM_BRANDING.visibility!,
@@ -13067,7 +13088,6 @@ const App: React.FC = () => {
           platformBranding={platformBranding}
           onTenantSelected={handleTenantSelected}
           onNavigateToRegister={handleNavigateToRegister}
-          onEnterDemoMode={handleEnterDemoMode}
         />
       </>
     );

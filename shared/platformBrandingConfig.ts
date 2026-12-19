@@ -342,11 +342,221 @@ function versionStampFromIso(iso?: string): string | undefined {
   return iso.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 20) || undefined;
 }
 
+export interface LoginTopbarConfig {
+  /** URL logo khusus topbar halaman Masuk Toko (opsional; fallback ke loginLogoUrl -> logoFull) */
+  logoUrl?: string;
+  /** Path Supabase Storage (platform-branding/...) untuk pembersihan file yatim saat diganti/direset */
+  logoStoragePath?: string;
+  /** Tampilkan tautan website utama (marketingUrl) di topbar Masuk Toko */
+  showMarketingLink: boolean;
+  /** Label kustom tautan website utama (opsional; fallback ke domain marketingUrl) */
+  marketingLinkLabel?: string;
+  /** Tampilkan tautan Daftar di topbar Masuk Toko */
+  showRegisterLink: boolean;
+  /** Label kustom tautan Daftar (opsional; default "Daftar") */
+  registerLinkLabel?: string;
+  /** Opsional: URL tujuan tautan Daftar (/registrasi, /register, atau https://... yang valid) */
+  registerUrl?: string;
+}
+
+export const LOGIN_TOPBAR_LABEL_MAX_LENGTH = 40;
+export const LOGIN_TOPBAR_URL_MAX_LENGTH = 240;
+
+export const DEFAULT_LOGIN_TOPBAR_CONFIG: LoginTopbarConfig = {
+  logoUrl: '',
+  showMarketingLink: true,
+  marketingLinkLabel: '',
+  showRegisterLink: true,
+  registerLinkLabel: 'Daftar',
+  registerUrl: '',
+};
+
+/**
+ * Validasi & normalisasi URL tujuan tombol/tautan Daftar.
+ * Mengizinkan path relatif aman diawali `/` (mis. `/registrasi` atau `/register`)
+ * atau URL `https://` valid (serta `http://localhost` saat pengembangan lokal).
+ * Menolak protokol berbahaya (`javascript:`, `data:`, `blob:`, `vbscript:`, `//`, kredensial URL).
+ */
+export function normalizeSafeRegisterTargetUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > LOGIN_TOPBAR_URL_MAX_LENGTH) return null;
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return null;
+  if (trimmed.startsWith('//')) return null;
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.includes('..') || trimmed.includes('\\')) return null;
+    return trimmed;
+  }
+
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+      ? null
+      : `https://${trimmed}`;
+
+  if (!withScheme) return null;
+
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
+      return null;
+    }
+    if (!host || (!isLocal && !host.includes('.'))) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizeLoginTopbarConfig(raw: unknown): LoginTopbarConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_LOGIN_TOPBAR_CONFIG };
+  }
+  const src = raw as Record<string, unknown>;
+
+  const rawLogoUrl = typeof src.logoUrl === 'string' ? src.logoUrl.trim() : '';
+  const logoUrl = rawLogoUrl && isSafePlatformBrandingAssetUrl(rawLogoUrl) ? rawLogoUrl : '';
+  const logoStoragePath =
+    logoUrl && isSafePlatformBrandingStoragePath(src.logoStoragePath)
+      ? src.logoStoragePath.trim()
+      : undefined;
+
+  const marketingLinkLabel =
+    typeof src.marketingLinkLabel === 'string'
+      ? src.marketingLinkLabel.trim().slice(0, LOGIN_TOPBAR_LABEL_MAX_LENGTH)
+      : '';
+  const registerLinkLabel =
+    typeof src.registerLinkLabel === 'string'
+      ? src.registerLinkLabel.trim().slice(0, LOGIN_TOPBAR_LABEL_MAX_LENGTH)
+      : DEFAULT_LOGIN_TOPBAR_CONFIG.registerLinkLabel || 'Daftar';
+
+  const registerUrl = normalizeSafeRegisterTargetUrl(src.registerUrl) || '';
+
+  return {
+    logoUrl,
+    ...(logoStoragePath ? { logoStoragePath } : {}),
+    showMarketingLink: src.showMarketingLink !== false,
+    marketingLinkLabel,
+    showRegisterLink: src.showRegisterLink !== false,
+    registerLinkLabel,
+    registerUrl,
+  };
+}
+
+export function validateLoginTopbarConfigPayload(
+  raw: unknown
+): { ok: true; value: LoginTopbarConfig } | { ok: false; error: string } {
+  if (raw === null || raw === undefined) {
+    return { ok: true, value: { ...DEFAULT_LOGIN_TOPBAR_CONFIG } };
+  }
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'Format pengaturan topbar halaman Masuk Toko tidak valid.' };
+  }
+
+  const src = raw as Record<string, unknown>;
+
+  if (src.showMarketingLink !== undefined && typeof src.showMarketingLink !== 'boolean') {
+    return { ok: false, error: 'Status tampil tautan website utama topbar harus berupa ya/tidak.' };
+  }
+  if (src.showRegisterLink !== undefined && typeof src.showRegisterLink !== 'boolean') {
+    return { ok: false, error: 'Status tampil tautan Daftar topbar harus berupa ya/tidak.' };
+  }
+
+  let logoUrl = '';
+  if (src.logoUrl !== undefined && src.logoUrl !== null && src.logoUrl !== '') {
+    if (typeof src.logoUrl !== 'string') {
+      return { ok: false, error: 'Format URL logo topbar tidak valid.' };
+    }
+    const trimmed = src.logoUrl.trim();
+    if (trimmed && !isSafePlatformBrandingAssetUrl(trimmed)) {
+      return {
+        ok: false,
+        error: 'URL atau data gambar logo topbar tidak valid atau melebihi batas ukuran.',
+      };
+    }
+    logoUrl = trimmed;
+  }
+
+  let logoStoragePath: string | undefined;
+  if (logoUrl && src.logoStoragePath !== undefined && src.logoStoragePath !== null && src.logoStoragePath !== '') {
+    if (!isSafePlatformBrandingStoragePath(src.logoStoragePath)) {
+      return { ok: false, error: 'Path penyimpanan logo topbar tidak valid.' };
+    }
+    logoStoragePath = src.logoStoragePath.trim();
+  }
+
+  let marketingLinkLabel = '';
+  if (src.marketingLinkLabel !== undefined && src.marketingLinkLabel !== null) {
+    if (typeof src.marketingLinkLabel !== 'string') {
+      return { ok: false, error: 'Label tautan website utama topbar harus berupa teks.' };
+    }
+    marketingLinkLabel = src.marketingLinkLabel.trim();
+    if (marketingLinkLabel.length > LOGIN_TOPBAR_LABEL_MAX_LENGTH) {
+      return {
+        ok: false,
+        error: `Label tautan website utama maksimal ${LOGIN_TOPBAR_LABEL_MAX_LENGTH} karakter.`,
+      };
+    }
+  }
+
+  let registerLinkLabel = DEFAULT_LOGIN_TOPBAR_CONFIG.registerLinkLabel || 'Daftar';
+  if (src.registerLinkLabel !== undefined && src.registerLinkLabel !== null) {
+    if (typeof src.registerLinkLabel !== 'string') {
+      return { ok: false, error: 'Label tautan Daftar topbar harus berupa teks.' };
+    }
+    const trimmed = src.registerLinkLabel.trim();
+    if (trimmed.length > LOGIN_TOPBAR_LABEL_MAX_LENGTH) {
+      return {
+        ok: false,
+        error: `Label tautan Daftar maksimal ${LOGIN_TOPBAR_LABEL_MAX_LENGTH} karakter.`,
+      };
+    }
+    registerLinkLabel = trimmed || 'Daftar';
+  }
+
+  let registerUrl = '';
+  if (src.registerUrl !== undefined && src.registerUrl !== null && src.registerUrl !== '') {
+    if (typeof src.registerUrl !== 'string') {
+      return { ok: false, error: 'URL tujuan tautan Daftar harus berupa teks yang valid.' };
+    }
+    const trimmed = src.registerUrl.trim();
+    if (trimmed) {
+      const normalized = normalizeSafeRegisterTargetUrl(trimmed);
+      if (!normalized) {
+        return {
+          ok: false,
+          error:
+            'URL tujuan tautan Daftar tidak valid. Gunakan jalur /registrasi, /register, atau URL HTTPS yang aman.',
+        };
+      }
+      registerUrl = normalized;
+    }
+  }
+
+  return {
+    ok: true,
+    value: {
+      logoUrl,
+      ...(logoStoragePath ? { logoStoragePath } : {}),
+      showMarketingLink: src.showMarketingLink !== false,
+      marketingLinkLabel,
+      showRegisterLink: src.showRegisterLink !== false,
+      registerLinkLabel,
+      registerUrl,
+    },
+  };
+}
+
 export interface BrandingLikeForResolve {
   platformName?: string;
   platformSlogan?: string;
   platformLogoUrl?: string;
   loginLogoUrl?: string;
+  loginTopbar?: Partial<LoginTopbarConfig> | null;
   pageTitle?: string;
   appName?: string;
   shortName?: string;
@@ -396,6 +606,44 @@ export function resolvePlatformLoginLogoUrl(
     }
   }
   return resolvePlatformAssetUrl(branding, 'logoFull');
+}
+
+/**
+ * Resolve logo untuk Topbar Masuk Toko & fallback logo latar gelap pada halaman Login Aplikasi.
+ * Urutan prioritas aman: `loginTopbar.logoUrl` -> `loginLogoUrl` -> `assets.logoFull` -> `/logo-full.svg`.
+ */
+export function resolvePlatformTopbarLogoUrl(
+  branding: BrandingLikeForResolve | null | undefined
+): string {
+  const customTopbarLogo = (branding?.loginTopbar?.logoUrl || '').trim();
+  if (customTopbarLogo && isSafePlatformBrandingAssetUrl(customTopbarLogo)) {
+    return customTopbarLogo;
+  }
+  const customLoginLogo = (branding?.loginLogoUrl || '').trim();
+  if (customLoginLogo && isSafePlatformBrandingAssetUrl(customLoginLogo)) {
+    return customLoginLogo;
+  }
+  return resolvePlatformAssetUrl(branding, 'logoFull');
+}
+
+/**
+ * Resolve tujuan tautan/tombol Daftar pada Masuk Toko dengan validasi protokol aman.
+ * Default ke jalur internal `/registrasi` (yang ditangani langsung oleh RegisterPage).
+ */
+export function resolveLoginTopbarRegisterTarget(
+  branding: BrandingLikeForResolve | null | undefined
+): { href: string; isExternal: boolean } {
+  const configured = normalizeSafeRegisterTargetUrl(branding?.loginTopbar?.registerUrl);
+  if (configured) {
+    return {
+      href: configured,
+      isExternal: /^https?:\/\//i.test(configured),
+    };
+  }
+  return {
+    href: '/registrasi',
+    isExternal: false,
+  };
 }
 
 export function resolvePlatformAssetMimeType(

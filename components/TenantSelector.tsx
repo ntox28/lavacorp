@@ -1,12 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { type PlatformBranding } from '../types';
-import { SparklesIcon } from './Icons';
-import {
-  generateDemoCredentials,
-  activateDemoSession,
-  getDemoSession,
-} from '../src/demo/demoSessionManager';
-import { resetDemoDatabase } from '../src/demo/demoSupabaseAdapter';
 import {
   resolveTenantByQuery,
   saveSelectedTenant,
@@ -14,60 +7,88 @@ import {
 } from '../src/utils/tenantSelection';
 import LoginBackgroundShell from './LoginBackgroundShell';
 import {
+  DEFAULT_PLATFORM_APP_NAME,
+  DEFAULT_PLATFORM_SLOGAN,
+  resolveLoginTopbarRegisterTarget,
   resolvePlatformAssetUrl,
   resolvePlatformLoginLogoUrl,
+  resolvePlatformTopbarLogoUrl,
+  sanitizeLoginTopbarConfig,
 } from '../shared/platformBrandingConfig';
+import {
+  getPlatformMarketingDomain,
+  getPlatformMarketingOrigin,
+} from '../shared/platformDomainConfig';
 
 interface TenantSelectorProps {
   platformBranding?: PlatformBranding;
   onTenantSelected: (tenant: SelectedTenant) => void;
-  onNavigateToRegister?: () => void;
-  onEnterDemoMode?: () => void;
+  onNavigateToRegister?: (targetPath?: string) => void;
 }
 
 const TenantSelector: React.FC<TenantSelectorProps> = ({
   platformBranding,
   onTenantSelected,
   onNavigateToRegister,
-  onEnterDemoMode,
 }) => {
   const [tenantQuery, setTenantQuery] = useState('');
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [topbarLogoExhausted, setTopbarLogoExhausted] = useState(false);
+  const [formLogoExhausted, setFormLogoExhausted] = useState(false);
 
   const showPlatformLogo = platformBranding?.visibility?.showPlatformLogo !== false;
   const showPlatformName = platformBranding?.visibility?.showPlatformName !== false;
   const showPlatformSlogan = platformBranding?.visibility?.showPlatformSlogan !== false;
   const showSupportContact = platformBranding?.visibility?.showSupportContact !== false;
 
-  const brandName = platformBranding?.platformName?.trim() || 'NALAMEDIA';
-  const brandSlogan = platformBranding?.platformSlogan?.trim() || '';
+  const brandName = platformBranding?.platformName?.trim() || DEFAULT_PLATFORM_APP_NAME;
+  const brandSlogan = platformBranding?.platformSlogan?.trim() || DEFAULT_PLATFORM_SLOGAN;
   const supportContact = platformBranding?.supportContact?.trim() || '';
+
+  const topbarConfig = sanitizeLoginTopbarConfig(platformBranding?.loginTopbar);
+  const topbarLogoUrl = resolvePlatformTopbarLogoUrl(platformBranding);
+  const loginDarkLogoUrl = resolvePlatformLoginLogoUrl(platformBranding, {
+    hasBackgroundImage: true,
+  });
   const brandLogoFallbackUrl = resolvePlatformAssetUrl(platformBranding, 'logoFull');
 
-  const handleQuickDemoClick = () => {
-    setError('');
-    let demo = getDemoSession();
-    if (!demo) {
-      demo = generateDemoCredentials({
-        storeName: 'Cetak Cepat Studio Demo',
-        ownerName: 'Pengguna Demo Cepat',
-      });
-      resetDemoDatabase(demo);
-    }
-    activateDemoSession(demo);
-    if (onEnterDemoMode) {
-      onEnterDemoMode();
-    } else {
-      window.location.href = '/';
-    }
-  };
+  const marketingHref = getPlatformMarketingOrigin(platformBranding?.domains);
+  const marketingDomain = getPlatformMarketingDomain(platformBranding?.domains);
+  const marketingLabel = topbarConfig.marketingLinkLabel?.trim() || marketingDomain;
 
-  const handleRegisterClick = () => {
+  const registerTarget = resolveLoginTopbarRegisterTarget(platformBranding);
+  const registerLabel = topbarConfig.registerLinkLabel?.trim() || 'Daftar';
+
+  useEffect(() => {
+    setTopbarLogoExhausted(false);
+  }, [topbarLogoUrl]);
+
+  useEffect(() => {
+    setFormLogoExhausted(false);
+  }, [loginDarkLogoUrl, topbarLogoUrl]);
+
+  const isDefaultNalaBrand =
+    brandName.toUpperCase() === DEFAULT_PLATFORM_APP_NAME &&
+    brandSlogan.toLowerCase() === DEFAULT_PLATFORM_SLOGAN.toLowerCase();
+
+  const introProductTitle = isDefaultNalaBrand
+    ? 'Nala Digital Printing Management'
+    : brandSlogan
+      ? `${brandName} — ${brandSlogan}`
+      : brandName;
+
+  const handleRegisterNavigation = (e?: React.MouseEvent<HTMLAnchorElement | HTMLButtonElement>) => {
+    if (registerTarget.isExternal) {
+      return;
+    }
+    if (e) {
+      e.preventDefault();
+    }
     if (onNavigateToRegister) {
-      onNavigateToRegister();
+      onNavigateToRegister(registerTarget.href);
     } else {
-      window.location.href = '/register';
+      window.location.href = registerTarget.href;
     }
   };
 
@@ -98,147 +119,239 @@ const TenantSelector: React.FC<TenantSelectorProps> = ({
     }
   };
 
+  const showTopbarMarketing = topbarConfig.showMarketingLink !== false && Boolean(marketingHref);
+  const showTopbarRegister = topbarConfig.showRegisterLink !== false;
+
   return (
-    <LoginBackgroundShell loginBackground={platformBranding?.loginBackground}>
-      {({ hasBackgroundImage }) => {
-        const effectiveLogoUrl = resolvePlatformLoginLogoUrl(platformBranding, {
-          hasBackgroundImage,
-        });
+    <LoginBackgroundShell loginBackground={platformBranding?.loginBackground} layout="split">
+      {({ accentColor }) => {
+        const primaryBtnClass = accentColor
+          ? 'bg-pink-600 hover:bg-pink-700 focus:ring-pink-500 text-white'
+          : 'bg-[#F08519] hover:bg-[#d97412] focus:ring-[#F08519] text-white';
+
+        const formLogoUrl = loginDarkLogoUrl || topbarLogoUrl || brandLogoFallbackUrl;
+
         return (
-        <div className="w-full max-w-md">
-          {showPlatformLogo && (
-            <div className="flex flex-col items-center mb-6">
-              <img
-                key={effectiveLogoUrl}
-                src={effectiveLogoUrl}
-                alt={brandName}
-                referrerPolicy="no-referrer"
-                onError={(e) => {
-                  const img = e.currentTarget;
-                  const stage = img.dataset.fallbackStage || '0';
-                  if (stage === '0' && brandLogoFallbackUrl && img.src !== brandLogoFallbackUrl) {
-                    img.dataset.fallbackStage = '1';
-                    img.src = brandLogoFallbackUrl;
-                  } else if (stage !== '2' && !img.src.endsWith('/logo-full.svg')) {
-                    img.dataset.fallbackStage = '2';
-                    img.src = '/logo-full.svg';
-                  }
-                }}
-                className={`h-16 max-w-[240px] w-auto object-contain transition-all duration-300 ${
-                  hasBackgroundImage ? 'drop-shadow-[0_2px_8px_rgba(0,0,0,0.45)]' : ''
-                }`}
-              />
-            </div>
-          )}
+          <div className="min-h-screen w-full flex flex-col">
+            {/* Topbar Masuk Toko */}
+            <header className="w-full">
+              <div className="w-full max-w-[1360px] mx-auto px-5 sm:px-8 lg:px-12 pt-5 sm:pt-7 pb-3 flex items-center justify-between gap-4 sm:gap-8">
+                <div className="flex items-center gap-4 sm:gap-7 min-w-0">
+                  <a
+                    href="/"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      setError('');
+                    }}
+                    className="inline-flex items-center shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60 rounded-md"
+                    aria-label={brandName}
+                  >
+                    {!topbarLogoExhausted ? (
+                      <img
+                        key={topbarLogoUrl}
+                        src={topbarLogoUrl}
+                        alt={brandName}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          const stage = img.dataset.fallbackStage || '0';
+                          if (stage === '0' && loginDarkLogoUrl && img.src !== loginDarkLogoUrl) {
+                            img.dataset.fallbackStage = '1';
+                            img.src = loginDarkLogoUrl;
+                          } else if (
+                            stage !== '2' &&
+                            brandLogoFallbackUrl &&
+                            img.src !== brandLogoFallbackUrl
+                          ) {
+                            img.dataset.fallbackStage = '2';
+                            img.src = brandLogoFallbackUrl;
+                          } else if (stage !== '3' && !img.src.endsWith('/logo-full.svg')) {
+                            img.dataset.fallbackStage = '3';
+                            img.src = '/logo-full.svg';
+                          } else {
+                            setTopbarLogoExhausted(true);
+                          }
+                        }}
+                        className="h-9 sm:h-11 max-w-[170px] sm:max-w-[220px] w-auto object-contain drop-shadow-[0_2px_10px_rgba(0,0,0,0.5)]"
+                      />
+                    ) : (
+                      <span className="text-lg sm:text-xl font-extrabold tracking-tight text-white whitespace-nowrap">
+                        {brandName}
+                      </span>
+                    )}
+                  </a>
 
-          <div
-            className={`bg-white rounded-xl border p-6 sm:p-8 space-y-6 ${
-              hasBackgroundImage
-                ? 'shadow-2xl border-white/80'
-                : 'shadow-lg border-gray-200'
-            }`}
-          >
-          <div className="text-center">
-            {showPlatformName && (
-              <h1 className="text-xl font-bold text-gray-900">
-                {brandName}
-              </h1>
-            )}
-            {showPlatformSlogan && brandSlogan && (
-              showPlatformName ? (
-                <p className="text-xs font-medium text-gray-600 mt-0.5">
-                  {brandSlogan}
-                </p>
-              ) : (
-                <h1 className="text-xl font-bold text-gray-900">
-                  {brandSlogan}
+                  {(showTopbarMarketing || showTopbarRegister) && (
+                    <nav
+                      aria-label="Navigasi utama"
+                      className="flex items-center gap-3 sm:gap-4 text-xs sm:text-sm font-semibold text-white/90 min-w-0"
+                    >
+                      {showTopbarMarketing && (
+                        <a
+                          href={marketingHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="whitespace-nowrap truncate max-w-[140px] sm:max-w-[220px] hover:text-[#F08519] transition-colors py-1"
+                        >
+                          {marketingLabel}
+                        </a>
+                      )}
+                      {showTopbarMarketing && showTopbarRegister && (
+                        <span aria-hidden="true" className="text-white/35 select-none">
+                          |
+                        </span>
+                      )}
+                      {showTopbarRegister && (
+                        <a
+                          href={registerTarget.href}
+                          onClick={handleRegisterNavigation}
+                          className="whitespace-nowrap shrink-0 hover:text-[#F08519] transition-colors py-1"
+                        >
+                          {registerLabel}
+                        </a>
+                      )}
+                    </nav>
+                  )}
+                </div>
+              </div>
+            </header>
+
+            {/* Konten Utama Split-Screen */}
+            <main className="flex-1 w-full max-w-[1360px] mx-auto px-5 sm:px-8 lg:px-12 py-8 sm:py-12 grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
+              {/* Sisi Kiri: Headline Sambutan & Deskripsi Singkat */}
+              <section className="lg:col-span-7 space-y-5 sm:space-y-6 text-left">
+                <h1 className="text-5xl sm:text-6xl lg:text-[4.75rem] xl:text-[5.5rem] font-extrabold tracking-tight leading-[0.98] text-white drop-shadow-[0_4px_24px_rgba(0,0,0,0.45)]">
+                  Welcome
+                  <br />
+                  Back
                 </h1>
-              )
-            )}
-            <p
-              className={
-                showPlatformName || (showPlatformSlogan && brandSlogan)
-                  ? 'text-sm text-gray-500 mt-1.5'
-                  : 'text-base font-semibold text-gray-800'
-              }
-            >
-              Isi Dengan Nama Toko Percetakan Anda.
-            </p>
+                <p className="max-w-xl text-sm sm:text-base lg:text-[17px] leading-relaxed text-white/90 font-medium drop-shadow-[0_2px_12px_rgba(0,0,0,0.55)]">
+                  {introProductTitle} adalah aplikasi untuk mengintegrasikan alur order, proses
+                  produksi, dan laporan usaha percetakan. Mulai dari pencatatan transaksi, stok, dan
+                  keuangan hingga pemantauan multi-cabang dalam satu sistem terpusat agar
+                  operasional lebih efisien dan terukur.
+                </p>
+              </section>
+
+              {/* Sisi Kanan: Form Masuk Toko (Tanpa Kotak Modal Putih) */}
+              <section className="lg:col-span-5 flex justify-center lg:justify-end">
+                <div className="w-full max-w-[380px] space-y-5">
+                  <div className="flex flex-col items-center text-center space-y-2">
+                    {showPlatformLogo && !formLogoExhausted && (
+                      <img
+                        key={formLogoUrl}
+                        src={formLogoUrl}
+                        alt={brandName}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          const stage = img.dataset.fallbackStage || '0';
+                          if (stage === '0' && topbarLogoUrl && img.src !== topbarLogoUrl) {
+                            img.dataset.fallbackStage = '1';
+                            img.src = topbarLogoUrl;
+                          } else if (
+                            stage !== '2' &&
+                            brandLogoFallbackUrl &&
+                            img.src !== brandLogoFallbackUrl
+                          ) {
+                            img.dataset.fallbackStage = '2';
+                            img.src = brandLogoFallbackUrl;
+                          } else if (stage !== '3' && !img.src.endsWith('/logo-full.svg')) {
+                            img.dataset.fallbackStage = '3';
+                            img.src = '/logo-full.svg';
+                          } else {
+                            setFormLogoExhausted(true);
+                          }
+                        }}
+                        className="h-12 sm:h-14 max-w-[230px] w-auto object-contain drop-shadow-[0_4px_14px_rgba(0,0,0,0.55)]"
+                      />
+                    )}
+
+                    <div className="space-y-1">
+                      {showPlatformName && (
+                        <h2 className="text-lg sm:text-xl font-bold text-white tracking-tight drop-shadow-[0_2px_8px_rgba(0,0,0,0.5)]">
+                          {brandName}
+                        </h2>
+                      )}
+                      {showPlatformSlogan && brandSlogan && (
+                        <p
+                          className={
+                            showPlatformName
+                              ? 'text-xs sm:text-sm font-semibold text-white/90 drop-shadow-[0_1px_6px_rgba(0,0,0,0.5)]'
+                              : 'text-base sm:text-lg font-bold text-white drop-shadow-[0_2px_8px_rgba(0,0,0,0.5)]'
+                          }
+                        >
+                          {brandSlogan}
+                        </p>
+                      )}
+                      <p className="text-xs sm:text-sm text-white/80 drop-shadow-[0_1px_6px_rgba(0,0,0,0.5)]">
+                        Isi dengan nama toko percetakan Anda.
+                      </p>
+                    </div>
+                  </div>
+
+                  <form onSubmit={handleSubmit} className="space-y-4" autoComplete="off">
+                    <div>
+                      <label
+                        htmlFor="tenant-query"
+                        className="block text-sm font-semibold text-white mb-1.5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.55)]"
+                      >
+                        Apa nama toko percetakan Anda?
+                      </label>
+                      <input
+                        id="tenant-query"
+                        name="tenantQuery"
+                        type="text"
+                        required
+                        autoFocus
+                        placeholder="Contoh: Nala Media atau nala_media"
+                        value={tenantQuery}
+                        onChange={(e) => {
+                          setTenantQuery(e.target.value);
+                          if (error) setError('');
+                        }}
+                        className="w-full min-h-[44px] px-3.5 py-2.5 bg-white text-slate-900 placeholder:text-slate-400 rounded-lg shadow-lg border border-white/20 text-sm focus:outline-none focus:ring-2 focus:ring-[#F08519]/80 focus:border-transparent"
+                      />
+                    </div>
+
+                    {error && (
+                      <div className="text-center text-xs sm:text-sm bg-red-950/80 border border-red-400/50 text-red-100 rounded-lg px-3.5 py-2.5 backdrop-blur-sm">
+                        {error}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-3 pt-1">
+                      <button
+                        type="submit"
+                        disabled={isSubmitting}
+                        className={`w-full min-h-[44px] flex justify-center items-center py-2.5 px-4 rounded-lg shadow-lg text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-slate-950 disabled:opacity-60 transition-colors whitespace-nowrap ${primaryBtnClass}`}
+                      >
+                        {isSubmitting ? 'Memeriksa...' : 'Lanjutkan'}
+                      </button>
+                      <a
+                        href={registerTarget.href}
+                        onClick={handleRegisterNavigation}
+                        aria-disabled={isSubmitting}
+                        className={`w-full min-h-[44px] flex justify-center items-center py-2.5 px-4 rounded-lg border border-white/35 bg-white/10 hover:bg-white/20 text-white text-sm font-semibold backdrop-blur-sm focus:outline-none focus:ring-2 focus:ring-white/60 transition-colors whitespace-nowrap ${
+                          isSubmitting ? 'pointer-events-none opacity-60' : ''
+                        }`}
+                      >
+                        Daftar Akun
+                      </a>
+                    </div>
+                  </form>
+
+                  {showSupportContact && supportContact && (
+                    <div className="pt-2 text-center">
+                      <p className="text-xs text-white/75 truncate drop-shadow-[0_1px_4px_rgba(0,0,0,0.5)]">
+                        Bantuan: <span className="font-semibold text-white">{supportContact}</span>
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </main>
           </div>
-
-          <form onSubmit={handleSubmit} className="space-y-4" autoComplete="off">
-            <div>
-              <label htmlFor="tenant-query" className="block text-sm font-medium text-gray-700">
-                Apa Nama Toko Percetakan Anda?
-              </label>
-              <div className="mt-1">
-                <input
-                  id="tenant-query"
-                  name="tenantQuery"
-                  type="text"
-                  required
-                  autoFocus
-                  placeholder="Contoh: Nala Media atau nala_media"
-                  value={tenantQuery}
-                  onChange={(e) => {
-                    setTenantQuery(e.target.value);
-                    if (error) setError('');
-                  }}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-pink-500/40 focus:border-pink-500"
-                />
-              </div>
-            </div>
-
-            {error && (
-              <div className="text-center text-sm bg-red-50 border border-red-200 text-red-700 rounded-md p-2.5">
-                {error}
-              </div>
-            )}
-
-            <div className="grid grid-cols-2 gap-3">
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="w-full flex justify-center items-center py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-pink-600 hover:bg-pink-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:opacity-60 transition-colors"
-              >
-                {isSubmitting ? 'Memeriksa...' : 'Lanjutkan'}
-              </button>
-              <button
-                type="button"
-                onClick={handleRegisterClick}
-                disabled={isSubmitting}
-                className="w-full flex justify-center items-center py-2.5 px-4 border border-pink-600 rounded-md shadow-sm text-sm font-semibold text-pink-700 bg-white hover:bg-pink-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:opacity-60 transition-colors"
-              >
-                Daftar Akun
-              </button>
-            </div>
-          </form>
-
-          {/* Kotak Pintasan Uji Cepat Demo 1 Jam */}
-          <div className="pt-4 border-t border-slate-200 space-y-3 text-center">
-            <p className="text-xs text-slate-500">Ingin mencoba langsung tanpa mendaftar akun?</p>
-            <button
-              type="button"
-              onClick={handleQuickDemoClick}
-              className="w-full py-2.5 px-4 rounded-lg bg-pink-50 hover:bg-pink-100 border border-pink-300 text-pink-700 text-sm font-bold transition-colors flex items-center justify-center gap-2 shadow-sm"
-            >
-              <SparklesIcon className="h-4 w-4 text-[#F08519]" />
-              <span>Coba Demo Cepat (1 Jam)</span>
-            </button>
-            <p className="text-[11px] text-amber-700 font-medium leading-relaxed">
-              Akun uji cepat berlaku tepat 1 jam secara lokal di browser dan tidak memengaruhi data utama.
-            </p>
-          </div>
-
-          {showSupportContact && supportContact && (
-            <div className="pt-3 border-t border-slate-100 text-center">
-              <p className="text-[11px] text-slate-500 truncate">
-                Bantuan: <span className="font-semibold text-slate-700">{supportContact}</span>
-              </p>
-            </div>
-          )}
-        </div>
-      </div>
         );
       }}
     </LoginBackgroundShell>

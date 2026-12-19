@@ -80,6 +80,7 @@ export function resolveActiveLoginBackground(
 
 interface LoginBackgroundShellProps {
   loginBackground?: LoginBackgroundConfig | null;
+  layout?: 'centered' | 'split';
   children:
     | React.ReactNode
     | ((ctx: { hasBackgroundImage: boolean; accentColor: string | null }) => React.ReactNode);
@@ -87,6 +88,7 @@ interface LoginBackgroundShellProps {
 
 const LoginBackgroundShell: React.FC<LoginBackgroundShellProps> = ({
   loginBackground,
+  layout = 'centered',
   children,
 }) => {
   const sanitizedConfig = useMemo(
@@ -130,9 +132,24 @@ const LoginBackgroundShell: React.FC<LoginBackgroundShellProps> = ({
   }, [imageUrl]);
 
   const hasBackgroundImage = Boolean(imageUrl) && isLoaded && !hasError;
+  const isSplit = layout === 'split';
+  const hasCustomOverlay = (sanitizedConfig.overlayOpacity ?? 35) > 0;
 
   return (
-    <div className="relative min-h-screen bg-gray-100 flex flex-col justify-center items-center p-4 overflow-hidden">
+    <div
+      className={
+        isSplit
+          ? 'relative min-h-screen w-full bg-[#0b0f17] text-white flex flex-col overflow-x-hidden'
+          : 'relative min-h-screen bg-gray-100 flex flex-col justify-center items-center p-4 overflow-hidden'
+      }
+    >
+      {isSplit && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 pointer-events-none bg-[radial-gradient(ellipse_at_top_left,_#1e293b_0%,_#0f172a_48%,_#090d14_100%)]"
+        />
+      )}
+
       {imageUrl && !hasError && (
         <>
           <img
@@ -161,10 +178,26 @@ const LoginBackgroundShell: React.FC<LoginBackgroundShellProps> = ({
               }`}
             />
           )}
+          {isSplit && (
+            <div
+              aria-hidden="true"
+              className={`fixed inset-0 pointer-events-none transition-opacity duration-300 ${
+                hasCustomOverlay
+                  ? 'bg-gradient-to-r from-black/55 via-black/25 to-black/70'
+                  : 'bg-gradient-to-r from-black/35 via-black/10 to-black/55'
+              } ${isLoaded ? 'opacity-100' : 'opacity-0'}`}
+            />
+          )}
         </>
       )}
 
-      <div className="relative z-10 w-full flex flex-col items-center">
+      <div
+        className={
+          isSplit
+            ? 'relative z-10 flex-1 w-full flex flex-col'
+            : 'relative z-10 w-full flex flex-col items-center'
+        }
+      >
         {typeof children === 'function'
           ? children({ hasBackgroundImage, accentColor })
           : children}

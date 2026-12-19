@@ -53,6 +53,7 @@ import {
   validateLoginBackgroundConfigPayload,
 } from './shared/loginBackgroundConfig.js';
 import {
+  DEFAULT_LOGIN_TOPBAR_CONFIG,
   DEFAULT_PLATFORM_APP_NAME,
   DEFAULT_PLATFORM_SHORT_NAME,
   PLATFORM_BRANDING_ASSET_MAX_BINARY_BYTES,
@@ -64,7 +65,9 @@ import {
   isSafePlatformBrandingAssetUrl,
   isSafePlatformBrandingStoragePath,
   isSafeSvgMarkup,
+  sanitizeLoginTopbarConfig,
   sanitizePlatformBrandingAssets,
+  validateLoginTopbarConfigPayload,
   validatePlatformBrandingAssetsPayload,
 } from './shared/platformBrandingConfig.js';
 import {
@@ -259,6 +262,7 @@ const DEFAULT_PLATFORM_BRANDING = {
   platformSlogan: 'Digital Printing Management',
   platformLogoUrl: '',
   loginLogoUrl: '',
+  loginTopbar: { ...DEFAULT_LOGIN_TOPBAR_CONFIG },
   pageTitle: '',
   appName: DEFAULT_PLATFORM_APP_NAME,
   shortName: DEFAULT_PLATFORM_SHORT_NAME,
@@ -4382,6 +4386,7 @@ export function createApiApp(): express.Express {
         ...(isSafePlatformBrandingStoragePath(rawBranding.loginLogoStoragePath)
           ? { loginLogoStoragePath: rawBranding.loginLogoStoragePath.trim() }
           : {}),
+        loginTopbar: sanitizeLoginTopbarConfig(rawBranding.loginTopbar),
         pageTitle: typeof rawBranding.pageTitle === 'string' ? rawBranding.pageTitle.trim() : '',
         appName: typeof rawBranding.appName === 'string' ? rawBranding.appName.trim() : '',
         shortName: typeof rawBranding.shortName === 'string' ? rawBranding.shortName.trim() : '',
@@ -4730,6 +4735,7 @@ export function createApiApp(): express.Express {
       const existingVisibility = sanitizePlatformBrandingVisibility(existingBranding.visibility);
       const existingAssets = sanitizePlatformBrandingAssets(existingBranding.assets);
       const existingDomains = sanitizePlatformDomainConfig(existingBranding.domains);
+      const existingLoginTopbar = sanitizeLoginTopbarConfig(existingBranding.loginTopbar);
 
       let nextVisibility = existingVisibility;
       if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'visibility')) {
@@ -4899,12 +4905,22 @@ export function createApiApp(): express.Express {
         nextLoginLogoStoragePath = '';
       }
 
+      let nextLoginTopbar = existingLoginTopbar;
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'loginTopbar')) {
+        const topbarValidation = validateLoginTopbarConfigPayload(req.body.loginTopbar);
+        if ('error' in topbarValidation) {
+          return res.status(400).json({ error: topbarValidation.error });
+        }
+        nextLoginTopbar = topbarValidation.value;
+      }
+
       const nextBranding = {
         platformName,
         platformSlogan,
         platformLogoUrl,
         loginLogoUrl: nextLoginLogoUrl,
         ...(nextLoginLogoStoragePath ? { loginLogoStoragePath: nextLoginLogoStoragePath } : {}),
+        loginTopbar: nextLoginTopbar,
         pageTitle,
         appName,
         shortName,
@@ -4965,6 +4981,9 @@ export function createApiApp(): express.Express {
       if (isSafePlatformBrandingStoragePath(nextLoginLogoStoragePath)) {
         activeBrandingAssetPaths.add(nextLoginLogoStoragePath);
       }
+      if (isSafePlatformBrandingStoragePath(nextLoginTopbar.logoStoragePath)) {
+        activeBrandingAssetPaths.add(nextLoginTopbar.logoStoragePath);
+      }
       for (const prevEntry of Object.values(existingAssets)) {
         if (
           isSafePlatformBrandingStoragePath(prevEntry?.storagePath) &&
@@ -4978,6 +4997,12 @@ export function createApiApp(): express.Express {
         !activeBrandingAssetPaths.has(existingLoginLogoStoragePath)
       ) {
         candidatesToCleanup.add(existingLoginLogoStoragePath);
+      }
+      if (
+        isSafePlatformBrandingStoragePath(existingLoginTopbar.logoStoragePath) &&
+        !activeBrandingAssetPaths.has(existingLoginTopbar.logoStoragePath)
+      ) {
+        candidatesToCleanup.add(existingLoginTopbar.logoStoragePath);
       }
       if (Array.isArray(req.body?.discardedBrandingAssetPaths)) {
         for (const rawPath of req.body.discardedBrandingAssetPaths) {
@@ -5016,6 +5041,9 @@ export function createApiApp(): express.Express {
           supportContact,
           hasLogo: Boolean(platformLogoUrl),
           hasLoginLogo: Boolean(nextLoginLogoUrl),
+          hasTopbarLogo: Boolean(nextLoginTopbar.logoUrl),
+          showTopbarMarketingLink: nextLoginTopbar.showMarketingLink,
+          showTopbarRegisterLink: nextLoginTopbar.showRegisterLink,
           customAssetSlots: Object.keys(nextAssets),
           configuredDomainKeys: Object.keys(nextDomains),
           visibility: nextVisibility,
@@ -5041,8 +5069,8 @@ export function createApiApp(): express.Express {
       const { adminClient } = ctx;
 
       const slot = req.body?.slot;
-      const isLoginLogoSlot = slot === 'loginLogo';
-      if (!isLoginLogoSlot && !isPlatformBrandingAssetKey(slot)) {
+      const isCustomLoginSlot = slot === 'loginLogo' || slot === 'topbarLogo';
+      if (!isCustomLoginSlot && !isPlatformBrandingAssetKey(slot)) {
         return res.status(400).json({ error: 'Slot aset branding tidak dikenal.' });
       }
 
@@ -5073,7 +5101,7 @@ export function createApiApp(): express.Express {
         });
       }
 
-      const svgAllowedSlots = new Set(['logoFull', 'logoSquare', 'favicon', 'loginLogo']);
+      const svgAllowedSlots = new Set(['logoFull', 'logoSquare', 'favicon', 'loginLogo', 'topbarLogo']);
       if (detected.mimeType === 'image/svg+xml' && !svgAllowedSlots.has(slot)) {
         return res.status(400).json({
           error: 'Slot ikon PWA / Apple Touch membutuhkan format gambar raster (PNG/WEBP) agar kompatibel di Android/iOS/TWA.',

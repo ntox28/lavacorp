@@ -620,6 +620,7 @@ export interface PlatformBranding {
   platformLogoUrl?: string;
   loginLogoUrl?: string;
   loginLogoStoragePath?: string;
+  loginTopbar?: import('./shared/platformBrandingConfig').LoginTopbarConfig;
   pageTitle?: string;
   appName?: string;
   shortName?: string;

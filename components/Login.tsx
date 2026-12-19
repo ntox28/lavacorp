@@ -15,7 +15,12 @@ import {
 } from '../src/utils/authStorageAdapter';
 import { registerCurrentDeviceSession } from '../src/utils/linkedDevicesClient';
 import LoginBackgroundShell from './LoginBackgroundShell';
-import { resolvePlatformAssetUrl } from '../shared/platformBrandingConfig';
+import {
+  DEFAULT_PLATFORM_APP_NAME,
+  resolvePlatformAssetUrl,
+  resolvePlatformLoginLogoUrl,
+  resolvePlatformTopbarLogoUrl,
+} from '../shared/platformBrandingConfig';
 
 interface LoginProps {
   selectedTenant: SelectedTenant;
@@ -42,20 +47,39 @@ const Login: React.FC<LoginProps> = ({
   const [error, setError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitStage, setSubmitStage] = useState('Memeriksa akun...');
-  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
-
-  useEffect(() => {
-    setLogoLoadFailed(false);
-  }, [selectedTenant.id, selectedTenant.logo_url]);
+  const [logoStage, setLogoStage] = useState(0);
 
   const showPlatformLogo = platformBranding?.visibility?.showPlatformLogo !== false;
-  const defaultPlatformLogoUrl = showPlatformLogo
+  const platformName = platformBranding?.platformName?.trim() || DEFAULT_PLATFORM_APP_NAME;
+
+  const safeTenantLogo = sanitizeTenantLogoUrl(selectedTenant.logo_url);
+  const activeTopbarLogoUrl = showPlatformLogo
+    ? resolvePlatformTopbarLogoUrl(platformBranding)
+    : '';
+  const activeLoginDarkLogoUrl = showPlatformLogo
+    ? resolvePlatformLoginLogoUrl(platformBranding, { hasBackgroundImage: true })
+    : '';
+  const fallbackLogoFullUrl = showPlatformLogo
     ? resolvePlatformAssetUrl(platformBranding, 'logoFull')
     : '';
 
-  const safeTenantLogo = sanitizeTenantLogoUrl(selectedTenant.logo_url);
-  const displayedLogoUrl =
-    safeTenantLogo && !logoLoadFailed ? safeTenantLogo : defaultPlatformLogoUrl;
+  const logoCandidates = Array.from(
+    new Set(
+      [
+        safeTenantLogo || '',
+        activeTopbarLogoUrl,
+        activeLoginDarkLogoUrl,
+        fallbackLogoFullUrl,
+        showPlatformLogo ? '/logo-full.svg' : '',
+      ].filter((u): u is string => Boolean(u))
+    )
+  );
+
+  useEffect(() => {
+    setLogoStage(0);
+  }, [selectedTenant.id, selectedTenant.logo_url, activeTopbarLogoUrl, activeLoginDarkLogoUrl]);
+
+  const displayedLogoUrl = logoCandidates[logoStage] || '';
 
   const handleSwitchTenant = () => {
     clearSelectedTenant();
@@ -156,165 +180,182 @@ const Login: React.FC<LoginProps> = ({
   };
 
   return (
-    <LoginBackgroundShell loginBackground={platformBranding?.loginBackground}>
-      {({ hasBackgroundImage }) => (
-        <div className="w-full max-w-md">
-          <div
-            className={`bg-white rounded-xl border p-6 sm:p-8 space-y-6 ${
-              hasBackgroundImage
-                ? 'shadow-2xl border-white/80'
-                : 'shadow-lg border-gray-200'
-            }`}
-          >
-          <div className="flex items-center justify-start">
-            <button
-              type="button"
-              onClick={handleSwitchTenant}
-              className="inline-flex items-center gap-1 text-xs font-semibold text-gray-500 hover:text-gray-800 transition-colors"
-            >
-              <span>← Ganti Toko</span>
-            </button>
-          </div>
+    <LoginBackgroundShell loginBackground={platformBranding?.loginBackground} layout="split">
+      {({ accentColor }) => {
+        const primaryBtnClass = accentColor
+          ? 'bg-pink-600 hover:bg-pink-700 focus:ring-pink-500 text-white'
+          : 'bg-[#F08519] hover:bg-[#d97412] focus:ring-[#F08519] text-white';
 
-          <div className="flex flex-col items-center text-center space-y-2">
-            {displayedLogoUrl && (
-              <img
-                src={displayedLogoUrl}
-                alt={selectedTenant.name}
-                referrerPolicy="no-referrer"
-                onError={() => setLogoLoadFailed(true)}
-                className="h-16 max-w-[240px] w-auto object-contain"
-              />
-            )}
-            <div>
-              <h1 className="text-xl font-bold text-gray-900">
-                {selectedTenant.name}
-              </h1>
-              <p className="text-sm text-gray-500 mt-0.5">
-                Masuk menggunakan akun staf atau admin toko
-              </p>
-            </div>
-          </div>
+        return (
+          <main className="flex-1 w-full max-w-[1360px] mx-auto px-5 sm:px-8 lg:px-12 py-8 sm:py-12 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            {/* Sisi Kiri: Ruang Latar Workshop Gelap */}
+            <div className="hidden lg:block lg:col-span-7" aria-hidden="true" />
 
-          {sessionNotice && !error && (
-            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2.5 text-xs text-amber-900 leading-relaxed">
-              {sessionNotice}
-            </div>
-          )}
-
-          <form onSubmit={handleSubmit} className="space-y-4" autoComplete="off">
-            <div>
-              <label htmlFor="email" className="block text-sm font-medium text-gray-700">
-                Email
-              </label>
-              <div className="mt-1">
-                <input
-                  id="email"
-                  name="email"
-                  type="email"
-                  autoComplete="email"
-                  required
-                  placeholder="nama@percetakan.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-pink-500 focus:border-pink-500"
-                />
-              </div>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between">
-                <label htmlFor="password" className="block text-sm font-medium text-gray-700">
-                  Password
-                </label>
-                <button
-                  type="button"
-                  onClick={() => setShowForgotInfo((prev) => !prev)}
-                  className="text-xs font-medium text-pink-600 hover:text-pink-700 hover:underline"
-                >
-                  Lupa Password?
-                </button>
-              </div>
-              <div className="relative mt-1">
-                <input
-                  id="password"
-                  name="password"
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete="current-password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3 py-2 pr-10 border border-gray-300 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-pink-500 focus:border-pink-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute right-2.5 top-2.5 text-gray-400 hover:text-gray-600"
-                  aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
-                >
-                  {showPassword ? <EyeSlashIcon className="h-5 w-5" /> : <EyeIcon className="h-5 w-5" />}
-                </button>
-              </div>
-              {showForgotInfo && (
-                <div className="mt-2.5 rounded-lg bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900 leading-relaxed">
-                  Silahkan hubungi CS NALAMEDIA untuk mendapatkan password kembali.
+            {/* Sisi Kanan: Panel Form Login Staf/Admin (Tanpa Kotak Modal Putih) */}
+            <section className="lg:col-span-5 flex justify-center lg:justify-end">
+              <div className="w-full max-w-[390px] space-y-5">
+                <div className="flex items-center justify-start">
+                  <button
+                    type="button"
+                    onClick={handleSwitchTenant}
+                    className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-white/80 hover:text-white transition-colors py-1 drop-shadow-[0_1px_4px_rgba(0,0,0,0.5)]"
+                  >
+                    <span>← Ganti Toko</span>
+                  </button>
                 </div>
-              )}
-            </div>
 
-            <div className="pt-0.5">
-              <label
-                htmlFor="remember-device"
-                className="flex items-start gap-2.5 cursor-pointer select-none"
-              >
-                <input
-                  id="remember-device"
-                  name="remember-device"
-                  type="checkbox"
-                  checked={rememberDevice}
-                  onChange={(e) => setRememberDevice(e.target.checked)}
-                  style={{ accentColor: 'rgb(var(--brand-600))' }}
-                  className="mt-0.5 h-4 w-4 rounded border-gray-300 text-pink-600 focus:ring-pink-500"
-                />
-                <span className="text-xs leading-snug text-gray-700">
-                  <span className="font-semibold text-gray-800">Ingat perangkat ini</span>{' '}
-                  <span className="text-gray-500">
-                    — Tetap masuk saat aplikasi ditutup. Jangan aktifkan di perangkat bersama.
-                  </span>
-                </span>
-              </label>
-            </div>
+                <div className="flex flex-col items-center text-center space-y-3">
+                  {displayedLogoUrl && (
+                    <img
+                      key={displayedLogoUrl}
+                      src={displayedLogoUrl}
+                      alt={selectedTenant.name}
+                      referrerPolicy="no-referrer"
+                      onError={() => {
+                        setLogoStage((prev) =>
+                          prev + 1 < logoCandidates.length ? prev + 1 : logoCandidates.length
+                        );
+                      }}
+                      className="h-14 sm:h-16 max-w-[230px] w-auto object-contain rounded-xl drop-shadow-[0_4px_16px_rgba(0,0,0,0.55)]"
+                    />
+                  )}
+                  <div>
+                    <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight drop-shadow-[0_2px_10px_rgba(0,0,0,0.5)]">
+                      {selectedTenant.name}
+                    </h1>
+                    <p className="text-sm text-white/80 mt-1 drop-shadow-[0_1px_6px_rgba(0,0,0,0.5)]">
+                      Masuk menggunakan akun staf atau admin toko
+                    </p>
+                  </div>
+                </div>
 
-            {error && (
-              <div className="text-center text-sm bg-red-50 border border-red-200 text-red-700 rounded-md p-2.5">
-                {error}
-              </div>
-            )}
-
-            <div className="space-y-2">
-              <button
-                type="submit"
-                disabled={isSubmitting}
-                className="w-full flex justify-center items-center gap-2 py-2.5 px-4 border border-transparent rounded-md shadow-sm text-sm font-semibold text-white bg-pink-600 hover:bg-pink-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-pink-500 disabled:opacity-60 transition-colors"
-              >
-                {isSubmitting && (
-                  <span
-                    className="h-4 w-4 rounded-full border-2 border-current/35 border-t-current animate-spin"
-                    aria-hidden="true"
-                  />
+                {sessionNotice && !error && (
+                  <div className="rounded-lg bg-amber-950/75 border border-amber-400/45 px-3.5 py-2.5 text-xs text-amber-100 leading-relaxed backdrop-blur-sm">
+                    {sessionNotice}
+                  </div>
                 )}
-                <span>{isSubmitting ? submitStage : 'Masuk'}</span>
-              </button>
-              {isSubmitting && (
-                <p className="text-center text-xs text-gray-500">
-                  Mohon tunggu sebentar, kami sedang menyiapkan workspace toko Anda.
-                </p>
-              )}
-            </div>
-          </form>
-        </div>
-      </div>
-      )}
+
+                <form onSubmit={handleSubmit} className="space-y-4" autoComplete="off">
+                  <div>
+                    <label
+                      htmlFor="email"
+                      className="block text-sm font-semibold text-white mb-1.5 drop-shadow-[0_1px_6px_rgba(0,0,0,0.55)]"
+                    >
+                      Email
+                    </label>
+                    <input
+                      id="email"
+                      name="email"
+                      type="email"
+                      autoComplete="email"
+                      required
+                      placeholder="Contoh: email@percetakan.com"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 py-2.5 bg-white text-slate-900 placeholder:text-slate-400 rounded-lg shadow-lg border border-white/20 text-sm focus:outline-none focus:ring-2 focus:ring-[#F08519]/80 focus:border-transparent"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <label
+                        htmlFor="password"
+                        className="block text-sm font-semibold text-white drop-shadow-[0_1px_6px_rgba(0,0,0,0.55)]"
+                      >
+                        Password
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowForgotInfo((prev) => !prev)}
+                        className="text-xs sm:text-sm font-semibold text-white/90 hover:text-[#F08519] hover:underline transition-colors whitespace-nowrap drop-shadow-[0_1px_6px_rgba(0,0,0,0.55)]"
+                      >
+                        Lupa Kata Sandi?
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <input
+                        id="password"
+                        name="password"
+                        type={showPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        required
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        className="w-full min-h-[44px] px-3.5 py-2.5 pr-11 bg-white text-slate-900 placeholder:text-slate-400 rounded-lg shadow-lg border border-white/20 text-sm focus:outline-none focus:ring-2 focus:ring-[#F08519]/80 focus:border-transparent"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-500 hover:text-slate-800 transition-colors"
+                        aria-label={showPassword ? 'Sembunyikan password' : 'Tampilkan password'}
+                      >
+                        {showPassword ? (
+                          <EyeSlashIcon className="h-5 w-5" />
+                        ) : (
+                          <EyeIcon className="h-5 w-5" />
+                        )}
+                      </button>
+                    </div>
+                    {showForgotInfo && (
+                      <div className="mt-2.5 rounded-lg bg-amber-950/75 border border-amber-400/45 p-3 text-xs text-amber-100 leading-relaxed backdrop-blur-sm">
+                        Silakan hubungi CS {platformName} untuk mendapatkan kata sandi kembali.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="pt-0.5">
+                    <label
+                      htmlFor="remember-device"
+                      className="flex items-start gap-2.5 cursor-pointer select-none"
+                    >
+                      <input
+                        id="remember-device"
+                        name="remember-device"
+                        type="checkbox"
+                        checked={rememberDevice}
+                        onChange={(e) => setRememberDevice(e.target.checked)}
+                        style={{ accentColor: accentColor || '#f08519' }}
+                        className="mt-0.5 h-4 w-4 rounded border-white/40 bg-white text-[#F08519] focus:ring-[#F08519]"
+                      />
+                      <span className="text-xs leading-relaxed text-white/85 drop-shadow-[0_1px_4px_rgba(0,0,0,0.55)]">
+                        <strong className="font-semibold text-white">Ingat perangkat ini</strong> —
+                        Tetap masuk saat aplikasi ditutup. Jangan aktifkan di perangkat bersama.
+                      </span>
+                    </label>
+                  </div>
+
+                  {error && (
+                    <div className="text-center text-xs sm:text-sm bg-red-950/80 border border-red-400/50 text-red-100 rounded-lg px-3.5 py-2.5 backdrop-blur-sm">
+                      {error}
+                    </div>
+                  )}
+
+                  <div className="space-y-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className={`w-full min-h-[44px] flex justify-center items-center gap-2 py-2.5 px-6 rounded-lg shadow-lg text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-slate-950 disabled:opacity-60 transition-colors ${primaryBtnClass}`}
+                    >
+                      {isSubmitting && (
+                        <span
+                          className="h-4 w-4 rounded-full border-2 border-current/35 border-t-current animate-spin"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>{isSubmitting ? submitStage : 'Masuk'}</span>
+                    </button>
+                    {isSubmitting && (
+                      <p className="text-center text-xs text-white/75">
+                        Mohon tunggu sebentar, kami sedang menyiapkan workspace toko Anda.
+                      </p>
+                    )}
+                  </div>
+                </form>
+              </div>
+            </section>
+          </main>
+        );
+      }}
     </LoginBackgroundShell>
   );
 };

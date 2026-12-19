@@ -97,10 +97,17 @@ import {
   isSafePlatformBrandingStoragePath,
   resolvePlatformAppName,
   resolvePlatformAssetUrl,
+  LOGIN_TOPBAR_LABEL_MAX_LENGTH,
+  LOGIN_TOPBAR_URL_MAX_LENGTH,
+  resolveLoginTopbarRegisterTarget,
   resolvePlatformLoginLogoUrl,
   resolvePlatformPageTitle,
   resolvePlatformShortName,
+  resolvePlatformTopbarLogoUrl,
+  sanitizeLoginTopbarConfig,
   sanitizePlatformBrandingAssets,
+  validateLoginTopbarConfigPayload,
+  type LoginTopbarConfig,
   type PlatformBrandingAssetKey,
   type PlatformBrandingAssets,
 } from '../shared/platformBrandingConfig';
@@ -110,6 +117,8 @@ import {
   DEFAULT_PLATFORM_ORDER_URL,
   buildPlatformLoginUrl,
   getPlatformDefaultReceiptSubtitle,
+  getPlatformMarketingDomain,
+  getPlatformMarketingOrigin,
   getPlatformOrderDomain,
   getPlatformPromptGeneratorUrl,
   getPlatformTrackingBaseUrl,
@@ -718,10 +727,22 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
   const [loginLogoUrlDraft, setLoginLogoUrlDraft] = useState('');
   const [discardedLoginLogoPaths, setDiscardedLoginLogoPaths] = useState<string[]>([]);
 
+  // Pengaturan Topbar Halaman Masuk Toko (logo topbar + visibilitas/label tautan marketing & Daftar)
+  const [loginTopbarForm, setLoginTopbarForm] = useState<LoginTopbarConfig>(() =>
+    sanitizeLoginTopbarConfig(platformBranding.loginTopbar)
+  );
+  const [isUploadingTopbarLogo, setIsUploadingTopbarLogo] = useState(false);
+  const [isTopbarLogoUrlEditorOpen, setIsTopbarLogoUrlEditorOpen] = useState(false);
+  const [topbarLogoUrlDraft, setTopbarLogoUrlDraft] = useState('');
+  const [discardedTopbarLogoPaths, setDiscardedTopbarLogoPaths] = useState<string[]>([]);
+  const [isSavingTopbar, setIsSavingTopbar] = useState(false);
+  const [topbarHasUnsavedChanges, setTopbarHasUnsavedChanges] = useState(false);
+
   useEffect(() => {
     const nextLoginBg = sanitizeLoginBackgroundConfig(platformBranding.loginBackground);
     const nextAssets = mergeLegacyLogoIntoBrandingAssets(platformBranding);
     const nextDomains = sanitizePlatformDomainConfig(platformBranding.domains);
+    const nextLoginTopbar = sanitizeLoginTopbarConfig(platformBranding.loginTopbar);
     const nextLoginLogoUrl = (platformBranding.loginLogoUrl || '').trim();
     const nextLoginLogoStoragePath = isSafePlatformBrandingStoragePath(
       platformBranding.loginLogoStoragePath
@@ -734,6 +755,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       platformLogoUrl: nextAssets.logoFull?.url || platformBranding.platformLogoUrl || '',
       loginLogoUrl: nextLoginLogoUrl,
       loginLogoStoragePath: nextLoginLogoStoragePath || undefined,
+      loginTopbar: nextLoginTopbar,
       pageTitle: platformBranding.pageTitle || '',
       appName: platformBranding.appName || '',
       shortName: platformBranding.shortName || '',
@@ -752,6 +774,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setLoginLogoStoragePathForm(nextLoginLogoStoragePath);
     setDiscardedLoginLogoPaths([]);
     setIsLoginLogoUrlEditorOpen(false);
+    setLoginTopbarForm(nextLoginTopbar);
+    setDiscardedTopbarLogoPaths([]);
+    setIsTopbarLogoUrlEditorOpen(false);
+    setTopbarHasUnsavedChanges(false);
     setLoginBgForm(nextLoginBg);
     setLoginAccentHexInput(nextLoginBg.accentColor || '');
     setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
@@ -816,6 +842,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       const nextLoginBg = sanitizeLoginBackgroundConfig(overviewJson.platformBranding.loginBackground);
       const nextAssets = mergeLegacyLogoIntoBrandingAssets(overviewJson.platformBranding);
       const nextDomains = sanitizePlatformDomainConfig(overviewJson.platformBranding.domains);
+      const nextLoginTopbar = sanitizeLoginTopbarConfig(overviewJson.platformBranding.loginTopbar);
       const nextLoginLogoUrl = (overviewJson.platformBranding.loginLogoUrl || '').trim();
       const nextLoginLogoStoragePath = isSafePlatformBrandingStoragePath(
         overviewJson.platformBranding.loginLogoStoragePath
@@ -828,6 +855,7 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
         platformLogoUrl: nextAssets.logoFull?.url || overviewJson.platformBranding.platformLogoUrl || '',
         loginLogoUrl: nextLoginLogoUrl,
         loginLogoStoragePath: nextLoginLogoStoragePath || undefined,
+        loginTopbar: nextLoginTopbar,
         pageTitle: overviewJson.platformBranding.pageTitle || '',
         appName: overviewJson.platformBranding.appName || '',
         shortName: overviewJson.platformBranding.shortName || '',
@@ -846,6 +874,10 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
       setLoginLogoStoragePathForm(nextLoginLogoStoragePath);
       setDiscardedLoginLogoPaths([]);
       setIsLoginLogoUrlEditorOpen(false);
+      setLoginTopbarForm(nextLoginTopbar);
+      setDiscardedTopbarLogoPaths([]);
+      setIsTopbarLogoUrlEditorOpen(false);
+      setTopbarHasUnsavedChanges(false);
       setLoginBgForm(nextLoginBg);
       setLoginAccentHexInput(nextLoginBg.accentColor || '');
       setLoginOverlayHexInput(nextLoginBg.overlayColor || DEFAULT_LOGIN_OVERLAY_COLOR);
@@ -2736,6 +2768,204 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
     setLoginLogoStoragePathForm('');
     setLoginLogoUrlDraft('');
     setLoginBgHasUnsavedChanges(true);
+  };
+
+  const handleUploadTopbarLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setErrorMsg('');
+    setSuccessMsg('');
+
+    const isSvg =
+      file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
+    const maxBytes = isSvg
+      ? PLATFORM_BRANDING_ASSET_MAX_SVG_BYTES
+      : PLATFORM_BRANDING_ASSET_MAX_BINARY_BYTES;
+    if (file.size > maxBytes) {
+      setErrorMsg(
+        `Ukuran file Logo Topbar terlalu besar (${formatFileSizeShort(file.size)}). Maksimal ${formatFileSizeShort(maxBytes)}.`
+      );
+      return;
+    }
+
+    setIsUploadingTopbarLogo(true);
+    try {
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const fileBase64 = await readFileAsDataUrl(file);
+      const res = await fetch('/api/super-admin/branding-assets/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ slot: 'topbarLogo', fileBase64 }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal mengunggah Logo Topbar (HTTP ${res.status}).`);
+      }
+
+      if (
+        isSafePlatformBrandingStoragePath(loginTopbarForm.logoStoragePath) &&
+        loginTopbarForm.logoStoragePath !== json.storagePath
+      ) {
+        const oldPath = loginTopbarForm.logoStoragePath;
+        setDiscardedTopbarLogoPaths((prev) => (prev.includes(oldPath) ? prev : [...prev, oldPath]));
+      }
+
+      const uploadedUrl = String(json.url || '').trim();
+      const uploadedPath = isSafePlatformBrandingStoragePath(json.storagePath)
+        ? json.storagePath.trim()
+        : undefined;
+      setLoginTopbarForm((prev) => ({
+        ...prev,
+        logoUrl: uploadedUrl,
+        logoStoragePath: uploadedPath,
+      }));
+      setIsTopbarLogoUrlEditorOpen(false);
+      setTopbarHasUnsavedChanges(true);
+      setSuccessMsg(
+        'Logo Topbar berhasil diunggah. Klik "Simpan Pengaturan Topbar" untuk menerapkan.'
+      );
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal mengunggah Logo Topbar.');
+    } finally {
+      setIsUploadingTopbarLogo(false);
+    }
+  };
+
+  const handleApplyTopbarLogoUrl = () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    const trimmed = topbarLogoUrlDraft.trim();
+    if (!trimmed) {
+      handleResetTopbarLogo();
+      setIsTopbarLogoUrlEditorOpen(false);
+      return;
+    }
+    if (!isSafePlatformBrandingAssetUrl(trimmed)) {
+      setErrorMsg(
+        'URL Logo Topbar tidak valid. Gunakan tautan https:// atau jalur relatif /... yang aman.'
+      );
+      return;
+    }
+    if (isSafePlatformBrandingStoragePath(loginTopbarForm.logoStoragePath)) {
+      const oldPath = loginTopbarForm.logoStoragePath;
+      setDiscardedTopbarLogoPaths((prev) => (prev.includes(oldPath) ? prev : [...prev, oldPath]));
+    }
+    setLoginTopbarForm((prev) => ({
+      ...prev,
+      logoUrl: trimmed,
+      logoStoragePath: undefined,
+    }));
+    setIsTopbarLogoUrlEditorOpen(false);
+    setTopbarHasUnsavedChanges(true);
+  };
+
+  const handleResetTopbarLogo = () => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    if (isSafePlatformBrandingStoragePath(loginTopbarForm.logoStoragePath)) {
+      const oldPath = loginTopbarForm.logoStoragePath;
+      setDiscardedTopbarLogoPaths((prev) => (prev.includes(oldPath) ? prev : [...prev, oldPath]));
+    }
+    setLoginTopbarForm((prev) => ({
+      ...prev,
+      logoUrl: '',
+      logoStoragePath: undefined,
+    }));
+    setTopbarLogoUrlDraft('');
+    setTopbarHasUnsavedChanges(true);
+  };
+
+  const executeSaveLoginTopbar = async () => {
+    setIsSavingTopbar(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      const validation = validateLoginTopbarConfigPayload(loginTopbarForm);
+      if ('error' in validation) {
+        setErrorMsg(validation.error);
+        setIsSavingTopbar(false);
+        return;
+      }
+
+      const token = await getAccessToken();
+      if (!token) throw new Error('Sesi login tidak ditemukan.');
+
+      const res = await fetch('/api/super-admin/branding', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          loginTopbar: validation.value,
+          discardedBrandingAssetPaths: discardedTopbarLogoPaths,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || `Gagal menyimpan pengaturan topbar (HTTP ${res.status}).`);
+      }
+
+      if (json.platformBranding) {
+        onPlatformBrandingUpdated(json.platformBranding);
+      }
+      setDiscardedTopbarLogoPaths([]);
+      setTopbarHasUnsavedChanges(false);
+      setSuccessMsg('Pengaturan topbar halaman Masuk Toko berhasil disimpan.');
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan topbar.');
+    } finally {
+      setIsSavingTopbar(false);
+    }
+  };
+
+  const handleSaveLoginTopbar = (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+    const validation = validateLoginTopbarConfigPayload(loginTopbarForm);
+    if ('error' in validation) {
+      setErrorMsg(validation.error);
+      return;
+    }
+    const effectiveMarketingDomain = getPlatformMarketingDomain(domainsForm);
+    const effectiveRegisterTarget = resolveLoginTopbarRegisterTarget({
+      loginTopbar: validation.value,
+    });
+    setConfirmDialog({
+      title: 'Simpan Pengaturan Topbar Masuk Toko?',
+      description:
+        'Perubahan logo topbar, visibilitas, serta label tautan Website Utama & Daftar akan langsung tampil pada halaman Masuk Toko.',
+      details: [
+        {
+          label: 'Logo Topbar',
+          value: validation.value.logoUrl
+            ? 'Kustom (Unggahan / URL Khusus)'
+            : 'Otomatis (Logo Layar Login / Logo Full)',
+        },
+        {
+          label: 'Tautan Website Utama',
+          value: validation.value.showMarketingLink
+            ? `Tampil (${validation.value.marketingLinkLabel || effectiveMarketingDomain})`
+            : 'Disembunyikan',
+        },
+        {
+          label: 'Tautan Daftar',
+          value: validation.value.showRegisterLink
+            ? `Tampil (${validation.value.registerLinkLabel || 'Daftar'} -> ${effectiveRegisterTarget.href})`
+            : 'Disembunyikan',
+        },
+      ],
+      confirmLabel: 'Ya, Simpan Topbar',
+      onConfirm: executeSaveLoginTopbar,
+    });
   };
 
   const executeSaveLoginBackground = async () => {
@@ -5359,6 +5589,326 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
               </div>
             </form>
 
+            {/* Kartu Pengaturan Topbar Halaman Masuk Toko */}
+            <form
+              onSubmit={handleSaveLoginTopbar}
+              className="bg-white rounded-xl border border-gray-200 p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold text-gray-900">
+                    Topbar Halaman Masuk Toko
+                  </h3>
+                  <p className="text-xs text-gray-500 mt-1">
+                    Atur logo sisi kiri topbar serta visibilitas, label, dan tujuan tautan Website Utama (<code className="px-1 py-0.5 rounded bg-gray-100">marketingUrl</code>) &amp; Daftar pada halaman Masuk Toko.
+                  </p>
+                </div>
+                {topbarHasUnsavedChanges && (
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                    Belum disimpan
+                  </span>
+                )}
+              </div>
+
+              {/* Logo Topbar */}
+              <div className="rounded-xl border border-gray-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="text-sm font-bold text-gray-900">
+                        Logo Topbar Masuk Toko (Opsional)
+                      </h4>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                          loginTopbarForm.logoUrl?.trim()
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-gray-100 text-gray-600 border-gray-200'
+                        }`}
+                      >
+                        {loginTopbarForm.logoUrl?.trim()
+                          ? 'Kustom (Topbar)'
+                          : 'Fallback: Logo Layar Login / Full'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-gray-500 mt-0.5 leading-relaxed">
+                      Ditampilkan di sisi kiri topbar halaman Masuk Toko dan sebagai fallback logo gelap di layar Login Aplikasi. Jika kosong, otomatis memakai <strong>Logo Layar Login</strong> atau <strong>Logo Full</strong> tanpa pernah menampilkan nama/slug tenant lain.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                  <div className="h-16 sm:w-48 shrink-0 rounded-lg border border-slate-700 bg-slate-900 px-3 flex items-center justify-center overflow-hidden">
+                    {(() => {
+                      const effectiveTopbarPreviewUrl = resolvePlatformTopbarLogoUrl({
+                        ...brandingForm,
+                        assets: brandingAssetsForm,
+                        loginLogoUrl: loginLogoUrlForm,
+                        loginTopbar: loginTopbarForm,
+                      });
+                      return (
+                        <img
+                          key={effectiveTopbarPreviewUrl}
+                          src={effectiveTopbarPreviewUrl}
+                          alt="Pratinjau Logo Topbar"
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            const img = e.currentTarget;
+                            if (img.src !== previewLogoUrl) {
+                              img.src = previewLogoUrl;
+                            } else if (!img.src.endsWith('/logo-full.svg')) {
+                              img.src = '/logo-full.svg';
+                            }
+                          }}
+                          className="max-h-11 max-w-full w-auto object-contain"
+                        />
+                      );
+                    })()}
+                  </div>
+
+                  <div className="flex-1 flex flex-wrap items-center gap-2">
+                    <label
+                      className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                        isUploadingTopbarLogo
+                          ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-wait'
+                          : 'bg-white hover:bg-gray-100 text-gray-800 border-gray-300 cursor-pointer'
+                      }`}
+                    >
+                      <PhotoIcon className="h-4 w-4 shrink-0" />
+                      <span>{isUploadingTopbarLogo ? 'Mengunggah...' : 'Unggah Logo Topbar'}</span>
+                      <input
+                        type="file"
+                        accept="image/svg+xml,image/png,image/webp,image/jpeg"
+                        disabled={isUploadingTopbarLogo || isSavingTopbar}
+                        onChange={handleUploadTopbarLogo}
+                        className="hidden"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={isUploadingTopbarLogo || isSavingTopbar}
+                      onClick={() => {
+                        setIsTopbarLogoUrlEditorOpen((prev) => {
+                          if (!prev) setTopbarLogoUrlDraft(loginTopbarForm.logoUrl || '');
+                          return !prev;
+                        });
+                      }}
+                      className="px-3 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      Atur URL
+                    </button>
+                    {loginTopbarForm.logoUrl?.trim() && (
+                      <button
+                        type="button"
+                        disabled={isUploadingTopbarLogo || isSavingTopbar}
+                        onClick={handleResetTopbarLogo}
+                        className="px-3 py-2 rounded-lg border border-red-200 bg-white text-xs font-semibold text-red-600 hover:bg-red-50 disabled:opacity-50"
+                      >
+                        Reset ke Bawaan
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {isTopbarLogoUrlEditorOpen && (
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={topbarLogoUrlDraft}
+                      onChange={(e) => setTopbarLogoUrlDraft(e.target.value)}
+                      placeholder="https://... atau /logo-topbar.svg"
+                      className="flex-1 px-3 py-1.5 text-xs border border-gray-300 rounded-lg bg-white font-mono"
+                    />
+                    <div className="flex items-center gap-1.5 justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setIsTopbarLogoUrlEditorOpen(false)}
+                        className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-gray-600 hover:bg-gray-100"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleApplyTopbarLogoUrl}
+                        className="px-3 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-xs font-semibold"
+                      >
+                        Terapkan URL
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Pengaturan Tautan Website Utama & Daftar */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="rounded-xl border border-gray-200 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-bold text-gray-900">Tautan Website Utama</h4>
+                      <p className="text-[11px] text-gray-500">
+                        Mengikuti <code className="font-mono">marketingUrl</code> aktif:{' '}
+                        <code className="font-mono font-semibold text-gray-700">
+                          {getPlatformMarketingOrigin(domainsForm)}
+                        </code>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={loginTopbarForm.showMarketingLink}
+                      aria-label="Tampilkan tautan Website Utama di topbar"
+                      onClick={() => {
+                        setLoginTopbarForm((prev) => ({
+                          ...prev,
+                          showMarketingLink: !prev.showMarketingLink,
+                        }));
+                        setTopbarHasUnsavedChanges(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold focus:outline-none shrink-0"
+                    >
+                      <span
+                        className={
+                          loginTopbarForm.showMarketingLink ? 'text-emerald-700' : 'text-gray-400'
+                        }
+                      >
+                        {loginTopbarForm.showMarketingLink ? 'Tampil' : 'Sembunyi'}
+                      </span>
+                      <span
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                          loginTopbarForm.showMarketingLink ? 'bg-emerald-500' : 'bg-gray-300'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                            loginTopbarForm.showMarketingLink ? 'translate-x-4' : 'translate-x-1'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      Label Tautan Website Utama (Opsional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={LOGIN_TOPBAR_LABEL_MAX_LENGTH}
+                      disabled={!loginTopbarForm.showMarketingLink}
+                      value={loginTopbarForm.marketingLinkLabel || ''}
+                      onChange={(e) => {
+                        setLoginTopbarForm((prev) => ({
+                          ...prev,
+                          marketingLinkLabel: e.target.value,
+                        }));
+                        setTopbarHasUnsavedChanges(true);
+                      }}
+                      placeholder={`${getPlatformMarketingDomain(domainsForm)} (otomatis)`}
+                      className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg disabled:bg-gray-100 disabled:text-gray-400"
+                    />
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-gray-200 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-bold text-gray-900">Tautan Daftar</h4>
+                      <p className="text-[11px] text-gray-500">
+                        Mengarah ke halaman pendaftaran akun (bawaan <code className="font-mono">/registrasi</code>).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={loginTopbarForm.showRegisterLink}
+                      aria-label="Tampilkan tautan Daftar di topbar"
+                      onClick={() => {
+                        setLoginTopbarForm((prev) => ({
+                          ...prev,
+                          showRegisterLink: !prev.showRegisterLink,
+                        }));
+                        setTopbarHasUnsavedChanges(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold focus:outline-none shrink-0"
+                    >
+                      <span
+                        className={
+                          loginTopbarForm.showRegisterLink ? 'text-emerald-700' : 'text-gray-400'
+                        }
+                      >
+                        {loginTopbarForm.showRegisterLink ? 'Tampil' : 'Sembunyi'}
+                      </span>
+                      <span
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                          loginTopbarForm.showRegisterLink ? 'bg-emerald-500' : 'bg-gray-300'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${
+                            loginTopbarForm.showRegisterLink ? 'translate-x-4' : 'translate-x-1'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        Label Tautan Daftar
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={LOGIN_TOPBAR_LABEL_MAX_LENGTH}
+                        disabled={!loginTopbarForm.showRegisterLink}
+                        value={loginTopbarForm.registerLinkLabel || ''}
+                        onChange={(e) => {
+                          setLoginTopbarForm((prev) => ({
+                            ...prev,
+                            registerLinkLabel: e.target.value,
+                          }));
+                          setTopbarHasUnsavedChanges(true);
+                        }}
+                        placeholder="Daftar"
+                        className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg disabled:bg-gray-100 disabled:text-gray-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-gray-700 mb-1">
+                        URL Daftar (Opsional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={LOGIN_TOPBAR_URL_MAX_LENGTH}
+                        value={loginTopbarForm.registerUrl || ''}
+                        onChange={(e) => {
+                          setLoginTopbarForm((prev) => ({
+                            ...prev,
+                            registerUrl: e.target.value,
+                          }));
+                          setTopbarHasUnsavedChanges(true);
+                        }}
+                        placeholder="/registrasi atau https://app.../register"
+                        className="w-full px-3 py-2 text-sm border border-gray-300 rounded-lg font-mono"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-gray-100">
+                <p className="text-[11px] text-gray-500">
+                  Hanya jalur lokal aman (<code className="px-1 py-0.5 rounded bg-gray-100">/registrasi</code>, <code className="px-1 py-0.5 rounded bg-gray-100">/register</code>) atau tautan <code className="px-1 py-0.5 rounded bg-gray-100">https://</code> yang diizinkan. Tombol Demo tidak ditampilkan di Masuk Toko karena sudah tersedia di halaman Daftar.
+                </p>
+                <button
+                  type="submit"
+                  disabled={isSavingTopbar || isUploadingTopbarLogo}
+                  className="px-5 py-2.5 rounded-lg bg-pink-600 hover:bg-pink-700 text-white text-sm font-semibold disabled:opacity-50 shrink-0"
+                >
+                  {isSavingTopbar ? 'Menyimpan...' : 'Simpan Pengaturan Topbar'}
+                </button>
+              </div>
+            </form>
+
             {/* Kartu Pengaturan Latar Belakang Layar Login Global */}
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               <div className="lg:col-span-2 bg-white rounded-xl border border-gray-200 p-6 space-y-5">
@@ -5984,7 +6534,11 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                     )}
                   </div>
 
-                  <div className="relative rounded-xl overflow-hidden border border-gray-200 bg-gray-100 min-h-[260px] flex flex-col items-center justify-center p-4">
+                  <div className="relative rounded-xl overflow-hidden border border-slate-800 bg-[#0b0f17] min-h-[260px] flex flex-col p-3.5 text-white">
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_left,_#1e293b_0%,_#0f172a_50%,_#090d14_100%)]"
+                    />
                     {previewLoginBgItem && (
                       <>
                         <img
@@ -5999,24 +6553,24 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                             style={{ backgroundImage: previewOverlayGradient }}
                           />
                         )}
+                        <div className="absolute inset-0 bg-gradient-to-r from-black/55 via-black/25 to-black/70" />
                       </>
                     )}
 
-                    <div className="relative z-10 w-full max-w-[210px] flex flex-col items-center space-y-2.5">
-                      {brandingVisibility.showPlatformLogo && (() => {
-                        const previewEffectiveLoginLogo = resolvePlatformLoginLogoUrl(
-                          {
-                            ...brandingForm,
-                            assets: brandingAssetsForm,
-                            loginLogoUrl: loginLogoUrlForm,
-                          },
-                          { hasBackgroundImage: Boolean(previewLoginBgItem) }
-                        );
+                    {/* Mini Topbar Preview */}
+                    <div className="relative z-10 flex items-center gap-2.5 pb-3">
+                      {(() => {
+                        const miniTopbarLogo = resolvePlatformTopbarLogoUrl({
+                          ...brandingForm,
+                          assets: brandingAssetsForm,
+                          loginLogoUrl: loginLogoUrlForm,
+                          loginTopbar: loginTopbarForm,
+                        });
                         return (
                           <img
-                            key={previewEffectiveLoginLogo}
-                            src={previewEffectiveLoginLogo}
-                            alt={brandingForm.platformName || 'Platform Logo'}
+                            key={miniTopbarLogo}
+                            src={miniTopbarLogo}
+                            alt={brandingForm.platformName || 'Topbar Logo'}
                             referrerPolicy="no-referrer"
                             onError={(e) => {
                               const img = e.currentTarget;
@@ -6026,80 +6580,99 @@ const SuperAdminDashboard: React.FC<SuperAdminDashboardProps> = ({
                                 img.src = '/logo-full.svg';
                               }
                             }}
-                            className={`h-7 max-w-[130px] w-auto object-contain ${
-                              previewLoginBgItem ? 'drop-shadow-[0_2px_6px_rgba(0,0,0,0.35)]' : ''
-                            }`}
+                            className="h-4 max-w-[70px] w-auto object-contain"
                           />
                         );
                       })()}
+                      <div className="flex items-center gap-1.5 text-[8px] font-semibold text-white/85 truncate">
+                        {loginTopbarForm.showMarketingLink && (
+                          <span className="truncate">
+                            {loginTopbarForm.marketingLinkLabel?.trim() ||
+                              getPlatformMarketingDomain(domainsForm)}
+                          </span>
+                        )}
+                        {loginTopbarForm.showMarketingLink && loginTopbarForm.showRegisterLink && (
+                          <span className="text-white/35">|</span>
+                        )}
+                        {loginTopbarForm.showRegisterLink && (
+                          <span>{loginTopbarForm.registerLinkLabel?.trim() || 'Daftar'}</span>
+                        )}
+                      </div>
+                    </div>
 
-                      <div className="w-full bg-white rounded-xl shadow-xl border border-white/80 p-3.5 space-y-2 text-center">
+                    {/* Mini Split-Screen Body Preview */}
+                    <div className="relative z-10 flex-1 grid grid-cols-12 gap-2.5 items-center">
+                      <div className="col-span-6 space-y-1.5 text-left">
+                        <div className="text-lg font-extrabold leading-[0.95] tracking-tight text-white">
+                          Welcome
+                          <br />
+                          Back
+                        </div>
+                        <p className="text-[7px] leading-relaxed text-white/80 line-clamp-3">
+                          Aplikasi terintegrasi untuk alur order, produksi, dan laporan usaha percetakan.
+                        </p>
+                      </div>
+
+                      <div className="col-span-6 space-y-1.5 text-center">
+                        {brandingVisibility.showPlatformLogo && (() => {
+                          const previewEffectiveLoginLogo = resolvePlatformLoginLogoUrl(
+                            {
+                              ...brandingForm,
+                              assets: brandingAssetsForm,
+                              loginLogoUrl: loginLogoUrlForm,
+                            },
+                            { hasBackgroundImage: true }
+                          );
+                          return (
+                            <img
+                              key={previewEffectiveLoginLogo}
+                              src={previewEffectiveLoginLogo}
+                              alt={brandingForm.platformName || 'Platform Logo'}
+                              referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                const img = e.currentTarget;
+                                if (img.src !== previewLogoUrl) {
+                                  img.src = previewLogoUrl;
+                                } else if (!img.src.endsWith('/logo-full.svg')) {
+                                  img.src = '/logo-full.svg';
+                                }
+                              }}
+                              className="h-5 max-w-[90px] w-auto mx-auto object-contain drop-shadow-[0_2px_6px_rgba(0,0,0,0.45)]"
+                            />
+                          );
+                        })()}
                         <div className="space-y-0.5">
                           {brandingVisibility.showPlatformName && (
-                            <div className="text-[11px] font-bold text-gray-900 truncate">
+                            <div className="text-[9px] font-bold text-white truncate">
                               {brandingForm.platformName.trim() || 'NALAMEDIA'}
                             </div>
                           )}
                           {brandingVisibility.showPlatformSlogan && brandingForm.platformSlogan.trim() && (
-                            <div
-                              className={
-                                brandingVisibility.showPlatformName
-                                  ? 'text-[9px] font-medium text-gray-600 truncate'
-                                  : 'text-[11px] font-bold text-gray-900 truncate'
-                              }
-                            >
+                            <div className="text-[7px] text-white/80 truncate">
                               {brandingForm.platformSlogan.trim()}
                             </div>
                           )}
-                          <div
-                            className={
-                              brandingVisibility.showPlatformName ||
-                              (brandingVisibility.showPlatformSlogan && brandingForm.platformSlogan.trim())
-                                ? 'text-[9px] text-gray-500'
-                                : 'text-[10px] font-semibold text-gray-800'
-                            }
-                          >
-                            Isi Nama Toko Percetakan Anda
-                          </div>
                         </div>
-                        <div className="h-6 rounded bg-gray-100 border border-gray-200" />
-                        <div className="grid grid-cols-2 gap-1.5">
+                        <div className="h-5 rounded bg-white/95 border border-white/20" />
+                        <div className="grid grid-cols-2 gap-1">
                           <div
                             style={{
-                              backgroundColor: `rgb(${previewAccentPalette['600']})`,
-                              color: previewAccentIsLight ? '#0f172a' : '#ffffff',
+                              backgroundColor: activeAccentHex
+                                ? `rgb(${previewAccentPalette['600']})`
+                                : NALA_ORANGE_ACCENT_COLOR,
+                              color: activeAccentHex && previewAccentIsLight ? '#0f172a' : '#ffffff',
                             }}
-                            className="h-6 rounded text-[10px] font-semibold flex items-center justify-center"
+                            className="h-5 rounded text-[8px] font-semibold flex items-center justify-center"
                           >
                             Lanjutkan
                           </div>
-                          <div
-                            style={{
-                              borderColor: `rgb(${previewAccentPalette['600']})`,
-                              color: `rgb(${previewAccentPalette['700']})`,
-                            }}
-                            className="h-6 rounded border text-[10px] font-semibold flex items-center justify-center bg-white"
-                          >
-                            Daftar
+                          <div className="h-5 rounded border border-white/35 bg-white/10 text-white text-[8px] font-semibold flex items-center justify-center">
+                            Daftar Akun
                           </div>
                         </div>
-                        <div
-                          style={{
-                            backgroundColor: `rgb(${previewAccentPalette['50']})`,
-                            borderColor: `rgb(${previewAccentPalette['300']})`,
-                            color: `rgb(${previewAccentPalette['700']})`,
-                          }}
-                          className="h-5 rounded border text-[9px] font-semibold flex items-center justify-center gap-1"
-                        >
-                          <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#F08519]" />
-                          <span>Coba Demo Cepat</span>
-                        </div>
                         {brandingVisibility.showSupportContact && brandingForm.supportContact?.trim() && (
-                          <div className="pt-1.5 border-t border-slate-100 text-[9px] text-slate-500 truncate">
-                            Bantuan:{' '}
-                            <span className="font-semibold text-slate-700">
-                              {brandingForm.supportContact.trim()}
-                            </span>
+                          <div className="pt-1 text-[7px] text-white/70 truncate">
+                            Bantuan: {brandingForm.supportContact.trim()}
                           </div>
                         )}
                       </div>
